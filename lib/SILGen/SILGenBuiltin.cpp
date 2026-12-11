@@ -12,15 +12,19 @@
 
 #include "SpecializedEmitter.h"
 
+#include "ArgumentScope.h"
 #include "ArgumentSource.h"
+#include "Callee.h"
 #include "Cleanup.h"
+#include "ExecutorBreadcrumb.h"
 #include "Conversion.h"
 #include "Initialization.h"
 #include "LValue.h"
 #include "RValue.h"
-#include "Scope.h"
+#include "ResultPlan.h"
 #include "SILGenFunction.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/DistributedDecl.h"
@@ -29,11 +33,10 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/ReferenceCounting.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILUndef.h"
 #include "swift/AST/TypeCheckRequests.h" // FIXME: Temporary
-#include "swift/AST/NameLookupRequests.h" // FIXME: Temporary
+#include "llvm/Support/ErrorHandling.h"
 
 using namespace swift;
 using namespace Lowering;
@@ -189,7 +192,7 @@ static ManagedValue emitBuiltinDestroy(SILGenFunction &SGF,
   auto &ti = SGF.getTypeLowering(substitutions.getReplacementTypes()[0]);
   
   // Destroy is a no-op for trivial types.
-  if (ti.isTrivial())
+  if (ti.isTrivial(&SGF.F))
     return ManagedValue::forObjectRValueWithoutOwnership(
         SGF.emitEmptyTuple(loc));
 
@@ -293,6 +296,18 @@ static ManagedValue emitBuiltinFixLifetime(SILGenFunction &SGF,
   return ManagedValue::forObjectRValueWithoutOwnership(SGF.emitEmptyTuple(loc));
 }
 
+static ManagedValue emitBuiltinMarkDependence(SILGenFunction &SGF,
+                                              SILLocation loc,
+                                              SubstitutionMap substitutions,
+                                              ArrayRef<ManagedValue> args,
+                                              SGFContext C) {
+  auto *md = SGF.B.createMarkDependence(loc, args[0].getValue(), args[1].getValue(),
+                                        MarkDependenceKind::Escaping);
+  ASSERT(md->getOwnershipKind() != OwnershipKind::Owned &&
+         "Builtin.markDependence only works for none and guaranteed ownership");
+  return ManagedValue::forBorrowedObjectRValue(md);
+}
+
 static ManagedValue emitCastToReferenceType(SILGenFunction &SGF,
                                             SILLocation loc,
                                             SubstitutionMap substitutions,
@@ -386,6 +401,15 @@ static ManagedValue emitBuiltinCastFromNativeObject(SILGenFunction &SGF,
   return emitCastFromReferenceType(SGF, loc, substitutions, args, C);
 }
 
+// A COM-constrained archetype has an object or interface pointer
+// representation, even when its generic ABI passes it indirectly. The
+// pointer need not refer to a particular COM interface.
+static bool isCOMConstrainedArchetype(SILType type) {
+  if (auto *archetype = type.getASTType()->getAs<ArchetypeType>())
+    return archetype->hasCOMInterfaceConstraint();
+  return false;
+}
+
 /// Specialized emitter for Builtin.bridgeToRawPointer.
 static ManagedValue emitBuiltinBridgeToRawPointer(SILGenFunction &SGF,
                                         SILLocation loc,
@@ -398,9 +422,57 @@ static ManagedValue emitBuiltinBridgeToRawPointer(SILGenFunction &SGF,
   // RawPointers do not have ownership semantics, so the cleanup on the
   // argument remains.
   SILType rawPointerType = SILType::getRawPointerType(SGF.F.getASTContext());
+  if (!SGF.getTypeLowering(args[0].getType()).isLoadable()) {
+    if (!isCOMConstrainedArchetype(args[0].getType())) {
+      SGF.SGM.diagnose(
+          loc, diag::invalid_sil_builtin,
+          "bridgeToRawPointer operand must have an object or interface "
+          "pointer representation");
+      return SGF.emitUndef(rawPointerType);
+    }
+    if (args[0].getType().isAddress()) {
+      auto address = SGF.B.createUncheckedAddrCast(
+          loc, args[0].getValue(), rawPointerType.getAddressType());
+      auto result =
+          SGF.B.createLoad(loc, address, LoadOwnershipQualifier::Trivial);
+      return ManagedValue::forObjectRValueWithoutOwnership(result);
+    }
+  }
+
+  if (args[0].getType().getASTType().isCOMExistentialType() ||
+      isCOMConstrainedArchetype(args[0].getType())) {
+    auto value = args[0];
+    if (value.getType().isMoveOnlyWrapped()) {
+      if (value.getOwnershipKind() != OwnershipKind::Guaranteed)
+        value = value.borrow(SGF, loc);
+      value = SGF.B.createGuaranteedMoveOnlyWrapperToCopyableValue(loc, value);
+    }
+    auto result = SGF.B.createUncheckedTrivialBitCast(loc, value.getValue(),
+                                                      rawPointerType);
+    return ManagedValue::forObjectRValueWithoutOwnership(result);
+  }
+
   SILValue result = SGF.B.createRefToRawPointer(loc, args[0].getValue(),
                                                 rawPointerType);
   return ManagedValue::forObjectRValueWithoutOwnership(result);
+}
+
+static ManagedValue emitAddressOnlyFromRawPointer(
+    SILGenFunction &SGF, SILLocation loc, const TypeLowering &lowering,
+    ManagedValue pointer, SGFContext C, IsTake_t isTake) {
+  auto source = pointer.materialize(SGF, loc);
+  auto address = SGF.B.createUncheckedAddrCast(
+      loc, source.getValue(), lowering.getLoweredType().getAddressType());
+  if (lowering.isLoadableOrOpaque(SGF.F)) {
+    auto ownership =
+        isTake ? LoadOwnershipQualifier::Take : LoadOwnershipQualifier::Copy;
+    auto value = SGF.B.emitLoadValueOperation(loc, address, ownership);
+    return SGF.emitManagedRValueWithCleanup(value, lowering);
+  }
+  return SGF.B.bufferForExpr(
+      loc, lowering.getLoweredType(), lowering, C, [&](SILValue buffer) {
+        SGF.B.createCopyAddr(loc, address, buffer, isTake, IsInitialization);
+      });
 }
 
 /// Specialized emitter for Builtin.bridgeFromRawPointer.
@@ -414,17 +486,71 @@ static ManagedValue emitBuiltinBridgeFromRawPointer(SILGenFunction &SGF,
   assert(args.size() == 1 && "bridge should have a single argument");
   
   // The substitution determines the destination type.
-  // FIXME: Archetype destination type?
   auto &destLowering =
     SGF.getTypeLowering(substitutions.getReplacementTypes()[0]);
+  if (!destLowering.isLoadable()) {
+    if (!isCOMConstrainedArchetype(destLowering.getLoweredType())) {
+      SGF.SGM.diagnose(
+          loc, diag::invalid_sil_builtin,
+          "bridgeFromRawPointer result must have an object or interface "
+          "pointer representation");
+      return SGF.emitUndef(destLowering.getLoweredType());
+    }
+    return emitAddressOnlyFromRawPointer(SGF, loc, destLowering, args[0], C,
+                                         IsNotTake);
+  }
+
   assert(destLowering.isLoadable());
   SILType destType = destLowering.getLoweredType();
 
   // Take the raw pointer argument and cast it to the destination type.
+  if (destType.getASTType().isCOMExistentialType()) {
+    SILValue result = SGF.B.createUncheckedBitwiseCast(
+        loc, args[0].getUnmanagedValue(), destType);
+    return SGF.emitManagedCopy(loc, result, destLowering);
+  }
+
+  // The instruction is not marked `immortal`, i.e. it produces an owned value.
+  // The `immortal` flag is set later by the optimizer if the Swift 5.1 runtime
+  // is available on the deployment target.
   SILValue result = SGF.B.createRawPointerToRef(loc, args[0].getUnmanagedValue(),
-                                                destType);
-  // The result has ownership semantics, so retain it with a cleanup.
-  return SGF.emitManagedCopy(loc, result, destLowering);
+                                                destType, /*isImmortal=*/false);
+  // The result has ownership semantics, so it owns a reference.
+  return SGF.emitManagedRValueWithCleanup(result, destLowering);
+}
+
+/// Specialized emitter for Builtin.takeFromRawPointer.
+static ManagedValue emitBuiltinTakeFromRawPointer(SILGenFunction &SGF,
+                                                  SILLocation loc,
+                                                  SubstitutionMap substitutions,
+                                                  ArrayRef<ManagedValue> args,
+                                                  SGFContext C) {
+  assert(substitutions.getReplacementTypes().size() == 1 &&
+         "take should have a single substitution");
+  assert(args.size() == 1 && "take should have a single argument");
+
+  auto &lowering = SGF.getTypeLowering(substitutions.getReplacementTypes()[0]);
+  auto type = lowering.getLoweredType();
+  if (!lowering.isLoadable() && isCOMConstrainedArchetype(type))
+    return emitAddressOnlyFromRawPointer(SGF, loc, lowering, args[0], C,
+                                         IsTake);
+
+  if (!lowering.isLoadable() ||
+      (!type.getASTType().isCOMExistentialType() &&
+       !type.isBridgeableObjectType() && !type.is<BuiltinNativeObjectType>())) {
+    SGF.SGM.diagnose(loc, diag::invalid_sil_builtin,
+                     "takeFromRawPointer result must have an object or interface "
+                     "pointer representation");
+    return SGF.emitUndef(type);
+  }
+
+  // Adopt the existing reference without the retain implied by
+  // raw_pointer_to_ref.
+  SILValue result =
+      SGF.B.createUncheckedBitwiseCast(loc, args[0].getUnmanagedValue(), type);
+  result = SGF.B.createUncheckedOwnershipConversion(loc, result,
+                                                    OwnershipKind::Owned);
+  return SGF.emitManagedRValueWithCleanup(result, lowering);
 }
 
 static ManagedValue emitBuiltinAddressOfBuiltins(SILGenFunction &SGF,
@@ -507,11 +633,9 @@ static ManagedValue emitBuiltinAddressOfBorrowBuiltins(SILGenFunction &SGF,
     auto borrow = SGF.emitRValue(argument, SGFContext::AllowGuaranteedPlusZero)
        .getAsSingleValue(SGF, argument);
     if (!SGF.F.getConventions().useLoweredAddresses()) {
-      auto &context = SGF.getASTContext();
-      auto identifier =
-          stackProtected
-              ? context.getIdentifier("addressOfBorrowOpaque")
-              : context.getIdentifier("unprotectedAddressOfBorrowOpaque");
+      auto identifier = stackProtected
+                            ? BuiltinNames::AddressOfBorrowOpaque
+                            : BuiltinNames::UnprotectedAddressOfBorrowOpaque;
       auto builtin = SGF.B.createBuiltin(loc, identifier, rawPointerType,
                                          substitutions, {borrow.getValue()});
       return ManagedValue::forObjectRValueWithoutOwnership(builtin);
@@ -565,6 +689,27 @@ static ManagedValue emitBuiltinGepRaw(SILGenFunction &SGF,
   return ManagedValue::forObjectRValueWithoutOwnership(offsetPtr);
 }
 
+static ManagedValue emitBuiltinGepImpl(SILGenFunction &SGF,
+                                       SILLocation loc,
+                                       SubstitutionMap substitutions,
+                                       ArrayRef<ManagedValue> args,
+                                       bool isProjection,
+                                       bool stackProtected) {
+  SILType ElemTy = SGF.getLoweredType(substitutions.getReplacementTypes()[0]);
+  SILType RawPtrType = args[0].getUnmanagedValue()->getType();
+  SILValue addr = SGF.B.createPointerToAddress(loc,
+                                               args[0].getUnmanagedValue(),
+                                               ElemTy.getAddressType(),
+                                               /*strict*/ true,
+                                               /*invariant*/ false);
+  addr = SGF.B.createIndexAddr(loc, addr, args[1].getUnmanagedValue(),
+                               /*needsStackProtection=*/ stackProtected,
+                               isProjection);
+  addr = SGF.B.createAddressToPointer(loc, addr, RawPtrType,
+                                      /*needsStackProtection=*/ stackProtected);
+  return ManagedValue::forObjectRValueWithoutOwnership(addr);
+}
+
 /// Specialized emitter for Builtin.gep.
 static ManagedValue emitBuiltinGep(SILGenFunction &SGF,
                                    SILLocation loc,
@@ -574,20 +719,35 @@ static ManagedValue emitBuiltinGep(SILGenFunction &SGF,
   assert(substitutions.getReplacementTypes().size() == 1 &&
          "gep should have two substitutions");
   assert(args.size() == 3 && "gep should be given three arguments");
+  return emitBuiltinGepImpl(SGF, loc, substitutions, args,
+                            /*isProjection=*/ false, /*stackProtected=*/ true);
+}
 
-  SILType ElemTy = SGF.getLoweredType(substitutions.getReplacementTypes()[0]);
-  SILType RawPtrType = args[0].getUnmanagedValue()->getType();
-  SILValue addr = SGF.B.createPointerToAddress(loc,
-                                               args[0].getUnmanagedValue(),
-                                               ElemTy.getAddressType(),
-                                               /*strict*/ true,
-                                               /*invariant*/ false);
-  addr = SGF.B.createIndexAddr(loc, addr, args[1].getUnmanagedValue(),
-                               /*needsStackProtection=*/ true);
-  addr = SGF.B.createAddressToPointer(loc, addr, RawPtrType,
-                                      /*needsStackProtection=*/ true);
+/// Specialized emitter for Builtin.gepProjection.
+static ManagedValue emitBuiltinGepProjection(SILGenFunction &SGF,
+                                             SILLocation loc,
+                                             SubstitutionMap substitutions,
+                                             ArrayRef<ManagedValue> args,
+                                             SGFContext C) {
+  assert(substitutions.getReplacementTypes().size() == 1 &&
+         "gepProjection should have two substitutions");
+  assert(args.size() == 3 && "gepProjection should be given three arguments");
+  return emitBuiltinGepImpl(SGF, loc, substitutions, args,
+                            /*isProjection=*/ true, /*stackProtected=*/ true);
+}
 
-  return ManagedValue::forObjectRValueWithoutOwnership(addr);
+/// Specialized emitter for Builtin.unprotectedGepProjection.
+static ManagedValue emitBuiltinUnprotectedGepProjection(SILGenFunction &SGF,
+                                             SILLocation loc,
+                                             SubstitutionMap substitutions,
+                                             ArrayRef<ManagedValue> args,
+                                             SGFContext C) {
+  assert(substitutions.getReplacementTypes().size() == 1 &&
+         "unprotectedGepProjection should have two substitutions");
+  assert(args.size() == 3 &&
+         "unprotectedGepProjection should be given three arguments");
+  return emitBuiltinGepImpl(SGF, loc, substitutions, args,
+                            /*isProjection=*/ true, /*stackProtected=*/ false);
 }
 
 /// Specialized emitter for Builtin.getTailAddr.
@@ -742,7 +902,8 @@ emitBuiltinCastReference(SILGenFunction &SGF,
   auto toTy = substitutions.getReplacementTypes()[1];
   auto &fromTL = SGF.getTypeLowering(fromTy);
   auto &toTL = SGF.getTypeLowering(toTy);
-  assert(!fromTL.isTrivial() && !toTL.isTrivial() && "expected ref type");
+  assert(!fromTL.isTrivial(&SGF.F) && !toTL.isTrivial(&SGF.F)
+         && "expected ref type");
 
   auto arg = args[0];
 
@@ -799,26 +960,24 @@ static ManagedValue emitBuiltinReinterpretCast(SILGenFunction &SGF,
                                          SubstitutionMap substitutions,
                                          ArrayRef<ManagedValue> args,
                                          SGFContext C) {
-  assert(args.size() == 1 && "reinterpretCast should be given one argument");
   assert(substitutions.getReplacementTypes().size() == 2 &&
          "reinterpretCast should have two subs");
   
   auto &fromTL = SGF.getTypeLowering(substitutions.getReplacementTypes()[0]);
   auto &toTL = SGF.getTypeLowering(substitutions.getReplacementTypes()[1]);
-  
+
+  assert(args.size() == RValue::getRValueSize(fromTL.getLoweredType()
+                                                .getASTType())
+          && "reinterpretCast should be given one (exploded) argument");
+
+  // Build the value to be stored, reconstructing tuples if needed.
+  auto in = RValue(SGF, args, fromTL.getLoweredType().getASTType());
+
   // If casting between address types, cast the address.
   if (fromTL.isAddress() || toTL.isAddress()) {
-    SILValue fromAddr;
-
-    // If the from value is not an address, move it to a buffer.
-    if (!fromTL.isAddress()) {
-      fromAddr = SGF.emitTemporaryAllocation(loc, args[0].getValue()->getType());
-      fromTL.emitStore(SGF.B, loc, args[0].getValue(), fromAddr,
-                       StoreOwnershipQualifier::Init);
-    } else {
-      fromAddr = args[0].getValue();
-    }
-    auto toAddr = SGF.B.createUncheckedAddrCast(loc, fromAddr,
+    ManagedValue fromAddr = std::move(in).ensurePlusOne(SGF, loc)
+                                             .materialize(SGF, loc);
+    auto toAddr = SGF.B.createUncheckedAddrCast(loc, fromAddr.getValue(),
                                       toTL.getLoweredType().getAddressType());
     
     // Load and retain the destination value if it's loadable. Leave the cleanup
@@ -827,7 +986,7 @@ static ManagedValue emitBuiltinReinterpretCast(SILGenFunction &SGF,
       return SGF.emitManagedLoadCopy(loc, toAddr, toTL);
     }
     // Leave the cleanup on the original value.
-    if (toTL.isTrivial())
+    if (toTL.isTrivial(&SGF.F))
       return ManagedValue::forTrivialAddressRValue(toAddr);
 
     // Initialize the +1 result buffer without taking the incoming value. The
@@ -839,11 +998,12 @@ static ManagedValue emitBuiltinReinterpretCast(SILGenFunction &SGF,
                                IsInitialization);
         });
   }
-  // Create the appropriate bitcast based on the source and dest types.
-  ManagedValue in = args[0];
 
+  // Create the appropriate bitcast based on the source and dest types.
   SILType resultTy = toTL.getLoweredType();
-  return SGF.B.createUncheckedBitCast(loc, in, resultTy);
+  return SGF.B.createUncheckedBitCast(loc,
+                                      std::move(in).getAsSingleValue(SGF, loc),
+                                      resultTy);
 }
 
 /// Specialized emitter for Builtin.castToBridgeObject.
@@ -1105,6 +1265,31 @@ static ManagedValue emitBuiltinAllocWithTailElems(SILGenFunction &SGF,
     ElemTypes.push_back(SGF.getLoweredType(replacementTypes[Idx+1]->
                                           getCanonicalType()).getObjectType());
   }
+  // A class with @_tailAllocated is deallocated with its attribute's element
+  // types, so it must be allocated with them, lowered the same way.
+  SmallVector<CanType, 4> AttrFormalTypes;
+  SmallVector<SILType, 4> AttrTypes;
+  if (SGF.getTailAllocatedElementTypes(RefType.getASTType(), AttrFormalTypes,
+                                       AttrTypes)) {
+    bool matches = AttrFormalTypes.size() == NumTailTypes;
+    for (unsigned Idx = 0; matches && Idx < NumTailTypes; ++Idx)
+      matches =
+          AttrFormalTypes[Idx] == replacementTypes[Idx + 1]->getCanonicalType();
+    if (matches) {
+      // Use the attribute's types, lowered with the class's generic abstraction
+      // like stored properties: that's how the elements are stored and how the
+      // deinit's dealloc_ref names them. The stdlib's generic uses get these
+      // types anyway, but a concrete call lowered directly could differ (e.g. a
+      // zero-size @thin metatype instead of a @thick one).
+      ElemTypes.assign(AttrTypes.begin(), AttrTypes.end());
+    } else {
+      SGF.SGM.diagnose(loc, diag::tail_allocated_wrong_element_types,
+                       RefType.getASTType());
+      // Keep the SIL valid for the verifier; compilation fails anyway.
+      ElemTypes.clear();
+      Counts.clear();
+    }
+  }
   ManagedValue Metatype = args[0];
   if (isa<MetatypeInst>(Metatype)) {
     auto InstanceType =
@@ -1173,8 +1358,7 @@ static ManagedValue emitBuiltinTypeTrait(SILGenFunction &SGF,
   case TypeTraitResult::CanBe: {
     auto &C = SGF.getASTContext();
     auto int8Ty = BuiltinIntegerType::get(8, C)->getCanonicalType();
-    auto apply = SGF.B.createBuiltin(loc,
-                                     C.getIdentifier(getBuiltinName(Kind)),
+    auto apply = SGF.B.createBuiltin(loc, getBuiltinName(Kind),
                                      SILType::getPrimitiveObjectType(int8Ty),
                                      substitutions, args[0].getValue());
 
@@ -1190,12 +1374,9 @@ static ManagedValue emitBuiltinTypeTrait(SILGenFunction &SGF,
 }
 
 static ManagedValue emitBuiltinAutoDiffApplyDerivativeFunction(
-    AutoDiffDerivativeFunctionKind kind, unsigned arity,
-    bool throws, SILGenFunction &SGF, SILLocation loc,
-    SubstitutionMap substitutions, ArrayRef<ManagedValue> args, SGFContext C) {
-  // FIXME(https://github.com/apple/swift/issues/54259): Support throwing functions.
-  assert(!throws && "Throwing functions are not yet supported");
-
+    AutoDiffDerivativeFunctionKind kind, unsigned arity, SILGenFunction &SGF,
+    SILLocation loc, SubstitutionMap substitutions, ArrayRef<ManagedValue> args,
+    SGFContext C) {
   auto origFnVal = args[0];
   SmallVector<SILValue, 2> origFnArgVals;
   for (auto& arg : args.drop_front(1))
@@ -1205,15 +1386,15 @@ static ManagedValue emitBuiltinAutoDiffApplyDerivativeFunction(
   auto origFnUnsubstType = origFnType->getUnsubstitutedType(SGF.getModule());
   if (origFnType != origFnUnsubstType) {
     origFnVal = SGF.B.createConvertFunction(
-        loc, origFnVal, SILType::getPrimitiveObjectType(origFnUnsubstType),
-        /*withoutActuallyEscaping*/ false);
+        loc, origFnVal, SILType::getPrimitiveObjectType(origFnUnsubstType));
   }
 
   // Get the derivative function.
   origFnVal = SGF.B.createBeginBorrow(loc, origFnVal);
   SILValue derivativeFn = SGF.B.createDifferentiableFunctionExtract(
       loc, kind, origFnVal.getValue());
-  auto derivativeFnType = derivativeFn->getType().castTo<SILFunctionType>();
+  SILType derivativeType = derivativeFn->getType();
+  auto derivativeFnType = derivativeType.castTo<SILFunctionType>();
   assert(derivativeFnType->getNumResults() == 2);
   assert(derivativeFnType->getNumParameters() == origFnArgVals.size());
 
@@ -1222,8 +1403,7 @@ static ManagedValue emitBuiltinAutoDiffApplyDerivativeFunction(
   if (derivativeFnType != derivativeFnUnsubstType) {
     derivativeFn = SGF.B.createConvertFunction(
         loc, derivativeFn,
-        SILType::getPrimitiveObjectType(derivativeFnUnsubstType),
-        /*withoutActuallyEscaping*/ false);
+        SILType::getPrimitiveObjectType(derivativeFnUnsubstType));
   }
 
   // We don't need to destroy the original function or retain the
@@ -1231,17 +1411,24 @@ static ManagedValue emitBuiltinAutoDiffApplyDerivativeFunction(
   assert(origFnType->isTrivialNoEscape());
   assert(derivativeFnType->isTrivialNoEscape());
 
-  // Do the apply for the indirect result case.
-  if (derivativeFnType->hasIndirectFormalResults() &&
-      SGF.SGM.M.useLoweredAddresses()) {
+  // Do the apply for the indirect result / error case.
+  if (SGF.useLoweredAddresses() &&
+      (derivativeFnType->hasIndirectFormalResults() ||
+       derivativeFnType->hasIndirectErrorResult())) {
+    assert(derivativeFnType->hasIndirectFormalResults() &&
+           "expecting indirect normal results with indirect error result");
+
     auto indResBuffer = SGF.getBufferForExprResult(
         loc, derivativeFnType->getAllResultsInterfaceType(), C);
     SmallVector<SILValue, 3> applyArgs;
     applyArgs.push_back(SGF.B.createTupleElementAddr(loc, indResBuffer, 0));
+    if (derivativeFnType->hasIndirectErrorResult())
+      applyArgs.push_back(SGF.IndirectErrorResult);
+
     for (auto origFnArgVal : origFnArgVals)
       applyArgs.push_back(origFnArgVal);
-    auto differential = SGF.B.createApply(loc, derivativeFn, SubstitutionMap(),
-                                          applyArgs);
+    auto differential = SGF.emitApplyWithRethrow(
+        loc, derivativeFn, derivativeType, SubstitutionMap(), applyArgs);
 
     derivativeFn = SILValue();
 
@@ -1253,8 +1440,8 @@ static ManagedValue emitBuiltinAutoDiffApplyDerivativeFunction(
   }
 
   // Do the apply for the direct result case.
-  auto resultTuple = SGF.B.createApply(
-      loc, derivativeFn, SubstitutionMap(), origFnArgVals);
+  auto resultTuple = SGF.emitApplyWithRethrow(loc, derivativeFn, derivativeType,
+                                              SubstitutionMap(), origFnArgVals);
 
   derivativeFn = SILValue();
 
@@ -1281,8 +1468,7 @@ static ManagedValue emitBuiltinAutoDiffApplyTransposeFunction(
   if (transposeFnType != transposeFnUnsubstType) {
     transposeFn = SGF.B.createConvertFunction(
         loc, transposeFn,
-        SILType::getPrimitiveObjectType(transposeFnUnsubstType),
-        /*withoutActuallyEscaping*/ false);
+        SILType::getPrimitiveObjectType(transposeFnUnsubstType));
     transposeFnType = transposeFn->getType().castTo<SILFunctionType>();
   }
 
@@ -1313,18 +1499,20 @@ static ManagedValue emitBuiltinApplyDerivative(
     SILGenFunction &SGF, SILLocation loc, SubstitutionMap substitutions,
     ArrayRef<ManagedValue> args, SGFContext C) {
   auto *callExpr = loc.castToASTNode<CallExpr>();
-  auto builtinDecl = cast<FuncDecl>(cast<DeclRefExpr>(
-      cast<DotSyntaxBaseIgnoredExpr>(callExpr->getDirectCallee())->getRHS())
-          ->getDecl());
+
+  // Peel off function conversions (e.g. implicitly added @Sendable conversion)
+  auto *directCallee = callExpr->getCalledValue(/*skipFunctionConversions=*/ true);
+  auto builtinDecl = cast<FuncDecl>(directCallee);
+
   const auto builtinName = builtinDecl->getBaseIdentifier().str();
   AutoDiffDerivativeFunctionKind kind;
   unsigned arity;
-  bool throws;
+  bool throws, async;
   auto successfullyParsed = autodiff::getBuiltinApplyDerivativeConfig(
-      builtinName, kind, arity, throws);
+      builtinName, kind, arity, throws, async);
   assert(successfullyParsed);
-  return emitBuiltinAutoDiffApplyDerivativeFunction(
-      kind, arity, throws, SGF, loc, substitutions, args, C);
+  return emitBuiltinAutoDiffApplyDerivativeFunction(kind, arity, SGF, loc,
+                                                    substitutions, args, C);
 }
 
 static ManagedValue emitBuiltinApplyTranspose(
@@ -1336,9 +1524,9 @@ static ManagedValue emitBuiltinApplyTranspose(
           ->getDecl());
   const auto builtinName = builtinDecl->getBaseIdentifier().str();
   unsigned arity;
-  bool throws;
+  bool throws, async;
   auto successfullyParsed = autodiff::getBuiltinApplyTransposeConfig(
-      builtinName, arity, throws);
+      builtinName, arity, throws, async);
   assert(successfullyParsed);
   return emitBuiltinAutoDiffApplyTransposeFunction(
       arity, throws, SGF, loc, substitutions, args, C);
@@ -1357,8 +1545,7 @@ emitBuiltinGlobalStringTablePointer(SILGenFunction &SGF, SILLocation loc,
 
   SILValue argValue = args[0].getValue();
   auto &astContext = SGF.getASTContext();
-  Identifier builtinId = astContext.getIdentifier(
-      getBuiltinName(BuiltinValueKind::GlobalStringTablePointer));
+  auto builtinId = BuiltinNames::GlobalStringTablePointer;
 
   auto resultVal = SGF.B.createBuiltin(loc, builtinId,
                                        SILType::getRawPointerType(astContext),
@@ -1479,25 +1666,10 @@ static ManagedValue emitBuiltinGetCurrentAsyncTask(
     SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
     PreparedArguments &&preparedArgs, SGFContext C) {
   ASTContext &ctx = SGF.getASTContext();
-  auto apply = SGF.B.createBuiltin(
-      loc,
-      ctx.getIdentifier(getBuiltinName(BuiltinValueKind::GetCurrentAsyncTask)),
-      SGF.getLoweredType(ctx.TheNativeObjectType), SubstitutionMap(), { });
+  auto apply = SGF.B.createBuiltin(loc, BuiltinNames::GetCurrentAsyncTask,
+                                   SGF.getLoweredType(ctx.TheNativeObjectType),
+                                   SubstitutionMap(), {});
   return SGF.emitManagedRValueWithEndLifetimeCleanup(apply);
-}
-
-// Emit SIL for the named builtin: cancelAsyncTask.
-static ManagedValue emitBuiltinCancelAsyncTask(
-    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
-    ArrayRef<ManagedValue> args, SGFContext C) {
-  return SGF.emitCancelAsyncTask(loc, args[0].borrow(SGF, loc).forward(SGF));
-}
-
-// Emit SIL for the named builtin: endAsyncLet.
-static ManagedValue emitBuiltinEndAsyncLet(
-    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
-    ArrayRef<ManagedValue> args, SGFContext C) {
-  return SGF.emitCancelAsyncTask(loc, args[0].borrow(SGF, loc).forward(SGF));
 }
 
 // Emit SIL for the named builtin: getCurrentExecutor.
@@ -1524,39 +1696,93 @@ static ManagedValue emitBuiltinSizeof(
     PreparedArguments &&preparedArgs, SGFContext C) {
   auto &ctx = SGF.getASTContext();
   return ManagedValue::forObjectRValueWithoutOwnership(SGF.B.createBuiltin(
-      loc, ctx.getIdentifier(getBuiltinName(BuiltinValueKind::Sizeof)),
-      SILType::getBuiltinWordType(ctx), subs, {}));
+      loc, BuiltinNames::Sizeof, SILType::getBuiltinWordType(ctx), subs, {}));
 }
 static ManagedValue emitBuiltinStrideof(
     SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
     PreparedArguments &&preparedArgs, SGFContext C) {
   auto &ctx = SGF.getASTContext();
   return ManagedValue::forObjectRValueWithoutOwnership(SGF.B.createBuiltin(
-      loc, ctx.getIdentifier(getBuiltinName(BuiltinValueKind::Strideof)),
-      SILType::getBuiltinWordType(ctx), subs, {}));
+      loc, BuiltinNames::Strideof, SILType::getBuiltinWordType(ctx), subs, {}));
 }
 static ManagedValue emitBuiltinAlignof(
     SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
     PreparedArguments &&preparedArgs, SGFContext C) {
   auto &ctx = SGF.getASTContext();
   return ManagedValue::forObjectRValueWithoutOwnership(SGF.B.createBuiltin(
-      loc, ctx.getIdentifier(getBuiltinName(BuiltinValueKind::Alignof)),
-      SILType::getBuiltinWordType(ctx), subs, {}));
+      loc, BuiltinNames::Alignof, SILType::getBuiltinWordType(ctx), subs, {}));
+}
+
+// Emit SIL for typedAllocationID.
+// This formally takes a metatype argument that's never actually used,
+// so we ignore it.
+static ManagedValue emitBuiltinTypedAllocationID(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    PreparedArguments &&preparedArgs, SGFContext C) {
+  auto &ctx = SGF.getASTContext();
+  return ManagedValue::forObjectRValueWithoutOwnership(SGF.B.createBuiltin(
+      loc, BuiltinNames::TypedAllocationID,
+      SILType::getBuiltinIntegerType(64, ctx), subs, {}));
+}
+
+/// Emit SIL for allocRawTyped/deallocRawTyped. These formally take a trailing
+/// T.Type argument that's only used at compile time, to recover the pointee
+/// type for the typed-malloc descriptor computed in IRGen.
+static ManagedValue emitBuiltinAllocRawTyped(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    PreparedArguments &&preparedArgs, SGFContext C) {
+  auto &ctx = SGF.getASTContext();
+  SILType rawPointerType = SILType::getRawPointerType(ctx);
+  auto argsOrError = decomposeArguments(SGF, loc, std::move(preparedArgs), 3);
+  if (!argsOrError)
+    return SGF.emitUndef(rawPointerType);
+  auto args = *argsOrError;
+  SILValue size = SGF.emitRValue(args[0]).forwardAsSingleValue(SGF, args[0]);
+  SILValue align = SGF.emitRValue(args[1]).forwardAsSingleValue(SGF, args[1]);
+  SILValue result = SGF.B.createBuiltin(loc, BuiltinNames::AllocRawTyped,
+                                        rawPointerType, subs, {size, align});
+  return ManagedValue::forObjectRValueWithoutOwnership(result);
+}
+
+static ManagedValue emitBuiltinDeallocRawTyped(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    PreparedArguments &&preparedArgs, SGFContext C) {
+  auto &ctx = SGF.getASTContext();
+  auto argsOrError = decomposeArguments(SGF, loc, std::move(preparedArgs), 4);
+  if (!argsOrError)
+    return ManagedValue::forObjectRValueWithoutOwnership(
+        SGF.emitEmptyTuple(loc));
+  auto args = *argsOrError;
+  SILValue pointer =
+      SGF.emitRValue(args[0]).forwardAsSingleValue(SGF, args[0]);
+  SILValue size = SGF.emitRValue(args[1]).forwardAsSingleValue(SGF, args[1]);
+  SILValue align = SGF.emitRValue(args[2]).forwardAsSingleValue(SGF, args[2]);
+  SGF.B.createBuiltin(loc, BuiltinNames::DeallocRawTyped,
+                      SILType::getEmptyTupleType(ctx), subs,
+                      {pointer, size, align});
+  return ManagedValue::forObjectRValueWithoutOwnership(
+      SGF.emitEmptyTuple(loc));
 }
 
 enum class CreateTaskOptions {
   /// The builtin has optional arguments for everything.
   OptionalEverything = 0x1,
 
-  /// The builtin is for a DiscardingTaskGroup and so expects the function
-  /// to return Void.
-  Discarding = 0x2,
+  /// The builtin is for a discarding task, which has no result.
+  /// Expects the operation to return Void.
+  DiscardingResult = 0x2,
 
   /// The builtin has a non-optional TaskGroup argument.
   TaskGroup = 0x4,
 
   /// The builtin has a non-optional TaskExecutor argument.
   TaskExecutor = 0x8,
+
+  /// The task's operation is a synchronous function,
+  /// i.e. the operation cannot ever suspend.
+  ///
+  /// For now, only a non-throwing '() -> ()' operation is supported.
+  SynchronousOperation = 0x10,
 };
 
 /// Emit SIL for the various createAsyncTask builtins.
@@ -1565,7 +1791,7 @@ static ManagedValue emitCreateAsyncTask(SILGenFunction &SGF, SILLocation loc,
                                         PreparedArguments &&preparedArgs,
                                         OptionSet<CreateTaskOptions> options) {
 #ifndef NDEBUG
-  if (options & CreateTaskOptions::Discarding) {
+  if (options & CreateTaskOptions::DiscardingResult) {
     assert(!subs);
   } else {
     assert(subs && subs.getReplacementTypes().size() == 1);
@@ -1646,7 +1872,7 @@ static ManagedValue emitCreateAsyncTask(SILGenFunction &SGF, SILLocation loc,
 
   auto functionValue = [&] {
     // No reabstraction required.
-    if (options & CreateTaskOptions::Discarding) {
+    if (options & CreateTaskOptions::DiscardingResult) {
       return nextArg().getAsSingleValue(SGF);
     }
 
@@ -1671,7 +1897,7 @@ static ManagedValue emitCreateAsyncTask(SILGenFunction &SGF, SILLocation loc,
 
     // <T> () async throws -> T
     CanType functionTy =
-        GenericFunctionType::get(genericSig, {}, genericResult, extInfo)
+        GenericFunctionType::get(genericSig, {}, {}, genericResult, extInfo)
             ->getCanonicalType();
     AbstractionPattern origParamType(genericSig, functionTy);
     CanType substParamType = fnArg.getSubstRValueType();
@@ -1692,6 +1918,10 @@ static ManagedValue emitCreateAsyncTask(SILGenFunction &SGF, SILLocation loc,
     return std::move(fnArg).getConverted(SGF, conversion);
   }();
 
+  assert(bool(options & CreateTaskOptions::SynchronousOperation) ==
+             !functionValue.getType().castTo<SILFunctionType>()->isAsync() &&
+         "only a synchronous discarding task has a synchronous operation");
+
   assert(nextArgIdx == args.size() && "didn't exhaust builtin arguments?");
 
   SILValue builtinArgs[] = {
@@ -1704,8 +1934,7 @@ static ManagedValue emitCreateAsyncTask(SILGenFunction &SGF, SILLocation loc,
     functionValue.forward(SGF)
   };
 
-  auto builtinID =
-    ctx.getIdentifier(getBuiltinName(BuiltinValueKind::CreateAsyncTask));
+  auto builtinID = BuiltinNames::CreateAsyncTask;
   auto resultTy = SGF.getLoweredType(getAsyncTaskAndContextType(ctx));
 
   auto apply = SGF.B.createBuiltin(loc, builtinID, resultTy, subs, builtinArgs);
@@ -1725,7 +1954,7 @@ static ManagedValue emitBuiltinCreateAsyncDiscardingTaskInGroup(
     SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
     PreparedArguments &&args, SGFContext C) {
   return emitCreateAsyncTask(SGF, loc, subs, std::move(args),
-      { CreateTaskOptions::TaskGroup, CreateTaskOptions::Discarding });
+      { CreateTaskOptions::TaskGroup, CreateTaskOptions::DiscardingResult });
 }
 
 // Emit SIL for the named builtin: createAsyncTaskWithExecutor.
@@ -1750,7 +1979,7 @@ static ManagedValue emitBuiltinCreateAsyncDiscardingTaskInGroupWithExecutor(
     PreparedArguments &&args, SGFContext C) {
   return emitCreateAsyncTask(SGF, loc, subs, std::move(args),
       { CreateTaskOptions::TaskGroup, CreateTaskOptions::TaskExecutor,
-        CreateTaskOptions::Discarding });
+        CreateTaskOptions::DiscardingResult });
 }
 
 // Emit SIL for the named builtin: createAsyncTask.
@@ -1774,7 +2003,37 @@ static ManagedValue emitBuiltinCreateDiscardingTask(
     PreparedArguments &&args, SGFContext C) {
   return emitCreateAsyncTask(SGF, loc, subs, std::move(args),
       { CreateTaskOptions::OptionalEverything,
-        CreateTaskOptions::Discarding });
+                  CreateTaskOptions::DiscardingResult });
+}
+
+// Emit SIL for the named builtin: createSynchronousDiscardingTask.
+//
+// This emits a 'createAsyncTask' SIL builtin with a synchronous,
+// non-throwing, Void-returning operation.
+static ManagedValue emitBuiltinCreateSynchronousDiscardingTask(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    PreparedArguments &&preparedArgs, SGFContext C) {
+  ASTContext &ctx = SGF.getASTContext();
+
+  // Older runtimes treat the operation as an async function, so the builtin
+  // must be used where the synchronous operation task availability holds
+  if (!ctx.LangOpts.hasFeature(Feature::Embedded) &&
+      !ctx.LangOpts.DisableAvailabilityChecking &&
+      loc.getSourceLoc().isValid()) {
+    auto availability =
+        AvailabilityContext::forLocation(loc.getSourceLoc(), SGF.FunctionDC);
+    if (!availability.getPlatformRange().isContainedIn(
+            ctx.getSynchronousOperationTaskAvailability())) {
+      SGF.SGM.diagnose(loc, diag::invalid_sil_builtin,
+                       "Builtin.createSynchronousDiscardingTask requires the "
+                       "synchronous operation task availability (Swift 6.5)");
+    }
+  }
+
+  return emitCreateAsyncTask(SGF, loc, subs, std::move(preparedArgs),
+                             {CreateTaskOptions::OptionalEverything,
+                              CreateTaskOptions::DiscardingResult,
+                              CreateTaskOptions::SynchronousOperation});
 }
 
 // Emit SIL for the named builtin: createTaskGroup.
@@ -1787,9 +2046,8 @@ static ManagedValue emitBuiltinCreateTaskGroup(SILGenFunction &SGF,
                                                SGFContext C) {
   auto &ctx = SGF.getASTContext();
   auto resultType = SILType::getRawPointerType(ctx);
-  auto value = SGF.B.createBuiltin(
-      loc, ctx.getIdentifier(getBuiltinName(BuiltinValueKind::CreateTaskGroup)),
-      resultType, subs, {});
+  auto value = SGF.B.createBuiltin(loc, BuiltinNames::CreateTaskGroup,
+                                   resultType, subs, {});
   return ManagedValue::forObjectRValueWithoutOwnership(value);
 }
 
@@ -1801,11 +2059,8 @@ static ManagedValue emitBuiltinCreateTaskGroupWithFlags(
     ArrayRef<ManagedValue> args, SGFContext C) {
   auto &ctx = SGF.getASTContext();
   auto resultType = SILType::getRawPointerType(ctx);
-  auto value = SGF.B.createBuiltin(
-      loc,
-      ctx.getIdentifier(
-          getBuiltinName(BuiltinValueKind::CreateTaskGroupWithFlags)),
-      resultType, subs, {args[0].getValue()});
+  auto value = SGF.B.createBuiltin(loc, BuiltinNames::CreateTaskGroupWithFlags,
+                                   resultType, subs, {args[0].getValue()});
   return ManagedValue::forObjectRValueWithoutOwnership(value);
 }
 
@@ -1818,12 +2073,13 @@ SILGenFunction::emitCreateAsyncMainTask(SILLocation loc, SubstitutionMap subs,
   bool hasSending = ctx.LangOpts.hasFeature(Feature::SendingArgsAndResults);
   CanType functionType =
       FunctionType::get(
-          {}, ctx.TheEmptyTupleType,
+          {}, {}, ctx.TheEmptyTupleType,
           ASTExtInfo().withAsync().withThrows().withSendable(!hasSending))
           ->getCanonicalType();
 
   using Param = FunctionType::Param;
-  PreparedArguments args({Param(flagsType), Param(functionType)});
+  PreparedArguments args(
+      {Param::bodyAccess(flagsType), Param::bodyAccess(functionType)});
   args.add(loc, RValue(*this, loc, flagsType, flags));
   args.add(loc, RValue(*this, loc, functionType, mainFunctionRef));
   return emitCreateAsyncTask(*this, loc, subs, std::move(args), {});
@@ -1868,6 +2124,14 @@ static ManagedValue emitBuiltinWithUnsafeContinuation(
   if (throws) {
     SGF.B.emitBlock(errorBlock);
 
+    // After the continuation resumes with a failure, hop back to the expected executor.
+    //
+    // This is critical for NonisolatedNonsending (nonisolated(nonsending))
+    // functions: without this hop, the function may return on whichever thread
+    // resumed the continuation, violating the contract that the function
+    // maintains the caller's isolation.
+    ExecutorBreadcrumb(/*mustReturnToExecutor=*/true).emit(SGF, loc);
+
     Scope errorScope(SGF, loc);
 
     auto errorTy = SGF.getASTContext().getErrorExistentialType();
@@ -1878,6 +2142,9 @@ static ManagedValue emitBuiltinWithUnsafeContinuation(
   }
 
   SGF.B.emitBlock(resumeBlock);
+
+  // After the continuation resumes, hop back to the expected executor.
+  ExecutorBreadcrumb(/*mustReturnToExecutor=*/true).emit(SGF, loc);
 
   // The incoming value is the maximally-abstracted result type of the
   // continuation. Move it out of the resume buffer and reabstract it if
@@ -1907,6 +2174,101 @@ static ManagedValue emitBuiltinWithUnsafeThrowingContinuation(
                                            /*throws=*/true);
 }
 
+/// The initialization of the indirect result of the current function, if the
+/// context of a call lets us deliver the result of type `resultType` straight
+/// into it; otherwise null.
+static Initialization *
+getIndirectResultInitialization(SILGenFunction &SGF, SILLocation loc,
+                                SGFContext C, SILType resultType) {
+  auto *init = C.getEmitInto();
+  if (!init || !init->canPerformInPlaceInitialization())
+    return nullptr;
+  auto address = init->getAddressForInPlaceInitialization(SGF, loc);
+  auto *argument = dyn_cast<SILFunctionArgument>(address);
+  if (!argument || !argument->isIndirectResult() ||
+      address->getType() != resultType.getAddressType())
+    return nullptr;
+  return init;
+}
+
+/// Emit SIL for the named builtin: awaitSplitThrowingContinuation. It binds
+/// the continuation to this frame and suspends. The await moves the value or
+/// the error from the buffers of the creator into the destinations it is
+/// given, so the value goes straight into the indirect result of the function
+/// if it can:
+///
+///   %err  = alloc_stack $F
+///   %cont = builtin "getSplitContinuationAddr"<T, F>(%raw, %result, %err, ...)
+///   await_async_continuation %cont, resume bb1, error bb2
+static ManagedValue emitBuiltinAwaitSplitThrowingContinuation(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    ArrayRef<ManagedValue> args, SGFContext C) {
+  auto &ctx = SGF.getASTContext();
+  auto substResultType = subs.getReplacementTypes()[0]->getCanonicalType();
+  auto substErrorType = subs.getReplacementTypes()[1]->getCanonicalType();
+  auto opaqueResultType =
+      SGF.getLoweredType(AbstractionPattern::getOpaque(), substResultType);
+  auto opaqueErrorType =
+      SGF.getLoweredType(AbstractionPattern::getOpaque(), substErrorType);
+
+  // The destination of the value: the indirect result of the function if the
+  // value is returned from it, or a temporary.
+  auto *resultInit =
+      getIndirectResultInitialization(SGF, loc, C, opaqueResultType);
+  SILValue resultBuf =
+      resultInit ? resultInit->getAddressForInPlaceInitialization(SGF, loc)
+                 : SGF.emitTemporaryAllocation(loc, opaqueResultType);
+  SILValue errorBuf = SGF.emitTemporaryAllocation(loc, opaqueErrorType);
+
+  // Bind the continuation to this frame's destinations, together with the
+  // handlers to install while it is suspended.
+  auto continuation = SGF.B.createBuiltin(
+      loc, BuiltinNames::GetSplitContinuationAddr,
+      SILType::getPrimitiveObjectType(ctx.TheRawUnsafeContinuationType), subs,
+      {args[0].getValue(), resultBuf, errorBuf, args[2].getValue(),
+       args[3].getValue()});
+
+  // A continuation that can't throw has no error successor.
+  bool canThrow = !substErrorType->isUninhabited();
+  SILBasicBlock *resumeBlock = SGF.createBasicBlock();
+  SILBasicBlock *errorBlock =
+      canThrow ? SGF.createBasicBlock(FunctionSection::Postmatter) : nullptr;
+
+  SGF.B.createAwaitAsyncContinuation(loc, continuation, resumeBlock, errorBlock);
+
+  // Propagate an error if we have one.
+  if (errorBlock) {
+    SGF.B.emitBlock(errorBlock);
+
+    // Hop back to the expected executor after resuming with a failure (see
+    // emitBuiltinWithUnsafeContinuation for why this matters).
+    ExecutorBreadcrumb(/*mustReturnToExecutor=*/true).emit(SGF, loc);
+
+    Scope errorScope(SGF, loc);
+    auto error = SGF.emitLoad(loc, errorBuf, AbstractionPattern::getOpaque(),
+                              substErrorType,
+                              SGF.getTypeLowering(substErrorType), SGFContext(),
+                              IsTake);
+    SGF.emitThrow(loc, error, /*emitWillThrow=*/true);
+  }
+
+  SGF.B.emitBlock(resumeBlock);
+
+  // Hop back to the expected executor after resuming.
+  ExecutorBreadcrumb(/*mustReturnToExecutor=*/true).emit(SGF, loc);
+
+  if (resultInit) {
+    resultInit->finishInitialization(SGF);
+    return ManagedValue::forInContext();
+  }
+
+  // Move the value out of the temporary, reabstracting it to the substituted
+  // type.
+  return SGF.emitLoad(loc, resultBuf, AbstractionPattern::getOpaque(),
+                      substResultType, SGF.getTypeLowering(substResultType),
+                      C, IsTake);
+}
+
 static ManagedValue emitBuiltinHopToActor(SILGenFunction &SGF, SILLocation loc,
                                           SubstitutionMap subs,
                                           ArrayRef<ManagedValue> args,
@@ -1933,9 +2295,7 @@ static ManagedValue emitBuiltinAutoDiffCreateLinearMapContextWithType(
     ArrayRef<ManagedValue> args, SGFContext C) {
   ASTContext &ctx = SGF.getASTContext();
   auto *builtinApply = SGF.B.createBuiltin(
-      loc,
-      ctx.getIdentifier(getBuiltinName(
-          BuiltinValueKind::AutoDiffCreateLinearMapContextWithType)),
+      loc, BuiltinNames::AutoDiffCreateLinearMapContextWithType,
       SILType::getNativeObjectType(ctx), subs,
       /*args*/ {args[0].getValue()});
   return SGF.emitManagedRValueWithCleanup(builtinApply);
@@ -1945,13 +2305,10 @@ static ManagedValue emitBuiltinAutoDiffProjectTopLevelSubcontext(
     SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
     ArrayRef<ManagedValue> args, SGFContext C) {
   ASTContext &ctx = SGF.getASTContext();
-  auto *builtinApply = SGF.B.createBuiltin(
-      loc,
-      ctx.getIdentifier(
-          getBuiltinName(BuiltinValueKind::AutoDiffProjectTopLevelSubcontext)),
-      SILType::getRawPointerType(ctx),
-      subs,
-      /*args*/ {args[0].borrow(SGF, loc).getValue()});
+  auto *builtinApply =
+      SGF.B.createBuiltin(loc, BuiltinNames::AutoDiffProjectTopLevelSubcontext,
+                          SILType::getRawPointerType(ctx), subs,
+                          /*args*/ {args[0].borrow(SGF, loc).getValue()});
   return ManagedValue::forObjectRValueWithoutOwnership(builtinApply);
 }
 
@@ -1960,9 +2317,7 @@ static ManagedValue emitBuiltinAutoDiffAllocateSubcontextWithType(
     ArrayRef<ManagedValue> args, SGFContext C) {
   ASTContext &ctx = SGF.getASTContext();
   auto *builtinApply = SGF.B.createBuiltin(
-      loc,
-      ctx.getIdentifier(
-          getBuiltinName(BuiltinValueKind::AutoDiffAllocateSubcontextWithType)),
+      loc, BuiltinNames::AutoDiffAllocateSubcontextWithType,
       SILType::getRawPointerType(ctx), subs,
       /*args*/ {args[0].borrow(SGF, loc).getValue(), args[1].getValue()});
   return ManagedValue::forObjectRValueWithoutOwnership(builtinApply);
@@ -2041,10 +2396,9 @@ static ManagedValue emitBuiltinGetEnumTag(SILGenFunction &SGF, SILLocation loc,
                                           SGFContext C) {
   auto &ctx = SGF.getASTContext();
 
-  auto bi = SGF.B.createBuiltin(
-    loc, ctx.getIdentifier(getBuiltinName(BuiltinValueKind::GetEnumTag)),
-    SILType::getBuiltinIntegerType(32, ctx), subs,
-    { args[0].getValue() });
+  auto bi = SGF.B.createBuiltin(loc, BuiltinNames::GetEnumTag,
+                                SILType::getBuiltinIntegerType(32, ctx), subs,
+                                {args[0].getValue()});
 
   return ManagedValue::forObjectRValueWithoutOwnership(bi);
 }
@@ -2055,10 +2409,9 @@ static ManagedValue emitBuiltinInjectEnumTag(SILGenFunction &SGF, SILLocation lo
                                              SGFContext C) {
   auto &ctx = SGF.getASTContext();
 
-  auto bi = SGF.B.createBuiltin(
-    loc, ctx.getIdentifier(getBuiltinName(BuiltinValueKind::InjectEnumTag)),
-    SILType::getEmptyTupleType(ctx), subs,
-    { args[0].getValue(), args[1].getValue() });
+  auto bi = SGF.B.createBuiltin(loc, BuiltinNames::InjectEnumTag,
+                                SILType::getEmptyTupleType(ctx), subs,
+                                {args[0].getValue(), args[1].getValue()});
 
   return ManagedValue::forObjectRValueWithoutOwnership(bi);
 }
@@ -2071,7 +2424,7 @@ void SILGenModule::noteMemberRefExpr(MemberRefExpr *e) {
   // for a builtin.
   ASTContext &ctx = var->getASTContext();
   if (isDistributedActorAsLocalActorComputedProperty(var)) {
-    useConformance(getDistributedActorAsActorConformanceRef(ctx));
+    useConformance(nullptr, getDistributedActorAsActorConformanceRef(ctx));
   }
 }
 
@@ -2088,10 +2441,9 @@ static ManagedValue emitBuiltinAddressOfRawLayout(SILGenFunction &SGF,
                                                   SGFContext C) {
   auto &ctx = SGF.getASTContext();
 
-  auto bi = SGF.B.createBuiltin(
-    loc, ctx.getIdentifier(getBuiltinName(BuiltinValueKind::AddressOfRawLayout)),
-    SILType::getRawPointerType(ctx), subs,
-    { args[0].getValue() });
+  auto bi = SGF.B.createBuiltin(loc, BuiltinNames::AddressOfRawLayout,
+                                SILType::getRawPointerType(ctx), subs,
+                                {args[0].getValue()});
 
   return ManagedValue::forObjectRValueWithoutOwnership(bi);
 }
@@ -2130,7 +2482,7 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
   bool didEmitInto;
   Initialization *dest;
   TemporaryInitialization *destTemporary = nullptr;
-  std::unique_ptr<Initialization> destOwner;
+  InitializationPtr destOwner;
   
   // Use the context destination if available.
   if (C.getEmitInto()
@@ -2148,7 +2500,7 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
   
   // Mark the buffer as initializedto communicate to DI that the memory
   // is considered initialized from this point.
-  auto markInit = getBuiltinValueDecl(Ctx, Ctx.getIdentifier("prepareInitialization"));
+  auto markInit = getBuiltinValueDecl(Ctx, BuiltinNames::PrepareInitialization);
   SGF.B.createBuiltin(loc, markInit->getBaseIdentifier(),
                        SILType::getEmptyTupleType(Ctx),
                        SubstitutionMap(),
@@ -2164,11 +2516,36 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
     auto normalBB = SGF.createBasicBlock();
     auto errorBB = SGF.createBasicBlock();
 
-    SGF.B.createTryApply(loc, args[0].getValue(), {},
-                         {SGF.IndirectErrorResult, bufferPtr}, normalBB, errorBB);
+    // The closure's error is returned indirectly only if it is address-only and
+    // addresses are lowered. Otherwise (under opaque values, or for a loadable
+    // error type) it is returned directly, and the error block receives it as
+    // an argument.
+    auto fnConv = SGF.silConv.getFunctionConventions(fnType);
+    bool hasIndirectError = fnConv.hasIndirectSILErrorResults();
+
+    if (hasIndirectError) {
+      // Have the closure write its error straight into our own indirect error
+      // result.
+      assert(SGF.IndirectErrorResult &&
+             "Builtin.emplace with an indirect error must be emitted into a "
+             "function that throws the same error indirectly");
+      SGF.B.createTryApply(loc, args[0].getValue(), {},
+                           {SGF.IndirectErrorResult, bufferPtr}, normalBB,
+                           errorBB);
+    } else {
+      SGF.B.createTryApply(loc, args[0].getValue(), {}, {bufferPtr}, normalBB,
+                           errorBB);
+    }
 
     // Error branch
     {
+      SILValue directError;
+      if (!hasIndirectError) {
+        directError = errorBB->createPhiArgument(
+            fnConv.getSILErrorType(SGF.getTypeExpansionContext()),
+            OwnershipKind::Owned);
+      }
+
       SGF.B.emitBlock(errorBB);
 
       // When the closure throws an error, it needs to clean up the buffer. This
@@ -2178,9 +2555,16 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
       // here.
       SGF.B.createEndLifetime(loc, buffer);
 
-      SGF.Cleanups.emitCleanupsForReturn(CleanupLocation(loc), IsForUnwind);
+      if (hasIndirectError) {
+        SGF.Cleanups.emitCleanupsForReturn(CleanupLocation(loc), IsForUnwind);
 
-      SGF.B.createThrowAddr(loc);
+        SGF.B.createThrowAddr(loc);
+      } else {
+        // Propagate the error to the current throw destination, like any other
+        // `try_apply` does.
+        FullExpr errorScope(SGF.Cleanups, CleanupLocation(loc));
+        SGF.emitThrow(loc, SGF.emitManagedRValueWithCleanup(directError));
+      }
     }
 
     SGF.B.emitBlock(normalBB);
@@ -2210,6 +2594,325 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
   
   // If the result is loadable, load it.
   return SGF.B.createLoadTake(loc, result);
+}
+
+/// Apply the non-escaping closure argument of a builtin, ignoring the
+/// closure's isolation -- effectively assuming that we are in the right isolation context already.
+static ManagedValue emitApplyIgnoringIsolation(SILGenFunction &SGF,
+                                               SILLocation loc,
+                                               ManagedValue fn,
+                                               ArrayRef<ManagedValue> fnArgs,
+                                               SubstitutionMap subs,
+                                               SGFContext C) {
+  // The result is the builtin's second generic parameter, `T`. The closure
+  // was emitted at the builtin's generic abstraction, so its result is opaque
+  auto substResultType =
+      subs.getReplacementTypes()[1]->getCanonicalType();
+
+  auto fnType = fn.getType().castTo<SILFunctionType>();
+  CalleeTypeInfo calleeTypeInfo(fnType, AbstractionPattern::getOpaque(),
+                                substResultType);
+  ResultPlanPtr resultPlan =
+      ResultPlanBuilder::computeResultPlan(SGF, calleeTypeInfo, loc, C);
+  ArgumentScope argScope(SGF, loc);
+
+  // The builtin throws the closure's error type; if there is nowhere to throw
+  // to, the closure argument is known not to throw
+  ApplyOptions options;
+  if (!SGF.ThrowDest.isValid())
+    options |= ApplyFlags::DoesNotThrow;
+
+  return SGF
+      .emitApply(std::move(resultPlan), std::move(argScope), loc, fn,
+                 SubstitutionMap(), fnArgs, calleeTypeInfo, options, C,
+                 std::nullopt)
+      .getAsSingleValue(SGF, loc);
+}
+
+namespace {
+/// Destroys a split continuation when its scope exits, on both the normal and
+/// the error path.
+class DestroySplitContinuationCleanup : public Cleanup {
+  SILValue continuation;
+
+public:
+  DestroySplitContinuationCleanup(SILValue continuation)
+      : continuation(continuation) {}
+
+  void emit(SILGenFunction &SGF, CleanupLocation loc,
+            ForUnwind_t forUnwind) override {
+    SGF.B.createBuiltin(loc, BuiltinNames::DestroySplitContinuation,
+                        SILType::getEmptyTupleType(SGF.getASTContext()),
+                        SubstitutionMap(), {continuation});
+  }
+
+  void dump(SILGenFunction &) const override {
+#ifndef NDEBUG
+    llvm::errs() << "DestroySplitContinuationCleanup\n"
+                 << "State:" << getState() << "\n"
+                 << "Continuation:" << continuation << "\n";
+#endif
+  }
+};
+} // end anonymous namespace
+
+/// withSplitContinuation allocates the result and error buffers of the
+/// continuation with an ordinary alloc_stack, so the continuation itself is
+/// only a scope:
+///
+///   %buf  = alloc_stack $T
+///   %err  = alloc_stack $F
+///   %cont = builtin "createSplitContinuation"<T, F>(%buf, %err)
+///   try_apply %fn(%cont)
+///   builtin "destroySplitContinuation"(%cont)
+///   dealloc_stack %err
+///   dealloc_stack %buf
+static ManagedValue emitBuiltinWithSplitContinuation(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    ArrayRef<ManagedValue> args, SGFContext C) {
+  assert(args.size() == 3 && "expected (T.Type, F.Type, fn)");
+  auto &ctx = SGF.getASTContext();
+
+  // The resumers and the await use the result and the error at the opaque
+  // abstraction.
+  auto substResultType = subs.getReplacementTypes()[0]->getCanonicalType();
+  auto substErrorType = subs.getReplacementTypes()[1]->getCanonicalType();
+  auto resultBuf = SGF.emitTemporaryAllocation(
+      loc, SGF.getLoweredType(AbstractionPattern::getOpaque(), substResultType));
+  auto errorBuf = SGF.emitTemporaryAllocation(
+      loc, SGF.getLoweredType(AbstractionPattern::getOpaque(), substErrorType));
+
+  auto *createDecl = cast<FuncDecl>(
+      getBuiltinValueDecl(ctx, BuiltinNames::CreateSplitContinuation));
+  auto createSubs = SubstitutionMap::get(createDecl->getGenericSignature(),
+                                         {substResultType, substErrorType},
+                                         LookUpConformanceInModule());
+  SILValue continuation = SGF.B.createBuiltin(
+      loc, BuiltinNames::CreateSplitContinuation,
+      SILType::getPrimitiveObjectType(ctx.TheRawUnsafeContinuationType),
+      createSubs, {resultBuf, errorBuf});
+  SGF.Cleanups.pushCleanup<DestroySplitContinuationCleanup>(continuation);
+  auto destroyCleanup = SGF.Cleanups.getTopCleanup();
+
+  // The function inherits the caller's isolation, so pass it the current
+  // isolation as its implicit leading argument.
+  ManagedValue fn = args[2];
+  auto fnType = fn.getType().castTo<SILFunctionType>();
+  SmallVector<ManagedValue, 2> fnArgs;
+  if (auto isolated = fnType->maybeGetIsolatedParameter();
+      isolated && isolated->hasOption(SILParameterInfo::ImplicitLeading)) {
+    auto executor = SGF.emitExpectedExecutor(loc);
+    auto erasedActor =
+        SGF.emitActorInstanceIsolation(loc, executor,
+                                       executor.getType().getASTType())
+            .borrow(SGF, loc);
+    fnArgs.push_back(SGF.B.convertToImplicitActor(loc, erasedActor));
+  }
+  fnArgs.push_back(ManagedValue::forObjectRValueWithoutOwnership(continuation));
+
+  // The result is the builtin's third generic parameter, `R`.
+  auto substBodyResultType = subs.getReplacementTypes()[2]->getCanonicalType();
+  CalleeTypeInfo calleeTypeInfo(fnType, AbstractionPattern::getOpaque(),
+                                substBodyResultType);
+  ResultPlanPtr resultPlan =
+      ResultPlanBuilder::computeResultPlan(SGF, calleeTypeInfo, loc, C);
+  ArgumentScope argScope(SGF, loc);
+  ApplyOptions options;
+  if (!SGF.ThrowDest.isValid())
+    options |= ApplyFlags::DoesNotThrow;
+  auto result = SGF.emitApply(std::move(resultPlan), std::move(argScope), loc,
+                              fn, SubstitutionMap(), fnArgs, calleeTypeInfo,
+                              options, C, std::nullopt)
+                    .getAsSingleValue(SGF, loc);
+
+  SGF.Cleanups.popAndEmitCleanup(destroyCleanup, CleanupLocation(loc),
+                                 NotForUnwind);
+  return result;
+}
+
+static ManagedValue
+emitBuiltinApplyActorIsolatedUnchecked(SILGenFunction &SGF, SILLocation loc,
+                                       SubstitutionMap subs,
+                                       ArrayRef<ManagedValue> args,
+                                       SGFContext C) {
+  assert(args.size() == 2 && "expected (fn, actor)");
+  return emitApplyIgnoringIsolation(SGF, loc, args[0], args.drop_front(), subs,
+                                    C);
+}
+
+static ManagedValue
+emitBuiltinApplyGlobalActorIsolatedUnchecked(SILGenFunction &SGF,
+                                             SILLocation loc,
+                                             SubstitutionMap subs,
+                                             ArrayRef<ManagedValue> args,
+                                             SGFContext C) {
+  assert(args.size() == 1 && "expected (fn)");
+  return emitApplyIgnoringIsolation(SGF, loc, args[0], {}, subs, C);
+}
+
+static ManagedValue emitBuiltinTaskAddCancellationHandler(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    ArrayRef<ManagedValue> args, SGFContext C) {
+  auto *b =
+      SGF.B.createBuiltin(loc, BuiltinNames::TaskAddCancellationHandler,
+                          SILType::getUnsafeRawPointer(SGF.getASTContext()),
+                          subs, {args[0].getValue()});
+  return ManagedValue::forRValueWithoutOwnership(b);
+}
+
+static ManagedValue emitBuiltinTaskAddCancellationHandlerWithReason(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    ArrayRef<ManagedValue> args, SGFContext C) {
+  auto *b =
+      SGF.B.createBuiltin(loc, BuiltinNames::TaskAddCancellationHandlerWithReason,
+                          SILType::getUnsafeRawPointer(SGF.getASTContext()),
+                          subs, {args[0].getValue()});
+  return ManagedValue::forRValueWithoutOwnership(b);
+}
+
+static ManagedValue emitBuiltinTaskAddPriorityEscalationHandler(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    ArrayRef<ManagedValue> args, SGFContext C) {
+  auto *b =
+      SGF.B.createBuiltin(loc, BuiltinNames::TaskAddPriorityEscalationHandler,
+                          SILType::getUnsafeRawPointer(SGF.getASTContext()),
+                          subs, {args[0].getValue()});
+  return ManagedValue::forRValueWithoutOwnership(b);
+}
+
+static bool isBorrowedByAddress(SILGenFunction &SGF, SILType loweredTy) {
+  if (loweredTy.isAddressableForDeps(SGF.F)) {
+    return true;
+  }
+  if (!SGF.useLoweredAddresses())
+    return false;
+
+  return !loweredTy.isLoadable(SGF.F);
+}
+
+static ManagedValue emitBorrowObject(
+  SILGenFunction &SGF, SILLocation loc, SILType loweredBorrowTy,
+  ArgumentSource &&arg) {
+
+  // Loadable referent (therefore loadable borrow).
+  assert(loweredBorrowTy.isLoadableOrOpaque(SGF.F)
+         && "borrow must be loadable if referent is");
+
+  auto referent = std::move(arg).getAsSingleValue(
+    SGF, SGFContext::AllowGuaranteedPlusZero);
+  if (referent.getType().isAddress()) {
+    referent = SGF.B.createLoadBorrow(loc, referent);
+  }
+  auto borrow = SGF.B.createMakeBorrow(loc, referent.getValue());
+  return ManagedValue::forUnmanagedOwnedValue(borrow);
+}
+
+static ManagedValue emitBorrowAddress(
+  SILGenFunction &SGF, SILLocation loc, SILType loweredBorrowTy,
+  SILValue referentAddr, SGFContext C) {
+
+  if (loweredBorrowTy.isLoadable(SGF.F)) {
+    // Address referent, loadable borrow.
+    auto borrow = SGF.B.createMakeAddrBorrow(loc, referentAddr);
+    return ManagedValue::forUnmanagedOwnedValue(borrow);
+  }
+
+  // Address-only referent and borrow.
+  loweredBorrowTy = loweredBorrowTy.getAddressType();
+  auto buffer = SGF.getBufferForExprResult(loc, loweredBorrowTy, C);
+  SGF.B.createInitBorrowAddr(loc, buffer, referentAddr);
+  return SGF.manageBufferForExprResult(buffer,
+                                       SGF.getTypeLowering(loweredBorrowTy), C);
+}
+
+static ManagedValue emitBuiltinMakeBorrow(SILGenFunction &SGF,
+                                          SILLocation loc,
+                                          SubstitutionMap subs,
+                                          PreparedArguments &&preparedArgs,
+                                          SGFContext C) {
+  auto args = std::move(preparedArgs).getSources();
+  ASSERT(args.size() == 1 && "should only have one argument");
+  ASSERT(subs.getReplacementTypes().size() == 1
+         && "should have one type argument");
+
+  auto argTy = subs.getReplacementTypes()[0]->getCanonicalType();
+  auto loweredArgTy = SGF.getLoweredType(argTy);
+  auto loweredBorrowTy = SILType::getPrimitiveObjectType(
+       BuiltinBorrowType::get(loweredArgTy.getASTType()));
+  if (!isBorrowedByAddress(SGF, loweredArgTy)) {
+    return emitBorrowObject(SGF, loc, loweredBorrowTy, std::move(args[0]));
+  }
+  // Form an address referent by prefering the addressable representation
+  // if available.
+  ManagedValue referent
+    = SGF.tryEmitAddressableParameterAsAddress(std::move(args[0]),
+                                               ValueOwnership::Shared);
+  if (!referent) {
+    referent = std::move(args[0]).getAsSingleValue(SGF);
+    if (referent.getType().isObject()) {
+      auto temp = SGF.emitTemporaryAllocation(loc, referent.getType());
+      referent = SGF.B.createStoreBorrowOrTrivial(loc, referent, temp);
+    }
+  }
+  return emitBorrowAddress(SGF, loc, loweredBorrowTy, referent.getValue(), C);
+}
+
+static ManagedValue emitBuiltinBorrowAt(SILGenFunction &SGF,
+                                        SILLocation loc,
+                                        SubstitutionMap subs,
+                                        ArrayRef<ManagedValue> args,
+                                        SGFContext C) {
+  ASSERT(subs.getReplacementTypes().size() == 1 &&
+         "makeBorrowAt should have one type argument");
+  ASSERT(args.size() == 1 && "makeBorrowAt should have a single argument");
+
+  // The substitution determines the type of the thing we're borrowing.
+
+  auto argTy = subs.getReplacementTypes()[0]->getCanonicalType();
+  auto loweredArgTy = SGF.getLoweredType(argTy);
+
+  // Convert the pointer argument to a SIL address.
+  //
+  // Default to an unaligned pointer. This can be optimized in the presence of
+  // Builtin.assumeAlignment.
+  //
+  // Assume the borrowed value's address is from a raw pointer. Make no attempt
+  // at strict aliasing.
+  //
+  // The memory is invariant over the borrow scope, but not generally invariant.
+  //
+  // Assume natural alignment.
+  SILValue addr =
+    SGF.B.createPointerToAddress(loc, args[0].getUnmanagedValue(),
+                                 loweredArgTy.getAddressType(),
+                                 /*isStrict*/false, /*isInvariant*/false,
+                                 llvm::MaybeAlign());
+
+  // This can only be used in a borrow accessor. For bitwise-borrowable types,
+  // the accessor will emit the load_borrow + return_borrow pair.
+  return ManagedValue::forRValueWithoutOwnership(addr);
+}
+
+static ManagedValue emitBuiltinDereferenceBorrow(SILGenFunction &SGF,
+                                       SILLocation loc,
+                                       SubstitutionMap subs,
+                                       ArrayRef<ManagedValue> args,
+                                       SGFContext C) {
+  // This operation is only valid as the return expression of a borrow accessor,
+  // so typically should only get emitted as part of an lvalue. However,
+  // trivial values can still be emitted as rvalues and end up here, since
+  // a borrow of a trivial value is essentially a copy.
+  auto loweredTy = SGF.getLoweredType(subs.getReplacementTypes()[0]);
+  if (!loweredTy.isTrivial(SGF.F)) {
+    SGF.SGM.diagnose(loc, diag::invalid_sil_builtin, "dereferenceBorrow");
+    auto undef = SILUndef::get(SGF.F, loweredTy);
+    return SGF.emitManagedRValueWithCleanup(undef);
+  }
+
+  // A trivial value can be returned after being dereferenced without
+  // being formally borrowed.
+  auto result = SGF.B.createDereferenceBorrow(loc, args[0].getValue());
+  return ManagedValue::forRValueWithoutOwnership(result);
 }
 
 std::optional<SpecializedEmitter>

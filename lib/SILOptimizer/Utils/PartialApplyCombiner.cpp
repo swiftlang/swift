@@ -10,7 +10,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILValue.h"
 #include "swift/SIL/ScopedAddressUtils.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
@@ -27,10 +26,6 @@ class PartialApplyCombiner {
   // partial_apply which is being processed.
   PartialApplyInst *pai;
 
-  // Temporaries created as copies of alloc_stack arguments of
-  // the partial_apply.
-  SmallVector<SILValue, 8> tmpCopies;
-
   // Mapping from the original argument of partial_apply to
   // the temporary containing its copy.
   llvm::DenseMap<SILValue, SILValue> argToTmpCopy;
@@ -41,7 +36,10 @@ class PartialApplyCombiner {
 
   bool copyArgsToTemporaries(ArrayRef<FullApplySite> applies);
 
-  void processSingleApply(FullApplySite ai);
+  void processSingleApply(FullApplySite ai, bool deletesClosure);
+
+  void combineCallsOfConsumedClosure(ArrayRef<FullApplySite> applies,
+                                     ArrayRef<SILInstruction *> closureUses);
 
 public:
   PartialApplyCombiner(PartialApplyInst *pai, SILBuilderContext &builderCtxt,
@@ -52,6 +50,27 @@ public:
 };
 
 } // end anonymous namespace
+
+/// Returns true if the capture \p argOp of \p pai is moved into a combined
+/// apply instead of being copied: a move-only capture that the callee consumes,
+/// of an on-stack closure in a function without ownership. The calls of an
+/// escaping closure, or of a closure in an OSSA function, aren't combined if
+/// they'd need a copy of such a capture (see copyArgsToTemporaries()).
+static bool isTransferredCapture(PartialApplyInst *pai, Operand &argOp) {
+  return !pai->getFunction()->hasOwnership() && pai->isOnStack() &&
+         argOp.get()->getType().isMoveOnly() &&
+         ApplySite(pai)
+             .getArgumentConvention(argOp)
+             .isOwnedConventionInCaller();
+}
+
+/// Returns true if any capture of \p pai is moved into a combined apply. See
+/// isTransferredCapture().
+static bool hasTransferredCapture(PartialApplyInst *pai) {
+  return llvm::any_of(pai->getArgumentOperands(), [&](Operand &argOp) {
+    return isTransferredCapture(pai, argOp);
+  });
+}
 
 /// Copy the original arguments of the partial_apply into newly created
 /// temporaries and use these temporaries instead of the original arguments
@@ -70,6 +89,21 @@ bool PartialApplyCombiner::copyArgsToTemporaries(
   if (!pai->isOnStack()) {
     getConsumedPartialApplyArgs(pai, argsToHandle,
                                 /*includeTrivialAddrArgs*/ true);
+  } else if (pai->isNoncopyable()) {
+    // A noncopyable on-stack closure can own (consume)
+    // captures, so they have to be copied when possible.
+    for (Operand &argOp : pai->getArgumentOperands()) {
+      // A transferred capture is moved into the combined apply instead (see
+      // processSingleApply()).
+      if (isCaptureOwnedByOnStackClosure(argOp) &&
+          !isTransferredCapture(pai, argOp))
+        argsToHandle.push_back(&argOp);
+
+      // The closure owns a noncopyable address-only value, which can't be
+      // copied to extend its lifetime.
+      if (ApplySite(pai).hasContextOwnedAddressArgument(argOp))
+        return false;
+    }
   }
 
   // Compute the set of endpoints, which will be used to insert destroys of
@@ -117,6 +151,19 @@ bool PartialApplyCombiner::copyArgsToTemporaries(
       return false;
   }
 
+  // Try to extend the store_borrows before inserting any copies, because a
+  // store_borrow of a move-only type which cannot be extended must not be
+  // copied either. Extending a store_borrow fails e.g. if it has no end_borrow
+  // because it ends in a dead-end block.
+  SmallVector<StoreBorrowInst *, 8> storeBorrowsToCopy;
+  for (auto *storeBorrow : storeBorrowsToHandle) {
+    if (extendStoreBorrow(storeBorrow, paiUses, callbacks))
+      continue;
+    if (storeBorrow->getType().isMoveOnly())
+      return false;
+    storeBorrowsToCopy.push_back(storeBorrow);
+  }
+
   for (Operand *argOp : argsToHandle) {
     SILValue arg = argOp->get();
     SILValue tmp = arg;
@@ -136,11 +183,7 @@ bool PartialApplyCombiner::copyArgsToTemporaries(
     endLifetimeAtFrontier(tmp, partialApplyFrontier, builderCtxt, callbacks);
   }
 
-  DeadEndBlocks deBlocks(pai->getFunction());
-  for (auto *storeBorrow : storeBorrowsToHandle) {
-    if (extendStoreBorrow(storeBorrow, paiUses, &deBlocks, callbacks)) {
-      continue;
-    }
+  for (auto *storeBorrow : storeBorrowsToCopy) {
     SILBuilderWithScope builder(pai, builderCtxt);
     // Copy address-arguments into a stack-allocated temporary.
     auto *asi = builder.createAllocStack(pai->getLoc(), storeBorrow->getType());
@@ -157,8 +200,11 @@ bool PartialApplyCombiner::copyArgsToTemporaries(
 
 /// Process an apply instruction which uses a partial_apply
 /// as its callee.
-/// Returns true on success.
-void PartialApplyCombiner::processSingleApply(FullApplySite paiAI) {
+/// If \p deletesClosure is true, `pai` is deleted after its calls are combined
+/// (see isClosureConsumedByCall()), so the captures need no copies, and
+/// `pai` isn't destroyed after the new apply.
+void PartialApplyCombiner::processSingleApply(FullApplySite paiAI,
+                                              bool deletesClosure) {
   // The arguments of the final apply instruction.
   SmallVector<SILValue, 8> argList;
   // First, add the arguments of ther original ApplyInst args.
@@ -174,6 +220,7 @@ void PartialApplyCombiner::processSingleApply(FullApplySite paiAI) {
   // a new apply we need to retain all of the closure non-address type
   // arguments.
   auto destroyloc = RegularLocation::getAutoGeneratedLocation();
+  SmallVector<AllocStackInst *, 2> argCopies;
   auto paramInfo = pai->getSubstCalleeType()->getParameters();
   auto partialApplyArgs = pai->getArguments();
   for (unsigned i : indices(partialApplyArgs)) {
@@ -181,16 +228,26 @@ void PartialApplyCombiner::processSingleApply(FullApplySite paiAI) {
     if (argToTmpCopy.count(arg))
       arg = argToTmpCopy.lookup(arg);
 
+    // A transferred capture is moved into the combined apply instead of being
+    // copied. Unless `pai` is deleted here, combine() severs it from `pai` and
+    // deletes `pai` once every apply is combined.
+    //
+    // In OSSA, a move-only capture without ownership, such as a
+    // thin_to_thick_function, can't be copied, but it doesn't need to be.
+    bool isMoveOnlyWithoutOwnership =
+        pai->getFunction()->hasOwnership() && arg->getType().isObject() &&
+        arg->getType().isMoveOnly() &&
+        arg->getOwnershipKind() == OwnershipKind::None;
     if (paramInfo[paramInfo.size() - partialApplyArgs.size() + i]
-            .isConsumedInCaller()) {
-      // Copy the argument as the callee may consume it.
+            .isConsumedInCaller() &&
+        !deletesClosure && !isMoveOnlyWithoutOwnership &&
+        !isTransferredCapture(pai, pai->getArgumentOperands()[i])) {
       if (arg->getType().isAddress()) {
+        // Copy the argument as the callee may consume it.
         auto *ASI = builder.createAllocStack(pai->getLoc(), arg->getType());
         builder.createCopyAddr(pai->getLoc(), arg, ASI, IsTake_t::IsNotTake,
                                IsInitialization_t::IsInitialization);
-        paiAI.insertAfterApplication([&](SILBuilder &builder) {
-          builder.createDeallocStack(destroyloc, ASI);
-        });
+        argCopies.push_back(ASI);
         arg = ASI;
       } else {
         arg = builder.emitCopyValueOperation(pai->getLoc(), arg);
@@ -201,30 +258,79 @@ void PartialApplyCombiner::processSingleApply(FullApplySite paiAI) {
   }
 
   SILValue callee = pai->getCallee();
+  // Apply might consume pai not directly, but after some conversions. If
+  // destroy_value would be needed, it must consume effective callee of AI.
+  SILValue effectiveCallee = paiAI.getCallee();
   SubstitutionMap subs = pai->getSubstitutionMap();
 
+  FullApplySite newAI;
   if (auto *tai = dyn_cast<TryApplyInst>(paiAI)) {
-    builder.createTryApply(paiAI.getLoc(), callee, subs, argList,
-                           tai->getNormalBB(), tai->getErrorBB(),
-                           tai->getApplyOptions());
+    newAI = builder.createTryApply(paiAI.getLoc(), callee, subs, argList,
+                                   tai->getNormalBB(), tai->getErrorBB(),
+                                   tai->getApplyOptions());
   } else if (auto *bai = dyn_cast<BeginApplyInst>(paiAI)) {
     auto *newBAI = builder.createBeginApply(paiAI.getLoc(), callee, subs,
                                             argList, bai->getApplyOptions());
     callbacks.replaceAllInstUsesPairwiseWith(bai, newBAI);
+    newAI = newBAI;
   } else {
     auto *apply = cast<ApplyInst>(paiAI);
-    auto *newAI = builder.createApply(paiAI.getLoc(), callee, subs, argList,
-                                      apply->getApplyOptions());
-    callbacks.replaceValueUsesWith(apply, newAI);
+    auto *newApply = builder.createApply(paiAI.getLoc(), callee, subs, argList,
+                                         apply->getApplyOptions());
+    callbacks.replaceValueUsesWith(apply, newApply);
+    newAI = newApply;
   }
-  // We also need to destroy the partial_apply instruction itself because it is
-  // consumed by the apply_instruction.
-  if (!pai->hasCalleeGuaranteedContext()) {
-    paiAI.insertAfterApplication([&](SILBuilder &builder) {
-      builder.emitDestroyValueOperation(destroyloc, pai);
-    });
-  }
+  // Delete the old apply before inserting code after the new one, so that a
+  // new try_apply is the only predecessor of its successors.
   callbacks.deleteInst(paiAI.getInstruction());
+
+  // After the new apply, destroy the partial_apply if the old apply consumed
+  // it, and deallocate the copies of consumed address arguments.
+  //
+  // FIXME: The partial_apply of a begin_apply isn't destroyed
+  // (rdar://192326109).
+  bool destroyClosure = !deletesClosure && !pai->hasCalleeGuaranteedContext() &&
+                        !isa<BeginApplyInst>(newAI);
+  if (!destroyClosure && argCopies.empty())
+    return;
+  newAI.insertAfterApplication([&](SILBuilder &builder) {
+    if (destroyClosure)
+      builder.emitDestroyValueOperation(destroyloc, effectiveCallee);
+    for (auto *argCopy : llvm::reverse(argCopies))
+      builder.createDeallocStack(destroyloc, argCopy);
+  });
+}
+
+/// Combines the calls \p applies of `pai`, which its call consumes, and deletes
+/// `pai`. \p closureUses holds the other uses of `pai`. See
+/// isClosureConsumedByCall().
+void PartialApplyCombiner::combineCallsOfConsumedClosure(
+    ArrayRef<FullApplySite> applies, ArrayRef<SILInstruction *> closureUses) {
+  makeCapturesOwnedByClosureLexical(pai, callbacks);
+  for (FullApplySite ai : applies) {
+    destroyUnconsumedCapturesAfterCall(pai, ai, callbacks);
+    processSingleApply(ai, /*deletesClosure=*/true);
+  }
+  deleteClosureOfReplacedCalls(pai, closureUses, callbacks);
+}
+
+/// Adds the uses of all struct_extracts of field `fieldIdx` of `si` to
+/// `worklist`, looking through ownership instructions.
+static void collectStructExtractUses(StructInst *si, unsigned fieldIdx,
+                                     SmallVectorImpl<Operand *> &worklist) {
+  SmallVector<SILValue, 4> structValues;
+  structValues.push_back(si);
+  while (!structValues.empty()) {
+    for (Operand *use : structValues.pop_back_val()->getUses()) {
+      SILInstruction *user = use->getUser();
+      if (isa<UncheckedOwnershipInst>(user) || isa<BeginBorrowInst>(user)) {
+        structValues.push_back(cast<SingleValueInstruction>(user));
+      } else if (auto *sei = dyn_cast<StructExtractInst>(user)) {
+        if (sei->getFieldIndex() == fieldIdx)
+          llvm::copy(sei->getUses(), std::back_inserter(worklist));
+      }
+    }
+  }
 }
 
 /// Perform the apply{partial_apply(x,y)}(z) -> apply(z,x,y) peephole
@@ -288,6 +394,26 @@ bool PartialApplyCombiner::combine() {
       }
       continue;
     }
+
+    // Look through a struct which wraps the closure if the closure is extracted
+    // from the struct again, e.g. via a value hint chain created by RLE:
+    //   %s = struct $S (%pai)
+    //   %u = unchecked_ownership %s, forwarding: @none
+    //   %e = struct_extract %u, #S.closure
+    //   %l = load_borrow %addr, value_hint %e
+    //   apply %l()
+    if (auto *si = dyn_cast<StructInst>(user)) {
+      collectStructExtractUses(si, use->getOperandNumber(), worklist);
+      continue;
+    }
+
+    // The value hint of a load_borrow is the loaded value.
+    if (auto *lbi = dyn_cast<LoadBorrowInst>(user)) {
+      if (use->getOperandNumber() == 1)
+        llvm::copy(lbi->getUses(), std::back_inserter(worklist));
+      continue;
+    }
+
     // If this use of a partial_apply is not
     // an apply which uses it as a callee, bail.
     auto ai = FullApplySite::isa(user);
@@ -307,13 +433,56 @@ bool PartialApplyCombiner::combine() {
   if (foundApplySites.empty())
     return false;
 
+  if (isClosureConsumedByCall(pai)) {
+    SmallVector<SILInstruction *, 8> closureUses;
+    if (canReplaceCallsOfConsumedClosure(pai, foundApplySites, closureUses)) {
+      combineCallsOfConsumedClosure(foundApplySites, closureUses);
+      return true;
+    }
+    // Otherwise, the closure outlives the combined calls, which need copies
+    // of its captures.
+    if (!canCopyCapturesOfConsumedClosure(pai))
+      return false;
+  }
+
+  // A combined call doesn't call the closure, so an exactly-once closure traps
+  // when it's destroyed afterwards. And a transferred capture is moved into the
+  // combined calls, so a call that isn't combined now, such as one that's still
+  // behind a conversion, would be combined later without it. Either way, the
+  // closure has to be deleted instead, which requires that its other uses go
+  // away with it.
+  bool transfersCapture = hasTransferredCapture(pai);
+  if (pai->getFunctionType()->isCalledOnce() || transfersCapture) {
+    SmallPtrSet<SILInstruction *, 4> combinedApplies;
+    for (FullApplySite ai : foundApplySites)
+      combinedApplies.insert(ai.getInstruction());
+    if (!canDeleteDeadClosure(pai, [&](SILInstruction *user) {
+          return combinedApplies.contains(user);
+        }))
+      return false;
+  }
+
   if (!copyArgsToTemporaries(foundApplySites))
     return false;
 
   for (FullApplySite ai : foundApplySites) {
-    processSingleApply(ai);
+    processSingleApply(ai, /*deletesClosure=*/false);
   }
 
+  if (!transfersCapture)
+    return true;
+
+  // Sever each transferred capture from `pai`, so that deleting `pai` doesn't
+  // destroy it again, and delete `pai`, so that nothing can use it with an
+  // undef capture. This waits until every apply is combined, because each of
+  // them needs the capture.
+  for (Operand &argOp : pai->getArgumentOperands()) {
+    if (isTransferredCapture(pai, argOp))
+      argOp.set(SILUndef::get(argOp.get()));
+  }
+  bool deleted = tryDeleteDeadClosure(pai, callbacks,
+                                      /*needKeepArgsAlive=*/false);
+  ASSERT(deleted && "the closure's other uses were checked above");
   return true;
 }
 

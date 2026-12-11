@@ -38,13 +38,6 @@
 #define SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL 0
 #endif
 
-// Does the runtime integrate with libdispatch?
-#if defined(SWIFT_CONCURRENCY_USES_DISPATCH)
-#define SWIFT_CONCURRENCY_ENABLE_DISPATCH SWIFT_CONCURRENCY_USES_DISPATCH
-#else
-#define SWIFT_CONCURRENCY_ENABLE_DISPATCH 0
-#endif
-
 namespace swift {
 class DefaultActor;
 class TaskOptionRecord;
@@ -146,6 +139,20 @@ void swift_job_deallocate(Job *job, void *ptr);
 /// This has no effect if the task is already cancelled.
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_task_cancel(AsyncTask *task);
+
+/// Cancel a task with additional flags.
+///
+/// ### Flags
+/// The low 3 bits carry `CancellationError.Reason`'s raw value.
+/// The remaining bits are reserved for future evolution.
+///
+/// This can be called from any thread. Its Swift signature is
+///
+/// \code
+/// func swift_task_cancelWithFlags(_ task: Builtin.NativeObject, _ flags: UInt)
+/// \endcode
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_task_cancelWithFlags(AsyncTask *task, size_t flags);
 
 /// Cancel all the child tasks that belong to the `group`.
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
@@ -304,6 +311,22 @@ bool swift_taskGroup_addPending(TaskGroup *group, bool unconditionally);
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_taskGroup_cancelAll(TaskGroup *group);
 
+/// Cancel the group and all of its child tasks, with additional flags.
+///
+/// ### Flags
+/// The low 3 bits carry `CancellationError.Reason`'s raw value.
+/// The remaining bits are reserved for future evolution.
+///
+/// Behavior is otherwise identical to `swift_taskGroup_cancelAll`.
+/// Its Swift signature is
+///
+/// \code
+/// func swift_taskGroup_cancelAllWithFlags(group: Builtin.RawPointer,
+///                                         flags: UInt)
+/// \endcode
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_taskGroup_cancelAllWithFlags(TaskGroup *group, size_t flags);
+
 /// Check ONLY if the group was explicitly cancelled, e.g. by `cancelAll`.
 ///
 /// This check DOES NOT take into account the task in which the group is running
@@ -351,24 +374,11 @@ bool swift_taskGroup_isCancelled(TaskGroup *group);
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 bool swift_taskGroup_isEmpty(TaskGroup *group);
 
-/// DEPRECATED. swift_asyncLet_begin is used instead.
-/// Its Swift signature is
+/// Enter the scope of an async let binding, creating a child task of the
+/// current task to run the given function.
 ///
-/// \code
-/// func swift_asyncLet_start<T>(
-///     asyncLet: Builtin.RawPointer,
-///     options: Builtin.RawPointer?,
-///     operation: __owned @Sendable () async throws -> T
-/// )
-/// \endcode
-SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
-void swift_asyncLet_start(AsyncLet *alet,
-                          TaskOptionRecord *options,
-                          const Metadata *futureResultType,
-                          void *closureEntryPoint, HeapObject *closureContext);
-
-/// Begin an async let child task.
-/// Its Swift signature is
+/// Behaves approximately like a Swift function with the following
+/// signature, except the generic argument is in a different position:
 ///
 /// \code
 /// func swift_asyncLet_start<T>(
@@ -378,6 +388,11 @@ void swift_asyncLet_start(AsyncLet *alet,
 ///     resultBuffer: Builtin.RawPointer
 /// )
 /// \endcode
+///
+/// Previous versions of the concurrency runtime also provided a
+/// \c swift_asyncLet_start which did not take a result buffer. This
+/// function was never used by a released version of the compiler,
+/// and it has been removed.
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_asyncLet_begin(AsyncLet *alet,
                           TaskOptionRecord *options,
@@ -385,57 +400,12 @@ void swift_asyncLet_begin(AsyncLet *alet,
                           void *closureEntryPoint, HeapObject *closureContext,
                           void *resultBuffer);
 
-/// This matches the ABI of a closure `<T>(Builtin.RawPointer) async -> T`
-using AsyncLetWaitSignature =
-    SWIFT_CC(swiftasync)
-    void(OpaqueValue *,
-         SWIFT_ASYNC_CONTEXT AsyncContext *, AsyncTask *, Metadata *);
-
-/// DEPRECATED. swift_asyncLet_get is used instead.
-/// Wait for a non-throwing async-let to complete.
+/// Get the value of a non-throwing async let, awaiting the result
+/// if necessary.
 ///
-/// This can be called from any thread. Its Swift signature is
+/// This must be called from the parent task of the async let.
 ///
-/// \code
-/// func swift_asyncLet_wait(
-///     _ asyncLet: _owned Builtin.RawPointer
-/// ) async -> Success
-/// \endcode
-SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
-void swift_asyncLet_wait(OpaqueValue *,
-                         SWIFT_ASYNC_CONTEXT AsyncContext *,
-                         AsyncLet *, TaskContinuationFunction *,
-                         AsyncContext *);
-
-/// DEPRECATED. swift_asyncLet_get_throwing is used instead.
-/// Wait for a potentially-throwing async-let to complete.
-///
-/// This can be called from any thread. Its Swift signature is
-///
-/// \code
-/// func swift_asyncLet_wait_throwing(
-///     _ asyncLet: _owned Builtin.RawPointer
-/// ) async throws -> Success
-/// \endcode
-SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
-void swift_asyncLet_wait_throwing(OpaqueValue *,
-                                  SWIFT_ASYNC_CONTEXT AsyncContext *,
-                                  AsyncLet *,
-                                  ThrowingTaskFutureWaitContinuationFunction *,
-                                  AsyncContext *);
-
-/// DEPRECATED. swift_asyncLet_finish is used instead.
-/// Its Swift signature is
-///
-/// \code
-/// func swift_asyncLet_end(_ alet: Builtin.RawPointer)
-/// \endcode
-SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
-void swift_asyncLet_end(AsyncLet *alet);
-
-/// Get the value of a non-throwing async-let, awaiting the result if necessary.
-///
-/// This can be called from any thread. Its Swift signature is
+/// Behaves like a Swift async function with the signature:
 ///
 /// \code
 /// func swift_asyncLet_get(
@@ -444,21 +414,31 @@ void swift_asyncLet_end(AsyncLet *alet);
 /// ) async
 /// \endcode
 ///
-/// \c result points at the variable storage for the binding. It is
-/// uninitialized until the first call to \c swift_asyncLet_get or
-/// \c swift_asyncLet_get_throwing. That first call initializes the storage
-/// with the result of the child task. Subsequent calls do nothing and leave
-/// the value in place.
-SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
-void swift_asyncLet_get(SWIFT_ASYNC_CONTEXT AsyncContext *,
-                        AsyncLet *,
-                        void *,
-                        TaskContinuationFunction *,
-                        AsyncContext *);
-
-/// Get the value of a throwing async-let, awaiting the result if necessary.
+/// except that it uses the special calling convention in which the
+/// continuation function, parent context, and child context are all
+/// passed in separately rather than being stored in the child context.
+/// The child async context has a fixed size of 5 * sizeof(void*).
 ///
-/// This can be called from any thread. Its Swift signature is
+/// \c resultBuffer must be the same result buffer that was passed to
+/// swift_asyncLet_begin. After asynchronous return, it is guaranteed
+/// to be initialized.
+///
+/// Previous versions of the concurrency runtime also provided a
+/// \c swift_asyncLet_wait which was meant to be paired with
+/// \c swift_asyncLet_start. This function was never used by
+/// a released version of the compiler, and it has been removed.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
+void swift_asyncLet_get(SWIFT_ASYNC_CONTEXT AsyncContext *parentContext,
+                        AsyncLet *alet,
+                        void *resultBuffer,
+                        TaskContinuationFunction *continuation,
+                        AsyncContext *childContext);
+
+/// Get the value of a throwing async let, awaiting the result if necessary.
+///
+/// This must be called from the parent task of the async let.
+///
+/// Behaves like a Swift async function with the signature:
 ///
 /// \code
 /// func swift_asyncLet_get_throwing(
@@ -467,30 +447,61 @@ void swift_asyncLet_get(SWIFT_ASYNC_CONTEXT AsyncContext *,
 /// ) async throws
 /// \endcode
 ///
-/// \c result points at the variable storage for the binding. It is
-/// uninitialized until the first call to \c swift_asyncLet_get or
-/// \c swift_asyncLet_get_throwing. That first call initializes the storage
-/// with the result of the child task. Subsequent calls do nothing and leave
-/// the value in place. A pointer to the storage inside the child task is
-/// returned if the task completes successfully, otherwise the error from the
-/// child task is thrown.
-SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
-void swift_asyncLet_get_throwing(SWIFT_ASYNC_CONTEXT AsyncContext *,
-                                 AsyncLet *,
-                                 void *,
-                                 ThrowingTaskFutureWaitContinuationFunction *,
-                                 AsyncContext *);
-
-/// Exit the scope of an async-let binding. If the task is still running, it
-/// is cancelled, and we await its completion; otherwise, we destroy the
-/// value in the variable storage.
+/// except that it uses the special calling convention in which the
+/// continuation function, parent context, and child context are all
+/// passed in separately rather than being stored in the child context.
+/// The child async context has a fixed size of 5 * sizeof(void*).
 ///
-/// Its Swift signature is
+/// \c resultBuffer must be the same result buffer that was passed to
+/// swift_asyncLet_begin. After asynchronous return, it is guaranteed
+/// to be initialized unless the operation throws by passing an error
+/// to the continuation function.
+///
+/// Previous versions of the concurrency runtime also provided a
+/// \c swift_asyncLet_wait_throwing which was meant to be paired with
+/// \c swift_asyncLet_start. This function was never used by
+/// a released version of the compiler, and it has been removed.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
+void swift_asyncLet_get_throwing(SWIFT_ASYNC_CONTEXT AsyncContext *parentContext,
+                                 AsyncLet *alet,
+                                 void *resultBuffer,
+                                 ThrowingTaskFutureWaitContinuationFunction *
+                                   continuation,
+                                 AsyncContext *childContext);
+
+/// Exit the scope of an async let binding that was created with
+/// swift_asyncLet_begin. If the child task is still running, it is
+/// cancelled, and the current task is suspended to await its completion.
+///
+/// This must be called from the parent task of the async let.
+///
+/// Behaves like a Swift async function with the signature:
 ///
 /// \code
 /// func swift_asyncLet_finish(_ asyncLet: Builtin.RawPointer,
 ///                            _ resultBuffer: Builtin.RawPointer) async
 /// \endcode
+///
+/// except that it uses the special calling convention in which the
+/// continuation function, parent context, and child context are all
+/// passed in separately rather than being stored in the child context.
+/// The child async context has a fixed size of 5 * sizeof(void*).
+///
+/// \c resultBuffer must be the same result buffer that was passed to
+/// swift_asyncLet_begin.
+///
+/// Prior to asynchronous return, the value in the result buffer is
+/// destroyed (if present) and any memory initially allocated for the
+/// task is deallocated. Because swift_asyncLet_begin potentially
+/// allocates memory on the parent task's task allocator, the call to
+/// this function must be properly paired with the begin.
+///
+/// The async let is invalid after this call and cannot be used again.
+///
+/// Previous versions of the concurrency runtime also provided a
+/// \c swift_asyncLet_end which was not asynchronous and was meant
+/// to be paired with \c swift_asyncLet_start. This function was never
+/// used by a released version of the compiler, and it has been removed.
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
 void swift_asyncLet_finish(SWIFT_ASYNC_CONTEXT AsyncContext *,
                            AsyncLet *,
@@ -498,11 +509,13 @@ void swift_asyncLet_finish(SWIFT_ASYNC_CONTEXT AsyncContext *,
                            TaskContinuationFunction *,
                            AsyncContext *);
 
-/// Get the value of a non-throwing async-let, awaiting the result if necessary,
-/// and then destroy the child task. The result buffer is left initialized after
-/// returning.
+/// Get the value of a non-throwing async let binding that was created
+/// with \c swift_asyncLet_begin, awaiting the task's completion if
+/// necessary, and then destroy the task and the binding.
 ///
-/// This can be called from any thread. Its Swift signature is
+/// This must be called from the parent task of the async let.
+///
+/// Behaves like a Swift async function with the signature:
 ///
 /// \code
 /// func swift_asyncLet_get(
@@ -511,22 +524,34 @@ void swift_asyncLet_finish(SWIFT_ASYNC_CONTEXT AsyncContext *,
 /// ) async
 /// \endcode
 ///
-/// \c result points at the variable storage for the binding. It is
-/// uninitialized until the first call to \c swift_asyncLet_get or
-/// \c swift_asyncLet_get_throwing. The child task will be invalidated after
-/// this call, so the `async let` can not be gotten or finished afterward.
-SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
-void swift_asyncLet_consume(SWIFT_ASYNC_CONTEXT AsyncContext *,
-                            AsyncLet *,
-                            void *,
-                            TaskContinuationFunction *,
-                            AsyncContext *);
-
-/// Get the value of a throwing async-let, awaiting the result if necessary,
-/// and then destroy the child task. The result buffer is left initialized after
-/// returning.
+/// except that it uses the special calling convention in which the
+/// continuation function, parent context, and child context are all
+/// passed in separately rather than being stored in the child context.
+/// The child async context has a fixed size of 5 * sizeof(void*).
 ///
-/// This can be called from any thread. Its Swift signature is
+/// \c resultBuffer must be the same result buffer that was passed to
+/// swift_asyncLet_begin. After asynchronous return, this is guaranteed
+/// to be initialized.
+///
+/// The async let is invalid after this call and cannot be used again.
+/// Any memory initially allocated for the task is deallocated. Because
+/// \c swift_asyncLet_begin potentially allocates memory on the parent
+/// task's task allocator, the call to this function must be properly
+/// paired with the begin.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
+void swift_asyncLet_consume(SWIFT_ASYNC_CONTEXT AsyncContext *callerContext,
+                            AsyncLet *alet,
+                            void *resultBuffer,
+                            TaskContinuationFunction *continuation,
+                            AsyncContext *callContext);
+
+/// Get the value of a throwing async let binding that was created
+/// with \c swift_asyncLet_begin, awaiting the task's completion if
+/// necessary, and then destroy the task and the binding.
+///
+/// This must be called from the parent task of the async let.
+///
+/// Behaves like a Swift async function with the signature:
 ///
 /// \code
 /// func swift_asyncLet_get_throwing(
@@ -535,18 +560,28 @@ void swift_asyncLet_consume(SWIFT_ASYNC_CONTEXT AsyncContext *,
 /// ) async throws
 /// \endcode
 ///
-/// \c result points at the variable storage for the binding. It is
-/// uninitialized until the first call to \c swift_asyncLet_get or
-/// \c swift_asyncLet_get_throwing. That first call initializes the storage
-/// with the result of the child task. Subsequent calls do nothing and leave
-/// the value in place. The child task will be invalidated after
-/// this call, so the `async let` can not be gotten or finished afterward.
+/// except that it uses the special calling convention in which the
+/// continuation function, parent context, and child context are all
+/// passed in separately rather than being stored in the child context.
+/// The child async context has a fixed size of 5 * sizeof(void*).
+///
+/// \c resultBuffer must be the same result buffer that was passed to
+/// swift_asyncLet_begin. After asynchronous return, it is guaranteed
+/// to be initialized unless the operation throws by passing an error
+/// to the continuation function.
+///
+/// The async let is invalid after this call and cannot be used again.
+/// Any memory initially allocated for the task is deallocated. Because
+/// \c swift_asyncLet_begin potentially allocates memory on the parent
+/// task's task allocator, the call to this function must be properly
+/// paired with the begin.
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
-void swift_asyncLet_consume_throwing(SWIFT_ASYNC_CONTEXT AsyncContext *,
-                                     AsyncLet *,
-                                     void *,
-                                     ThrowingTaskFutureWaitContinuationFunction *,
-                                     AsyncContext *);
+void swift_asyncLet_consume_throwing(SWIFT_ASYNC_CONTEXT AsyncContext *callerContext,
+                                     AsyncLet *alet,
+                                     void *resultBuffer,
+                                     ThrowingTaskFutureWaitContinuationFunction *
+                                       continuation,
+                                     AsyncContext *callContext);
 
 /// Returns true if the currently executing AsyncTask has a
 /// 'TaskGroupTaskStatusRecord' present.
@@ -593,11 +628,155 @@ swift_task_pushTaskExecutorPreference(TaskExecutorRef executor);
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_task_popTaskExecutorPreference(TaskExecutorPreferenceStatusRecord* record);
 
+// Task deadlines are unavailable in Embedded Swift
+#if !SWIFT_CONCURRENCY_EMBEDDED
+
+/// Push a deadline status record onto the current task.
+///
+/// The caller must guarantee that both `clock` and `instant` remain
+/// alive until the matching `swift_task_popDeadline`.
+///
+/// This function pushes the record unconditionally; perform any checks
+/// about already-exceeded deadlines before calling it.
+///
+/// Runtime availability: Swift 6.5
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_task_pushDeadline(TaskDeadlineStatusRecord *record,
+                             OpaqueValue *clock,
+                             OpaqueValue *instant,
+                             const Metadata *clockType,
+                             const Metadata *instantType);
+
+/// Remove the passed-in deadline record from the current task.
+///
+/// Runtime availability: Swift 6.5
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_task_popDeadline(TaskDeadlineStatusRecord *record);
+
+/// Find the nearest active deadline for the given clock stored on this task,
+/// or any of its parents.
+///
+/// Returns a borrowed +0 pointer into the matching record's tail storage
+/// stored `C.Instant`, or nullptr if none. If the instant needs to survive
+/// past the record pop, it must be copied by the caller.
+///
+/// Runtime availability: Swift 6.5
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+OpaqueValue *
+swift_task_findNearestDeadlineForClock(
+    OpaqueValue *queryClock,
+    const Metadata *clockType,
+    const WitnessTable *identifiableWT,
+    const WitnessTable *clockWT);
+
+#endif // !SWIFT_CONCURRENCY_EMBEDDED
+
+/// Push a cancellation scope record onto the current task.
+///
+/// Runtime availability: Swift 6.5
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+TaskCancellationScopeRecord * swift_task_pushCancellationScope();
+
+/// Remove the passed in cancellation scope record from the current task.
+///
+/// Runtime availability: Swift 6.5
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_task_popCancellationScope(TaskCancellationScopeRecord *record);
+
+/// Cancel a cancellation scope.
+///
+/// This operation modifies the scope, but does not affect
+/// the surrounding task's cancellation status.
+///
+/// May be called from any thread, any number of times.
+/// The first cancellation reason wins, and is *not* overwritten by subsequent calls.
+///
+/// ### Flags
+/// The low 3 bits carry `CancellationError.Reason`'s raw value.
+/// The remaining bits are reserved for future evolution.
+///
+/// Runtime availability: Swift 6.5
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_task_cancelCancellationScope(
+    TaskCancellationScopeRecord *record, size_t flags);
+
+/// Return whether the passed-in cancellation scope has been cancelled.
+/// This does not check the task cancellation status, just the scope.
+///
+/// Runtime availability: Swift 6.5
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+bool swift_task_cancellationScopeIsCancelled(TaskCancellationScopeRecord *record);
+
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 size_t swift_task_getJobFlags(AsyncTask* task);
 
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 bool swift_task_isCancelled(AsyncTask* task);
+
+/// Read the cancellation state and reason of the given task itself.
+///
+/// This API exists to answer, in a single runtime call, if the passed in task
+/// is cancelled, and if so, what was its cancellation reason (if any).
+///
+/// This is the same as `swift_task_getIsCancelledWithReasonWithFlags` with
+/// `swift_task_is_cancelled_flag_TaskOnly`.
+///
+/// ### Return value layout
+///
+/// \code
+///  bit:  63                  4 3       1 0
+///       [       reserved     ][ reason ][C]
+/// \endcode
+///
+/// - `C` (bit 0):     `isCancelled` flag. 0 = not cancelled, 1 = cancelled.
+/// - `reason` (1..3): `CancellationError.Reason.rawValue` (3 bits).
+/// - `reserved`:      All other bits are zero; reserved for future evolution.
+///
+/// Runtime availability: Swift 6.5. Its Swift signature is
+///
+/// \code
+/// func swift_task_getIsCancelledWithReason(_ task: Builtin.NativeObject) -> UInt
+/// \endcode
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+size_t swift_task_getIsCancelledWithReason(AsyncTask* task);
+
+/// This is an options enum that is used to pass flags to
+/// swift_task_isCancelledWithFlags. It is meant to be a flexible toggle.
+enum swift_task_is_cancelled_flag : uint64_t {
+  /// We aren't passing any flags.
+  /// Effectively this is a backwards compatible mode.
+  swift_task_is_cancelled_flag_None = 0x0,
+
+  /// Only check the cancellation of the task itself. Cancellation shields and
+  /// cancellation scopes only affect the code that runs inside of them, so
+  /// they are not taken into account.
+  ///
+  /// Without this flag, the check reports the cancellation that the code the
+  /// task currently runs observes. Only the task itself observes its
+  /// cancellation shields and cancellation scopes.
+  swift_task_is_cancelled_flag_TaskOnly = 0x1,
+};
+
+/// Check if the task is cancelled.
+///
+/// \param task The task to check cancellation status for.
+/// \param flags Flags controlling the behavior of the check.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+bool swift_task_isCancelledWithFlags(AsyncTask* task,
+                                     swift_task_is_cancelled_flag flags);
+
+/// Read the cancellation state and reason of the given task.
+///
+/// The return value has the same layout as the one of
+/// `swift_task_getIsCancelledWithReason`.
+///
+/// \param task The task to check cancellation status for.
+/// \param flags Flags controlling the behavior of the check.
+///
+/// Runtime availability: Swift 6.5.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+size_t swift_task_getIsCancelledWithReasonWithFlags(
+    AsyncTask *task, swift_task_is_cancelled_flag flags);
 
 /// Returns the current priority of the task which is >= base priority of the
 /// task. This function does not exist in the base ABI of this library and must
@@ -622,6 +801,14 @@ SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 CancellationNotificationStatusRecord*
 swift_task_addCancellationHandler(
     CancellationNotificationStatusRecord::FunctionType handler,
+    void *handlerContext);
+
+/// Create and add a cancellation record to the task,
+/// whose handler accepts a cancellation reason.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+CancellationNotificationStatusRecord*
+swift_task_addCancellationHandlerWithReason(
+    CancellationNotificationStatusRecord::FunctionTypeWithReason handler,
     void *handlerContext);
 
 /// Remove the passed cancellation record from the task.
@@ -715,6 +902,23 @@ void swift_task_localValuePop();
 /// \endcode
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_task_localsCopyTo(AsyncTask* target);
+
+/// Install a task cancellation shield in the current task.
+///
+/// Returns `true` if the shield was installed and we need to pop it when leaving the shielded scope.
+/// Returns `false` if the shield was not installed, because there was one already active.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+bool swift_task_cancellationShieldPush();
+
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_task_cancellationShieldPop();
+
+/// Check if the current task has an active cancellation shield.
+///
+/// Returns `true` if a cancellation shield is currently active for the given task.
+/// Returns `false` if no shield is active.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+bool swift_task_hasActiveCancellationShield(AsyncTask *task);
 
 /// Switch the current task to a new executor if we aren't already
 /// running on a compatible executor.
@@ -816,6 +1020,14 @@ bool swift_executor_isComplexEquality(SerialExecutorRef ref);
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 uint64_t swift_task_getJobTaskId(Job *job);
 
+/// Return the 64bit TaskID of the currently-executing AsyncTask,
+/// or 0 if there is no current task. This is more efficient than getting
+/// the task object to Swift and then getting the ID from it.
+///
+/// Available: Swift 6.5
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+uint64_t swift_task_getCurrentTaskId(void);
+
 #if SWIFT_CONCURRENCY_ENABLE_DISPATCH
 
 /// Enqueue the given job on the main executor.
@@ -825,17 +1037,19 @@ void swift_task_enqueueOnDispatchQueue(Job *job, HeapObject *queue);
 #endif
 
 // Declare all the hooks
-#define SWIFT_CONCURRENCY_HOOK(returnType, name, ...)                   \
-  typedef SWIFT_CC(swift) returnType (*name##_original)(__VA_ARGS__);   \
-  typedef SWIFT_CC(swift) returnType                                    \
-    (*name##_hook_t)(__VA_ARGS__, name##_original original);            \
-  SWIFT_EXPORT_FROM(swift_Concurrency) name##_hook_t name##_hook
+#define SWIFT_CONCURRENCY_HOOK(returnType, name, ...)                          \
+  typedef SWIFT_CC(swift) returnType (*name##_original)(__VA_ARGS__);          \
+  typedef SWIFT_CC(swift)                                                      \
+      returnType (*name##_hook_t)(__VA_ARGS__, name##_original original);      \
+  SWIFT_EXPORT_FROM(swift_Concurrency)                                         \
+  name##_hook_t __ptrauth_swift_concurrency_hook name##_hook
 
-#define SWIFT_CONCURRENCY_HOOK0(returnType, name)                       \
-  typedef SWIFT_CC(swift) returnType (*name##_original)();              \
-  typedef SWIFT_CC(swift) returnType                                    \
-    (*name##_hook_t)(name##_original original);                         \
-  SWIFT_EXPORT_FROM(swift_Concurrency) name##_hook_t name##_hook
+#define SWIFT_CONCURRENCY_HOOK0(returnType, name)                              \
+  typedef SWIFT_CC(swift) returnType (*name##_original)();                     \
+  typedef SWIFT_CC(swift)                                                      \
+      returnType (*name##_hook_t)(name##_original original);                   \
+  SWIFT_EXPORT_FROM(swift_Concurrency)                                         \
+  name##_hook_t __ptrauth_swift_concurrency_hook name##_hook
 
 #include "ConcurrencyHooks.def"
 
@@ -844,7 +1058,8 @@ typedef SWIFT_CC(swift) void (*swift_task_asyncMainDrainQueue_original)();
 typedef SWIFT_CC(swift) void (*swift_task_asyncMainDrainQueue_override)(
     swift_task_asyncMainDrainQueue_original original);
 SWIFT_EXPORT_FROM(swift_Concurrency)
-SWIFT_CC(swift) void (*swift_task_asyncMainDrainQueue_hook)(
+SWIFT_CC(swift)
+void (*__ptrauth_swift_concurrency_hook swift_task_asyncMainDrainQueue_hook)(
     swift_task_asyncMainDrainQueue_original original,
     swift_task_asyncMainDrainQueue_override compatOverride);
 
@@ -869,9 +1084,25 @@ SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_nonDefaultDistributedActor_initialize(NonDefaultDistributedActor *actor);
 
 /// Create and initialize the runtime storage for a distributed remote actor.
+/// This is dynamic because a distributed actor may have dynamic size,
+/// dependent on generic parameters etc.
+///
+/// Unavailable in Embedded: the size and alignment cannot be computed from
+/// minimal class metadata, so in Embedded we compute them in IRGen
+/// and use `swift_distributedActor_remote_initialize_embedded` instead.
+#if !SWIFT_CONCURRENCY_EMBEDDED
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 OpaqueValue*
 swift_distributedActor_remote_initialize(const Metadata *actorType);
+#endif // !SWIFT_CONCURRENCY_EMBEDDED
+
+#if SWIFT_CONCURRENCY_EMBEDDED
+/// Embedded-only variant of `swift_distributedActor_remote_initialize`.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+OpaqueValue*
+swift_distributedActor_remote_initialize_embedded(
+    const Metadata *actorType, size_t allocSize, size_t alignMask);
+#endif // SWIFT_CONCURRENCY_EMBEDDED
 
 /// Enqueue a job on the default actor implementation.
 ///
@@ -929,6 +1160,64 @@ void swift_continuation_throwingResume(AsyncTask *continuation);
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_continuation_throwingResumeWithError(AsyncTask *continuation,
                                                 /* +1 */ SwiftError *error);
+
+/// Opaque handle to a split continuation: NumWords_SplitContinuation words,
+/// aligned to Alignment_SplitContinuation, that the compiler allocates in the
+/// frame of the function that creates the continuation.
+struct SplitContinuation;
+
+/// Opaque handle to the record of a cancellation handler:
+/// NumWords_TaskCancellationHandler words, aligned to
+/// Alignment_TaskCancellationHandler, that the compiler allocates in the frame
+/// of the function that installs the handler.
+struct TaskCancellationHandlerRecord;
+
+/// Opaque handle to the record of a priority escalation handler:
+/// NumWords_TaskEscalationHandler words, aligned to
+/// Alignment_TaskEscalationHandler, that the compiler allocates in the frame of
+/// the function that installs the handler.
+struct TaskEscalationHandlerRecord;
+
+/// Initialize a *split* continuation in `continuation`. Unlike
+/// swift_continuation_init, this doesn't bind it to the current task. The
+/// continuation and the buffers must stay valid until the await consumes the
+/// result or error.
+///
+/// A split continuation expects an unboxed error: see
+/// ContinuationUnboxedErrorTypeMinimum. `error` is null for an error type
+/// without storage. `errorType` is null on a platform where no code compiled
+/// before typed errors can resume the continuation, so the runtime never has to
+/// unbox an error. The runtime ignores unknown `options`.
+///
+/// Only `ResumeContext` and the context's `Parent`, `ResumeParent`,
+/// `ErrorType`, `ErrorResult` and `NormalResult` are ABI.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_continuation_initSplit(SplitContinuation *continuation,
+                                  OpaqueValue *result, OpaqueValue *error,
+                                  const Metadata *errorType,
+                                  TaskOptionRecord *options);
+
+/// Await a split continuation from the current task, with the handlers whose
+/// records are passed installed while it is suspended. If it was already
+/// resumed, no handler runs.
+///
+/// A record is a buffer in the waiting frame, or null for no such handler. The
+/// compiler stores the handler at WordOffset_TaskCancellationHandlerFunction or
+/// WordOffset_TaskEscalationHandlerFunction. The buffers must stay valid until
+/// the await resumes.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swiftasync)
+void swift_continuation_awaitSplit(
+    SplitContinuation *continuation,
+    TaskCancellationHandlerRecord *cancellationRecord,
+    TaskEscalationHandlerRecord *escalationRecord);
+
+/// Resume a normal or split continuation whose result or error the compiler
+/// has already stored. If the executors match the awaiting task, it runs on
+/// this thread before this returns; otherwise it is enqueued.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_continuation_resumeOnExecutors(AsyncTask *continuation,
+                                          SerialExecutorRef serialExecutor,
+                                          TaskExecutorRef taskExecutor);
 
 /// SPI helper to log a misuse of a `CheckedContinuation` to the appropriate places in the OS.
 extern "C" SWIFT_CC(swift)
@@ -1056,6 +1345,10 @@ void swift_task_reportUnexpectedExecutor(
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 JobPriority swift_task_getCurrentThreadPriority(void);
 
+// Runtime availability: Swift 6.4
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+const char *swift_task_getTaskName(AsyncTask* job);
+
 SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 const char *swift_task_getCurrentTaskName(void);
 
@@ -1087,6 +1380,10 @@ SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
 void swift_get_clock_res(long long *seconds,
                          long long *nanoseconds,
                          swift_clock_id clock_id);
+
+/// Sleep the current thread for the given duration.
+SWIFT_EXPORT_FROM(swift_Concurrency) SWIFT_CC(swift)
+void swift_sleep(long long seconds, long long nanoseconds);
 
 #ifdef __APPLE__
 /// A magic symbol whose address is the mask to apply to a frame pointer to

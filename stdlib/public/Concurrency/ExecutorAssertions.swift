@@ -45,9 +45,7 @@ extension SerialExecutor {
   ///   - line: The line number to print if the assertion fails The default value is
   ///           the line where this method was called.
   @available(SwiftStdlib 5.1, *)
-  #if !$Embedded
   @backDeployed(before: SwiftStdlib 5.9)
-  #endif
   @_unavailableInEmbedded
   public func preconditionIsolated(
       _ message: @autoclosure () -> String = String(),
@@ -81,10 +79,10 @@ extension Actor {
   /// * In `-O` builds (the default for Xcode's Release configuration), stops
   ///   program execution.
   ///
-  /// - Note: This check is performed against the actor's serial executor,
-  ///   meaning that / if another actor uses the same serial executor--by using
+  /// - Note: Because this check is performed against the actor's serial executor,
+  ///   if another actor uses the same serial executor--by using
   ///   that actor's serial executor as its own ``Actor/unownedExecutor``--this
-  ///   check will succeed , as from a concurrency safety perspective, the
+  ///   check will succeed.  From a concurrency safety perspective, the
   ///   serial executor guarantees mutual exclusion of those two actors.
   ///
   /// - Parameters:
@@ -94,9 +92,7 @@ extension Actor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  #if !$Embedded
   @backDeployed(before: SwiftStdlib 5.9)
-  #endif
   @_unavailableInEmbedded
   public nonisolated func preconditionIsolated(
       _ message: @autoclosure () -> String = String(),
@@ -131,10 +127,10 @@ extension GlobalActor {
   /// * In `-O` builds (the default for Xcode's Release configuration), stops
   ///   program execution.
   ///
-  /// - Note: This check is performed against the actor's serial executor,
-  ///   meaning that / if another actor uses the same serial executor--by using
+  /// - Note: Because this check is performed against the actor's serial executor,
+  ///   if another actor uses the same serial executor--by using
   ///   that actor's serial executor as its own ``Actor/unownedExecutor``--this
-  ///   check will succeed , as from a concurrency safety perspective, the
+  ///   check will succeed.  From a concurrency safety perspective, the
   ///   serial executor guarantees mutual exclusion of those two actors.
   ///
   /// - Parameters:
@@ -144,9 +140,7 @@ extension GlobalActor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  #if !$Embedded
   @backDeployed(before: SwiftStdlib 5.9)
-  #endif
   @_unavailableInEmbedded
   public static func preconditionIsolated(
       _ message: @autoclosure () -> String = String(),
@@ -173,10 +167,10 @@ extension SerialExecutor {
   /// * In `-O` builds (the default for Xcode's Release configuration),
   ///   the isolation check is not performed and there are no effects.
   ///
-  /// - Note: This check is performed against the actor's serial executor,
-  ///   meaning that / if another actor uses the same serial executor--by using
+  /// - Note: Because this check is performed against the actor's serial executor,
+  ///   if another actor uses the same serial executor--by using
   ///   that actor's serial executor as its own ``Actor/unownedExecutor``--this
-  ///   check will succeed , as from a concurrency safety perspective, the
+  ///   check will succeed.  From a concurrency safety perspective, the
   ///   serial executor guarantees mutual exclusion of those two actors.
   ///
   /// - Parameters:
@@ -186,9 +180,7 @@ extension SerialExecutor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  #if !$Embedded
   @backDeployed(before: SwiftStdlib 5.9)
-  #endif
   @_unavailableInEmbedded
   public func assertIsolated(
       _ message: @autoclosure () -> String = String(),
@@ -222,10 +214,10 @@ extension Actor {
   /// * In `-O` builds (the default for Xcode's Release configuration),
   ///   the isolation check is not performed and there are no effects.
   ///
-  /// - Note: This check is performed against the actor's serial executor,
-  ///   meaning that / if another actor uses the same serial executor--by using
+  /// - Note: Because this check is performed against the actor's serial executor,
+  ///   if another actor uses the same serial executor--by using
   ///   that actor's serial executor as its own ``Actor/unownedExecutor``--this
-  ///   check will succeed , as from a concurrency safety perspective, the
+  ///   check will succeed.  From a concurrency safety perspective, the
   ///   serial executor guarantees mutual exclusion of those two actors.
   ///
   /// - Parameters:
@@ -235,9 +227,7 @@ extension Actor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  #if !$Embedded
   @backDeployed(before: SwiftStdlib 5.9)
-  #endif
   @_unavailableInEmbedded
   public nonisolated func assertIsolated(
       _ message: @autoclosure () -> String = String(),
@@ -270,10 +260,10 @@ extension GlobalActor {
   /// * In `-O` builds (the default for Xcode's Release configuration),
   ///   the isolation check is not performed and there are no effects.
   ///
-  /// - Note: This check is performed against the actor's serial executor,
-  ///   meaning that / if another actor uses the same serial executor--by using
+  /// - Note: Because his check is performed against the actor's serial executor,
+  ///   if another actor uses the same serial executor--by using
   ///   that actor's serial executor as its own ``Actor/unownedExecutor``--this
-  ///   check will succeed , as from a concurrency safety perspective, the
+  ///   check will succeed.  From a concurrency safety perspective, the
   ///   serial executor guarantees mutual exclusion of those two actors.
   ///
   /// - Parameters:
@@ -283,9 +273,7 @@ extension GlobalActor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   @available(SwiftStdlib 5.1, *)
-  #if !$Embedded
   @backDeployed(before: SwiftStdlib 5.9)
-  #endif
   @_unavailableInEmbedded
   public static func assertIsolated(
       _ message: @autoclosure () -> String = String(),
@@ -313,7 +301,7 @@ extension Actor {
   ///
   /// If the current context is not running on the actor's serial executor, or
   /// if the actor is a reference to a remote actor, this method will crash
-  /// with a fatal error (similar to ``preconditionIsolated()``).
+  /// with a fatal error (similar to ``preconditionIsolated(_:file:line:)``).
   ///
   /// Note that this check is performed against the passed in actor's serial
   /// executor, meaning that if another actor uses the same serial executor--by
@@ -326,10 +314,10 @@ extension Actor {
   /// functions should instead perform a normal method call to the actor, which
   /// will hop task execution to the target actor if necessary.
   ///
-  /// - Note: This check is performed against the actor's serial executor,
-  ///   meaning that / if another actor uses the same serial executor--by using
+  /// - Note: Because this check is performed against the actor's serial executor,
+  ///   if another actor uses the same serial executor--by using
   ///   another actor's executor as its own ``Actor/unownedExecutor``
-  ///   --this check will succeed , as from a concurrency safety perspective,
+  ///   --this check will succeed.  Fom a concurrency safety perspective,
   ///   the serial executor guarantees mutual exclusion of those two actors.
   ///
   /// - Parameters:
@@ -340,18 +328,15 @@ extension Actor {
   ///   - line: The line number to print if the assertion fails The default is
   ///           where this method was called.
   /// - Returns: the return value of the `operation`
-  /// - Throws: rethrows the `Error` thrown by the operation if it threw
+  /// - Throws: the error thrown by the operation, if it threw
   @available(SwiftStdlib 5.1, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_unavailableFromAsync(message: "express the closure as an explicit function declared on the specified 'actor' instead")
   @_unavailableInEmbedded
-  public nonisolated func assumeIsolated<T : Sendable>(
-      _ operation: (isolated Self) throws -> T,
+  public nonisolated func assumeIsolated<T: Sendable & ~Copyable, E: Error>(
+      _ operation: (isolated Self) throws(E) -> T,
       file: StaticString = #fileID, line: UInt = #line
-  ) rethrows -> T {
-    typealias YesActor = (isolated Self) throws -> T
-    typealias NoActor = (Self) throws -> T
-
+  ) throws(E) -> T {
     /// This is guaranteed to be fatal if the check fails,
     /// as this is our "safe" version of this API.
     let executor: Builtin.Executor = unsafe self.unownedExecutor.executor
@@ -360,12 +345,24 @@ extension Actor {
       fatalError("Incorrect actor executor assumption; Expected same executor as \(self).", file: file, line: line)
     }
 
-    // To do the unsafe cast, we have to pretend it's @escaping.
+#if $BuiltinApplyIsolatedUnchecked
+    // Apply the closure directly, ignoring its isolation: no escaping
+    // conversion, so no closure context allocation and no escape check
+    return try Builtin.applyActorIsolatedUnchecked(operation, self)
+#else
+    typealias YesActor = (isolated Self) throws(E) -> T
+    typealias NoActor = (Self) throws(E) -> T
+
+    // To do the unsafe cast, we have to pretend it's @escaping
+    // Use a builtin cast rather than unsafeBitCast, which would require runtime
+    // metadata for the typed throws function type (only available since
+    // Swift 6.0 runtimes)
     return try withoutActuallyEscaping(operation) {
-      (_ fn: @escaping YesActor) throws -> T in
-      let rawFn = unsafe unsafeBitCast(fn, to: NoActor.self)
+      (_ fn: @escaping YesActor) throws(E) -> T in
+      let rawFn: NoActor = Builtin.reinterpretCast(fn)
       return try rawFn(self)
     }
+#endif
   }
 
   @available(SwiftStdlib 5.9, *)

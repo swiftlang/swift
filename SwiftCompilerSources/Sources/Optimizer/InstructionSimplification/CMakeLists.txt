@@ -7,11 +7,13 @@
 # See http://swift.org/CONTRIBUTORS.txt for Swift project authors
 
 swift_compiler_sources(Optimizer
+  SimplifyAllocPack.swift
   SimplifyAllocRefDynamic.swift
   SimplifyAllocStack.swift
   SimplifyApply.swift
-  SimplifyBeginAndLoadBorrow.swift
+  SimplifyBeginBorrow.swift
   SimplifyBeginCOWMutation.swift
+  SimplifyBorrow.swift
   SimplifyBranch.swift
   SimplifyBuiltin.swift
   SimplifyCheckedCast.swift
@@ -21,26 +23,48 @@ swift_compiler_sources(Optimizer
   SimplifyConvertEscapeToNoEscape.swift
   SimplifyCopyBlock.swift
   SimplifyCopyValue.swift
+  SimplifyDebugReconstruction.swift
   SimplifyDebugStep.swift
   SimplifyDestroyValue.swift
   SimplifyDestructure.swift
+  SimplifyDifferentiableFunction.swift
+  SimplifyDynamicPackIndex.swift
+  SimplifyEndCOWMutationAddr.swift
+  SimplifyEndLifetime.swift
+  SimplifyExplicitCopy.swift
   SimplifyFixLifetime.swift
+  SimplifyForwardingInstruction.swift
   SimplifyGlobalValue.swift
+  SimplifyIndexingInstructions.swift
   SimplifyInitEnumDataAddr.swift
   SimplifyKeyPath.swift
   SimplifyLoad.swift
+  SimplifyLoadBorrow.swift
   SimplifyMarkDependence.swift
-  SimplifyMisc.swift
+  SimplifyMoveValue.swift
+  SimplifyOpenExistentialRef.swift
+  SimplifyPackLength.swift
   SimplifyPartialApply.swift
+  SimplifyPhiArgument.swift
   SimplifyPointerToAddress.swift
+  SimplifyRawPointerToRef.swift
   SimplifyRefCasts.swift
   SimplifyRetainReleaseValue.swift
+  SimplifyStoreBorrow.swift
   SimplifyStrongRetainRelease.swift
+  SimplifyStruct.swift
   SimplifyStructExtract.swift
   SimplifySwitchEnum.swift
+  SimplifySwitchEnumAddr.swift
+  SimplifyThinToThickFunction.swift
   SimplifyTuple.swift
   SimplifyTupleExtract.swift
+  SimplifyTuplePackElementAddr.swift
+  SimplifyTypeValue.swift
   SimplifyUncheckedAddrCast.swift
   SimplifyUncheckedEnumData.swift
+  SimplifyUncheckedOwnership.swift
+  SimplifyUncheckedOwnershipConversion.swift
+  SimplifyUpcast.swift
   SimplifyValueToBridgeObject.swift
   SimplifyWitnessMethod.swift)

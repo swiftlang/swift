@@ -10,7 +10,6 @@
 //
 //===----------------------------------------------------------------------===//
 #include "swift/DependencyScan/DependencyScanJSON.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/DependencyScan/DependencyScanImpl.h"
 #include "swift/DependencyScan/StringUtils.h"
@@ -35,8 +34,6 @@ std::string quote(StringRef unquoted) {
   }
   return buffer.str().str();
 }
-} // namespace
-
 
 /// Write a string value as JSON.
 void writeJSONValue(llvm::raw_ostream &out, StringRef value,
@@ -80,35 +77,6 @@ void writeJSONValue(llvm::raw_ostream &out, bool value, unsigned indentLevel) {
 /// Write a boolean value as JSON.
 void writeJSONValue(llvm::raw_ostream &out, uint32_t value, unsigned indentLevel) {
   out.write_escaped(std::to_string(value));
-}
-
-/// Write a JSON array.
-template <typename T>
-void writeJSONValue(llvm::raw_ostream &out, ArrayRef<T> values,
-                    unsigned indentLevel) {
-  out << "[\n";
-
-  for (const auto &value : values) {
-
-    out.indent((indentLevel + 1) * 2);
-
-    writeJSONValue(out, value, indentLevel + 1);
-
-    if (&value != &values.back()) {
-      out << ",";
-    }
-    out << "\n";
-  }
-
-  out.indent(indentLevel * 2);
-  out << "]";
-}
-
-/// Write a JSON array.
-template <typename T>
-void writeJSONValue(llvm::raw_ostream &out, const std::vector<T> &values,
-                    unsigned indentLevel) {
-  writeJSONValue(out, llvm::ArrayRef(values), indentLevel);
 }
 
 /// Write a single JSON field.
@@ -228,9 +196,13 @@ void writeLinkLibraries(llvm::raw_ostream &out,
 
 void writeImportInfos(llvm::raw_ostream &out,
                       const swiftscan_import_info_set_t *imports,
-                      unsigned indentLevel, bool trailingComma) {
+                      bool optional, unsigned indentLevel,
+                      bool trailingComma) {
   out.indent(indentLevel * 2);
-  out << "\"imports\": ";
+  if (optional)
+    out << "\"optionalImports\": ";
+  else
+    out << "\"imports\": ";
   out << "[\n";
 
   for (size_t i = 0; i < imports->count; ++i) {
@@ -373,6 +345,7 @@ getAsClangDependencyModule(swiftscan_module_details_t details) {
     return &details->clang_details;
   return nullptr;
 }
+} // namespace
 
 namespace swift::dependencies {
 void writePrescanJSON(llvm::raw_ostream &out,
@@ -421,12 +394,36 @@ void writeJSON(llvm::raw_ostream &out,
     if (swiftBinaryDeps)
       modulePath = get_C_string(swiftBinaryDeps->compiled_module_path);
     else if (clangDeps || swiftTextualDeps)
-      modulePath = get_C_string(moduleInfo.module_path);
+      // A module that failed to resolve has no module path.
+      modulePath = moduleInfo.module_path.data
+                       ? get_C_string(moduleInfo.module_path)
+                       : "";
     else
       modulePath = moduleName + modulePathSuffix;
 
     writeJSONSingleField(out, "modulePath", modulePath, /*indentLevel=*/3,
                          /*trailingComma=*/true);
+
+    // Library level.
+    {
+      StringRef levelStr;
+      switch (moduleInfo.library_level) {
+      case SWIFTSCAN_LIBRARY_LEVEL_OTHER:
+        levelStr = "other";
+        break;
+      case SWIFTSCAN_LIBRARY_LEVEL_IPI:
+        levelStr = "ipi";
+        break;
+      case SWIFTSCAN_LIBRARY_LEVEL_SPI:
+        levelStr = "spi";
+        break;
+      case SWIFTSCAN_LIBRARY_LEVEL_API:
+        levelStr = "api";
+        break;
+      }
+      writeJSONSingleField(out, "libraryLevel", levelStr, /*indentLevel=*/3,
+                           /*trailingComma=*/true);
+    }
 
     // Source files.
     if (swiftTextualDeps || clangDeps) {
@@ -441,7 +438,9 @@ void writeJSON(llvm::raw_ostream &out,
                         /*trailingComma=*/true);
       writeLinkLibraries(out, moduleInfo.link_libraries,
                          3, /*trailingComma=*/true);
-      writeImportInfos(out, moduleInfo.imports,
+      writeImportInfos(out, moduleInfo.imports, /*optional*/ false,
+                       3, /*trailingComma=*/true);
+      writeImportInfos(out, moduleInfo.optional_imports, /*optional*/ true,
                        3, /*trailingComma=*/true);
     }
     // Swift and Clang-specific details.
@@ -651,21 +650,25 @@ void writeJSON(llvm::raw_ostream &out,
       writeJSONSingleField(out, "contextHash", clangDeps->context_hash, 5,
                            /*trailingComma=*/true);
 
+      bool hasDirectoryDeps =
+          clangDeps->directory_deps && clangDeps->directory_deps->count != 0;
+      bool hasIncludeTree = clangDeps->clang_include_tree.length != 0;
+      bool hasCacheKey = clangDeps->module_cache_key.length != 0;
+
       // Command line.
       writeJSONSingleField(out, "commandLine", clangDeps->command_line, 5,
-                           clangDeps->cas_fs_root_id.length != 0 ||
-                           clangDeps->clang_include_tree.length != 0 ||
-                           clangDeps->module_cache_key.length != 0);
+                           hasDirectoryDeps || hasIncludeTree || hasCacheKey);
 
-      if (clangDeps->cas_fs_root_id.length != 0)
-        writeJSONSingleField(out, "casFSRootID", clangDeps->cas_fs_root_id, 5,
-                             clangDeps->clang_include_tree.length != 0 ||
-                             clangDeps->module_cache_key.length != 0);
-      if (clangDeps->clang_include_tree.length != 0)
+      // Directory dependencies.
+      if (hasDirectoryDeps)
+        writeJSONSingleField(out, "directoryDependencies",
+                             clangDeps->directory_deps, 5,
+                             hasIncludeTree || hasCacheKey);
+
+      if (hasIncludeTree)
         writeJSONSingleField(out, "clangIncludeTree",
-                             clangDeps->clang_include_tree, 5,
-                             clangDeps->module_cache_key.length != 0);
-      if (clangDeps->module_cache_key.length != 0)
+                             clangDeps->clang_include_tree, 5, hasCacheKey);
+      if (hasCacheKey)
         writeJSONSingleField(out, "moduleCacheKey", clangDeps->module_cache_key,
                              5,
                              /*trailingComma=*/false);

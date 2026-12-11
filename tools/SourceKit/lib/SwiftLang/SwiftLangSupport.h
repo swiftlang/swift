@@ -48,6 +48,7 @@ namespace swift {
   class SourceFile;
   class SILOptions;
   class ValueDecl;
+  class ParamDecl;
   class GenericSignature;
   enum class AccessorKind;
 
@@ -135,8 +136,7 @@ public:
 typedef IntrusiveRefCntPtr<SwiftEditorDocument> SwiftEditorDocumentRef;
 
 class SwiftEditorDocumentFileMap {
-  WorkQueue Queue{ WorkQueue::Dequeuing::Concurrent,
-                   "sourcekit.swift.EditorDocFileMap" };
+  std::mutex DocsMtx;
   struct DocInfo {
     SwiftEditorDocumentRef DocRef;
     std::string ResolvedPath;
@@ -435,7 +435,8 @@ public:
   static std::optional<UIdent>
   getUIDForDeclAttribute(const swift::DeclAttribute *Attr);
 
-  static SourceKit::UIdent getUIDForFormalAccessScope(const swift::AccessScope Scope);
+  static SourceKit::UIdent
+  getUIDForAccessLevel(const clang::index::SymbolProperty Scope);
 
   static std::vector<UIdent> UIDsFromDeclAttributes(const swift::DeclAttributes &Attrs);
 
@@ -651,6 +652,13 @@ public:
                  std::function<void(const RequestResult<DiagnosticsResult> &)>
                      Receiver) override;
 
+  void
+  getPolyglotAST(StringRef PrimaryFilePath, ArrayRef<const char *> Args,
+                 std::optional<VFSOptions> VfsOptions,
+                 SourceKitCancellationToken CancellationToken,
+                 std::function<void(const RequestResult<std::string> &)>
+                     Receiver) override;
+
   void getSemanticTokens(
       StringRef PrimaryFilePath, StringRef InputBufferName,
       ArrayRef<const char *> Args, std::optional<VFSOptions> VfsOptions,
@@ -756,6 +764,12 @@ public:
                                ConformingMethodListConsumer &Consumer,
                                std::optional<VFSOptions> vfsOptions) override;
 
+  void getSignatureHelp(StringRef PrimaryFilePath, unsigned Offset,
+                        ArrayRef<const char *> Args,
+                        SourceKitCancellationToken CancellationToken,
+                        SignatureHelpConsumer &Consumer,
+                        std::optional<VFSOptions> vfsOptions) override;
+
   void expandMacroSyntactically(llvm::MemoryBuffer *inputBuf,
                                 ArrayRef<const char *> args,
                                 ArrayRef<MacroExpansionInfo> expansions,
@@ -787,18 +801,6 @@ namespace trace {
                      StringRef InputFile,
                      ArrayRef<std::string> Args);
 }
-
-/// When we cannot build any more clang modules, close the .pcm / files to
-/// prevent fd leaks in clients that cache the AST.
-// FIXME: Remove this once rdar://problem/19720334 is complete.
-class CloseClangModuleFiles {
-  swift::ClangModuleLoader &loader;
-
-public:
-  CloseClangModuleFiles(swift::ClangModuleLoader &loader) : loader(loader) {}
-  ~CloseClangModuleFiles();
-};
-
 
 /// Disable expensive SIL options which do not affect indexing or diagnostics.
 void disableExpensiveSILOptions(swift::SILOptions &Opts);

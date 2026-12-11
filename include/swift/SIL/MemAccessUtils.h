@@ -164,6 +164,14 @@ inline SILValue stripAccessMarkers(SILValue v) {
   return v;
 }
 
+inline bool isAddressReturn(SILValue value) {
+  auto *defInst = dyn_cast_or_null<ApplyInst>(value->getDefiningInstruction());
+  if (!defInst) {
+    return false;
+  }
+  return defInst->hasAddressResult();
+}
+
 /// Return the source address after stripping as many access projections as
 /// possible without losing the address type.
 ///
@@ -236,25 +244,6 @@ bool isLetAddress(SILValue address);
 inline bool accessKindMayConflict(SILAccessKind a, SILAccessKind b) {
   return !(a == SILAccessKind::Read && b == SILAccessKind::Read);
 }
-
-/// Whether \p instruction accesses storage whose representation is either (1)
-/// unidentified such as by reading a pointer or (2) global.
-bool mayAccessPointer(SILInstruction *instruction);
-
-/// Whether this instruction loads or copies a value whose storage does not
-/// increment the stored value's reference count.
-bool mayLoadWeakOrUnowned(SILInstruction* instruction);
-
-/// Conservatively, whether this instruction could involve a synchronization
-/// point like a memory barrier, lock or syscall.
-bool maySynchronize(SILInstruction* instruction);
-
-/// Conservatively, whether this instruction could be a barrier to hoisting
-/// destroys.
-///
-/// Does not consider function so effects, so every apply is treated as a
-/// barrier.
-bool mayBeDeinitBarrierNotConsideringSideEffects(SILInstruction *instruction);
 
 } // end namespace swift
 
@@ -330,6 +319,8 @@ public:
     Tail,
     Argument, // Address or RawPointer argument
     Yield,
+    // Address result of a borrow or mutate accessor.
+    BorrowMutateAccessor,
     Nested,
     Unidentified,
     NumKindBits = countBitsUsed(static_cast<unsigned>(Unidentified))
@@ -375,12 +366,12 @@ protected:
     // Define bits for use in AccessStorageAnalysis. Each identified storage
     // object is mapped to one instance of this subclass.
     SWIFT_INLINE_BITFIELD_FULL(StorageAccessInfo, AccessRepresentation,
-                               64 - NumAccessRepresentationBits,
+                               64 - NumberOfAccessRepresentationBits,
                                accessKind : NumSILAccessKindBits,
                                noNestedConflict : 1,
-                               storageIndex : 64 - (NumAccessRepresentationBits
-                                                    + NumSILAccessKindBits
-                                                    + 1));
+                               storageIndex : 64 -
+                                   (NumberOfAccessRepresentationBits +
+                                    NumSILAccessKindBits + 1));
 
     // Define bits for use in the AccessEnforcementOpts pass. Each begin_access
     // in the function is mapped to one instance of this subclass.  Reserve a
@@ -390,13 +381,11 @@ protected:
     //
     // `AccessRepresentation` refers to the AccessRepresentationBitfield defined
     // above, setting aside enough bits for common data.
-    SWIFT_INLINE_BITFIELD_FULL(AccessEnforcementOptsInfo,
-                               AccessRepresentation,
-                               64 - NumAccessRepresentationBits,
-                               seenNestedConflict : 1,
-                               seenIdenticalStorage : 1,
-                               beginAccessIndex :
-                                 62 - NumAccessRepresentationBits);
+    SWIFT_INLINE_BITFIELD_FULL(AccessEnforcementOptsInfo, AccessRepresentation,
+                               64 - NumberOfAccessRepresentationBits,
+                               seenNestedConflict : 1, seenIdenticalStorage : 1,
+                               beginAccessIndex : 62 -
+                                   NumberOfAccessRepresentationBits);
 
     // Define data flow bits for use in the AccessEnforcementDom pass. Each
     // begin_access in the function is mapped to one instance of this subclass.
@@ -502,6 +491,7 @@ public:
     case Tail:
     case Argument:
     case Yield:
+    case BorrowMutateAccessor:
     case Nested:
     case Unidentified:
       return value == other.value;
@@ -525,6 +515,7 @@ public:
     case Tail:
     case Argument:
     case Yield:
+    case BorrowMutateAccessor:
     case Nested:
     case Unidentified:
       return false;
@@ -547,6 +538,7 @@ public:
     case Class:
     case Tail:
     case Yield:
+    case BorrowMutateAccessor:
     case Nested:
     case Unidentified:
       return false;
@@ -773,6 +765,7 @@ public:
     case AccessStorage::Nested:
     case AccessStorage::Argument:
     case AccessStorage::Yield:
+    case AccessStorage::BorrowMutateAccessor:
     case AccessStorage::Unidentified:
       return getValue();
     case AccessStorage::Global:
@@ -846,18 +839,6 @@ namespace llvm {
 /// AccessStorage values are distinct. Inequality does, however, guarantee that
 /// two *uniquely* identified AccessStorage values are distinct.
 template <> struct DenseMapInfo<swift::AccessStorage> {
-  static swift::AccessStorage getEmptyKey() {
-    return swift::AccessStorage(swift::SILValue::getFromOpaqueValue(
-                               llvm::DenseMapInfo<void *>::getEmptyKey()),
-                           swift::AccessStorage::Unidentified);
-  }
-
-  static swift::AccessStorage getTombstoneKey() {
-    return swift::AccessStorage(swift::SILValue::getFromOpaqueValue(
-                               llvm::DenseMapInfo<void *>::getTombstoneKey()),
-                           swift::AccessStorage::Unidentified);
-  }
-
   static unsigned getHashValue(swift::AccessStorage storage) {
     switch (storage.getKind()) {
     case swift::AccessStorage::Unidentified:
@@ -868,6 +849,7 @@ template <> struct DenseMapInfo<swift::AccessStorage> {
     case swift::AccessStorage::Stack:
     case swift::AccessStorage::Nested:
     case swift::AccessStorage::Yield:
+    case swift::AccessStorage::BorrowMutateAccessor:
       return DenseMapInfo<swift::SILValue>::getHashValue(storage.getValue());
     case swift::AccessStorage::Argument:
       return storage.getParamIndex();
@@ -1298,18 +1280,6 @@ namespace llvm {
 
 /// Allow AccessPath to be used in DenseMap.
 template <> struct DenseMapInfo<swift::AccessPath> {
-  static inline swift::AccessPath getEmptyKey() {
-    return swift::AccessPath(
-        DenseMapInfo<swift::AccessStorage>::getEmptyKey(),
-        swift::AccessPath::PathNode(
-          DenseMapInfo<swift::IndexTrieNode *>::getEmptyKey()), 0);
-  }
-  static inline swift::AccessPath getTombstoneKey() {
-    return swift::AccessPath(
-        DenseMapInfo<swift::AccessStorage>::getTombstoneKey(),
-        swift::AccessPath::PathNode(
-          DenseMapInfo<swift::IndexTrieNode *>::getTombstoneKey()), 0);
-  }
   static inline unsigned getHashValue(const swift::AccessPath &val) {
     return llvm::hash_combine(
         DenseMapInfo<swift::AccessStorage>::getHashValue(val.getStorage()),
@@ -1321,16 +1291,6 @@ template <> struct DenseMapInfo<swift::AccessPath> {
   }
 };
 template <> struct DenseMapInfo<swift::AccessPathWithBase> {
-  static inline swift::AccessPathWithBase getEmptyKey() {
-    return swift::AccessPathWithBase(
-        DenseMapInfo<swift::AccessPath>::getEmptyKey(),
-        DenseMapInfo<swift::SILValue>::getEmptyKey());
-  }
-  static inline swift::AccessPathWithBase getTombstoneKey() {
-    return swift::AccessPathWithBase(
-        DenseMapInfo<swift::AccessPath>::getTombstoneKey(),
-        DenseMapInfo<swift::SILValue>::getTombstoneKey());
-  }
   static inline unsigned getHashValue(const swift::AccessPathWithBase &val) {
     return llvm::hash_combine(
         DenseMapInfo<swift::AccessPath>::getHashValue(val.accessPath),
@@ -1568,6 +1528,8 @@ inline Operand *getAccessProjectionOperand(SingleValueInstruction *svi) {
   case SILInstructionKind::IndexAddrInst:
   case SILInstructionKind::TailAddrInst:
   case SILInstructionKind::InitEnumDataAddrInst:
+  case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
+  case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
   // open_existential_addr and unchecked_take_enum_data_addr are problematic
   // because they both modify memory and are access projections. Ideally, they
   // would not be casts, but will likely be eliminated with opaque values.
@@ -1735,6 +1697,9 @@ public:
   Result visitYieldAccess(MultipleValueInstructionResult *yield) {
     return asImpl().visitBase(yield, AccessStorage::Yield);
   }
+  Result visitBorrowMutateAccessorAccess(ApplyInst *apply) {
+    return asImpl().visitBase(apply, AccessStorage::BorrowMutateAccessor);
+  }
   Result visitStackAccess(AllocStackInst *stack) {
     return asImpl().visitBase(stack, AccessStorage::Stack);
   }
@@ -1801,6 +1766,14 @@ Result AccessUseDefChainVisitor<Impl, Result>::visit(SILValue sourceAddr) {
     }
     if (isExternalGlobalAddressor(cast<ApplyInst>(sourceAddr)))
       return asImpl().visitUnidentified(sourceAddr);
+
+    if (isAddressReturn(sourceAddr)) {
+      auto *apply = cast<ApplyInst>(sourceAddr);
+      if (!apply->hasSelfArgument()) {
+        return asImpl().visitUnidentified(apply);
+      }
+      return asImpl().visitBorrowMutateAccessorAccess(apply);
+    }
 
     // Don't currently allow any other calls to return an accessed address.
     return asImpl().visitNonAccess(sourceAddr);
@@ -1944,7 +1917,8 @@ public:
   }
 
   SILValue visitPhi(SILPhiArgument *phi) {
-    assert(false && "unexpected phi on access path");
+    // "Address" phis can happen because we look through `pointer_to_address`
+    // instructions and a phi can be a `Builtin.RawPointer`.
     return SILValue();
   }
 

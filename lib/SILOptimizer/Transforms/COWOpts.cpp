@@ -111,8 +111,20 @@ static SILValue skipStructAndExtract(SILValue value) {
       continue;
     }
     if (auto *sei = dyn_cast<StructExtractInst>(value)) {
+      if (sei->getStructDecl()->getStoredProperties().size() != 1) {
+        return value;
+      }
       value = sei->getOperand();
       continue;
+    }
+    if (auto *mv = dyn_cast<MultipleValueInstructionResult>(value)) {
+      if (auto *dsi = dyn_cast<DestructureStructInst>(mv->getParent())) {
+        if (dsi->getStructDecl()->getStoredProperties().size() != 1) {
+          return value;
+        }
+        value = dsi->getOperand();
+        continue;
+      }
     }
     return value;
   }
@@ -146,6 +158,8 @@ bool COWOptsPass::optimizeBeginCOW(BeginCOWMutationInst *BCM) {
       } else if (auto *ECM = dyn_cast<EndCOWMutationInst>(v)) {
         if (endCOWMutationsFound.insert(ECM))
           endCOWMutationInsts.push_back(ECM);
+      } else if (auto *urc = dyn_cast<UncheckedRefCastInst>(v)) {
+        workList.push_back(urc->getOperand());
       } else {
         return false;
       }
@@ -273,6 +287,7 @@ void COWOptsPass::collectEscapePoints(SILValue v,
       case SILInstructionKind::BeginCOWMutationInst:
       case SILInstructionKind::RefElementAddrInst:
       case SILInstructionKind::RefTailAddrInst:
+      case SILInstructionKind::EndBorrowInst:
       case SILInstructionKind::DebugValueInst:
         break;
       case SILInstructionKind::BranchInst:
@@ -280,18 +295,30 @@ void COWOptsPass::collectEscapePoints(SILValue v,
                             escapePoints, handled);
         break;
       case SILInstructionKind::CondBranchInst:
-        if (use->getOperandNumber() != CondBranchInst::ConditionIdx) {
-          collectEscapePoints(cast<CondBranchInst>(user)->getArgForOperand(use),
-                              escapePoints, handled);
-        }
+        // A cond_br only uses its condition operand and passes no branch
+        // arguments, so there is nothing to collect through it.
         break;
       case SILInstructionKind::StructInst:
       case SILInstructionKind::StructExtractInst:
       case SILInstructionKind::TupleInst:
       case SILInstructionKind::TupleExtractInst:
       case SILInstructionKind::UncheckedRefCastInst:
+      case SILInstructionKind::BeginBorrowInst:
+      case SILInstructionKind::UncheckedOwnershipInst:
         collectEscapePoints(cast<SingleValueInstruction>(user),
                             escapePoints, handled);
+        break;
+      case SILInstructionKind::LoadBorrowInst:
+        // The buffer can only be used as value hint of a load_borrow.
+        // OwnershipModelElimination may replace the load with the value hint,
+        // so the loaded value must be handled like the buffer itself.
+        collectEscapePoints(cast<LoadBorrowInst>(user), escapePoints, handled);
+        break;
+      case SILInstructionKind::DestructureStructInst:
+        for (SILValue result : user->getResults()) {
+          if (!result->getType().isTrivial(user->getFunction()))
+            collectEscapePoints(result, escapePoints, handled);
+        }
         break;
       default:
         // Everything else is considered to be a potential escape of the buffer.

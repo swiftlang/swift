@@ -13,8 +13,6 @@
 #define DEBUG_TYPE "sil-bcopts"
 
 #include "swift/AST/Builtins.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/SIL/Dominance.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/PatternMatch.h"
@@ -22,13 +20,12 @@
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILInstruction.h"
-#include "swift/SILOptimizer/Analysis/AliasAnalysis.h"
 #include "swift/SILOptimizer/Analysis/Analysis.h"
 #include "swift/SILOptimizer/Analysis/ArraySemantic.h"
 #include "swift/SILOptimizer/Analysis/BasicCalleeAnalysis.h"
 #include "swift/SILOptimizer/Analysis/DestructorAnalysis.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
-#include "swift/SILOptimizer/Analysis/IVAnalysis.h"
+#include "swift/SILOptimizer/Analysis/InductionVariableAnalysis.h"
 #include "swift/SILOptimizer/Analysis/LoopAnalysis.h"
 #include "swift/SILOptimizer/Analysis/RCIdentityAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
@@ -37,11 +34,10 @@
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILSSAUpdater.h"
 
-#include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/Debug.h"
 
@@ -64,6 +60,11 @@ using ArraySet = llvm::SmallPtrSet<SILValue, 16>;
 using ArrayAccessDesc = llvm::PointerIntPair<ValueBase *, 1, bool>;
 using IndexedArraySet = llvm::DenseSet<std::pair<ValueBase *, ArrayAccessDesc>>;
 using InstructionSet = llvm::SmallPtrSet<SILInstruction *, 16>;
+/// Identifies a fixed storage bounds check: its kind, its self value and the
+/// (up to two) checked values. The kind is part of the key because checks of
+/// different kinds with identical operands have different semantics.
+using FixedStorageCheckKey =
+    std::tuple<FixedStorageSemanticsCallKind, SILValue, SILValue, SILValue>;
 
 /// The effect an instruction can have on array bounds.
 enum class ArrayBoundsEffect {
@@ -76,11 +77,14 @@ static SILValue getArrayStructPointer(ArrayCallKind K, SILValue Array) {
   assert(K != ArrayCallKind::kNone);
 
   if (K < ArrayCallKind::kMakeMutable) {
-    auto LI = dyn_cast<LoadInst>(lookThroughCopyValueInsts(Array));
-    if (!LI) {
-      return Array;
+    SILValue a = lookThroughCopyValueInsts(Array);
+    if (auto *li = dyn_cast<LoadInst>(a)) {
+      return li->getOperand();
     }
-    return LI->getOperand();
+    if (auto *lbi = dyn_cast<LoadBorrowInst>(a)) {
+      return lbi->getAddress();
+    }
+    return Array;
   }
   return Array;
 }
@@ -138,17 +142,20 @@ mayChangeArraySize(SILInstruction *I, ArrayCallKind &Kind, SILValue &Array,
   if (!I->mayHaveSideEffects())
     return ArrayBoundsEffect::kNone;
 
-  // A store to an alloc_stack can't possibly store to the array size which is
-  // stored in a runtime allocated object sub field of an alloca.
   if (auto *SI = dyn_cast<StoreInst>(I)) {
     if (SI->getOwnershipQualifier() == StoreOwnershipQualifier::Assign) {
       // store [assign] can call a destructor with unintended effects
       return ArrayBoundsEffect::kMayChangeAny;
     }
-    auto Ptr = SI->getDest();
-    return isa<AllocStackInst>(Ptr) || isAddressOfArrayElement(SI->getDest())
-               ? ArrayBoundsEffect::kNone
-               : ArrayBoundsEffect::kMayChangeAny;
+    auto dest = SI->getDest();
+    if (isa<AllocStackInst>(dest) &&
+        !dest->getType().isTrivial(*dest->getFunction())) {
+      // A store to a non-trivial alloc_stack holding an Array can replace it
+      // with a smaller array
+      return ArrayBoundsEffect::kMayChangeAny;
+    }
+    return isAddressOfArrayElement(dest) ? ArrayBoundsEffect::kNone
+                                         : ArrayBoundsEffect::kMayChangeAny;
   }
 
   if (isa<LoadInst>(I))
@@ -353,6 +360,11 @@ static bool isSignedLessEqual(SILValue Start, SILValue End, SILBasicBlock &BB) {
                                         m_Specific(Start), m_Specific(End)),
                             m_One())))
         return true;
+      // Try to match a cond_fail on "SGT Start, End".
+      if (match(CF->getOperand(),
+                m_ApplyInst(BuiltinValueKind::ICMP_SGT,
+                            m_Specific(Start), m_Specific(End))))
+        return true;
       // Try to match a cond_fail on "SLT End, Start".
       if (match(CF->getOperand(),
                 m_ApplyInst(BuiltinValueKind::ICMP_SLT, m_Specific(End),
@@ -369,6 +381,11 @@ static bool isSignedLessEqual(SILValue Start, SILValue End, SILBasicBlock &BB) {
                               m_One())))
           IsPreInclusiveEndLEQ = true;
         if (match(CF->getOperand(),
+                  m_ApplyInst(BuiltinValueKind::ICMP_SGT,
+                              m_Specific(Start),
+                              m_Specific(PreInclusiveEnd))))
+          IsPreInclusiveEndLEQ = true;
+        if (match(CF->getOperand(),
                   m_ApplyInst(BuiltinValueKind::ICMP_SLT,
                               m_Specific(PreInclusiveEnd), m_Specific(Start))))
           IsPreInclusiveEndLEQ = true;
@@ -378,6 +395,11 @@ static bool isSignedLessEqual(SILValue Start, SILValue End, SILBasicBlock &BB) {
                                           m_Specific(End),
                                           m_Specific(PreInclusiveEnd)),
                               m_One())))
+          IsPreInclusiveEndGTEnd = true;
+        if (match(CF->getOperand(),
+                  m_ApplyInst(BuiltinValueKind::ICMP_SLE,
+                              m_Specific(End),
+                              m_Specific(PreInclusiveEnd))))
           IsPreInclusiveEndGTEnd = true;
         if (IsPreInclusiveEndLEQ && IsPreInclusiveEndGTEnd)
           return true;
@@ -552,25 +574,24 @@ static bool dominates(DominanceInfo *DT, SILValue V, SILBasicBlock *B) {
   return false;
 }
 
-/// Subtract a constant from a builtin integer value.
-static SILValue getSub(SILLocation Loc, SILValue Val, unsigned SubVal,
+static SILValue getSub(SILLocation Loc, SILValue Val, SILValue SubVal,
                        SILBuilder &B) {
   SmallVector<SILValue, 4> Args(1, Val);
-  Args.push_back(B.createIntegerLiteral(Loc, Val->getType(), SubVal));
+  Args.push_back(SubVal);
   Args.push_back(B.createIntegerLiteral(
-      Loc, SILType::getBuiltinIntegerType(1, B.getASTContext()), -1));
+      Loc, SILType::getBuiltinIntegerType(1, B.getASTContext()), 1));
 
   auto *AI = B.createBuiltinBinaryFunctionWithOverflow(
       Loc, "ssub_with_overflow", Args);
   return B.createTupleExtract(Loc, AI, 0);
 }
 
-static SILValue getAdd(SILLocation Loc, SILValue Val, unsigned AddVal,
+static SILValue getAdd(SILLocation Loc, SILValue Val, SILValue AddVal,
                        SILBuilder &B) {
   SmallVector<SILValue, 4> Args(1, Val);
-  Args.push_back(B.createIntegerLiteral(Loc, Val->getType(), AddVal));
+  Args.push_back(AddVal);
   Args.push_back(B.createIntegerLiteral(
-      Loc, SILType::getBuiltinIntegerType(1, B.getASTContext()), -1));
+      Loc, SILType::getBuiltinIntegerType(1, B.getASTContext()), 1));
 
   auto *AI = B.createBuiltinBinaryFunctionWithOverflow(
       Loc, "sadd_with_overflow", Args);
@@ -599,12 +620,29 @@ struct InductionInfo {
 
   SILInstruction *getInstruction() { return Inc; }
 
-  SILValue getFirstValue(SILLocation loc, SILBuilder &B, unsigned AddVal) {
-    return AddVal != 0 ? getAdd(loc, Start, AddVal, B) : Start;
+  SILValue getFirstValue(SILLocation loc, SILBuilder &B, SILValue offset) {
+    return offset != nullptr ? getAdd(loc, Start, offset, B) : Start;
   }
 
-  SILValue getLastValue(SILLocation loc, SILBuilder &B, unsigned SubVal) {
-    return SubVal != 0 ? getSub(loc, End, SubVal, B) : End;
+  SILValue getLastValue(SILLocation loc, SILBuilder &B, SILValue offset) {
+    if (offset == nullptr) {
+      // For simple patterns like arr[i], the last index is End - 1
+      return getSub(loc, End, B.createIntegerLiteral(loc, End->getType(), 1),
+                    B);
+    } else {
+      // Check if offset is a constant 1 to avoid redundant 1 - 1 calculation
+      if (auto *literalOffset = dyn_cast<IntegerLiteralInst>(offset)) {
+        if (literalOffset->getValue() == 1) {
+          return End;
+        }
+      }
+
+      // For offset patterns like arr[base + i], the last index is End + offset
+      // - 1
+      auto EndPlusOffset = getAdd(loc, End, offset, B);
+      return getSub(loc, EndPlusOffset,
+                    B.createIntegerLiteral(loc, End->getType(), 1), B);
+    }
   }
 
   /// If necessary insert an overflow for this induction variable.
@@ -761,75 +799,97 @@ static bool isGuaranteedToBeExecuted(DominanceInfo *DT, SILBasicBlock *Block,
 /// induction variable.
 class AccessFunction {
   InductionInfo *Ind;
-  bool preIncrement;
+  SILValue offset;
 
-  AccessFunction(InductionInfo *I, bool isPreIncrement = false)
-      : Ind(I), preIncrement(isPreIncrement) {}
+  AccessFunction(InductionInfo *I, SILValue offset = SILValue())
+      : Ind(I), offset(offset) {}
 
 public:
   operator bool() { return Ind != nullptr; }
 
   static AccessFunction getLinearFunction(SILValue Idx,
-                                          InductionAnalysis &IndVars) {
+                                          InductionAnalysis &IndVars,
+                                          DominanceInfo *DT,
+                                          SILBasicBlock *Preheader) {
     // Match the actual induction variable buried in the integer struct.
-    // bb(%ivar)
-    // %2 = struct $Int(%ivar : $Builtin.Word)
-    //    = apply %check_bounds(%array, %2) :
-    // or
     // bb(%ivar1)
-    // %ivar2 = builtin "sadd_with_overflow_Int64"(%ivar1,...)
-    // %t = tuple_extract %ivar2
+    // %base = struct $Int(%offset : $Builtin.Word)
+    // %ivar_struct = struct $Int(%ivar1 : $Builtin.Word)
+    // %add = builtin "sadd_with_overflow_Int64"(%offset, %ivar1, ...)
+    // %t = tuple_extract %add
     // %s = struct $Int(%t : $Builtin.Word)
     //    = apply %check_bounds(%array, %s) :
 
-    bool preIncrement = false;
+    SILValue offset;
 
     auto ArrayIndexStruct = dyn_cast<StructInst>(Idx);
     if (!ArrayIndexStruct)
       return nullptr;
 
     auto AsArg = dyn_cast<SILArgument>(ArrayIndexStruct->getElements()[0]);
-
-    if (!AsArg) {
-      auto *TupleExtract =
-          dyn_cast<TupleExtractInst>(ArrayIndexStruct->getElements()[0]);
-
-      if (!TupleExtract) {
-        return nullptr;
+    if (AsArg) {
+      if (auto *Ind = IndVars[AsArg]) {
+        // Simple arr[i] pattern - no offset
+        return AccessFunction(Ind);
       }
-
-      auto *Builtin = dyn_cast<BuiltinInst>(TupleExtract->getOperand());
-      if (!Builtin || Builtin->getBuiltinKind() != BuiltinValueKind::SAddOver) {
-        return nullptr;
-      }
-
-      AsArg = dyn_cast<SILArgument>(Builtin->getArguments()[0]);
-      if (!AsArg) {
-        return nullptr;
-      }
-
-      auto *incrVal = dyn_cast<IntegerLiteralInst>(Builtin->getArguments()[1]);
-      if (!incrVal || incrVal->getValue() != 1)
-        return nullptr;
-
-      preIncrement = true;
+      return nullptr;
     }
 
-    if (auto *Ind = IndVars[AsArg])
-      return AccessFunction(Ind, preIncrement);
+    auto *TupleExtract =
+        dyn_cast<TupleExtractInst>(ArrayIndexStruct->getElements()[0]);
+
+    if (!TupleExtract) {
+      return nullptr;
+    }
+
+    auto *Builtin = dyn_cast<BuiltinInst>(TupleExtract->getOperand());
+    if (!Builtin || Builtin->getBuiltinKind() != BuiltinValueKind::SAddOver) {
+      return nullptr;
+    }
+
+    // Check for i + offset pattern
+    SILValue firstArg = Builtin->getArguments()[0];
+    SILValue secondArg = Builtin->getArguments()[1];
+
+    // Try first argument as induction variable, second as offset
+    AsArg = dyn_cast<SILArgument>(firstArg);
+    if (AsArg && IndVars[AsArg]) {
+      offset = secondArg;
+    } else {
+      // Try second argument as induction variable, first as offset
+      AsArg = dyn_cast<SILArgument>(secondArg);
+      if (AsArg && IndVars[AsArg]) {
+        offset = firstArg;
+      } else {
+        return nullptr;
+      }
+    }
+
+    // Check if the offset dominates the preheader
+    if (offset && !dominates(DT, offset, Preheader)) {
+      LLVM_DEBUG(llvm::dbgs()
+                 << " offset does not dominate preheader: " << *offset);
+      return nullptr;
+    }
+
+    if (auto *Ind = IndVars[AsArg]) {
+      return AccessFunction(Ind, offset);
+    }
 
     return nullptr;
   }
 
   /// Returns true if the loop iterates from 0 until count of \p selfValue.
   bool isZeroToCount(SILValue selfValue) {
+    if (offset) {
+      return false;
+    }
     return getZeroToCountOfSelf(Ind->Start, Ind->End) == selfValue;
   }
 
   SILValue getFirstValue(SILInstruction *insertPt) {
     SILBuilderWithScope builder(insertPt);
-    auto firstValue =
-        Ind->getFirstValue(insertPt->getLoc(), builder, preIncrement ? 1 : 0);
+    auto firstValue = Ind->getFirstValue(insertPt->getLoc(), builder, offset);
     auto intType = SILType::getPrimitiveObjectType(
         builder.getASTContext().getIntType()->getCanonicalType());
     return builder.createStruct(insertPt->getLoc(), intType, {firstValue});
@@ -837,8 +897,7 @@ public:
 
   SILValue getLastValue(SILInstruction *insertPt) {
     SILBuilderWithScope builder(insertPt);
-    auto lastValue =
-        Ind->getLastValue(insertPt->getLoc(), builder, preIncrement ? 0 : 1);
+    SILValue lastValue = Ind->getLastValue(insertPt->getLoc(), builder, offset);
     auto intType = SILType::getPrimitiveObjectType(
         builder.getASTContext().getIntType()->getCanonicalType());
     return builder.createStruct(insertPt->getLoc(), intType, {lastValue});
@@ -853,7 +912,7 @@ public:
     SILBuilderWithScope Builder(Preheader->getTerminator(), AI);
 
     // Get the first induction value.
-    auto FirstVal = Ind->getFirstValue(Loc, Builder, preIncrement ? 1 : 0);
+    auto FirstVal = Ind->getFirstValue(Loc, Builder, offset);
     // Clone the struct for the start index.
     auto Start = cast<SingleValueInstruction>(CheckToHoist.getIndex())
                      ->clone(Preheader->getTerminator());
@@ -865,7 +924,7 @@ public:
     NewCheck->setOperand(1, Start);
 
     // Get the last induction value.
-    auto LastVal = Ind->getLastValue(Loc, Builder, preIncrement ? 0 : 1);
+    auto LastVal = Ind->getLastValue(Loc, Builder, offset);
     // Clone the struct for the end index.
     auto End = cast<SingleValueInstruction>(CheckToHoist.getIndex())
                    ->clone(Preheader->getTerminator());
@@ -909,6 +968,12 @@ static bool isComparisonKnownFalse(BuiltinInst *Builtin,
   if (!IndVar.IsOverflowCheckInserted ||
       IndVar.Cmp != BuiltinValueKind::ICMP_EQ)
     return false;
+
+  if (match(Builtin, m_ApplyInst(BuiltinValueKind::ICMP_SGE,
+                             m_Specific(IndVar.HeaderVal),
+                             m_Specific(IndVar.End)))) {
+    return true;
+  }
 
   // Pattern match a false condition patterns that we can detect and optimize:
   // Iteration count < 0 (start)
@@ -998,6 +1063,11 @@ private:
   /// state after an instruction that may modify any array allowing removal of
   /// redundant checks up to that point and after that point.
   bool removeRedundantArrayChecksInBlock(SILBasicBlock &BB);
+
+  /// Hoists fixed storage bounds checks of the same self value to the earliest
+  /// check's position.
+  bool hoistFixedStorageBoundsChecksInBlock(SILBasicBlock &block);
+
   /// Hoist or remove redundant bound checks in \p Loop
   bool optimizeArrayBoundsCheckInLoop(SILLoop *Loop);
   /// Walk down the dominator tree inside the loop, removing redundant checks.
@@ -1019,8 +1089,18 @@ private:
 
   bool removeRedundantFixedStorageBoundsChecksInLoop(
       SILLoop *loop, DominanceInfoNode *currentNode,
-      llvm::DenseSet<std::pair<SILValue, SILValue>> &dominatingSafeChecks,
+      llvm::DenseSet<FixedStorageCheckKey> &dominatingSafeChecks,
       int recursionDepth);
+
+  /// Clone an index value and its operands, inserting them in correct order
+  /// at the given insertion position.
+  ///
+  /// \param indexValue The index value to clone
+  /// \param insertPos The position where cloned instructions should be inserted
+  /// \returns The cloned index value or std::nullopt if cloning was not
+  /// possible
+  std::optional<SILValue>
+  cloneFixedStorageIndex(SILValue indexValue, SILInstruction *insertPos);
 
 public:
   void run() override {
@@ -1028,7 +1108,7 @@ public:
     SILFunction *func = getFunction();
     LI = PM->getAnalysis<SILLoopAnalysis>()->get(func);
     DT = PM->getAnalysis<DominanceAnalysis>()->get(func);
-    IVs = PM->getAnalysis<IVAnalysis>()->get(func);
+    IVs = PM->getAnalysis<InductionVariableAnalysis>()->get(func);
     RCIA = PM->getAnalysis<RCIdentityAnalysis>()->get(func);
     DestAnalysis = PM->getAnalysis<DestructorAnalysis>();
 
@@ -1084,6 +1164,7 @@ bool BoundsCheckOpts::optimizeBoundsChecksInBlocks() {
   bool changed = false;
   for (auto &block : *getFunction()) {
     changed |= removeRedundantArrayChecksInBlock(block);
+    changed |= hoistFixedStorageBoundsChecksInBlock(block);
   }
   return changed;
 }
@@ -1168,6 +1249,91 @@ bool BoundsCheckOpts::removeRedundantArrayChecksInBlock(SILBasicBlock &BB) {
     Changed = true;
   }
   return Changed;
+}
+
+static bool canOptimize(FixedStorageSemanticsCall call) {
+  if (!call.hasSelf()) {
+    return false;
+  }
+  auto selfValue = call.getSelf();
+  if (!selfValue->getType().isAddress()) {
+    return true;
+  }
+  auto rootAddr = lookThroughAddressAndValueProjections(selfValue);
+  auto *funcArg = dyn_cast<SILFunctionArgument>(rootAddr);
+  if (!funcArg || funcArg->getArgumentConvention() !=
+                      SILArgumentConvention::Indirect_In_Guaranteed) {
+    return false;
+  }
+  return true;
+}
+
+bool BoundsCheckOpts::hoistFixedStorageBoundsChecksInBlock(SILBasicBlock &block) {
+  bool changed = false;
+
+  // Map to track fixed storage checks grouped by self value.
+  llvm::MapVector<SILValue, SmallVector<FixedStorageSemanticsCall, 4>>
+      checksToMerge;
+
+  LLVM_DEBUG(llvm::dbgs() << "Merging fixed storage checks in BB"
+                          << block.getDebugID() << "\n");
+
+  // First pass: collect all fixed storage checks grouped by self value
+  for (auto &inst : block) {
+    FixedStorageSemanticsCall fixedStorageCall(&inst);
+    if (!fixedStorageCall ||
+        fixedStorageCall.getKind() !=
+            FixedStorageSemanticsCallKind::CheckIndex ||
+        fixedStorageCall->getNumArguments() < 2) {
+      continue;
+    }
+
+    if (!canOptimize(fixedStorageCall)) {
+      continue;
+    }
+
+    auto selfValue = fixedStorageCall.getSelf();
+    auto indexValue = fixedStorageCall.getIndex();
+
+    // Add this check to the list for the self value
+    checksToMerge[selfValue].push_back(fixedStorageCall);
+
+    LLVM_DEBUG(llvm::dbgs() << "  Found fixed storage check: " << inst
+                            << " with self: " << *selfValue
+                            << " and index: " << *indexValue);
+  }
+
+  // Second pass: process each self group to place checks with same self next to
+  // each other, preserving their original relative order.
+  for (auto &entry : checksToMerge) {
+    auto &checks = entry.second;
+    if (checks.size() <= 1) {
+      continue;
+    }
+
+    SILInstruction *insertAfter = *checks[0];
+
+    for (unsigned i = 1, e = checks.size(); i < e; ++i) {
+      auto check = checks[i];
+
+      auto indexValue = check.getIndex();
+      auto clonedValue =
+          cloneFixedStorageIndex(indexValue, *checks[0]);
+      if (!clonedValue) {
+        continue;
+      }
+      check.getIndexOperand().set(*clonedValue);
+      check->getCalleeOperand()->set(checks[0]->getCallee());
+      check->moveAfter(insertAfter);
+      insertAfter = *check;
+
+      LLVM_DEBUG(llvm::dbgs()
+                 << "      Moved check to be adjacent: " << *check.apply);
+      changed = true;
+    }
+  }
+
+  return changed;
 }
 
 bool BoundsCheckOpts::removeRedundantArrayBoundsChecksInLoop(
@@ -1342,7 +1508,8 @@ BoundsCheckOpts::findAndOptimizeInductionVariables(SILLoop *loop) {
           if (isComparisonKnownTrue(builtin, *ivar)) {
             if (!trueVal)
               trueVal = builder.createIntegerLiteral(builtin->getLoc(),
-                                                     builtin->getType(), -1);
+                                                     builtin->getType(), -1,
+                                                     /*treatAsSigned=*/true);
             builtin->replaceAllUsesWith(trueVal);
             changed = true;
             continue;
@@ -1428,8 +1595,7 @@ bool BoundsCheckOpts::optimizeFixedStorageBoundsCheckInLoop(
   LLVM_DEBUG(llvm::dbgs() << "Attempting to eliminate redundant bounds checks "
                              "for Span and InlineArray in "
                           << *loop);
-  llvm::DenseSet<std::pair<SILValue, SILValue>>
-      dominatingSafeFixedStorageChecks;
+  llvm::DenseSet<FixedStorageCheckKey> dominatingSafeFixedStorageChecks;
   bool changed = removeRedundantFixedStorageBoundsChecksInLoop(
       loop, DT->getNode(loop->getHeader()), dominatingSafeFixedStorageChecks,
       /*recursionDepth*/ 0);
@@ -1513,7 +1679,8 @@ bool BoundsCheckOpts::hoistArrayBoundsChecksInLoop(
 
     // Get the access function "a[f(i)]". At the moment this handles only the
     // identity function.
-    auto F = AccessFunction::getLinearFunction(ArrayIndex, indVars);
+    auto F =
+        AccessFunction::getLinearFunction(ArrayIndex, indVars, DT, preheader);
     if (!F) {
       LLVM_DEBUG(llvm::dbgs() << " not a linear function " << *Inst);
       continue;
@@ -1578,42 +1745,109 @@ bool BoundsCheckOpts::hoistFixedStorageBoundsChecksInLoop(
 
     FixedStorageSemanticsCall fixedStorageSemantics(inst);
     if (!fixedStorageSemantics ||
-        fixedStorageSemantics.getKind() !=
-            FixedStorageSemanticsCallKind::CheckIndex) {
+        (fixedStorageSemantics.getKind() !=
+             FixedStorageSemanticsCallKind::CheckIndex &&
+         fixedStorageSemantics.getKind() !=
+             FixedStorageSemanticsCallKind::CheckRange &&
+         fixedStorageSemantics.getKind() !=
+             FixedStorageSemanticsCallKind::CheckRangeOffset)) {
+      continue;
+    }
+    if (!canOptimize(fixedStorageSemantics)) {
       continue;
     }
 
-    if (!fixedStorageSemantics->hasSelfArgument()) {
-      continue;
-    }
-
-    auto selfValue = fixedStorageSemantics->getSelfArgument();
-
+    auto selfValue = fixedStorageSemantics.getSelf();
     if (!DT->dominates(selfValue->getParentBlock(), preheader)) {
       LLVM_DEBUG(llvm::dbgs()
                  << "  " << *selfValue << " does not dominate preheader\n");
       continue;
     }
 
-    auto indexValue = fixedStorageSemantics->getArgument(0);
+    // Collect the "bounds" operands, these are hoisted to the loop header by
+    // with their first and last iteration values.
+    SmallVector<std::pair<unsigned, SILValue>, 2> bounds;
+    switch (fixedStorageSemantics.getKind()) {
+    case FixedStorageSemanticsCallKind::CheckIndex: {
+      auto &index = fixedStorageSemantics.getIndexOperand();
+      bounds.emplace_back(index.getOperandNumber(), index.get());
+      break;
+    }
+    case FixedStorageSemanticsCallKind::CheckRange: {
+      auto &lower = fixedStorageSemantics.getLowerBoundOperand();
+      auto &upper = fixedStorageSemantics.getUpperBoundOperand();
+      bounds.emplace_back(lower.getOperandNumber(), lower.get());
+      bounds.emplace_back(upper.getOperandNumber(), upper.get());
+      break;
+    }
+    case FixedStorageSemanticsCallKind::CheckRangeOffset: {
+      auto &offset = fixedStorageSemantics.getOffsetOperand();
+      bounds.emplace_back(offset.getOperandNumber(), offset.get());
+      break;
+    }
+    default:
+      llvm_unreachable("unexpected fixed storage semantics kind");
+    }
 
-    // If the bounds check is loop invariant, hoist it.
-    if (blockAlwaysExecutes && dominates(DT, indexValue, preheader)) {
-      LLVM_DEBUG(llvm::dbgs() << "  Invariant bounds check removed\n");
+    auto dominatesPreheader = [&](SILValue bound) {
+      return dominates(DT, bound, preheader);
+    };
+
+    // The callee of a hoisted check must be available in the preheader.
+    // FixedStorageSemanticsCall only matches calls to a plain function_ref, so
+    // if it is inside the loop, a copy is made in the preheader.
+    auto hoistCallee = [&](ApplyInst *check) {
+      auto *callee = cast<FunctionRefInst>(check->getCallee());
+      if (dominatesPreheader(callee))
+        return;
+      auto *newRef = callee->clone(check);
+      check->getCalleeOperand()->set(newRef);
+    };
+
+    // If every operand is loop invariant, hoist the entire check.
+    if (blockAlwaysExecutes &&
+        llvm::all_of(fixedStorageSemantics->getArguments(),
+                     dominatesPreheader)) {
+      LLVM_DEBUG(llvm::dbgs() << "  Invariant bounds check hoisted\n");
       changed = true;
       fixedStorageSemantics->moveBefore(preheader->getTerminator());
+      hoistCallee(fixedStorageSemantics.apply);
       continue;
     }
 
-    auto accessFunction =
-        AccessFunction::getLinearFunction(indexValue, indVars);
-    if (!accessFunction) {
+    // For "check_range_offset", ensure length is loop invariant.
+    if (fixedStorageSemantics.getKind() ==
+            FixedStorageSemanticsCallKind::CheckRangeOffset &&
+        !dominatesPreheader(fixedStorageSemantics.getLengthOperand().get())) {
+      LLVM_DEBUG(llvm::dbgs() << " length is not loop invariant " << *inst);
+      continue;
+    }
+
+    // Collect linear functions of all bound operands.
+    SmallVector<std::pair<unsigned, AccessFunction>, 2> accesses;
+    bool allLinear = true;
+    for (auto &bound : bounds) {
+      auto access = AccessFunction::getLinearFunction(bound.second, indVars, DT,
+                                                      preheader);
+      if (!access) {
+        allLinear = false;
+        break;
+      }
+      accesses.emplace_back(bound.first, access);
+    }
+    if (!allLinear) {
       LLVM_DEBUG(llvm::dbgs() << " not a linear function " << *inst);
       continue;
     }
 
-    // If the loop iterates 0 through count, remove the bounds check.
-    if (accessFunction.isZeroToCount(selfValue)) {
+    // If the bounds iterate 0 through count, remove the bounds check.
+    // "check_range_offset" is excluded because it can be out-of-bounds
+    // even when the offset iterates 0 through count.
+    if (fixedStorageSemantics.getKind() !=
+            FixedStorageSemanticsCallKind::CheckRangeOffset &&
+        llvm::all_of(accesses, [&](auto &a) {
+          return a.second.isZeroToCount(selfValue);
+        })) {
       LLVM_DEBUG(llvm::dbgs()
                  << "  Redundant Span/InlineArray bounds check removed\n");
       changed = true;
@@ -1629,15 +1863,28 @@ bool BoundsCheckOpts::hoistFixedStorageBoundsChecksInLoop(
 
     LLVM_DEBUG(llvm::dbgs() << "  Span/InlineArray bounds check hoisted\n");
     changed = true;
-    auto firstValue = accessFunction.getFirstValue(preheader->getTerminator());
-    auto newLowerBoundCheck =
-        fixedStorageSemantics->clone(preheader->getTerminator());
-    newLowerBoundCheck->setOperand(1, firstValue);
 
-    auto lastValue = accessFunction.getLastValue(preheader->getTerminator());
-    auto newUpperBoundCheck =
-        fixedStorageSemantics->clone(preheader->getTerminator());
-    newUpperBoundCheck->setOperand(1, lastValue);
+    // Each bound operand increases linearly with the induction variable,
+    // so checking every bound operand at the first and last iteration covers
+    // every iteration in between.
+    auto *insertPt = preheader->getTerminator();
+    SmallVector<std::pair<unsigned, SILValue>, 2> firstValues, lastValues;
+    for (auto &access : accesses) {
+      firstValues.emplace_back(access.first,
+                               access.second.getFirstValue(insertPt));
+      lastValues.emplace_back(access.first,
+                              access.second.getLastValue(insertPt));
+    }
+    auto *firstCheck = fixedStorageSemantics->clone(insertPt);
+    hoistCallee(cast<ApplyInst>(firstCheck));
+    for (auto &value : firstValues) {
+      firstCheck->setOperand(value.first, value.second);
+    }
+    auto *lastCheck = fixedStorageSemantics->clone(insertPt);
+    hoistCallee(cast<ApplyInst>(lastCheck));
+    for (auto &value : lastValues) {
+      lastCheck->setOperand(value.first, value.second);
+    }
     fixedStorageSemantics->eraseFromParent();
   }
 
@@ -1652,7 +1899,7 @@ bool BoundsCheckOpts::hoistFixedStorageBoundsChecksInLoop(
 
 bool BoundsCheckOpts::removeRedundantFixedStorageBoundsChecksInLoop(
     SILLoop *loop, DominanceInfoNode *currentNode,
-    llvm::DenseSet<std::pair<SILValue, SILValue>> &dominatingSafeChecks,
+    llvm::DenseSet<FixedStorageCheckKey> &dominatingSafeChecks,
     int recursionDepth) {
   auto *currentBlock = currentNode->getBlock();
   if (!loop->contains(currentBlock)) {
@@ -1667,7 +1914,7 @@ bool BoundsCheckOpts::removeRedundantFixedStorageBoundsChecksInLoop(
 
   // When we come back from the dominator tree recursion we need to remove
   // checks that we have seen for the first time.
-  SmallVector<std::pair<SILValue, SILValue>, 8> safeChecksToPop;
+  SmallVector<FixedStorageCheckKey, 8> safeChecksToPop;
 
   for (auto iter = currentBlock->begin(); iter != currentBlock->end();) {
     auto inst = &*iter;
@@ -1675,12 +1922,16 @@ bool BoundsCheckOpts::removeRedundantFixedStorageBoundsChecksInLoop(
 
     FixedStorageSemanticsCall fixedStorageSemantics(inst);
     if (!fixedStorageSemantics ||
-        fixedStorageSemantics.getKind() !=
-            FixedStorageSemanticsCallKind::CheckIndex) {
+        (fixedStorageSemantics.getKind() !=
+             FixedStorageSemanticsCallKind::CheckIndex &&
+         fixedStorageSemantics.getKind() !=
+             FixedStorageSemanticsCallKind::CheckRange &&
+         fixedStorageSemantics.getKind() !=
+             FixedStorageSemanticsCallKind::CheckRangeOffset)) {
       continue;
     }
 
-    if (!fixedStorageSemantics->hasSelfArgument()) {
+    if (!canOptimize(fixedStorageSemantics)) {
       continue;
     }
 
@@ -1692,8 +1943,24 @@ bool BoundsCheckOpts::removeRedundantFixedStorageBoundsChecksInLoop(
       continue;
     }
 
-    auto indexValue = fixedStorageSemantics->getArgument(0);
-    auto selfAndIndex = std::make_pair(selfValue, indexValue);
+    // Identify a check by its kind, its self value and the bound(s) it checks.
+    // "check_index" has a single index; "check_range" has a lower and upper
+    // bound; "check_range_offset" has a starting offset and a length.
+    FixedStorageCheckKey selfAndIndex;
+    auto kind = fixedStorageSemantics.getKind();
+    if (kind == FixedStorageSemanticsCallKind::CheckRange) {
+      auto lowerValue = fixedStorageSemantics.getLowerBoundOperand().get();
+      auto upperValue = fixedStorageSemantics.getUpperBoundOperand().get();
+      selfAndIndex = std::make_tuple(kind, selfValue, lowerValue, upperValue);
+    } else if (kind == FixedStorageSemanticsCallKind::CheckRangeOffset) {
+      auto offsetValue = fixedStorageSemantics.getOffsetOperand().get();
+      auto lengthValue = fixedStorageSemantics.getLengthOperand().get();
+      selfAndIndex = std::make_tuple(kind, selfValue, offsetValue, lengthValue);
+    } else {
+      assert(kind == FixedStorageSemanticsCallKind::CheckIndex);
+      selfAndIndex = std::make_tuple(
+          kind, selfValue, fixedStorageSemantics.getIndex(), SILValue());
+    }
     if (!dominatingSafeChecks.count(selfAndIndex)) {
       LLVM_DEBUG(llvm::dbgs()
                  << " first time: " << *inst << "  with self: " << *selfValue);
@@ -1715,12 +1982,104 @@ bool BoundsCheckOpts::removeRedundantFixedStorageBoundsChecksInLoop(
   }
 
   // Remove checks we have seen for the first time.
-  std::for_each(safeChecksToPop.begin(), safeChecksToPop.end(),
-                [&](std::pair<SILValue, SILValue> &value) {
-                  dominatingSafeChecks.erase(value);
-                });
+  std::for_each(
+      safeChecksToPop.begin(), safeChecksToPop.end(),
+      [&](FixedStorageCheckKey &value) { dominatingSafeChecks.erase(value); });
 
   return changed;
+}
+
+static void mapOperands(SILInstruction *inst,
+                        const llvm::DenseMap<ValueBase *, SILValue> &valueMap) {
+  for (auto &operand : inst->getAllOperands()) {
+    SILValue origVal = operand.get();
+    ValueBase *origDef = origVal;
+    auto found = valueMap.find(origDef);
+    if (found != valueMap.end()) {
+      SILValue mappedVal = found->second;
+      operand.set(mappedVal);
+    }
+  }
+}
+
+static void mapValue(SILValue cloned, SILValue original,
+                     llvm::DenseMap<ValueBase *, SILValue> &valueMap) {
+  valueMap[original] = cloned;
+}
+
+static void mapResults(SILInstruction *cloned, SILInstruction *original,
+                       llvm::DenseMap<ValueBase *, SILValue> &valueMap) {
+  auto instResults = original->getResults();
+  auto clonedResults = cloned->getResults();
+  assert(instResults.size() == clonedResults.size());
+  for (auto i : indices(instResults)) {
+    mapValue(clonedResults[i], instResults[i], valueMap);
+  }
+}
+
+std::optional<SILValue>
+BoundsCheckOpts::cloneFixedStorageIndex(SILValue indexValue,
+                                        SILInstruction *insertPos) {
+  SmallVector<SILInstruction *, 8> worklist;
+  llvm::DenseMap<ValueBase *, SILValue> valueMap;
+  ValueSet visited(getFunction());
+
+
+  std::function<bool(SILValue)> collectOperands = [&](SILValue value) -> bool {
+    if (!visited.insert(value)) {
+      return true;
+    }
+    auto *inst = value->getDefiningInstruction();
+
+    // In ossa, bailout when we have an instruction with lifetime ending
+    // operands to avoid creating a possible over-consume.
+    if (inst && getFunction()->hasOwnership()) {
+      for (auto &operand : inst->getAllOperands()) {
+        if (operand.isLifetimeEnding()) {
+          return false;
+        }
+      }
+    }
+
+    // If the value appears to be before the insertion point, cloning is not
+    // necessary, because we can just reuse the value. Note that if the value is
+    // in a different block it must come before the insertion point because the
+    // value dominates insertion point.
+    if (isa<SILArgument>(value) ||
+        inst->getParent() != insertPos->getParent() ||
+        inst->strictlyDominatesInBlock(insertPos)) {
+      mapValue(value, value, valueMap);
+      return true;
+    }
+
+    // Don't clone instructions that have memory side-effects: the clone is
+    // placed before `insertPos` and memory may be written before the original
+    // instruction.
+    if (!inst->isTriviallyDuplicatable() || inst->mayReadOrWriteMemory()) {
+      return false;
+    }
+
+    for (auto operand : inst->getOperandValues()) {
+      if (!collectOperands(operand)) {
+        return false;
+      }
+    }
+
+    worklist.push_back(inst);
+    return true;
+  };
+
+  if (!collectOperands(indexValue)) {
+    return std::nullopt;
+  }
+
+  for (auto *inst : worklist) {
+    auto *cloned = inst->clone(insertPos);
+    mapOperands(cloned, valueMap);
+    mapResults(cloned, inst, valueMap);
+  }
+
+  return valueMap[indexValue];
 }
 
 } // end anonymous namespace

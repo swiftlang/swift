@@ -32,9 +32,9 @@ if true {
 
   // Can't convert a C function pointer from a method.
   // TODO: Could handle static methods.
-  let _: @convention(c) () -> Int = S.staticMethod // expected-error{{}}
-  let _: @convention(c) () -> Int = C.staticMethod // expected-error{{}}
-  let _: @convention(c) () -> Int = C.classMethod // expected-error{{}}
+  let _: @convention(c) () -> Int = S.staticMethod // expected-error{{a C function pointer can only be formed from a reference to a 'func' or a literal closure}}
+  let _: @convention(c) () -> Int = C.staticMethod // expected-error{{a C function pointer can only be formed from a reference to a 'func' or a literal closure}}
+  let _: @convention(c) () -> Int = C.classMethod // expected-error{{a C function pointer can only be formed from a reference to a 'func' or a literal closure}}
 
   // <rdar://problem/22181714> Crash when typing "signal"
   let iuo_global: (() -> Int)! = global

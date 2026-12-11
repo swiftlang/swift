@@ -14,16 +14,14 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ClangModuleLoader.h"
-#include "swift/AST/GenericParamList.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/SwiftNameTranslation.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/USRGeneration.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Demangling/Demangler.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
-#include "clang/Index/USRGeneration.h"
+#include "clang/UnifiedSymbolResolution/USRGeneration.h"
 #include "clang/Lex/PreprocessingRecord.h"
 #include "clang/Lex/Preprocessor.h"
 #include "llvm/ADT/SmallString.h"
@@ -40,7 +38,8 @@ static inline StringRef getUSRSpacePrefix() {
 bool ide::printTypeUSR(Type Ty, raw_ostream &OS) {
   assert(!Ty->hasArchetype() && "cannot have contextless archetypes mangled.");
   Ty = Ty->getCanonicalType()->getRValueType();
-  Mangle::ASTMangler Mangler(Ty->getASTContext());
+  using namespace Mangle;
+  ASTMangler Mangler = ASTMangler::forUSR(Ty->getASTContext());
   OS << Mangler.mangleTypeAsUSR(Ty);
   return false;
 }
@@ -97,6 +96,10 @@ static bool printObjCUSRContext(const Decl *D, raw_ostream &OS) {
   auto *DC = D->getDeclContext();
   if (auto *Parent = DC->getSelfNominalTypeDecl()) {
     auto *extContextD = dyn_cast<ExtensionDecl>(DC);
+    // Members of an '@implementation' extension implement the members of the
+    // imported class or category, whose USRs are not qualified by a module.
+    if (extContextD && extContextD->isObjCImplementation())
+      extContextD = nullptr;
     auto ObjCName = objc_translation::getObjCNameForSwiftDecl(Parent);
     if (printObjCUSRFragment(Parent, ObjCName.first.str(), extContextD, OS))
       return true;
@@ -173,7 +176,125 @@ static bool shouldUseObjCUSR(const Decl *D) {
 void swift::simple_display(llvm::raw_ostream &out,
                            const USRGenerationOptions &options) {
   out << "USRGenerationOptions (distinguishSynthesizedDecls: "
-      << options.distinguishSynthesizedDecls << ")";
+      << options.distinguishSynthesizedDecls
+      << ", useSwiftUSR: " << options.useSwiftUSR << ")";
+}
+
+std::optional<std::string>
+swift::ClangUSRGenerationRequest::evaluate(Evaluator &evaluator,
+                                           const ValueDecl *D) const {
+  llvm::SmallString<128> Buffer;
+  llvm::raw_svector_ostream OS(Buffer);
+
+  auto *importer = D->getASTContext().getClangModuleLoader();
+
+  // A virtual method of a foreign reference type is imported as a synthesized
+  // thunk; it has the USR of the C++ method it forwards to.
+  if (auto *FD = dyn_cast<FuncDecl>(D)) {
+    if (auto *original = importer->getOriginalForVirtualThunk(FD))
+      return evaluateOrDefault(evaluator, ClangUSRGenerationRequest{original},
+                               std::nullopt);
+  }
+
+  if (ClangNode ClangN = importer->getEffectiveClangNode(D)) {
+    if (auto ClangD = ClangN.getAsDecl()) {
+      bool Ignore = clang::index::generateUSRForDecl(ClangD, Buffer);
+      if (!Ignore) {
+        return std::string(Buffer.str());
+      } else {
+        return std::string();
+      }
+    }
+
+    auto &Importer = *D->getASTContext().getClangModuleLoader();
+
+    auto ClangMacroInfo = ClangN.getAsMacro();
+    bool Ignore = clang::index::generateUSRForMacro(
+        D->getBaseIdentifier().str(), ClangMacroInfo->getDefinitionLoc(),
+        Importer.getClangASTContext().getSourceManager(), Buffer);
+    if (!Ignore)
+      return std::string(Buffer.str());
+    else
+      return std::string();
+  }
+
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(D)) {
+    // Give a Safe Foreign Function Implementation (SafeFFImpl) a Swift USR,
+    // rather than applying the rules below. It's a Swift function with a Swift
+    // signature. The C function is implemented by the peer that
+    // `_AddSafeFFImplPeer` generates, which gets its USR from the rules below.
+    if (AFD->isSafeFFImpl())
+      return std::nullopt;
+
+    // An '@implementation' function shares the USR of the C-family function it
+    // implements.
+    if (AFD->isObjCImplementation()) {
+      if (auto *interface =
+              dyn_cast_or_null<ValueDecl>(AFD->getImplementedObjCDecl())) {
+        if (interface->hasClangNode())
+          return evaluateOrDefault(
+              evaluator, ClangUSRGenerationRequest{interface}, std::nullopt);
+      }
+    }
+
+    // A '@c' or '@_cdecl' function is a C function with external linkage. Use
+    // the USR clang gives such a function, so that it matches declarations of
+    // it in C-family headers. 'ObjectiveC' is the kind of a C function whose
+    // signature may use Objective-C types, e.g. a '@_cdecl' function.
+    auto kind = AFD->getCDeclKind();
+    if (kind &&
+        (*kind == ForeignLanguage::C || *kind == ForeignLanguage::ObjectiveC) &&
+        AFD->getDeclContext()->isModuleScopeContext()) {
+      StringRef name = AFD->getCDeclName();
+      if (!name.empty()) {
+        OS << clang::index::getUSRSpacePrefix() << "@F@" << name;
+        return std::string(OS.str());
+      }
+    }
+  }
+
+  if (shouldUseObjCUSR(D)) {
+    if (printObjCUSR(D, OS)) {
+      return std::string();
+    } else {
+      return std::string(OS.str());
+    }
+  }
+
+  return std::nullopt;
+}
+
+std::optional<std::optional<std::string>>
+swift::ClangUSRGenerationRequest::getCachedResult() const {
+  auto *decl = std::get<0>(getStorage());
+  if (decl->LazySemanticInfo.noClangUSR)
+    return std::optional(std::optional<std::string>());
+
+  return decl->getASTContext().evaluator.getCachedNonEmptyOutput(*this);
+}
+
+void swift::ClangUSRGenerationRequest::cacheResult(
+    std::optional<std::string> result) const {
+  auto *decl = std::get<0>(getStorage());
+  if (!result) {
+    const_cast<ValueDecl *>(decl)->LazySemanticInfo.noClangUSR = 1;
+    return;
+  }
+  decl->getASTContext().evaluator.cacheNonEmptyOutput(*this, std::move(result));
+}
+
+std::string
+swift::SwiftUSRGenerationRequest::evaluate(Evaluator &evaluator,
+                                           const ValueDecl *D) const {
+  auto declIFaceTy = D->getInterfaceType();
+
+  // Invalid code.
+  if (declIFaceTy.findIf([](Type t) -> bool { return t->is<ModuleType>(); }))
+    return std::string();
+
+  using namespace Mangle;
+  ASTMangler NewMangler = ASTMangler::forUSR(D->getASTContext());
+  return NewMangler.mangleDeclWithPrefix(D, getUSRSpacePrefix());
 }
 
 std::string
@@ -184,13 +305,14 @@ swift::USRGenerationRequest::evaluate(Evaluator &evaluator, const ValueDecl *D,
 
   if (!D->hasName() && !isa<ParamDecl>(D) && !isa<AccessorDecl>(D))
     return std::string(); // Ignore.
-  if (D->getModuleContext()->isBuiltinModule() &&
-      !isa<BuiltinTupleDecl>(D))
+  if (D->getModuleContext()->isBuiltinModule() && !isa<BuiltinTupleDecl>(D))
     return std::string(); // Ignore.
   if (isa<ModuleDecl>(D))
     return std::string(); // Ignore.
 
-  auto interpretAsClangNode = [&options](const ValueDecl *D) -> ClangNode {
+  /// Checks whether \p D is a synthesized Clang declaration that should have a
+  /// Swift USR.
+  auto isSynthesizedDeclWithSwiftUSR = [](const ValueDecl *D) -> bool {
     auto *importer = D->getASTContext().getClangModuleLoader();
     ClangNode ClangN = importer->getEffectiveClangNode(D);
     if (auto ClangD = ClangN.getAsDecl()) {
@@ -210,67 +332,30 @@ swift::USRGenerationRequest::evaluate(Evaluator &evaluator, const ValueDecl *D,
       // But we want unique USRs for the above symbols, so use the clang USR
       // for the enum cases, and the Swift USR for the vars.
       //
-      if (!options.distinguishSynthesizedDecls) {
-        return ClangN;
-      }
       if (auto *ClangEnumConst = dyn_cast<clang::EnumConstantDecl>(ClangD)) {
         if (auto *ClangEnum =
                 dyn_cast<clang::EnumDecl>(ClangEnumConst->getDeclContext())) {
           if (ClangEnum->hasAttr<clang::NSErrorDomainAttr>() && isa<VarDecl>(D))
-            return ClangNode();
+            return true;
         }
       }
       if (D->getAttrs().hasAttribute<ClangImporterSynthesizedTypeAttr>()) {
-        return ClangNode();
+        return true;
       }
     }
-    return ClangN;
+    return false;
   };
 
-  llvm::SmallString<128> Buffer;
-  llvm::raw_svector_ostream OS(Buffer);
-
-  if (ClangNode ClangN = interpretAsClangNode(D)) {
-    if (auto ClangD = ClangN.getAsDecl()) {
-      bool Ignore = clang::index::generateUSRForDecl(ClangD, Buffer);
-      if (!Ignore) {
-        return std::string(Buffer.str());
-      } else {
-        return std::string();
-      }
-    }
-
-    auto &Importer = *D->getASTContext().getClangModuleLoader();
-
-    auto ClangMacroInfo = ClangN.getAsMacro();
-    bool Ignore = clang::index::generateUSRForMacro(
-        D->getBaseIdentifier().str(),
-        ClangMacroInfo->getDefinitionLoc(),
-        Importer.getClangASTContext().getSourceManager(), Buffer);
-    if (!Ignore)
-      return std::string(Buffer.str());
-    else
-      return std::string();
-  }
-
-  if (shouldUseObjCUSR(D)) {
-    if (printObjCUSR(D, OS)) {
-      return std::string();
-    } else {
-      return std::string(OS.str());
+  if (!options.useSwiftUSR && (!options.distinguishSynthesizedDecls ||
+                               !isSynthesizedDeclWithSwiftUSR(D))) {
+    if (auto clangUSR = evaluateOrDefault(
+            evaluator, ClangUSRGenerationRequest{D}, std::nullopt)) {
+      return clangUSR.value();
     }
   }
 
-  auto declIFaceTy = D->getInterfaceType();
-
-  // Invalid code.
-  if (declIFaceTy.findIf([](Type t) -> bool {
-        return t->is<ModuleType>();
-      }))
-    return std::string();
-
-  Mangle::ASTMangler NewMangler(D->getASTContext());
-  return NewMangler.mangleDeclAsUSR(D, getUSRSpacePrefix());
+  return evaluateOrDefault(evaluator, SwiftUSRGenerationRequest{D},
+                           std::string());
 }
 
 std::string ide::demangleUSR(StringRef mangled) {
@@ -307,10 +392,12 @@ bool ide::printModuleUSR(ModuleEntity Mod, raw_ostream &OS) {
 }
 
 bool ide::printValueDeclUSR(const ValueDecl *D, raw_ostream &OS,
-                            bool distinguishSynthesizedDecls) {
+                            bool distinguishSynthesizedDecls,
+                            bool useSwiftUSR) {
   auto result = evaluateOrDefault(
       D->getASTContext().evaluator,
-      USRGenerationRequest{D, {distinguishSynthesizedDecls}}, std::string());
+      USRGenerationRequest{D, {distinguishSynthesizedDecls, useSwiftUSR}},
+      std::string());
   if (result.empty())
     return true;
   OS << result;
@@ -336,7 +423,8 @@ bool ide::printAccessorUSR(const AbstractStorageDecl *D, AccessorKind AccKind,
     return printObjCUSRForAccessor(SD, AccKind, OS);
   }
 
-  Mangle::ASTMangler NewMangler(D->getASTContext());
+  using namespace Mangle;
+  ASTMangler NewMangler = ASTMangler::forUSR(D->getASTContext());
   std::string Mangled = NewMangler.mangleAccessorEntityAsUSR(AccKind,
                           SD, getUSRSpacePrefix(), SD->isStatic());
 

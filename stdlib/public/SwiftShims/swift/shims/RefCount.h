@@ -182,7 +182,8 @@ namespace swift {
 }
 
 // FIXME: HACK: copied from HeapObject.cpp
-extern "C" SWIFT_LIBRARY_VISIBILITY SWIFT_NOINLINE SWIFT_USED void
+extern "C" SWIFT_LIBRARY_VISIBILITY SWIFT_NOINLINE SWIFT_USED SWIFT_REFCOUNT_CC
+void
 _swift_release_dealloc(swift::HeapObject *object);
 
 namespace swift {
@@ -400,11 +401,22 @@ class RefCountBitsT {
       newValue == Offsets::UnownedRefCountMask >> Offsets::UnownedRefCountShift;
   }
 
+  // The strong extra refcount stored in the bits of an immortal object.
+  //
+  // Retain and release operate on this field with an unconditional add/subtract
+  // and rely on UseSlowRC being set to detect that they must take the slow
+  // path. A release on an object whose strong extra refcount is zero would
+  // clear the UseSlowRC bit, and the object would turn back into a regular
+  // mortal object with a very high refcount. Setting a nonzero strong extra
+  // refcount avoids that.
+  static constexpr uint32_t ImmortalStrongExtraRefCount = 2;
+
   SWIFT_ALWAYS_INLINE
   void setIsImmortal(bool value) {
     assert(value);
     setField(IsImmortal, Offsets::IsImmortalMask);
     setField(UseSlowRC, value);
+    setStrongExtraRefCount(ImmortalStrongExtraRefCount);
   }
 
   SWIFT_ALWAYS_INLINE
@@ -419,7 +431,8 @@ class RefCountBitsT {
 
   SWIFT_ALWAYS_INLINE
   static constexpr BitsType immortalBits() {
-    return (BitsType(2) << Offsets::StrongExtraRefCountShift) |
+    return (BitsType(ImmortalStrongExtraRefCount)
+              << Offsets::StrongExtraRefCountShift) |
            (BitsType(Offsets::IsImmortalMask)) |
            (BitsType(1) << Offsets::UseSlowRCShift);
   }
@@ -642,9 +655,37 @@ class RefCountBitsT {
 
 typedef RefCountBitsT<RefCountIsInline> InlineRefCountBits;
 
+// The weak reference count of SideTableRefCountBits, followed by the bytes that
+// would otherwise be padding at its end, as a member that is always 0:
+// compare_exchange compares all bytes of the value, and left as padding, these
+// bytes of the expected value were whatever a register held, so that the first
+// compare-and-swap of an update usually failed. With 16-bit pointers there is
+// no padding.
+template <size_t PaddingSize>
+struct SideTableWeakBits {
+  uint32_t weakBits;
+  uint8_t padding[PaddingSize] = {};
+};
+
+template <>
+struct SideTableWeakBits<0> {
+  uint32_t weakBits;
+};
+
+constexpr size_t SideTableRefCountBitsAlignment =
+    sizeof(void *) * 2 > alignof(RefCountBitsT<RefCountNotInline>)
+        ? sizeof(void *) * 2
+        : alignof(RefCountBitsT<RefCountNotInline>);
+constexpr size_t SideTableRefCountBitsDataSize =
+    sizeof(RefCountBitsT<RefCountNotInline>) + sizeof(uint32_t);
+constexpr size_t SideTableRefCountBitsPaddingSize =
+    (SideTableRefCountBitsDataSize + SideTableRefCountBitsAlignment - 1) /
+        SideTableRefCountBitsAlignment * SideTableRefCountBitsAlignment -
+    SideTableRefCountBitsDataSize;
+
 class alignas(sizeof(void*) * 2) SideTableRefCountBits : public RefCountBitsT<RefCountNotInline>
 {
-  uint32_t weakBits;
+  SideTableWeakBits<SideTableRefCountBitsPaddingSize> weak;
 
   public:
     SWIFT_ALWAYS_INLINE
@@ -656,28 +697,28 @@ class alignas(sizeof(void*) * 2) SideTableRefCountBits : public RefCountBitsT<Re
         : RefCountBitsT<RefCountNotInline>(strongExtraCount, unownedCount)
           // weak refcount starts at 1 on behalf of the unowned count
           ,
-          weakBits(1) {}
+          weak{1} {}
 
     SWIFT_ALWAYS_INLINE
     SideTableRefCountBits(HeapObjectSideTableEntry *side) = delete;
 
     SWIFT_ALWAYS_INLINE
     SideTableRefCountBits(InlineRefCountBits newbits)
-        : RefCountBitsT<RefCountNotInline>(&newbits), weakBits(1) {}
+        : RefCountBitsT<RefCountNotInline>(&newbits), weak{1} {}
 
     SWIFT_ALWAYS_INLINE
-    void incrementWeakRefCount() { weakBits++; }
+    void incrementWeakRefCount(uint32_t inc = 1) { weak.weakBits += inc; }
 
     SWIFT_ALWAYS_INLINE
-    bool decrementWeakRefCount() {
-      assert(weakBits > 0);
-      weakBits--;
-      return weakBits == 0;
+    bool decrementWeakRefCount(uint32_t dec = 1) {
+      assert(weak.weakBits >= dec);
+      weak.weakBits -= dec;
+      return weak.weakBits == 0;
   }
 
   SWIFT_ALWAYS_INLINE
   uint32_t getWeakRefCount() {
-    return weakBits;
+    return weak.weakBits;
   }
 
   // Side table ref count never has a side table of its own.
@@ -686,6 +727,9 @@ class alignas(sizeof(void*) * 2) SideTableRefCountBits : public RefCountBitsT<Re
     return false;
   }
 };
+
+static_assert(std::has_unique_object_representations<SideTableRefCountBits>::value,
+              "SideTableRefCountBits must not have padding; see SideTableWeakBits");
 
 
 // Barriers
@@ -714,7 +758,8 @@ class RefCounts {
   // Out-of-line slow paths.
 
   SWIFT_NOINLINE
-  HeapObject *incrementSlow(RefCountBits oldbits, uint32_t inc);
+  SWIFT_REFCOUNT_CC
+  HeapObject *incrementSlow(RefCountBits oldbits, uint32_t inc, uint32_t *count);
 
   SWIFT_NOINLINE
   void incrementNonAtomicSlow(RefCountBits oldbits, uint32_t inc);
@@ -815,7 +860,8 @@ class RefCounts {
   // can be directly returned from swift_retain. This makes the call to
   // incrementSlow() a tail call.
   SWIFT_ALWAYS_INLINE
-  HeapObject *increment(uint32_t inc = 1) {
+  HeapObject *increment(HeapObject *returning, uint32_t inc = 1,
+                        uint32_t *count = nullptr) {
     auto oldbits = refCounts.load(SWIFT_MEMORY_ORDER_CONSUME);
     
     // Constant propagation will remove this in swift_retain, it should only
@@ -829,13 +875,18 @@ class RefCounts {
       newbits = oldbits;
       bool fast = newbits.incrementStrongExtraRefCount(inc);
       if (SWIFT_UNLIKELY(!fast)) {
-        if (oldbits.isImmortal(false))
+        if (oldbits.isImmortal(false)) {
+          // Immortal objects are never deallocated, so reading the (saturated)
+          // count is safe here.
+          if (count) *count = getCount();
           return getHeapObject();
-        return incrementSlow(oldbits, inc);
+        }
+        return incrementSlow(oldbits, inc, count);
       }
     } while (!refCounts.compare_exchange_weak(oldbits, newbits,
                                               std::memory_order_relaxed));
-    return getHeapObject();
+    if (count) *count = newbits.getStrongExtraRefCount() + 1;
+    return returning;
   }
 
   SWIFT_ALWAYS_INLINE
@@ -899,8 +950,8 @@ class RefCounts {
   // Decrement the reference count.
   // Return true if the caller should now deinit the object.
   SWIFT_ALWAYS_INLINE
-  bool decrementShouldDeinit(uint32_t dec) {
-    return doDecrement<DontPerformDeinit>(dec);
+  bool decrementShouldDeinit(uint32_t dec, uint32_t *count) {
+    return doDecrement<DontPerformDeinit>(dec, count);
   }
 
   SWIFT_ALWAYS_INLINE
@@ -909,8 +960,8 @@ class RefCounts {
   }
 
   SWIFT_ALWAYS_INLINE
-  void decrementAndMaybeDeinit(uint32_t dec) {
-    doDecrement<DoPerformDeinit>(dec);
+  void decrementAndMaybeDeinit(uint32_t dec, uint32_t *count) {
+    doDecrement<DoPerformDeinit>(dec, count);
   }
 
   SWIFT_ALWAYS_INLINE
@@ -1000,7 +1051,8 @@ class RefCounts {
   // Second slow path of doDecrement, where the
   // object may have a side table entry.
   template <PerformDeinit performDeinit>
-  bool doDecrementSideTable(RefCountBits oldbits, uint32_t dec);
+  bool doDecrementSideTable(RefCountBits oldbits, uint32_t dec,
+                            uint32_t *count = nullptr);
 
   // Second slow path of doDecrementNonAtomic, where the
   // object may have a side table entry.
@@ -1010,12 +1062,16 @@ class RefCounts {
   // First slow path of doDecrement, where the object may need to be deinited.
   // Side table is handled in the second slow path, doDecrementSideTable().
   template <PerformDeinit performDeinit>
-  bool doDecrementSlow(RefCountBits oldbits, uint32_t dec) {
+  SWIFT_REFCOUNT_CC
+  bool doDecrementSlow(RefCountBits oldbits, uint32_t dec, uint32_t *count) {
     RefCountBits newbits;
     
     // Constant propagation will remove this in swift_release, it should only
     // be present in swift_release_n.
     if (dec != 1 && oldbits.isImmortal(true)) {
+      // Immortal objects are never deallocated, so reading the (saturated)
+      // count is safe here.
+      if (count) *count = getCount();
       return false;
     }
     
@@ -1030,10 +1086,13 @@ class RefCounts {
         deinitNow = false;
       }
       else if (oldbits.isImmortal(false)) {
+        // Immortal objects are never deallocated, so reading the (saturated)
+        // count is safe here.
+        if (count) *count = getCount();
         return false;
       } else if (oldbits.hasSideTable()) {
         // Decrement failed because we're on some other slow path.
-        return doDecrementSideTable<performDeinit>(oldbits, dec);
+        return doDecrementSideTable<performDeinit>(oldbits, dec, count);
       }
       else {
         // Decrement underflowed. Begin deinit.
@@ -1052,6 +1111,8 @@ class RefCounts {
       _swift_release_dealloc(getHeapObject());
     }
 
+    if (count)
+      *count = deinitNow ? 0 : (newbits.getStrongExtraRefCount() + 1);
     return deinitNow;
   }
 
@@ -1106,13 +1167,16 @@ class RefCounts {
   // the caller because the compiler can optimize this arrangement better.
   template <PerformDeinit performDeinit>
   SWIFT_ALWAYS_INLINE
-  bool doDecrement(uint32_t dec) {
+  bool doDecrement(uint32_t dec, uint32_t *count) {
     auto oldbits = refCounts.load(SWIFT_MEMORY_ORDER_CONSUME);
     RefCountBits newbits;
     
     // Constant propagation will remove this in swift_release, it should only
     // be present in swift_release_n.
     if (dec != 1 && oldbits.isImmortal(true)) {
+      // Immortal objects are never deallocated, so reading the (saturated)
+      // count is safe here.
+      if (count) *count = getCount();
       return false;
     }
     
@@ -1122,15 +1186,19 @@ class RefCounts {
         newbits.decrementStrongExtraRefCount(dec);
       if (SWIFT_UNLIKELY(!fast)) {
         if (oldbits.isImmortal(false)) {
+            // Immortal objects are never deallocated, so reading the (saturated)
+            // count is safe here.
+            if (count) *count = getCount();
             return false;
         }
         // Slow paths include side table; deinit; underflow
-        return doDecrementSlow<performDeinit>(oldbits, dec);
+        return doDecrementSlow<performDeinit>(oldbits, dec, count);
       }
     } while (!refCounts.compare_exchange_weak(oldbits, newbits,
                                               std::memory_order_release,
                                               std::memory_order_relaxed));
 
+    if (count) *count = newbits.getStrongExtraRefCount() + 1;
     return false;  // don't deinit
   }
 
@@ -1257,39 +1325,39 @@ class RefCounts {
   HeapObjectSideTableEntry* formWeakReference();
 
   // Increment the weak reference count.
-  void incrementWeak() {
+  void incrementWeak(uint32_t inc = 1) {
     auto oldbits = refCounts.load(SWIFT_MEMORY_ORDER_CONSUME);
     RefCountBits newbits;
     do {
       newbits = oldbits;
       assert(newbits.getWeakRefCount() != 0);
-      newbits.incrementWeakRefCount();
-      
+      newbits.incrementWeakRefCount(inc);
+
       if (newbits.getWeakRefCount() < oldbits.getWeakRefCount())
         swift_abortWeakRetainOverflow();
     } while (!refCounts.compare_exchange_weak(oldbits, newbits,
                                               std::memory_order_relaxed));
   }
-  
-  bool decrementWeakShouldCleanUp() {
+
+  bool decrementWeakShouldCleanUp(uint32_t dec = 1) {
     auto oldbits = refCounts.load(SWIFT_MEMORY_ORDER_CONSUME);
     RefCountBits newbits;
 
     bool performFree;
     do {
       newbits = oldbits;
-      performFree = newbits.decrementWeakRefCount();
+      performFree = newbits.decrementWeakRefCount(dec);
     } while (!refCounts.compare_exchange_weak(oldbits, newbits,
                                               std::memory_order_relaxed));
 
     return performFree;
   }
 
-  bool decrementWeakShouldCleanUpNonAtomic() {
+  bool decrementWeakShouldCleanUpNonAtomic(uint32_t dec = 1) {
     auto oldbits = refCounts.load(SWIFT_MEMORY_ORDER_CONSUME);
 
     auto newbits = oldbits;
-    auto performFree = newbits.decrementWeakRefCount();
+    auto performFree = newbits.decrementWeakRefCount(dec);
     refCounts.store(newbits, std::memory_order_relaxed);
 
     return performFree;
@@ -1378,13 +1446,13 @@ class HeapObjectSideTableEntry {
 
   // STRONG
   
-  void incrementStrong(uint32_t inc) {
-    refCounts.increment(inc);
+  void incrementStrong(uint32_t inc, uint32_t *count) {
+    refCounts.increment(nullptr, inc, count);
   }
 
   template <PerformDeinit performDeinit>
-  bool decrementStrong(uint32_t dec) {
-    return refCounts.doDecrement<performDeinit>(dec);
+  bool decrementStrong(uint32_t dec, uint32_t *count) {
+    return refCounts.doDecrement<performDeinit>(dec, count);
   }
 
   template <PerformDeinit performDeinit>
@@ -1458,7 +1526,7 @@ class HeapObjectSideTableEntry {
   // WEAK
 
   SWIFT_NODISCARD
-  HeapObjectSideTableEntry* incrementWeak() {
+  HeapObjectSideTableEntry* incrementWeak(uint32_t inc = 1) {
     // incrementWeak need not be atomic w.r.t. concurrent deinit initiation.
     // The client can't actually get a reference to the object without
     // going through tryRetain(). tryRetain is the one that needs to be
@@ -1466,14 +1534,14 @@ class HeapObjectSideTableEntry {
     // The check here is merely an optimization.
     if (refCounts.isDeiniting())
       return nullptr;
-    refCounts.incrementWeak();
+    refCounts.incrementWeak(inc);
     return this;
   }
 
-  void decrementWeak() {
+  void decrementWeak(uint32_t dec = 1) {
     // FIXME: assertions
     // FIXME: optimize barriers
-    bool cleanup = refCounts.decrementWeakShouldCleanUp();
+    bool cleanup = refCounts.decrementWeakShouldCleanUp(dec);
     if (!cleanup)
       return;
 
@@ -1483,10 +1551,10 @@ class HeapObjectSideTableEntry {
     swift_cxx_deleteObject(this);
   }
 
-  void decrementWeakNonAtomic() {
+  void decrementWeakNonAtomic(uint32_t dec = 1) {
     // FIXME: assertions
     // FIXME: optimize barriers
-    bool cleanup = refCounts.decrementWeakShouldCleanUpNonAtomic();
+    bool cleanup = refCounts.decrementWeakShouldCleanUpNonAtomic(dec);
     if (!cleanup)
       return;
 
@@ -1561,18 +1629,18 @@ RefCounts<InlineRefCountBits>::doDecrementNonAtomic(uint32_t dec) {
 // threat of concurrent read of a weak reference.
 template <>
 template <PerformDeinit performDeinit>
-inline bool RefCounts<SideTableRefCountBits>::
-doDecrementNonAtomic(uint32_t dec) {
-  return doDecrement<performDeinit>(dec);
+inline bool
+RefCounts<SideTableRefCountBits>::doDecrementNonAtomic(uint32_t dec) {
+  return doDecrement<performDeinit>(dec, nullptr);
 }
 
 
 template <>
 template <PerformDeinit performDeinit>
 inline bool RefCounts<InlineRefCountBits>::
-doDecrementSideTable(InlineRefCountBits oldbits, uint32_t dec) {
+doDecrementSideTable(InlineRefCountBits oldbits, uint32_t dec, uint32_t *count) {
   auto side = oldbits.getSideTable();
-  return side->decrementStrong<performDeinit>(dec);
+  return side->decrementStrong<performDeinit>(dec, count);
 }
 
 template <>
@@ -1586,7 +1654,8 @@ doDecrementNonAtomicSideTable(InlineRefCountBits oldbits, uint32_t dec) {
 template <>
 template <PerformDeinit performDeinit>
 inline bool RefCounts<SideTableRefCountBits>::
-doDecrementSideTable(SideTableRefCountBits oldbits, uint32_t dec) {
+doDecrementSideTable(SideTableRefCountBits oldbits, uint32_t dec,
+                     uint32_t *count) {
   swift::crash("side table refcount must not have "
                "a side table entry of its own");
 }

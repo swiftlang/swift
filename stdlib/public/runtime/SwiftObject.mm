@@ -40,6 +40,7 @@
 #include "swift/Runtime/Portability.h"
 #include "swift/Strings.h"
 #include "swift/Threading/Mutex.h"
+#include "swift/Threading/ThreadSanitizer.h"
 #include "swift/shims/RuntimeShims.h"
 #include "swift/shims/AssertionReporting.h"
 #include "../CompatibilityOverride/CompatibilityOverride.h"
@@ -163,6 +164,32 @@ const Metadata *swift::swift_getObjectType(HeapObject *object) {
   return classAsMetadata;
 #endif
 }
+
+#if SWIFT_OBJC_INTEROP
+id swift::swift_getObjCMetatypeFromMetadata(const Metadata *theMetadata) {
+  if (!theMetadata)
+    return nil;
+  // Unwrap ObjC class wrappers.
+  if (auto wrapper = dyn_cast<ObjCClassWrapperMetadata>(theMetadata)) {
+    return (id)wrapper->Class;
+  }
+  // Get ObjC protocols.
+  if (auto *existential = dyn_cast<ExistentialTypeMetadata>(theMetadata)) {
+    if (existential->isObjC() && existential->NumProtocols == 1) {
+      auto protocolObj = existential->getProtocols()[0].getObjCProtocol();
+      return objc_retain(protocolObj);
+    }
+  }
+  // Otherwise, the input should already be a Swift class object.
+  if (auto *theClass = dyn_cast<ClassMetadata>(theMetadata)) {
+    assert(theClass->isTypeMetadata());
+    return (id)theClass;
+  }
+  fatalError(/* flags = */ 0,
+             "Failed to get objc metatype from unexpected metadata kind %s\n",
+             getStringForMetadataKind(theMetadata->getKind()).data());
+}
+#endif
 
 #if SWIFT_OBJC_INTEROP
 static SwiftObject *_allocHelper(Class cls) {
@@ -438,7 +465,13 @@ STANDARD_OBJC_METHOD_IMPLS_FOR_SWIFT_OBJECTS
     // Legacy behavior: Don't proxy to Swift Hashable or Equatable
     return NO; // We know the ids are different
   }
-
+  if (isObjCTaggedPointer(other)) {
+    // Swift class types cannot be tagged, and a Swift Equatable conformance
+    // cannot validly be called for an object of a different type, so this can
+    // only be incorrect if someone has an Equatable that's invalid in an
+    // extremely specific way (unsafeBitCasting `other` to an unrelated type)
+    return NO;
+  }
 
   // Get Swift type for self and other
   auto selfMetadata = _swift_getClassOfAllocated(self);
@@ -561,12 +594,6 @@ _swift_objcClassUsesNativeSwiftReferenceCounting(const Metadata *theClass) {
 #endif
 }
 
-// The non-pointer bits, excluding the tag bits.
-static auto const unTaggedNonNativeBridgeObjectBits
-  = heap_object_abi::SwiftSpareBitsMask
-  & ~heap_object_abi::ObjCReservedBitsMask
-  & ~heap_object_abi::BridgeObjectTagBitsMask;
-
 #if SWIFT_OBJC_INTEROP
 
 #if defined(__x86_64__)
@@ -640,7 +667,7 @@ void *swift::swift_nonatomic_unknownObjectRetain(void *object) {
 void swift::swift_nonatomic_unknownObjectRelease(void *object) {
   if (isObjCTaggedPointerOrNull(object)) return;
   if (objectUsesNativeSwiftReferenceCounting(object))
-    return swift_release(static_cast<HeapObject *>(object));
+    return swift_nonatomic_release(static_cast<HeapObject *>(object));
   return objc_release(static_cast<id>(object));
 }
 
@@ -668,7 +695,7 @@ static bool isBridgeObjectTaggedPointer(void *object) {
 ///
 /// Precondition: object does not encode a tagged pointer
 static void* toPlainObject_unTagged_bridgeObject(void *object) {
-  return (void*)(uintptr_t(object) & ~unTaggedNonNativeBridgeObjectBits);
+  return (void*)(uintptr_t(object) & ~heap_object_abi::UntaggedNonNativeBridgeObjectBits);
 }
 
 #if SWIFT_OBJC_INTEROP
@@ -689,13 +716,9 @@ void *swift::swift_bridgeObjectRetain(void *object) {
 #if SWIFT_OBJC_INTEROP
   if (isObjCTaggedPointer(object) || isBridgeObjectTaggedPointer(object))
     return object;
-#endif
 
-  auto const objectRef = toPlainObject_unTagged_bridgeObject(object);
-
-#if SWIFT_OBJC_INTEROP
   if (!isNonNative_unTagged_bridgeObject(object)) {
-    return swift_retain(static_cast<HeapObject *>(objectRef));
+    return swift_retain(static_cast<HeapObject *>(object));
   }
 
   // Put the call to objc_retain in a separate function, tail-called here. This
@@ -706,10 +729,9 @@ void *swift::swift_bridgeObjectRetain(void *object) {
   // bit set.
   SWIFT_MUSTTAIL return objcRetainAndReturn(object);
 #else
-  // No tail call here. When !SWIFT_OBJC_INTEROP, the value of objectRef may be
-  // different from that of object, e.g. on Linux ARM64.
-  swift_retain(static_cast<HeapObject *>(objectRef));
-  return object;
+  // swift_retain will mask off any extra bits in object, and return the
+  // original value, so we can tail call it here.
+  return swift_retain(static_cast<HeapObject *>(object));
 #endif
 }
 
@@ -1277,7 +1299,7 @@ const Metadata *swift_dynamicCastTypeToObjCProtocolUnconditional(
                                                Protocol * const *protocols,
                                                const char *filename,
                                                unsigned line, unsigned column) {
-  Class classObject;
+  Class classObject = nullptr;
 
   switch (type->getKind()) {
   case MetadataKind::Class:
@@ -1314,7 +1336,7 @@ const Metadata *swift_dynamicCastTypeToObjCProtocolConditional(
                                                 const Metadata *type,
                                                 size_t numProtocols,
                                                 Protocol * const *protocols) {
-  Class classObject;
+  Class classObject = nullptr;
 
   switch (type->getKind()) {
   case MetadataKind::Class:
@@ -1485,7 +1507,13 @@ static bool usesNativeSwiftReferenceCounting_nonNull(
 bool swift::swift_isUniquelyReferenced_nonNull_native(const HeapObject *object){
   assert(object != nullptr);
   assert(!object->refCounts.isDeiniting());
-  return object->refCounts.isUniquelyReferenced();
+  bool unique = object->refCounts.isUniquelyReferenced();
+  // Other threads may have accessed the object, and then released their
+  // reference; by adding this acquire, TSan knows that any future access on
+  // the current thread is not racing with those.
+  if (unique)
+    tsan::acquire(object);
+  return unique;
 }
 
 bool swift::swift_isUniquelyReferenced_native(const HeapObject* object) {

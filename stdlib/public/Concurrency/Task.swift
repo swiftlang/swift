@@ -142,9 +142,10 @@ import Swift
 @frozen
 public struct Task<Success: Sendable, Failure: Error>: Sendable {
   @usableFromInline
+  @available(SwiftStdlib 5.1, *)
   internal let _task: Builtin.NativeObject
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal init(_ task: Builtin.NativeObject) {
     self._task = task
   }
@@ -167,6 +168,22 @@ extension Task {
   ///
   /// - Returns: The task's result.
   public var value: Success {
+    @export(implementation)
+    // This name is slightly different purely to avoid a clash with
+    // the original property and keep the mangling concise.
+    @_silgen_name("$sScT6_valuexvg")
+    get async throws {
+      return try await _taskFutureGetThrowing(_task)
+    }
+  }
+
+  /// This is the original property as it was defined before
+  /// adoption of typed throws. It is preserved for backward
+  /// compatibility with its original name and shouldn't be
+  /// directly referenceable.
+  var _abi_value: Success {
+    @usableFromInline
+    @_silgen_name("$sScT5valuexvg")
     get async throws {
       return try await _taskFutureGetThrowing(_task)
     }
@@ -230,10 +247,30 @@ extension Task {
   /// If the task has already run past the last point where it could have
   /// performed a cancellation check, cancelling it may have no observable effects.
   ///
-  /// - SeeAlso: `Task.checkCancellation()`
-  /// - SeeAlso: `withTaskCancellationHandler(operation:onCancel:isolation:)`
+  /// - SeeAlso: ``Task/isCancelled-type.property``
+  /// - SeeAlso: ``Task/checkCancellation()``
+  /// - SeeAlso: ``withTaskCancellationHandler(operation:onCancel:)-85m2g``
+  /// - SeeAlso: ``withTaskCancellationHandler(operation:onCancel:)-1dnzh``
   public func cancel() {
-    Builtin.cancelAsyncTask(_task)
+    unsafe _taskCancel(_AsyncTask(_task))
+  }
+  
+  /// Cancel this task, recording a specific `CancellationError.Reason`.
+  ///
+  /// Semantically identical to ``Task/cancel()``, but the passed `reason` is
+  /// stored on the task and can be read back via ``Task/cancellationReason``.
+  /// First-cancel-wins on the reason: if the task is already cancelled, this
+  /// call is a no-op with respect to both the cancelled state and the
+  /// recorded reason.
+  ///
+  /// Child tasks recursively cancelled as a result of this call inherit the
+  /// same reason.
+  ///
+  /// - SeeAlso: ``CancellationError/Reason``
+  @export(implementation)
+  @available(StdlibDeploymentTarget 6.5, *)
+  public func cancel(reason: CancellationError.Reason) {
+    unsafe _taskCancelWithFlags(_AsyncTask(_task), UInt(reason._rawValue))
   }
 }
 
@@ -273,6 +310,43 @@ extension Task: Equatable {
   }
 }
 
+// ==== -----------------------------------------------------------------------
+// MARK: Task ID
+
+/// An opaque, process-unique identifier for a Swift ``Task``.
+///
+/// A `TaskID` is assigned at task creation, never changes for the lifetime
+/// of the task, and is never reused once a task has completed. IDs are
+/// scoped to the current process and are not suitable for cross-process
+/// correlation.
+///
+/// - SeeAlso: ``Task/currentID``
+/// - SeeAlso: ``Task/id``
+/// - SeeAlso: ``UnsafeCurrentTask/id``
+@available(SwiftStdlib 5.1, *)
+@backDeployed(before: StdlibDeploymentTarget 6.5)
+@frozen
+public struct TaskID: Sendable, Hashable {
+  @usableFromInline
+  internal var _rawValue: UInt64
+
+  @export(implementation)
+  internal init(_rawValue: UInt64) {
+    self._rawValue = _rawValue
+  }
+
+  /// The raw 64-bit value of this TaskID.
+  @export(implementation)
+  public var rawValue: UInt64 { _rawValue }
+}
+
+@available(StdlibDeploymentTarget 6.5, *)
+extension Task {
+  /// A type alias for ``TaskID``, providing the spelling
+  /// `Task.ID` at the use site.
+  public typealias ID = TaskID
+}
+
 // ==== Task Priority ----------------------------------------------------------
 
 /// The priority of a task.
@@ -298,7 +372,7 @@ extension Task: Equatable {
 ///   to the priority of the enqueued task.
 ///   This priority elevation allows the new task
 ///   to be processed at the priority it was enqueued with.
-/// - If a higher-priority task calls the `get()` method,
+/// - If a higher-priority task accesses the `value` property,
 ///   then the priority of this task increases until the task completes.
 ///
 /// In both cases, priority elevation helps you prevent a low-priority task
@@ -315,7 +389,7 @@ public struct TaskPriority: RawRepresentable, Sendable {
 
   public static let high: TaskPriority = .init(rawValue: 0x19)
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static var medium: TaskPriority {
     .init(rawValue: 0x15)
   }
@@ -416,10 +490,29 @@ extension Task where Success == Never, Failure == Never {
     unsafe withUnsafeCurrentTask { task in
       // If we are running on behalf of a task, use that task's priority.
       if let unsafeTask = unsafe task {
-         return unsafe TaskPriority(rawValue: _taskBasePriority(unsafeTask._task))
+         return unsafe TaskPriority(rawValue: _taskBasePriority(unsafeTask._rawTask))
       }
       return nil
     }
+  }
+
+  /// The stable ID of the currently-executing task.
+  ///
+  /// If you access this static property outside the execution context of a
+  /// task, it will return `nil`.
+  ///
+  /// This ID is quick to obtain and can be used to reliably identify a
+  /// task, instead of its memory address which may be reused once the task
+  /// has been destroyed. No guarantees are made about its exact numeric
+  /// value.
+  ///
+  /// - SeeAlso: ``Task/id``
+  /// - SeeAlso: ``UnsafeCurrentTask/id``
+  @available(StdlibDeploymentTarget 6.5, *)
+  @export(implementation)
+  public static var currentID: Task.ID? {
+    let id = _getCurrentTaskId()
+    return id == 0 ? nil : TaskID(_rawValue: id)
   }
 
 }
@@ -545,13 +638,17 @@ struct JobFlags {
 
 /// Form task creation flags for use with the createAsyncTask builtins.
 @available(SwiftStdlib 5.1, *)
-@_alwaysEmitIntoClient
+@export(implementation)
 func taskCreateFlags(
-  priority: TaskPriority?, isChildTask: Bool, copyTaskLocals: Bool,
-  inheritContext: Bool, enqueueJob: Bool,
+  priority: TaskPriority?,
+  isChildTask: Bool,
+  copyTaskLocals: Bool,
+  inheritContext: Bool,
+  enqueueJob: Bool,
   addPendingGroupTaskUnconditionally: Bool,
   isDiscardingTask: Bool,
-  isSynchronousStart: Bool
+  isSynchronousStart: Bool,
+  hasSynchronousOperation: Bool = false
 ) -> Int {
   var bits = 0
   bits |= (bits & ~0xFF) | Int(priority?.rawValue ?? 0)
@@ -577,7 +674,38 @@ func taskCreateFlags(
   if isSynchronousStart {
     bits |= 1 << 16
   }
+  // Only for 'Builtin.createSynchronousDiscardingTask'
+  if hasSynchronousOperation {
+    bits |= 1 << 17
+  }
   return bits
+}
+
+/// SPI for tests and other direct users of the builtins.
+@_spi(Concurrency)
+@available(SwiftStdlib 5.1, *)
+@export(implementation)
+public func _taskCreateFlags(
+  priority: TaskPriority?,
+  isChildTask: Bool,
+  copyTaskLocals: Bool,
+  inheritContext: Bool,
+  enqueueJob: Bool,
+  addPendingGroupTaskUnconditionally: Bool,
+  isDiscardingTask: Bool,
+  isSynchronousStart: Bool,
+  hasSynchronousOperation: Bool
+) -> Int {
+  taskCreateFlags(
+    priority: priority,
+    isChildTask: isChildTask,
+    copyTaskLocals: copyTaskLocals,
+    inheritContext: inheritContext,
+    enqueueJob: enqueueJob,
+    addPendingGroupTaskUnconditionally: addPendingGroupTaskUnconditionally,
+    isDiscardingTask: isDiscardingTask,
+    isSynchronousStart: isSynchronousStart,
+    hasSynchronousOperation: hasSynchronousOperation)
 }
 
 // ==== Task Name --------------------------------------------------------------
@@ -613,6 +741,41 @@ extension Task where Success == Never, Failure == Never {
   }
 }
 
+@available(SwiftStdlib 5.1, *)
+extension Task {
+
+  /// Return the task's name, if it was set during its creation.
+  @inlinable
+  @available(SwiftStdlib 6.4, *)
+  public var name: String? {
+    if let name = unsafe _getTaskName(_AsyncTask(self._task)) {
+      unsafe String(cString: name)
+    } else {
+      nil
+    }
+  }
+
+  /// A stable ID for this task.
+  ///
+  /// This ID is quick to obtain and can be used to reliably identify a
+  /// task, instead of its memory address which may be reused once the task
+  /// has been destroyed. No guarantees are made about its exact numeric
+  /// value.
+  ///
+  /// The same ID is visible in tools such as `swift-inspect` and
+  /// Instruments, which makes it a convenient correlation key for tracing
+  /// and logging.
+  ///
+  /// - SeeAlso: ``Task/currentID``
+  /// - SeeAlso: ``UnsafeCurrentTask/id``
+  @available(StdlibDeploymentTarget 6.5, *)
+  @export(implementation)
+  public var id: ID {
+    unsafe .init(
+      _rawValue: _getJobTaskId(unsafeBitCast(_task, to: UnownedJob.self)))
+  }
+}
+
 // ==== Voluntary Suspension -----------------------------------------------------
 
 @available(SwiftStdlib 5.1, *)
@@ -637,7 +800,7 @@ extension Task where Success == Never, Failure == Never {
           continuation: continuation)
 
       #if !$Embedded && !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-      if #available(StdlibDeploymentTarget 6.2, *) {
+      if #available(StdlibDeploymentTarget 6.3, *) {
         let executor = Task.currentExecutor
 
         executor.enqueue(ExecutorJob(context: job))
@@ -662,11 +825,9 @@ extension Task where Success == Never, Failure == Never {
 /// and that function isn't executing in the context of any task,
 /// the unsafe task handle is `nil`.
 ///
-/// Don't store an unsafe task reference
-/// for use outside this method's closure.
-/// Storing an unsafe reference doesn't affect the task's actual life cycle,
+/// Storing an unsafe reference to a task doesn't affect the task's actual life cycle,
 /// and the behavior of accessing an unsafe task reference
-/// outside of the `withUnsafeCurrentTask(body:)` method's closure isn't defined.
+/// outside of the `withUnsafeCurrentTask(body:)` method's closure is unsafe and undefined behavior.
 /// There's no safe way to retrieve a reference to the current task
 /// and save it for long-term use.
 /// To query the current task without saving a reference to it,
@@ -683,30 +844,79 @@ extension Task where Success == Never, Failure == Never {
 /// - Returns: The return value, if any, of the `body` closure.
 @available(SwiftStdlib 5.1, *)
 public func withUnsafeCurrentTask<T>(body: (UnsafeCurrentTask?) throws -> T) rethrows -> T {
-  guard let _task = _getCurrentAsyncTask() else {
+  guard let _task = unsafe _getCurrentAsyncTask() else {
     return try body(nil)
   }
-
-  // FIXME: This retain seems pretty wrong, however if we don't we WILL crash
-  //        with "destroying a task that never completed" in the task's destroy.
-  //        How do we solve this properly?
-  Builtin.retain(_task)
 
   return try unsafe body(UnsafeCurrentTask(_task))
 }
 
+/// Calls a closure with an unsafe reference to the current task.
+///
+/// If you call this function from the body of an asynchronous function,
+/// the unsafe task handle passed to the closure is always non-`nil`
+/// because an asynchronous function always runs in the context of a task.
+///
+/// The operation is guaranteed to execute on the caller's isolation.
+///
+/// Storing an unsafe reference to a task doesn't affect the task's actual life cycle,
+/// and the behavior of accessing an unsafe task reference
+/// outside of the `withUnsafeCurrentTask(body:)` method's closure is unsafe and undefined behavior.
+/// There's no safe way to retrieve a reference to the current task
+/// and save it for long-term use.
+/// To query the current task without saving a reference to it,
+/// use properties like `currentPriority`.
+/// If you need to store a reference to a task,
+/// create an unstructured task using `Task.detached(priority:operation:)` instead.
+///
+/// - Parameters:
+///   - body: A closure that takes an `UnsafeCurrentTask` parameter.
+///     If `body` has a return value,
+///     that value is also used as the return value
+///     for the `withUnsafeCurrentTask(body:)` function.
+///
+/// - Returns: The return value, if any, of the `body` closure.
 @available(SwiftStdlib 6.0, *)
-public func withUnsafeCurrentTask<T>(body: (UnsafeCurrentTask?) async throws -> T) async rethrows -> T {
-  guard let _task = _getCurrentAsyncTask() else {
-    return try await body(nil)
-  }
+@export(implementation)
+@abi(
+  nonisolated(nonsending) func withUnsafeCurrentTaskNonsendingExportedImpl<T>(
+    body: nonisolated(nonsending) (UnsafeCurrentTask?) async throws -> T
+  ) async rethrows -> T
+)
+public nonisolated(nonsending) func withUnsafeCurrentTask<T>(
+  body: nonisolated(nonsending) (UnsafeCurrentTask?) async throws -> T
+) async rethrows -> T {
+  // This is a backdeployment workaround!
+  // We cannot use the UnsafeCurrentTask initializer since it can't be used from a backdeployed function.
+  // We can get the UnsafeCurrentTask using the withUnsafeCurrentTask and escape the reference.
+  // This is safe, because we know this is the _current task_ so it must be alive still anyway.
+  let task: UnsafeCurrentTask? = unsafe withUnsafeCurrentTask { unsafe $0 }
+  return try unsafe await body(task)
+}
 
-  // FIXME: This retain seems pretty wrong, however if we don't we WILL crash
-  //        with "destroying a task that never completed" in the task's destroy.
-  //        How do we solve this properly?
-  Builtin.retain(_task)
+// Old version for ABI compatibility
+@available(SwiftStdlib 6.0, *)
+@usableFromInline
+@abi(
+  func withUnsafeCurrentTask<T>(body: (UnsafeCurrentTask?) async throws -> T) async rethrows -> T
+)
+internal func __abi_withUnsafeCurrentTask<T>(
+  body: (UnsafeCurrentTask?) async throws -> T
+) async rethrows -> T {
+  unsafe try await withUnsafeCurrentTask(body: body)
+}
 
-  return try unsafe await body(UnsafeCurrentTask(_task))
+// Old version for ABI compatibility
+@available(SwiftStdlib 6.4, *)
+@abi(
+  nonisolated(nonsending) func withUnsafeCurrentTaskNonsending<T>(
+    body: nonisolated(nonsending) (UnsafeCurrentTask?) async throws -> T
+  ) async rethrows -> T
+)
+public nonisolated(nonsending) func __abi_withUnsafeCurrentTaskNonsending<T>(
+  body: nonisolated(nonsending) (UnsafeCurrentTask?) async throws -> T
+) async rethrows -> T {
+  unsafe try await withUnsafeCurrentTask(body: body)
 }
 
 /// An unsafe reference to the current task.
@@ -734,11 +944,40 @@ public func withUnsafeCurrentTask<T>(body: (UnsafeCurrentTask?) async throws -> 
 @available(SwiftStdlib 5.1, *)
 @unsafe
 public struct UnsafeCurrentTask {
-  internal let _task: Builtin.NativeObject
+  @usableFromInline
+  @available(SwiftStdlib 5.1, *)
+  internal let _rawTask: _AsyncTask
+
+  /// ABI-compat shim for the old `_task: Builtin.NativeObject` accessor.
+  /// Inlined client code compiled against earlier stdlibs references the
+  /// mangled `_$sSct5_taskBovg` / `_$sSct5_taskBovpMV` symbols; preserving
+  /// them keeps that code linking. The old caller's calling convention
+  /// expects a `+1` owned reference, so we retain on each call.
+  @usableFromInline
+  @available(SwiftStdlib 5.1, *)
+  internal var _task: Builtin.NativeObject {
+    @_transparent
+    get {
+      let ref: Builtin.NativeObject =
+        unsafe Builtin.bridgeFromRawPointer(_rawTask._rawValue)
+      Builtin.retain(ref)
+      return ref
+    }
+  }
 
   // May only be created by the standard library.
+  @available(SwiftStdlib 5.1, *)
+  internal init(_ asyncTask: _AsyncTask) {
+    unsafe self._rawTask = asyncTask
+  }
+
+  /// ABI-compat shim for the 6.4 `init(_ task: Builtin.NativeObject)`
+  /// Inlined client code that must run on 6.4 runtimes (`_$sSctySctBocfC`)
+  /// creates an `UnsafeCurrentTask` through this initializer
+  @usableFromInline
+  @available(SwiftStdlib 6.4, *)
   internal init(_ task: Builtin.NativeObject) {
-    unsafe self._task = task
+    unsafe self.init(_AsyncTask(task))
   }
 
   /// A Boolean value that indicates whether the current task was canceled.
@@ -746,31 +985,216 @@ public struct UnsafeCurrentTask {
   /// After the value of this property becomes `true`, it remains `true` indefinitely.
   /// There is no way to uncancel a task.
   ///
-  /// - SeeAlso: `checkCancellation()`
+  /// ### Interaction with Task Cancellation Shields
+  ///
+  /// The instance property `isCancelled`
+  /// is not contextual and therefore ignores cancellation shields.
+  /// If a task was cancelled and is executing with an active task cancellation shield,
+  /// this property will return the _actual_ cancellation status of the specific task.
+  /// Unlike the static ``Task/isCancelled-type.property`` property, this property doesn't reflect
+  /// cancellation that applies only to part of the task, such as an expired deadline of
+  /// ``withDeadline(in:tolerance:clock:operation:)``.
+  ///
+  /// Use the static ``Task/isCancelled-type.property`` property
+  /// when you need cancellation checking that respects task cancellation shields.
+  ///
+  /// It is possible to determine if a shield is active and then actively determine
+  /// that the cancelled status should be temporarily ignored by using this pair of APIs:
+  ///
+  /// ```swift
+  /// withUnsafeCurrentTask { unsafeTask in
+  ///   guard let unsafeTask else { return false }
+  ///
+  ///   if unsafeTask.hasActiveCancellationShield {
+  ///     return false
+  ///   } else {
+  ///     return unsafeTask.isCancelled
+  ///   }
+  /// }
+  /// ```
+  ///
+  /// Which is equivalent to the contextually aware static `Task.isCancelled` property:
+  ///
+  /// ```swift
+  /// // Contextually aware, and equivalent to the snippet using UnsafeCurrentTask:
+  /// Task.isCancelled
+  /// ```
+  ///
+  /// Prefer using the static ``Task/isCancelled-type.property`` property
+  /// to check the cancellation status from inside the task.
+  ///
+  /// - SeeAlso: ``Task/isCancelled-type.property``
+  /// - SeeAlso: ``Task/checkCancellation()``
+  /// - SeeAlso: ``Task/hasActiveCancellationShield``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-2lzl8``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-8zlgh``
+  /// - SeeAlso: ``withDeadline(in:tolerance:clock:operation:)``
   public var isCancelled: Bool {
-    unsafe _taskIsCancelled(_task)
+    // This getter is part of the stdlib, so `swift_task_isCancelledWithFlags` is
+    // available whenever the stdlib is deployed with it, even on an older OS.
+    // `swift_task_isCancelled` would take shields and scopes into account.
+    if #available(StdlibDeploymentTarget 6.4, *) {
+      let taskOnly: UInt64 = 0x1
+      return unsafe _taskIsCancelledWithFlags(_rawTask, flags: taskOnly)
+    } else {
+      return unsafe _taskIsCancelled(_rawTask)
+    }
+  }
+
+  /// Check if the task is cancelled, optionally only checking the task itself and
+  /// ignoring cancellation shields and cancellation scopes.
+  @available(SwiftStdlib 6.4, *)
+  @export(implementation)
+  internal func _isCancelled(ignoreTaskCancellationShield: Bool) -> Bool {
+    let flags: UInt64 = ignoreTaskCancellationShield ? 0x1 : 0x0
+    return unsafe _taskIsCancelledWithFlags(_rawTask, flags: flags)
   }
 
   /// The current task's priority.
   ///
-  /// - SeeAlso: `TaskPriority`
-  /// - SeeAlso: `Task.currentPriority`
+  /// - SeeAlso: ``TaskPriority``
+  /// - SeeAlso: ``Task/currentPriority``
   public var priority: TaskPriority {
-    unsafe TaskPriority(rawValue: _taskCurrentPriority(_task))
+    unsafe TaskPriority(rawValue: _taskCurrentPriority(_rawTask))
   }
 
   /// The current task's base priority.
   ///
-  /// - SeeAlso: `TaskPriority`
-  /// - SeeAlso: `Task.basePriority`
+  /// - SeeAlso: ``TaskPriority``
+  /// - SeeAlso: ``Task/basePriority``
   @available(SwiftStdlib 5.9, *)
   public var basePriority: TaskPriority {
-    unsafe TaskPriority(rawValue: _taskBasePriority(_task))
+    unsafe TaskPriority(rawValue: _taskBasePriority(_rawTask))
   }
 
   /// Cancel the current task.
+  ///
+  /// The task will be immediately cancelled and cancellation will propagate towards any child tasks it has.
+  ///
+  /// ### Interaction with Task Cancellation Shields
+  ///
+  /// Note that cancellation may not be observed if a task is currently executing with an
+  /// active task cancellation shield.
+  ///
+  /// Refer to ``withTaskCancellationShield(operation:)-2lzl8`` documentation
+  /// for detailed semantics.
+  ///
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-2lzl8``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-8zlgh``
+  /// - SeeAlso: ``Task/hasActiveCancellationShield``
   public func cancel() {
-    unsafe _taskCancel(_task)
+    unsafe _taskCancel(_rawTask)
+  }
+
+  /// Cancel the current task, recording a specific `CancellationError.Reason`.
+  ///
+  /// Semantically identical to `cancel()`, but the passed `reason` is stored
+  /// on the task and can be read back via ``UnsafeCurrentTask/cancellationReason``
+  /// or ``Task/cancellationReason``. First-cancel-wins on the reason: if the
+  /// task is already cancelled, this call is a no-op with respect to both
+  /// the cancelled state and the recorded reason.
+  ///
+  /// Child tasks recursively cancelled as a result of this call inherit the
+  /// same reason.
+  ///
+  /// ### Interaction with Task Cancellation Shields
+  /// 
+  /// Note that cancellation may not be observed if a task is currently executing with an
+  /// active task cancellation shield.
+  ///
+  /// Refer to ``withTaskCancellationShield(operation:)-2lzl8`` documentation
+  /// for detailed semantics.
+  ///
+  /// - SeeAlso: ``CancellationError/Reason``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-2lzl8``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-8zlgh``
+  /// - SeeAlso: ``Task/hasActiveCancellationShield``
+  @available(StdlibDeploymentTarget 6.5, *)
+  @export(implementation)
+  public func cancel(reason: CancellationError.Reason) {
+    unsafe _taskCancelWithFlags(_rawTask, UInt(reason._rawValue))
+  }
+
+  /// The reason for the current task's cancellation, or `nil` if the task
+  /// is not cancelled.
+  ///
+  /// Like ``UnsafeCurrentTask/isCancelled``, after this property returns a non-nil value, it
+  /// consistently returns the same value for the remainder of the task’s lifetime.
+  /// Task cancellation shields do not affect this property.
+  ///
+  /// Unlike the static ``Task/cancellationReason`` property, this property doesn't reflect
+  /// cancellation that applies only to part of the task, such as an expired deadline of
+  /// ``withDeadline(in:tolerance:clock:operation:)``.
+  ///
+  /// - SeeAlso: ``UnsafeCurrentTask/isCancelled``
+  /// - SeeAlso: ``Task/cancellationReason``
+  /// - SeeAlso: ``CancellationError/Reason``
+  /// - SeeAlso: ``withDeadline(in:tolerance:clock:operation:)``
+  @available(StdlibDeploymentTarget 6.5, *)
+  @export(implementation)
+  public var cancellationReason: CancellationError.Reason? {
+    // Packed encoding: bit 0 is the isCancelled flag; bits 1..3 carry the
+    // `CancellationError.Reason` raw value. One runtime call returns both.
+    let packed = unsafe _taskGetIsCancelledWithReason(_rawTask)
+    guard packed & 1 != 0 else { return nil }
+    let raw = UInt8(truncatingIfNeeded: packed >> 1)
+    return CancellationError.Reason(_rawValue: raw) ?? .unspecified
+  }
+
+  /// Checks if this task is executing in a scope with a task cancellation shield activated by the
+  /// ``withTaskCancellationShield(operation:)-2lzl8`` function.
+  ///
+  /// A task cancellation shield prevents a task from observing cancellation,
+  /// i.e., ``Task/isCancelled-type.property`` always returns `false`
+  /// when read from within a task cancellation shield.
+  ///
+  /// This property is primarily aimed at debugging and understanding cancellation behavior
+  /// in complex call hierarchies, and should not be used in regular control flow.
+  ///
+  /// Returns `true` when executing within a task that has an active task cancellation shield.
+  ///
+  /// Task cancellation shields are not automatically inherited by child tasks; each child task must install
+  /// its own task cancellation shield if it needs to ignore cancellation within a specific scope.
+  ///
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-2lzl8``
+  /// - SeeAlso: ``withTaskCancellationShield(operation:)-8zlgh``
+  /// - SeeAlso: ``Task/hasActiveCancellationShield``
+  @available(SwiftStdlib 6.4, *)
+  @export(implementation)
+  public var hasActiveCancellationShield: Bool {
+    @export(implementation)
+    get {
+      unsafe _taskHasActiveCancellationShield(_rawTask)
+    }
+  }
+
+  /// Return the task's name, if it was set during its creation.
+  @inlinable
+  @available(SwiftStdlib 6.4, *)
+  public var name: String? {
+    if let name = unsafe _getTaskName(_rawTask) {
+      unsafe String(cString: name)
+    } else {
+      nil
+    }
+  }
+
+  /// A stable ID for the current task.
+  ///
+  /// This ID is quick to obtain and can be used to reliably identify a
+  /// task, instead of its memory address which may be reused once the task
+  /// has been destroyed. No guarantees are made about its exact numeric
+  /// value.
+  ///
+  /// Returns the same value as ``Task/id`` read on the owning task.
+  ///
+  /// - SeeAlso: ``Task/id``
+  /// - SeeAlso: ``Task/currentID``
+  @available(StdlibDeploymentTarget 6.5, *)
+  @export(implementation)
+  public var id: Task.ID {
+    unsafe TaskID(
+      _rawValue: _getJobTaskId(unsafeBitCast(_task, to: UnownedJob.self)))
   }
 }
 
@@ -781,26 +1205,46 @@ extension UnsafeCurrentTask: Sendable { }
 @available(SwiftStdlib 5.1, *)
 extension UnsafeCurrentTask: @unsafe Hashable {
   public func hash(into hasher: inout Hasher) {
-    unsafe UnsafeRawPointer(Builtin.bridgeToRawPointer(_task)).hash(into: &hasher)
+    unsafe UnsafeRawPointer(_rawTask._rawValue).hash(into: &hasher)
   }
 }
 
 @available(SwiftStdlib 5.1, *)
 extension UnsafeCurrentTask: Equatable {
   public static func ==(lhs: Self, rhs: Self) -> Bool {
-    unsafe UnsafeRawPointer(Builtin.bridgeToRawPointer(lhs._task)) ==
-      UnsafeRawPointer(Builtin.bridgeToRawPointer(rhs._task))
+    unsafe Bool(Builtin.cmp_eq_RawPointer(lhs._rawTask._rawValue, rhs._rawTask._rawValue))
   }
 }
 
 // ==== Internal ---------------------------------------------------------------
+
+/// Opaque non-owning handle to an `AsyncTask` object.
 @available(SwiftStdlib 5.1, *)
-@_silgen_name("swift_task_getCurrent")
-public func _getCurrentAsyncTask() -> Builtin.NativeObject?
+@frozen
+@unsafe
+@usableFromInline
+internal struct _AsyncTask {
+  @usableFromInline
+  internal let _rawValue: Builtin.RawPointer
+
+  @usableFromInline @_transparent
+  internal init(_ rawValue: Builtin.RawPointer) {
+    unsafe self._rawValue = rawValue
+  }
+
+  /// Bridge a `Task._task` (a `Builtin.NativeObject` strong reference) into
+  /// a non-owning `_AsyncTask`. The caller's `Builtin.NativeObject` keeps
+  /// the task alive for the duration the wrapper is used.
+  @usableFromInline @_transparent
+  internal init(_ task: Builtin.NativeObject) {
+    unsafe self._rawValue = Builtin.bridgeToRawPointer(task)
+  }
+}
 
 @available(SwiftStdlib 5.1, *)
-@_silgen_name("swift_task_getJobFlags")
-func getJobFlags(_ task: Builtin.NativeObject) -> JobFlags
+@_silgen_name("swift_task_getCurrent")
+@usableFromInline
+internal func _getCurrentAsyncTask() -> _AsyncTask?
 
 @available(SwiftStdlib 5.1, *)
 @_silgen_name("swift_task_enqueueGlobal")
@@ -828,20 +1272,6 @@ func _enqueueJobGlobalWithDelay(_ delay: UInt64, _ task: UnownedJob) {
 func _enqueueJobGlobalWithDeadline(_ seconds: Int64, _ nanoseconds: Int64,
                                    _ toleranceSec: Int64, _ toleranceNSec: Int64,
                                    _ clock: Int32, _ task: UnownedJob)
-
-@usableFromInline
-@available(SwiftStdlib 6.2, *)
-@_silgen_name("swift_task_addPriorityEscalationHandler")
-func _taskAddPriorityEscalationHandler(
-  handler: (UInt8, UInt8) -> Void
-) -> UnsafeRawPointer /*EscalationNotificationStatusRecord*/
-
-@usableFromInline
-@available(SwiftStdlib 6.2, *)
-@_silgen_name("swift_task_removePriorityEscalationHandler")
-func _taskRemovePriorityEscalationHandler(
-  record: UnsafeRawPointer /*EscalationNotificationStatusRecord*/
-)
 
 @available(SwiftStdlib 5.1, *)
 @usableFromInline
@@ -898,7 +1328,7 @@ internal func _runAsyncMain(_ asyncFun: @Sendable @escaping () async throws -> (
   }
 
   let job = Builtin.convertTaskToJob(theTask)
-  if #available(StdlibDeploymentTarget 6.2, *) {
+  if #available(StdlibDeploymentTarget 6.3, *) {
     MainActor.executor.enqueue(ExecutorJob(context: job))
   } else {
     fatalError("we shouldn't get here; if we have, availability is broken")
@@ -921,24 +1351,56 @@ public func _taskFutureGetThrowing<T>(_ task: Builtin.NativeObject) async throws
 
 @available(SwiftStdlib 5.1, *)
 @_silgen_name("swift_task_cancel")
-public func _taskCancel(_ task: Builtin.NativeObject)
+@usableFromInline
+internal func _taskCancel(_ task: _AsyncTask)
+
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_task_cancelWithFlags")
+@usableFromInline
+internal func _taskCancelWithFlags(_ task: _AsyncTask, _ flags: UInt)
+
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_task_getIsCancelledWithReason")
+@usableFromInline
+internal func _taskGetIsCancelledWithReason(_ task: _AsyncTask) -> UInt
+
+@available(StdlibDeploymentTarget 6.5, *)
+@_silgen_name("swift_task_getIsCancelledWithReasonWithFlags")
+@usableFromInline
+internal func _taskGetIsCancelledWithReasonWithFlags(
+  _ task: _AsyncTask, flags: UInt64
+) -> UInt
 
 @available(SwiftStdlib 5.1, *)
 @_silgen_name("swift_task_isCancelled")
 @usableFromInline
-func _taskIsCancelled(_ task: Builtin.NativeObject) -> Bool
+internal func _taskIsCancelled(_ task: _AsyncTask) -> Bool
 
+@available(StdlibDeploymentTarget 6.4, *)
+@_silgen_name("swift_task_isCancelledWithFlags")
+@usableFromInline
+internal func _taskIsCancelledWithFlags(_ task: _AsyncTask, flags: UInt64) -> Bool
+
+@available(SwiftStdlib 6.4, *)
+@_silgen_name("swift_task_hasActiveCancellationShield")
+@usableFromInline
+internal func _taskHasActiveCancellationShield(_ task: _AsyncTask) -> Bool
+
+@available(SwiftStdlib 5.1, *)
 @_silgen_name("swift_task_currentPriority")
-internal func _taskCurrentPriority(_ task: Builtin.NativeObject) -> UInt8
+@usableFromInline
+internal func _taskCurrentPriority(_ task: _AsyncTask) -> UInt8
 
 @available(SwiftStdlib 6.2, *)
 @_silgen_name("swift_task_escalate")
 @discardableResult
-internal func _taskEscalate(_ task: Builtin.NativeObject, newPriority: UInt8) -> UInt8
+@usableFromInline
+internal func _taskEscalate(_ task: _AsyncTask, newPriority: UInt8) -> UInt8
 
 @available(SwiftStdlib 5.1, *)
 @_silgen_name("swift_task_basePriority")
-internal func _taskBasePriority(_ task: Builtin.NativeObject) -> UInt8
+@usableFromInline
+internal func _taskBasePriority(_ task: _AsyncTask) -> UInt8
 
 @available(SwiftStdlib 5.1, *)
 @_silgen_name("swift_task_createNullaryContinuationJob")
@@ -982,9 +1444,14 @@ func _getCurrentThreadPriority() -> Int
 @_silgen_name("swift_task_getCurrentTaskName")
 internal func _getCurrentTaskName() -> UnsafePointer<UInt8>?
 
+@available(StdlibDeploymentTarget 6.4, *)
+@usableFromInline
+@_silgen_name("swift_task_getTaskName")
+internal func _getTaskName(_ job: _AsyncTask) -> UnsafePointer<UInt8>?
+
 @available(SwiftStdlib 6.2, *)
 internal func _getCurrentTaskNameString() -> String? {
-  if let stringPtr = _getCurrentTaskName() {
+  if let stringPtr = unsafe _getCurrentTaskName() {
     unsafe String(cString: stringPtr)
   } else {
     nil
@@ -1019,8 +1486,7 @@ extension Task where Failure == Never {
 @available(SwiftStdlib 5.8, *)
 extension Task where Failure == Error {
   @available(SwiftStdlib 5.8, *)
-  @_alwaysEmitIntoClient
-  @usableFromInline
+  @export(implementation)
   internal static func _runInlineHelper<T>(
     body: () async -> Result<T, Error>,
     rescue: (Result<T, Error>) throws -> T
@@ -1059,17 +1525,21 @@ extension Task where Failure == Error {
 /// Intrinsic used by SILGen to launch a task for bridging a Swift async method
 /// which was called through its ObjC-exported completion-handler-based API.
 @available(SwiftStdlib 5.1, *)
+@export(implementation)
+internal func _runTaskForBridgedAsyncMethod(@_inheritActorContext _ body: __owned @Sendable @escaping () async -> Void) {
+  Task(operation: body)
+}
+
+/// Intrinsic used by SILGen to launch a task for bridging a Swift async method
+/// which was called through its ObjC-exported completion-handler-based API.
+///
+/// Uses Task.immediate for reduced scheduling overhead.
+/// Use of this bridging mode is opt-in via `-enable-upcoming-feature ObjCAsyncBridgeImmediateTask`
+@available(SwiftStdlib 6.2, *)
 @_alwaysEmitIntoClient
 @usableFromInline
-internal func _runTaskForBridgedAsyncMethod(@_inheritActorContext _ body: __owned @Sendable @escaping () async -> Void) {
-#if compiler(>=5.6)
-  Task(operation: body)
-#else
-  Task<Int, Error> {
-    await body()
-    return 0
-  }
-#endif
+internal func _runTaskImmediateForBridgedAsyncMethod(@_inheritActorContext _ body: __owned @Sendable @escaping () async -> Void) {
+  Task.immediate(operation: body)
 }
 #endif
 

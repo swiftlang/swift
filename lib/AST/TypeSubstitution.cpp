@@ -50,8 +50,10 @@ Type QueryTypeSubstitutionMap::operator()(SubstitutableType *type) const {
   if (known != substitutions.end() && known->second)
     return known->second;
 
-  // Not known.
-  return Type();
+  ABORT([&](auto &out) {
+    out << "Failed to substitute type:\n";
+    type->dump(out);
+  });
 }
 
 Type QuerySubstitutionMap::operator()(SubstitutableType *type) const {
@@ -64,7 +66,8 @@ GenericFunctionType::substGenericArgs(SubstitutionMap subs,
   // FIXME: Before dropping the signature, we should assert that
   // subs.getGenericSignature() is equal to this function type's
   // generic signature.
-  Type fnType = FunctionType::get(getParams(), getResult(), getExtInfo());
+  Type fnType =
+      FunctionType::get(getParams(), getYields(), getResult(), getExtInfo());
   return fnType.subst(subs, options)->castTo<FunctionType>();
 }
 
@@ -87,7 +90,7 @@ operator()(InFlightSubstitution &IFS, Type dependentType,
            ProtocolDecl *conformedProtocol) const {
   if (dependentType->is<PrimaryArchetypeType>() ||
       dependentType->is<PackArchetypeType>())
-    dependentType = dependentType->mapTypeOutOfContext();
+    dependentType = dependentType->mapTypeOutOfEnvironment();
 
   auto result = Subs.lookupConformance(
       dependentType->getCanonicalType(),
@@ -120,53 +123,18 @@ operator()(InFlightSubstitution &IFS, Type dependentType,
   return ProtocolConformanceRef::forInvalid();
 }
 
-ProtocolConformanceRef MakeAbstractConformanceForGenericType::
-operator()(InFlightSubstitution &IFS, Type dependentType,
-           ProtocolDecl *conformedProtocol) const {
-  auto getConformance = [&](Type conformingReplacementType) {
-    if (conformingReplacementType->is<ErrorType>())
-      return ProtocolConformanceRef::forInvalid();
-
-    // A class-constrained archetype might conform to the protocol
-    // concretely.
-    if (auto *archetypeType = conformingReplacementType->getAs<ArchetypeType>()) {
-      if (archetypeType->getSuperclass()) {
-        return lookupConformance(archetypeType, conformedProtocol);
-      }
-    }
-
-    return ProtocolConformanceRef::forAbstract(
-      conformingReplacementType, conformedProtocol);
-  };
-
-  // FIXME: Don't recompute this every time.
-  auto conformingReplacementType = dependentType.subst(IFS);
-
-  // The places that use this can also produce conformance packs, generally
-  // just for singleton pack expansions.
-  if (auto conformingPack = conformingReplacementType->getAs<PackType>()) {
-    SmallVector<ProtocolConformanceRef, 4> conformances;
-    for (auto conformingPackElt : conformingPack->getElementTypes()) {
-      // Look through pack expansions; there's no equivalent conformance
-      // expansion right now.
-      if (auto expansion = conformingPackElt->getAs<PackExpansionType>())
-        conformingPackElt = expansion->getPatternType();
-
-      conformances.push_back(getConformance(conformingPackElt));
-    }
-    return ProtocolConformanceRef(
-        PackConformance::get(conformingPack, conformedProtocol, conformances));
-  }
-
-  return getConformance(conformingReplacementType);
-}
-
 InFlightSubstitution::InFlightSubstitution(TypeSubstitutionFn substType,
                                            LookupConformanceFn lookupConformance,
                                            SubstOptions options)
-  : Options(options),
-    BaselineSubstType(substType),
-    BaselineLookupConformance(lookupConformance) {
+  : BaselineSubstType(substType),
+    BaselineLookupConformance(lookupConformance),
+    Options(options) {
+
+  InitLimit = 0;
+  LimitReached = 0;
+  RemainingDepth = 0;
+  RemainingCount = 0;
+
   // FIXME: Don't substitute type parameters if one of the special flags is set.
   Props |= RecursiveTypeProperties::HasTypeParameter;
 
@@ -226,22 +194,14 @@ void InFlightSubstitution::expandPackExpansionShape(Type origShape,
   ActivePackExpansions.pop_back();
 }
 
-Type InFlightSubstitution::substType(SubstitutableType *origType,
-                                     unsigned level) {
-  auto substType = BaselineSubstType(origType);
-  if (!substType)
-    return Type();
+Type InFlightSubstitution::projectLaneFromPackType(Type substType,
+                                                   unsigned level) {
+  auto outerExpansions = ArrayRef(ActivePackExpansions).drop_back(level);
+  auto innerExpansions = ArrayRef(ActivePackExpansions).take_back(level);
 
   // FIXME: All the logic around 'level' is probably slightly wrong, and in
   // the unlikely event that it is correct, at the very least warrants a
   // detailed explanation.
-
-  if (ActivePackExpansions.empty())
-    return substType->increasePackElementLevel(level);
-
-  auto outerExpansions = ArrayRef(ActivePackExpansions).drop_back(level);
-  auto innerExpansions = ArrayRef(ActivePackExpansions).take_back(level);
-
   unsigned outerLevel = 0;
   if (!getOptions().contains(SubstFlags::PreservePackExpansionLevel)) {
     for (const auto &activeExpansion : outerExpansions) {
@@ -282,17 +242,56 @@ Type InFlightSubstitution::substType(SubstitutableType *origType,
   }
 }
 
-ProtocolConformanceRef
-InFlightSubstitution::lookupConformance(Type dependentType,
-                                        ProtocolDecl *proto,
-                                        unsigned level) {
-  auto substConfRef = BaselineLookupConformance(*this, dependentType, proto);
-  if (!substConfRef ||
-      ActivePackExpansions.empty() ||
-      !substConfRef.isPack())
-    return substConfRef;
+/// Note that the type is just used to recover an ASTContext.
+bool InFlightSubstitution::checkLimits(Type ty) {
+  if (!InitLimit) {
+    auto &ctx = ty->getASTContext();
 
-  auto substPackConf = substConfRef.getPack();
+    InitLimit = 1;
+    RemainingCount = ctx.LangOpts.MaxSubstitutionCount;
+    RemainingDepth = ctx.LangOpts.MaxSubstitutionDepth;
+    return false;
+  }
+
+  if (RemainingCount == 0 || RemainingDepth == 0) {
+    LimitReached = true;
+    return true;
+  }
+  return false;
+}
+
+Type InFlightSubstitution::substType(SubstitutableType *origType,
+                                     unsigned level) {
+  auto substType = BaselineSubstType(origType);
+  if (!substType)
+    return Type();
+
+  if (!ActivePackExpansions.empty())
+    substType = projectLaneFromPackType(substType, level);
+  else
+    substType = substType->increasePackElementLevel(level);
+
+  // Opaque type replacement must iterate until fixed point.
+  if (shouldSubstituteOpaqueArchetypes() &&
+      substType->hasOpaqueArchetype() &&
+      !substType->isEqual(origType)) {
+    if (checkLimits(origType)) {
+      return ErrorType::get(substType);
+    }
+
+    --RemainingCount;
+    --RemainingDepth;
+    substType = substType.subst(*this);
+    ++RemainingDepth;
+  }
+
+  return substType;
+}
+
+ProtocolConformanceRef
+InFlightSubstitution::projectLaneFromPackConformance(
+                                                 PackConformance *substPackConf,
+                                                 unsigned level) {
   auto substPackPatterns = substPackConf->getPatternConformances();
   assert(level < ActivePackExpansions.size() && "too deep");
   auto index = ActivePackExpansions[ActivePackExpansions.size() - level - 1]
@@ -301,6 +300,32 @@ InFlightSubstitution::lookupConformance(Type dependentType,
          "replacement for pack parameter did not have the right "
          "size for expansion");
   return substPackPatterns[index];
+}
+
+ProtocolConformanceRef
+InFlightSubstitution::lookupConformance(Type dependentType,
+                                        ProtocolDecl *proto,
+                                        unsigned level) {
+  auto substConfRef = BaselineLookupConformance(*this, dependentType, proto);
+  if (!ActivePackExpansions.empty() && substConfRef.isPack()) {
+    substConfRef = projectLaneFromPackConformance(
+        substConfRef.getPack(), level);
+  }
+
+  // Opaque type replacement must iterate until fixed point.
+  if (shouldSubstituteOpaqueArchetypes() && substConfRef &&
+      substConfRef.getType()->hasOpaqueArchetype() &&
+      !substConfRef.getType()->isEqual(dependentType)) {
+    if (checkLimits(dependentType)) {
+      return ProtocolConformanceRef::forInvalid();
+    }
+    --RemainingCount;
+    --RemainingDepth;
+    substConfRef = substConfRef.subst(*this);
+    ++RemainingDepth;
+  }
+
+  return substConfRef;
 }
 
 namespace {
@@ -336,7 +361,7 @@ public:
   std::optional<Type> transformLocalArchetypeType(LocalArchetypeType *local,
                                                   TypePosition pos);
 
-  // SubstitutionMap transformSubstitutionMap(SubstitutionMap subs);
+  SubstitutionMap transformSubstitutionMap(SubstitutionMap subs);
 
   CanType transformSILField(CanType fieldTy, TypePosition pos);
 };
@@ -385,7 +410,7 @@ TypeSubstituter::transformOpaqueTypeArchetypeType(OpaqueTypeArchetypeType *opaqu
 
   // If we return an opaque archetype unchanged, recurse into its substitutions
   // as a special case.
-  if (known->getCanonicalType() == opaque->getCanonicalType())
+  if (known.getPointer() == opaque)
     return std::nullopt; // Recursively process the substitutions of the
                          // opaque type archetype.
   return known;
@@ -452,13 +477,10 @@ Type TypeSubstituter::transformDependentMemberType(DependentMemberType *dependen
   return result;
 }
 
-// FIXME: This exposes a scalability issue; see test/SILGen/opaque_result_type_slow.swift.
-/*
 SubstitutionMap TypeSubstituter::transformSubstitutionMap(SubstitutionMap subs) {
   // FIXME: Take level into account? Move level down into IFS?
   return subs.subst(IFS);
 }
-*/
 
 CanType TypeSubstituter::transformSILField(CanType fieldTy, TypePosition pos) {
   // Type substitution does not walk into the SILBoxType's field types, because
@@ -497,7 +519,8 @@ Type Type::subst(InFlightSubstitution &IFS) const {
 
 static Type getConcreteTypeForSuperclassTraversing(Type t) {
   if (t->isExistentialType()) {
-    return t->getExistentialLayout().getSuperclass();
+    // FIXME: This is broken, see the comment on that getter method.
+    return t->getExistentialLayout().getExplicitSuperclassOrProtocolSuperclass();
   } if (auto archetype = t->getAs<ArchetypeType>()) {
     return archetype->getSuperclass();
   } else if (auto dynamicSelfTy = t->getAs<DynamicSelfType>()) {
@@ -525,7 +548,7 @@ Type TypeBase::getSuperclassForDecl(const ClassDecl *baseClass,
 
   if (CONDITIONAL_ASSERT_enabled()) {
     auto *currentClass = getConcreteTypeForSuperclassTraversing(this)
-        ->getClassOrBoundGenericClass();
+        ->getClassDecl();
     ASSERT(baseClass->isSuperclassOf(currentClass) &&
            "no inheritance relationship between given classes");
   }
@@ -541,7 +564,7 @@ Type TypeBase::getSuperclassForDecl(const ClassDecl *baseClass,
 
 SubstitutionMap TypeBase::getContextSubstitutionMap() {
   // Fast path.
-  auto *nominalTy = castTo<NominalOrBoundGenericNominalType>();
+  auto *nominalTy = castTo<NominalType>();
   if (nominalTy->ContextSubMap)
     return nominalTy->ContextSubMap;
 
@@ -567,14 +590,24 @@ SubstitutionMap TypeBase::getContextSubstitutionMap() {
   while (baseTy) {
     // For a bound generic type, gather the generic parameter -> generic
     // argument substitutions.
-    if (auto boundGeneric = baseTy->getAs<BoundGenericType>()) {
-      auto args = boundGeneric->getGenericArgs();
+    if (auto nominalTy = baseTy->getAs<NominalType>()) {
+      // Except that if we see a ProtocolType, we have invalid nesting
+      // of types.
+      if (isa<ProtocolType>(nominalTy)) {
+        if (!first)
+          break;
+
+        replacementTypes.push_back(getASTContext().TheErrorType);
+        break;
+      }
+
+      auto args = nominalTy->getGenericArgs();
       for (auto arg : llvm::reverse(args)) {
         replacementTypes.push_back(arg);
       }
 
       // Continue looking into the parent.
-      baseTy = boundGeneric->getParent();
+      baseTy = nominalTy->getParent();
       first = false;
       continue;
     }
@@ -588,22 +621,6 @@ SubstitutionMap TypeBase::getContextSubstitutionMap() {
         (void) paramDecl;
       }
       baseTy = unboundGeneric->getParent();
-      first = false;
-      continue;
-    }
-
-    // This case indicates we have invalid nesting of types.
-    if (baseTy->is<ProtocolType>()) {
-      if (!first)
-        break;
-
-      replacementTypes.push_back(getASTContext().TheErrorType);
-      break;
-    }
-
-    // Continue looking into the parent.
-    if (auto nominalTy = baseTy->getAs<NominalType>()) {
-      baseTy = nominalTy->getParent();
       first = false;
       continue;
     }
@@ -696,29 +713,20 @@ TypeBase::getContextSubstitutions(const DeclContext *dc,
 
     // For a bound generic type, gather the generic parameter -> generic
     // argument substitutions.
-    if (auto boundGeneric = baseTy->getAs<BoundGenericType>()) {
-      auto args = boundGeneric->getGenericArgs();
+    if (auto nominalTy = baseTy->getAs<NominalType>()) {
+      auto args = nominalTy->getGenericArgs();
       for (unsigned i = 0, e = args.size(); i < e; ++i) {
         substitutions[params[n - e + i]->getCanonicalType()
                         ->castTo<GenericTypeParamType>()] = args[i];
       }
 
       // Continue looking into the parent.
-      baseTy = boundGeneric->getParent();
-      n -= args.size();
-      continue;
-    }
-
-    // Continue looking into the parent.
-    if (auto protocolTy = baseTy->getAs<ProtocolType>()) {
-      baseTy = protocolTy->getParent();
-      --n;
-      continue;
-    }
-
-    // Continue looking into the parent.
-    if (auto nominalTy = baseTy->getAs<NominalType>()) {
       baseTy = nominalTy->getParent();
+      if (isa<ProtocolType>(nominalTy)) {
+        n -= 1; // account for Self, which does not have a generic arg
+      } else {
+        n -= args.size();
+      }
       continue;
     }
 
@@ -741,7 +749,7 @@ TypeBase::getContextSubstitutions(const DeclContext *dc,
     if (baseTy && baseTy->is<ErrorType>())
       substTy = ErrorType::get(baseTy->getASTContext());
     else if (genericEnv)
-      substTy = genericEnv->mapTypeIntoContext(gp);
+      substTy = genericEnv->mapTypeIntoEnvironment(gp);
 
     if (gp->isParameterPack() && !substTy->hasError())
       substTy = PackType::getSingletonPackExpansion(substTy);
@@ -800,7 +808,7 @@ TypeSubstitutionMap TypeBase::getMemberSubstitutions(
                 param);
           }
           if (genericEnv) {
-            substGenericParam = genericEnv->mapTypeIntoContext(
+            substGenericParam = genericEnv->mapTypeIntoEnvironment(
                 substGenericParam);
           }
 
@@ -848,33 +856,27 @@ Type TypeBase::getTypeOfMember(const ValueDecl *member,
 
 Type TypeBase::adjustSuperclassMemberDeclType(const ValueDecl *baseDecl,
                                               const ValueDecl *derivedDecl,
-                                              Type memberType) {
+                                              Type type) {
   auto subs = SubstitutionMap::getOverrideSubstitutions(
       baseDecl, derivedDecl);
 
-  if (auto *genericMemberType = memberType->getAs<GenericFunctionType>()) {
-    memberType = FunctionType::get(genericMemberType->getParams(),
-                                   genericMemberType->getResult(),
-                                   genericMemberType->getExtInfo());
+  if (auto *genericMemberType = type->getAs<GenericFunctionType>()) {
+    type = genericMemberType->substGenericArgs(subs);
+  } else {
+    type = type.subst(subs);
   }
 
-  auto type = memberType.subst(subs);
   if (baseDecl->getDeclContext()->getSelfProtocolDecl())
     return type;
 
   if (auto *afd = dyn_cast<AbstractFunctionDecl>(baseDecl)) {
     type = type->replaceSelfParameterType(this);
-    if (afd->hasDynamicSelfResult())
-      type = type->replaceCovariantResultType(this, /*uncurryLevel=*/2);
-  } else if (auto *sd = dyn_cast<SubscriptDecl>(baseDecl)) {
-    if (sd->getElementInterfaceType()->hasDynamicSelfType())
-      type = type->replaceCovariantResultType(this, /*uncurryLevel=*/1);
-  } else if (auto *vd = dyn_cast<VarDecl>(baseDecl)) {
-    if (vd->getValueInterfaceType()->hasDynamicSelfType())
-      type = type->replaceCovariantResultType(this, /*uncurryLevel=*/0);
+    if (isa<ConstructorDecl>(afd) &&
+        afd->getDeclContext()->getSelfClassDecl())
+      type = type->withCovariantResultType();
   }
 
-  return type;
+  return type->replaceDynamicSelfType(this);
 }
 
 //===----------------------------------------------------------------------===//
@@ -884,10 +886,10 @@ Type TypeBase::adjustSuperclassMemberDeclType(const ValueDecl *baseDecl,
 OpaqueSubstitutionKind
 ReplaceOpaqueTypesWithUnderlyingTypes::shouldPerformSubstitution(
     OpaqueTypeDecl *opaque) const {
-  const auto *inContext = getContext();
   auto inModule = inContext ? inContext->getParentModule()
                             : opaque->getParentModule();
-  return shouldPerformSubstitution(opaque, inModule, contextExpansion);
+  return shouldPerformSubstitution(
+      opaque, inModule, ResilienceExpansion(contextExpansion));
 }
 OpaqueSubstitutionKind
 ReplaceOpaqueTypesWithUnderlyingTypes::shouldPerformSubstitution(
@@ -935,17 +937,6 @@ ReplaceOpaqueTypesWithUnderlyingTypes::shouldPerformSubstitution(
   return OpaqueSubstitutionKind::SubstituteNonResilientModule;
 }
 
-static Type substOpaqueTypesWithUnderlyingTypesRec(
-    Type ty, const DeclContext *inContext, ResilienceExpansion contextExpansion,
-    bool isWholeModuleContext,
-    llvm::DenseSet<ReplaceOpaqueTypesWithUnderlyingTypes::SeenDecl> &decls) {
-  ReplaceOpaqueTypesWithUnderlyingTypes replacer(inContext, contextExpansion,
-                                                 isWholeModuleContext, decls);
-  return ty.subst(replacer, replacer,
-                  SubstFlags::SubstituteOpaqueArchetypes |
-                  SubstFlags::PreservePackExpansionLevel);
-}
-
 /// Checks that \p dc has access to \p ty for the purposes of an opaque
 /// substitution described by \p kind.
 ///
@@ -966,6 +957,11 @@ static bool canSubstituteTypeInto(Type ty, const DeclContext *dc,
   if (!typeDecl) {
     return true;
   }
+
+  // Embedded has no resilient ABI boundary, so all type metadata is accessible
+  // across modules regardless of access level; the access checks below do not apply.
+  if (ty->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return true;
 
   switch (kind) {
   case OpaqueSubstitutionKind::DontSubstitute:
@@ -1002,13 +998,6 @@ static bool canSubstituteTypeInto(Type ty, const DeclContext *dc,
   llvm_unreachable("invalid substitution kind");
 }
 
-ReplaceOpaqueTypesWithUnderlyingTypes::ReplaceOpaqueTypesWithUnderlyingTypes(
-    const DeclContext *inContext, ResilienceExpansion contextExpansion,
-    bool isWholeModuleContext, llvm::DenseSet<SeenDecl> &seen)
-    : contextExpansion(contextExpansion),
-      inContextAndIsWholeModule(inContext, isWholeModuleContext),
-      seenDecls(&seen) {}
-
 Type ReplaceOpaqueTypesWithUnderlyingTypes::
 operator()(SubstitutableType *maybeOpaqueType) const {
   auto *archetype = dyn_cast<OpaqueTypeArchetypeType>(maybeOpaqueType);
@@ -1024,7 +1013,7 @@ operator()(SubstitutableType *maybeOpaqueType) const {
     return maybeOpaqueType;
   }
 
-  auto subs = decl->getUniqueUnderlyingTypeSubstitutions();
+  auto subs = decl->getUniqueUnderlyingTypeSubstitutions(typeCheckFunctionBodies);
   // If the body of the opaque decl providing decl has not been type checked we
   // don't have a underlying substitution.
   if (!subs.has_value())
@@ -1037,16 +1026,12 @@ operator()(SubstitutableType *maybeOpaqueType) const {
 
   // Check that we are allowed to substitute the underlying type into the
   // context.
-  auto inContext = this->getContext();
-  auto isContextWholeModule = this->isWholeModule();
-  auto contextExpansion = this->contextExpansion;
   if (inContext &&
       partialSubstTy.findIf(
-          [inContext, substitutionKind, isContextWholeModule,
-           contextExpansion](Type t) -> bool {
+          [&](Type t) -> bool {
             if (!canSubstituteTypeInto(t, inContext, substitutionKind,
-                                       contextExpansion,
-                                       isContextWholeModule))
+                                       ResilienceExpansion(contextExpansion),
+                                       isWholeModule))
               return true;
             return false;
           }))
@@ -1056,36 +1041,7 @@ operator()(SubstitutableType *maybeOpaqueType) const {
   // for its type arguments. We perform this substitution after checking for
   // visibility, since we do not want the result of the visibility check to
   // depend on the substitutions previously applied.
-  auto substTy = partialSubstTy.subst(outerSubs);
-
-  // If the type changed, but still contains opaque types, recur.
-  if (!substTy->isEqual(maybeOpaqueType) && substTy->hasOpaqueArchetype()) {
-    SeenDecl seenKey(decl, outerSubs);
-    if (auto *alreadySeen = this->seenDecls) {
-      // Detect substitution loops. If we find one, just bounce the original
-      // type back to the caller. This substitution will fail at runtime
-      // instead.
-      if (!alreadySeen->insert(seenKey).second) {
-        return maybeOpaqueType;
-      }
-
-      auto res = ::substOpaqueTypesWithUnderlyingTypesRec(
-          substTy, inContext, contextExpansion, isContextWholeModule,
-          *alreadySeen);
-      alreadySeen->erase(seenKey);
-      return res;
-    } else {
-      // We're the top of the stack for the recursion check. Allocate a set of
-      // opaque result type decls we've already seen for the rest of the check.
-      llvm::DenseSet<SeenDecl> seenDecls;
-      seenDecls.insert(seenKey);
-      return ::substOpaqueTypesWithUnderlyingTypesRec(
-          substTy, inContext, contextExpansion, isContextWholeModule,
-          seenDecls);
-    }
-  }
-
-  return substTy;
+  return partialSubstTy.subst(outerSubs);
 }
 
 Type swift::substOpaqueTypesWithUnderlyingTypes(Type ty,
@@ -1097,9 +1053,25 @@ Type swift::substOpaqueTypesWithUnderlyingTypes(Type ty,
   ReplaceOpaqueTypesWithUnderlyingTypes replacer(
       context.getContext(), context.getResilienceExpansion(),
       context.isWholeModuleContext());
-  SubstOptions flags = (SubstFlags::SubstituteOpaqueArchetypes |
-                        SubstFlags::PreservePackExpansionLevel);
-  return ty.subst(replacer, replacer, flags);
+  InFlightSubstitution IFS(replacer, replacer,
+                           SubstFlags::SubstituteOpaqueArchetypes |
+                           SubstFlags::PreservePackExpansionLevel);
+
+  auto substTy = ty.subst(IFS);
+
+  // FIXME: This should be a diagnostic at the source location of the innermost
+  // request or something.
+  if (IFS.wasLimitReached()) {
+    ABORT([&](auto &out) {
+      out << "Possible non-terminating type substitution detected\n\n";
+      out << "Original type:\n";
+      ty.dump(out);
+      out << "Substituted type:\n";
+      substTy.dump(out);
+    });
+  }
+
+  return substTy;
 }
 
 CanType
@@ -1109,30 +1081,43 @@ swift::substOpaqueTypesWithUnderlyingTypes(CanType ty,
       ->getCanonicalType();
 }
 
-static ProtocolConformanceRef substOpaqueTypesWithUnderlyingTypesRec(
-    ProtocolConformanceRef ref, const DeclContext *inContext,
-    ResilienceExpansion contextExpansion, bool isWholeModuleContext,
-    llvm::DenseSet<ReplaceOpaqueTypesWithUnderlyingTypes::SeenDecl> &decls) {
-  ReplaceOpaqueTypesWithUnderlyingTypes replacer(inContext, contextExpansion,
-                                                 isWholeModuleContext, decls);
-  return ref.subst(replacer, replacer,
-                   SubstFlags::SubstituteOpaqueArchetypes |
-                   SubstFlags::PreservePackExpansionLevel);
-}
-
 ProtocolConformanceRef swift::substOpaqueTypesWithUnderlyingTypes(
     ProtocolConformanceRef ref, TypeExpansionContext context) {
+  if (ref.isInvalid())
+    return ref;
+
+  if (!context.shouldLookThroughOpaqueTypeArchetypes() ||
+      !ref.getType()->hasOpaqueArchetype())
+    return ref;
+
   ReplaceOpaqueTypesWithUnderlyingTypes replacer(
       context.getContext(), context.getResilienceExpansion(),
       context.isWholeModuleContext());
-  return ref.subst(replacer, replacer,
-                   SubstFlags::SubstituteOpaqueArchetypes);
+  InFlightSubstitution IFS(replacer, replacer,
+                           SubstFlags::SubstituteOpaqueArchetypes |
+                           SubstFlags::PreservePackExpansionLevel);
+
+  auto substRef = ref.subst(IFS);
+
+  // FIXME: This should be a diagnostic at the source location of the innermost
+  // request or something.
+  if (IFS.wasLimitReached()) {
+    ABORT([&](auto &out) {
+      out << "Possible non-terminating conformance substitution detected\n\n";
+      out << "Original conformance:\n";
+      ref.dump(out);
+      out << "\nSubstituted conformance:\n";
+      substRef.dump(out);
+    });
+  }
+
+  return substRef;
 }
 
 ProtocolConformanceRef ReplaceOpaqueTypesWithUnderlyingTypes::
 operator()(InFlightSubstitution &IFS, Type maybeOpaqueType,
            ProtocolDecl *protocol) const {
-  auto archetype = dyn_cast<OpaqueTypeArchetypeType>(maybeOpaqueType);
+  auto *archetype = maybeOpaqueType->getAs<OpaqueTypeArchetypeType>();
   if (!archetype)
     return ProtocolConformanceRef::forAbstract(maybeOpaqueType, protocol);
 
@@ -1161,15 +1146,12 @@ operator()(InFlightSubstitution &IFS, Type maybeOpaqueType,
 
   // Check that we are allowed to substitute the underlying type into the
   // context.
-  auto inContext = this->getContext();
-  auto isContextWholeModule = this->isWholeModule();
-  auto contextExpansion = this->contextExpansion;
-  if (partialSubstTy.findIf(
-          [inContext, substitutionKind, isContextWholeModule,
-          contextExpansion](Type t) -> bool {
+  if (inContext &&
+      partialSubstTy.findIf(
+          [&](Type t) -> bool {
             if (!canSubstituteTypeInto(t, inContext, substitutionKind,
-                                       contextExpansion,
-                                       isContextWholeModule))
+                                       ResilienceExpansion(contextExpansion),
+                                       isWholeModule))
               return true;
             return false;
           })) {
@@ -1180,36 +1162,7 @@ operator()(InFlightSubstitution &IFS, Type maybeOpaqueType,
   auto partialSubstRef =
       subs->lookupConformance(archetype->getInterfaceType()->getCanonicalType(),
                               protocol);
-  auto substRef = partialSubstRef.subst(outerSubs);
-
-  // If the type still contains opaque types, recur.
-  if (substRef.getType()->hasOpaqueArchetype()) {
-    SeenDecl seenKey(decl, outerSubs);
-    
-    if (auto *alreadySeen = this->seenDecls) {
-      // Detect substitution loops. If we find one, just bounce the original
-      // type back to the caller. This substitution will fail at runtime
-      // instead.
-      if (!alreadySeen->insert(seenKey).second) {
-        return lookupConformance(maybeOpaqueType.subst(IFS), protocol);
-      }
-
-      auto res = ::substOpaqueTypesWithUnderlyingTypesRec(
-          substRef, inContext, contextExpansion, isContextWholeModule,
-          *alreadySeen);
-      alreadySeen->erase(seenKey);
-      return res;
-    } else {
-      // We're the top of the stack for the recursion check. Allocate a set of
-      // opaque result type decls we've already seen for the rest of the check.
-      llvm::DenseSet<SeenDecl> seenDecls;
-      seenDecls.insert(seenKey);
-      return ::substOpaqueTypesWithUnderlyingTypesRec(
-          substRef, inContext, contextExpansion, isContextWholeModule,
-          seenDecls);
-    }
-  }
-  return substRef;
+  return partialSubstRef.subst(outerSubs);
 }
 
 Type ReplaceExistentialArchetypesWithConcreteTypes::getInterfaceType(
@@ -1235,7 +1188,7 @@ Type ReplaceExistentialArchetypesWithConcreteTypes::operator()(
 
 ProtocolConformanceRef ReplaceExistentialArchetypesWithConcreteTypes::operator()(
     InFlightSubstitution &IFS, Type origType, ProtocolDecl *proto) const {
-  auto existentialArchetype = dyn_cast<ExistentialArchetypeType>(origType);
+  auto *existentialArchetype = origType->getAs<ExistentialArchetypeType>();
   if (!existentialArchetype ||
       existentialArchetype->getGenericEnvironment() != env)
     return ProtocolConformanceRef::forAbstract(origType.subst(IFS), proto);

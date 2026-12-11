@@ -1,6 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-build-swift -emit-module %S/Inputs/OpenHelpers.swift -o %t/OpenHelpers.swiftmodule
-// RUN: %target-typecheck-verify-swift -I %t
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -I %t -verify-additional-prefix swift5-
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -I %t -language-mode 4 -verify-additional-prefix swift4-
 
 import OpenHelpers
 
@@ -15,6 +16,9 @@ open open class OpenIsNotCompatibleWithOpen {} // expected-error {{duplicate mod
 open typealias OpenIsNotAllowedOnTypeAliases = Int // expected-error {{only classes and overridable class members can be declared 'open'; use 'public'}}
 open struct OpenIsNotAllowedOnStructs {} // expected-error {{only classes and overridable class members can be declared 'open'; use 'public'}}
 open enum OpenIsNotAllowedOnEnums_AtLeastNotYet {} // expected-error {{only classes and overridable class members can be declared 'open'; use 'public'}}
+
+@available(SwiftStdlib 5.1, *)
+open actor OpenIsNotAllowedOnActor {} // expected-error {{only classes and overridable class members can be declared 'open'; use 'public'}}
 
 /**** Open entities are at least public. ****/
 
@@ -53,6 +57,21 @@ open class AnOpenClass {
   open subscript(_: MarkerForOpenSubscripts) -> Int {
     return 0
   }
+  open let openLet: Int = 1
+  // expected-swift4-warning@-1 {{'let' properties are implicitly 'final'; use 'public' instead of 'open'}} {{3-7=public}}
+  // expected-swift5-error@-2 {{'let' properties are implicitly 'final'; use 'public' instead of 'open'}} {{3-7=public}}
+  open static func test() {}
+  // expected-swift4-warning@-1 {{static declarations are implicitly 'final'; use 'public' instead of 'open'}} {{3-7=public}}
+  // expected-swift5-error@-2 {{static declarations are implicitly 'final'; use 'public' instead of 'open'}} {{3-7=public}}
+}
+
+final public class NonOpenClass {
+  open func test() {}
+  // expected-swift4-warning@-1 {{members of 'final' classes are implicitly 'final'; use 'public' instead of 'open'}} {{3-7=public}}
+  // expected-swift5-error@-2 {{members of 'final' classes are implicitly 'final'; use 'public' instead of 'open'}} {{3-7=public}}
+  open static func test() {}
+  // expected-swift4-warning@-1 {{static declarations are implicitly 'final'; use 'public' instead of 'open'}} {{3-7=public}}
+  // expected-swift5-error@-2 {{static declarations are implicitly 'final'; use 'public' instead of 'open'}} {{3-7=public}}
 }
 
 internal class NonOpenClassesCanHaveOpenMembers {
@@ -118,6 +137,28 @@ public class PublicSubClass : ExternalOpenClass {
   public override subscript(index: MarkerForOpenSubscripts) -> Int {
     get { return 0 }
     set {}
+  }
+}
+
+internal struct InternalBox {
+  open class NestedOpenSubClass : ExternalOpenClass {
+    internal override func openMethod() {}
+    internal override var openProperty: Int { get{return 0} set{} }
+    internal override subscript(index: MarkerForOpenSubscripts) -> Int {
+      get { return 0 }
+      set {}
+    }
+  }
+}
+
+public struct PublicBox {
+  open class NestedOpenSubClass : ExternalOpenClass {
+    internal override func openMethod() {} // expected-error {{overriding instance method must be as accessible as the declaration it overrides}} {{5-13=open}}
+    internal override var openProperty: Int { get{return 0} set{} } // expected-error {{overriding property must be as accessible as the declaration it overrides}} {{5-13=open}}
+    internal override subscript(index: MarkerForOpenSubscripts) -> Int { // expected-error {{overriding subscript must be as accessible as the declaration it overrides}} {{5-13=open}}
+      get { return 0 }
+      set {}
+    }
   }
 }
 

@@ -19,16 +19,18 @@
 
 import Swift
 
-#if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
+#if os(anyAppleOS)
 internal import Darwin
 #elseif os(Windows)
-internal import ucrt
+internal import WinSDK
 #elseif canImport(Glibc)
 internal import Glibc
 #elseif canImport(Musl)
 internal import Musl
+#elseif canImport(Android)
+internal import Android
 #endif
-internal import BacktracingImpl.ImageFormats.Elf
+@_implementationOnly import BacktracingImpl.ImageFormats.Elf
 
 // .. Use *our* Elf definitions ................................................
 
@@ -231,25 +233,6 @@ typealias Elf64_Hash = swift.runtime.Elf64_Hash
 let elf_hash = swift.runtime.elf_hash
 
 // .. Utilities ................................................................
-
-private func realPath(_ path: String) -> String? {
-  guard let result = realpath(path, nil) else {
-    return nil
-  }
-
-  let s = String(cString: result)
-
-  free(result)
-
-  return s
-}
-
-private func dirname(_ path: String) -> Substring {
-  guard let lastSlash = path.lastIndex(of: "/") else {
-    return ""
-  }
-  return path.prefix(upTo: lastSlash)
-}
 
 private let crc32Table: [UInt32] = [
   0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f,
@@ -971,6 +954,7 @@ struct Elf64Traits: ElfTraits {
 
 // .. ElfStringSection .........................................................
 
+@available(BacktracingDT 6.2, *)
 struct ElfStringSection {
   let source: ImageSource
 
@@ -993,6 +977,8 @@ enum ElfImageError: Error {
   case wrongClass
   case badNoteName
   case badStringTableSectionIndex
+  case badProgramHeaderSize
+  case badSectionHeaderSize
 }
 
 protocol ElfSymbolProtocol: Equatable {
@@ -1016,16 +1002,7 @@ protocol ElfSymbolTableProtocol {
   func lookupSymbol(address: Traits.Address) -> Symbol?
 }
 
-protocol ElfSymbolLookupProtocol {
-  associatedtype Traits: ElfTraits
-  typealias CallSiteInfo = DwarfReader<ElfImage<Traits>>.CallSiteInfo
-  typealias SourceLocation = SymbolicatedBacktrace.SourceLocation
-
-  func lookupSymbol(address: Traits.Address) -> ImageSymbol?
-  func inlineCallSites(at address: Traits.Address) -> ArraySlice<CallSiteInfo>
-  func sourceLocation(for address: Traits.Address) throws -> SourceLocation?
-}
-
+@available(BacktracingDT 6.2, *)
 struct ElfSymbolTable<SomeElfTraits: ElfTraits>: ElfSymbolTableProtocol {
   typealias Traits = SomeElfTraits
 
@@ -1049,8 +1026,8 @@ struct ElfSymbolTable<SomeElfTraits: ElfTraits>: ElfSymbolTableProtocol {
   @_specialize(kind: full, where SomeElfTraits == Elf32Traits)
   @_specialize(kind: full, where SomeElfTraits == Elf64Traits)
   init?(image: ElfImage<Traits>) {
-    guard let strtab = image.getSection(".strtab", debug: false),
-          let symtab = image.getSection(".symtab", debug: false) else {
+    guard let strtab = image.getSection(".strtab"),
+          let symtab = image.getSection(".symtab") else {
       return nil
     }
 
@@ -1064,8 +1041,8 @@ struct ElfSymbolTable<SomeElfTraits: ElfTraits>: ElfSymbolTableProtocol {
           continue
         }
 
-        // Ignore anything undefined
-        if symbol.st_shndx == SHN_UNDEF {
+        // Ignore anything undefined or absolute
+        if symbol.st_shndx == SHN_UNDEF || symbol.st_shndx == SHN_ABS {
           continue
         }
 
@@ -1173,8 +1150,8 @@ struct ElfSymbolTable<SomeElfTraits: ElfTraits>: ElfSymbolTableProtocol {
   }
 }
 
-final class ElfImage<SomeElfTraits: ElfTraits>
-  : DwarfSource, ElfSymbolLookupProtocol {
+@available(BacktracingDT 6.2, *)
+final class ElfImage<SomeElfTraits: ElfTraits> : DwarfSource {
   typealias Traits = SomeElfTraits
   typealias SymbolTable = ElfSymbolTable<SomeElfTraits>
 
@@ -1189,6 +1166,8 @@ final class ElfImage<SomeElfTraits: ElfTraits>
   var programHeaders: [Traits.Phdr]
   var sectionHeaders: [Traits.Shdr]?
   var shouldByteSwap: Bool { return header.shouldByteSwap }
+
+  var imageBase: ImageSource.Address
 
   @_specialize(kind: full, where SomeElfTraits == Elf32Traits)
   @_specialize(kind: full, where SomeElfTraits == Elf64Traits)
@@ -1220,13 +1199,42 @@ final class ElfImage<SomeElfTraits: ElfTraits>
       return x
     }
 
+    // Entries smaller than the structures we read would overlap one another
+    let phentsize = Int(header.e_phentsize)
+    let shentsize = Int(header.e_shentsize)
+    if header.e_phnum > 0 {
+      if phentsize < MemoryLayout<Traits.Phdr>.size {
+        throw ElfImageError.badProgramHeaderSize
+      }
+    }
+    if header.e_shnum > 0 {
+      if !source.isMappedImage && shentsize < MemoryLayout<Traits.Shdr>.size {
+        throw ElfImageError.badSectionHeaderSize
+      }
+    }
+
     var phdrs: [Traits.Phdr] = []
     var phAddr = ImageSource.Address(header.e_phoff)
+    var minAddr: Traits.Address? = nil
     for _ in 0..<header.e_phnum {
       let phdr = maybeSwap(try source.fetch(from: phAddr, as: Traits.Phdr.self))
       phdrs.append(phdr)
-      phAddr += ImageSource.Address(header.e_phentsize)
+      let (nextAddr, overflow)
+        = phAddr.addingReportingOverflow(ImageSource.Address(header.e_phentsize))
+      if overflow {
+        throw ElfImageError.badProgramHeaderSize
+      }
+      phAddr = nextAddr
+
+      if phdr.p_type == .PT_LOAD {
+        if let oldMinAddr = minAddr {
+          minAddr = min(oldMinAddr, phdr.p_vaddr)
+        } else {
+          minAddr = phdr.p_vaddr
+        }
+      }
     }
+    imageBase = ImageSource.Address(exactly: minAddr ?? 0)!
     programHeaders = phdrs
 
     if source.isMappedImage {
@@ -1237,7 +1245,12 @@ final class ElfImage<SomeElfTraits: ElfTraits>
       for _ in 0..<header.e_shnum {
         let shdr = maybeSwap(try source.fetch(from: shAddr, as: Traits.Shdr.self))
         shdrs.append(shdr)
-        shAddr += ImageSource.Address(header.e_shentsize)
+        let (nextAddr, overflow)
+          = shAddr.addingReportingOverflow(ImageSource.Address(header.e_shentsize))
+        if overflow {
+          throw ElfImageError.badSectionHeaderSize
+        }
+        shAddr = nextAddr
       }
       sectionHeaders = shdrs
     }
@@ -1271,14 +1284,19 @@ final class ElfImage<SomeElfTraits: ElfTraits>
 
       mutating func startHeader() {
         let ph = image.programHeaders[hdrNdx]
+        let limit = ImageSource.Address(image.source.bytes.count)
+        let (base, size): (ImageSource.Address, ImageSource.Address)
 
         if image.source.isMappedImage {
-          noteAddr = ImageSource.Address(ph.p_vaddr)
-          noteEnd = noteAddr + ImageSource.Address(ph.p_memsz)
+          (base, size) = (ImageSource.Address(ph.p_vaddr) &- image.imageBase,
+                          ImageSource.Address(ph.p_memsz))
         } else {
-          noteAddr = ImageSource.Address(ph.p_offset)
-          noteEnd = noteAddr + ImageSource.Address(ph.p_filesz)
+          (base, size) = (ImageSource.Address(ph.p_offset),
+                          ImageSource.Address(ph.p_filesz))
         }
+        noteAddr = Swift.min(base, limit)
+        let (end, ov) = base.addingReportingOverflow(size)
+        noteEnd = ov ? limit : Swift.min(end, limit)
       }
 
       @_specialize(kind: full, where SomeElfTraits == Elf32Traits)
@@ -1307,6 +1325,12 @@ final class ElfImage<SomeElfTraits: ElfTraits>
           }
 
           do {
+            if noteEnd - noteAddr < MemoryLayout<Traits.Nhdr>.size {
+              // The segment is corrupted
+              noteAddr = noteEnd
+              continue
+            }
+
             let nhdr = maybeSwap(try image.source.fetch(from: noteAddr,
                                                         as: Traits.Nhdr.self))
 
@@ -1332,7 +1356,7 @@ final class ElfImage<SomeElfTraits: ElfTraits>
               noteAddr += 4 - (noteAddr & 3)
             }
 
-            if noteEnd - noteAddr < nhdr.n_descsz {
+            if noteAddr > noteEnd || noteEnd - noteAddr < nhdr.n_descsz {
               // The segment is probably corrupted
               noteAddr = noteEnd
               continue
@@ -1366,19 +1390,21 @@ final class ElfImage<SomeElfTraits: ElfTraits>
   }
 
   private var _uuid: [UInt8]?
-  var uuid: [UInt8]? {
-    if let uuid = _uuid {
-      return uuid
+  private var _uuidSearched = false
+  public var uuid: [UInt8]? {
+    if _uuidSearched {
+      return _uuid
     }
 
     for note in notes {
       if note.name == "GNU" && note.type == NT_GNU_BUILD_ID {
         _uuid = note.desc
-        return _uuid
+        break
       }
     }
 
-    return nil
+    _uuidSearched = true
+    return _uuid
   }
 
   private var _debugLinkCRC: UInt32?
@@ -1402,6 +1428,21 @@ final class ElfImage<SomeElfTraits: ElfTraits>
     var ehFrameHdrSection: Range?
   }
 
+  /// Get the file extent of a section.
+  ///
+  /// - Parameter shdr: The section header.
+  ///
+  /// - Returns: The start and end offsets of the section's contents, or `nil`
+  ///   if the header describes a range that overflows.
+  private func extent(
+    of shdr: Traits.Shdr
+  ) -> (base: ImageSource.Address, end: ImageSource.Address)? {
+    let base = ImageSource.Address(shdr.sh_offset)
+    let (end, overflow)
+      = base.addingReportingOverflow(ImageSource.Size(shdr.sh_size))
+    return overflow ? nil : (base, end)
+  }
+
   private var _ehFrameInfo: EHFrameInfo?
   var ehFrameInfo: EHFrameInfo? {
     if let ehFrameInfo = _ehFrameInfo {
@@ -1414,7 +1455,8 @@ final class ElfImage<SomeElfTraits: ElfTraits>
       if phdr.p_type == .PT_GNU_EH_FRAME {
         var ehFrameHdrRange: Range
         if source.isMappedImage {
-          ehFrameHdrRange = Range(base: ImageSource.Address(phdr.p_vaddr),
+          ehFrameHdrRange = Range(base: ImageSource.Address(phdr.p_vaddr)
+                                          &- imageBase,
                                   size: ImageSource.Size(phdr.p_memsz))
         } else {
           ehFrameHdrRange = Range(base: ImageSource.Address(phdr.p_offset),
@@ -1457,19 +1499,24 @@ final class ElfImage<SomeElfTraits: ElfTraits>
 
     if let sectionHeaders = sectionHeaders {
       let stringShdr = sectionHeaders[Int(header.e_shstrndx)]
-      let base = ImageSource.Address(stringShdr.sh_offset)
-      let end = base + ImageSource.Size(stringShdr.sh_size)
-      let stringSource = source[base..<end]
-      let stringSect = ElfStringSection(source: stringSource)
+      if let (base, end) = extent(of: stringShdr),
+         let stringSource = try? source[base..<end] {
+        let stringSect = ElfStringSection(source: stringSource)
 
-      for shdr in sectionHeaders {
-        guard let name = stringSect.getStringAt(index: Int(shdr.sh_name)) else {
-          continue
-        }
+        for shdr in sectionHeaders {
+          // All other fields are undefined for SHT_NULL
+          if shdr.sh_type == .SHT_NULL {
+            continue
+          }
 
-        if name == ".eh_frame" {
-          ehFrameInfo.ehFrameSection = Range(base: ImageSource.Address(shdr.sh_offset),
-                                             size: ImageSource.Size(shdr.sh_size))
+          guard let name = stringSect.getStringAt(index: Int(shdr.sh_name)) else {
+            continue
+          }
+
+          if name == ".eh_frame" {
+            ehFrameInfo.ehFrameSection = Range(base: ImageSource.Address(shdr.sh_offset),
+                                               size: ImageSource.Size(shdr.sh_size))
+          }
         }
       }
     }
@@ -1497,118 +1544,39 @@ final class ElfImage<SomeElfTraits: ElfTraits>
     return name
   }
 
-  // If we have external debug information, this points at it
-  private var _checkedDebugImage: Bool?
-  private var _debugImage: ElfImage<Traits>?
-  var debugImage: ElfImage<Traits>? {
-    if let checked = _checkedDebugImage, checked {
-      return _debugImage
-    }
-
-    let tryPath = { [self] (_ path: String) -> ElfImage<Traits>? in
-      do {
-        let fileSource = try ImageSource(path: path)
-        let image = try ElfImage<Traits>(source: fileSource)
-        _debugImage = image
-        return image
-      } catch {
-        return nil
-      }
-    }
-
-    if let uuid = uuid {
-      let uuidString = hex(uuid)
-      let uuidSuffix = uuidString.dropFirst(2)
-      let uuidPrefix = uuidString.prefix(2)
-      let path = "/usr/lib/debug/.build-id/\(uuidPrefix)/\(uuidSuffix).debug"
-      if let image = tryPath(path) {
-        _debugImage = image
-        _checkedDebugImage = true
-        return image
-      }
-    }
-
-    if let imagePath = source.path, let realImagePath = realPath(imagePath) {
-      let imageDir = dirname(realImagePath)
-      let debugLink = getDebugLink()
-      let debugAltLink = getDebugAltLink()
-
-      let tryLink = { (_ link: String) -> ElfImage<Traits>? in
-        if let image = tryPath("\(imageDir)/\(link)") {
-          return image
-        }
-        if let image = tryPath("\(imageDir)/.debug/\(link)") {
-          return image
-        }
-        if let image = tryPath("/usr/lib/debug/\(imageDir)/\(link)") {
-          return image
-        }
-        return nil
-      }
-
-      if let debugAltLink = debugAltLink, let image = tryLink(debugAltLink.link),
-         image.uuid == debugAltLink.uuid {
-        _debugImage = image
-        _checkedDebugImage = true
-        return image
-      }
-
-      if let debugLink = debugLink, let image = tryLink(debugLink.link),
-         image.debugLinkCRC == debugLink.crc {
-        _debugImage = image
-        _checkedDebugImage = true
-        return image
-      }
-    }
-
-    if let debugData = getSection(".gnu_debugdata") {
-      do {
-        let source = try ImageSource(lzmaCompressedImageSource: debugData)
-        _debugImage = try ElfImage<Traits>(source: source)
-        _checkedDebugImage = true
-        return _debugImage
-      } catch let CompressedImageSourceError.libraryNotFound(library) {
-        swift_reportWarning(0,
-                            """
-                              swift-runtime: warning: \(library) not found, \
-                              unable to decode the .gnu_debugdata section in \
-                              \(imageName)
-                              """)
-      } catch {
-      }
-    }
-
-    _checkedDebugImage = true
-    return nil
-  }
-
   /// Find the named section and return an ImageSource pointing at it.
   ///
   /// In general, the section may be compressed or even in a different image;
-  /// this is particularly the case for debug sections.  We will only attempt
-  /// to look for other images if `debug` is `true`.
+  /// this is particularly the case for debug sections.
   @_specialize(kind: full, where SomeElfTraits == Elf32Traits)
   @_specialize(kind: full, where SomeElfTraits == Elf64Traits)
-  func getSection(_ name: String, debug: Bool = false) -> ImageSource? {
+  func getSection(_ name: String) -> ImageSource? {
     if let sectionHeaders = sectionHeaders {
       let zname = ".z" + name.dropFirst()
       let stringShdr = sectionHeaders[Int(header.e_shstrndx)]
       do {
-        let base = ImageSource.Address(stringShdr.sh_offset)
-        let end = base + ImageSource.Size(stringShdr.sh_size)
-        let stringSource = source[base..<end]
+        guard let (stringBase, stringEnd) = extent(of: stringShdr) else {
+          return nil
+        }
+        let stringSource = try source[stringBase..<stringEnd]
         let stringSect = ElfStringSection(source: stringSource)
 
         for shdr in sectionHeaders {
+          // All other fields are undefined for SHT_NULL
+          if shdr.sh_type == .SHT_NULL {
+            continue
+          }
+
           guard let sname
                   = stringSect.getStringAt(index: Int(shdr.sh_name)) else {
             continue
           }
 
           if name == sname {
-            let base = ImageSource.Address(shdr.sh_offset)
-            let end = base + ImageSource.Size(shdr.sh_size)
-            let subSource = source[base..<end]
+            guard let (base, end) = extent(of: shdr) else {
+              continue
+            }
+            let subSource = try source[base..<end]
 
             if (shdr.sh_flags & Traits.Shdr.Flags(SHF_COMPRESSED)) != 0 {
               return try ImageSource(elfCompressedImageSource: subSource,
@@ -1619,9 +1587,10 @@ final class ElfImage<SomeElfTraits: ElfTraits>
           }
 
           if zname == sname {
-            let base = ImageSource.Address(shdr.sh_offset)
-            let end = base + ImageSource.Size(shdr.sh_size)
-            let subSource = source[base..<end]
+            guard let (base, end) = extent(of: shdr) else {
+              continue
+            }
+            let subSource = try source[base..<end]
 
             return try ImageSource(gnuCompressedImageSource: subSource)
           }
@@ -1635,10 +1604,6 @@ final class ElfImage<SomeElfTraits: ElfTraits>
                               """)
       } catch {
       }
-    }
-
-    if debug, let image = debugImage {
-      return image.getSection(name)
     }
 
     return nil
@@ -1660,12 +1625,12 @@ final class ElfImage<SomeElfTraits: ElfTraits>
       return nil
     }
 
-    guard let link = try? section.fetchString(from: 0) else {
+    guard let (link, linkCount) = try? section.fetchString(from: 0),
+          let link else {
       return nil
     }
 
-    let nullIndex = ImageSource.Address(link.utf8.count)
-    let crcIndex = (nullIndex + 4) & ~3
+    let crcIndex = (ImageSource.Address(linkCount) + 3) & ~3
 
     guard let unswappedCrc = try? section.fetch(
             from: crcIndex, as: UInt32.self
@@ -1689,13 +1654,12 @@ final class ElfImage<SomeElfTraits: ElfTraits>
       return nil
     }
 
-    guard let link = try? section.fetchString(from: 0) else {
+    guard let (link, linkCount) = try? section.fetchString(from: 0),
+          let link else {
       return nil
     }
 
-    let nullIndex = link.utf8.count
-
-    let uuid = [UInt8](section.bytes[(nullIndex + 1)...])
+    let uuid = [UInt8](section.bytes[linkCount...])
 
     return DebugAltLinkInfo(link: link, uuid: uuid)
   }
@@ -1720,51 +1684,19 @@ final class ElfImage<SomeElfTraits: ElfTraits>
   }
 
   var _symbolTable: SymbolTable? = nil
-  var symbolTable: SymbolTable { return _getSymbolTable(debug: false) }
+  var symbolTable: SymbolTable { return _getSymbolTable() }
 
-  func _getSymbolTable(debug: Bool) -> SymbolTable {
+  func _getSymbolTable() -> SymbolTable {
     if let table = _symbolTable {
       return table
     }
 
-    let debugTable: SymbolTable?
-    if !debug, let debugImage = debugImage {
-      debugTable = debugImage._getSymbolTable(debug: true)
-        as any ElfSymbolTableProtocol
-        as? SymbolTable
-    } else {
-      debugTable = nil
-    }
-
-    guard let localTable = SymbolTable(image: self) else {
-      // If we have no symbol table, try the debug image
-      let table = debugTable ?? SymbolTable()
-      _symbolTable = table
-      return table
-    }
-
-    // Check if we have a debug image; if we do, get its symbol table and
-    // merge it with this one.  This means that it doesn't matter which
-    // symbols have been stripped in both images.
-    if let debugTable = debugTable {
-      let merged = localTable.merged(with: debugTable)
-      _symbolTable = merged
-      return merged
-    }
-
-    _symbolTable = localTable
-    return localTable
+    let table = SymbolTable(image: self) ?? SymbolTable()
+    _symbolTable = table
+    return table
   }
 
-  public func lookupSymbol(address: Traits.Address) -> ImageSymbol? {
-    let relativeAddress = address - Traits.Address(baseAddress)
-    guard let symbol = symbolTable.lookupSymbol(address: relativeAddress) else {
-      return nil
-    }
-
-    return ImageSymbol(name: symbol.name,
-                       offset: Int(relativeAddress - symbol.value))
-  }
+  static var pathSeparator: String { "/" }
 
   func getDwarfSection(_ section: DwarfSection) -> ImageSource? {
     switch section {
@@ -1802,39 +1734,13 @@ final class ElfImage<SomeElfTraits: ElfTraits>
   func inlineCallSites(
     at address: Traits.Address
   ) -> ArraySlice<CallSiteInfo> {
-    guard let callSiteInfo = dwarfReader?.inlineCallSites else {
+    guard let dwarfReader else {
       return [][0..<0]
     }
 
-    var min = 0
-    var max = callSiteInfo.count
-
-    while min < max {
-      let mid = min + (max - min) / 2
-      let callSite = callSiteInfo[mid]
-
-      if callSite.lowPC <= address && callSite.highPC > address {
-        var first = mid, last = mid
-        while first > 0
-                && callSiteInfo[first - 1].lowPC <= address
-                && callSiteInfo[first - 1].highPC > address {
-          first -= 1
-        }
-        while last < callSiteInfo.count - 1
-                && callSiteInfo[last + 1].lowPC <= address
-                && callSiteInfo[last + 1].highPC > address {
-          last += 1
-        }
-
-        return callSiteInfo[first...last]
-      } else if callSite.highPC <= address {
-        min = mid + 1
-      } else if callSite.lowPC > address {
-        max = mid
-      }
-    }
-
-    return []
+    return dwarfReader.lookupInlineCallSites(
+      at: DwarfReader<ElfImage>.Address(address)
+    )
   }
 
   typealias SourceLocation = SymbolicatedBacktrace.SourceLocation
@@ -1842,37 +1748,19 @@ final class ElfImage<SomeElfTraits: ElfTraits>
   func sourceLocation(
     for address: Traits.Address
   ) throws -> SourceLocation? {
-    var result: SourceLocation? = nil
-    var prevState: DwarfLineNumberState? = nil
-    guard let dwarfReader = dwarfReader else {
+    guard let dwarfReader else {
       return nil
     }
-    for ndx in 0..<dwarfReader.lineNumberInfo.count {
-      var info = dwarfReader.lineNumberInfo[ndx]
-      try info.executeProgram { (state, done) in
-        if let oldState = prevState,
-           address >= oldState.address && address < state.address {
-          result = SourceLocation(
-            path: oldState.path,
-            line: oldState.line,
-            column: oldState.column
-          )
-          done = true
-        }
-
-        if state.endSequence {
-          prevState = nil
-        } else {
-          prevState = state
-        }
-      }
-    }
-
-    return result
+    return try dwarfReader.sourceLocation(
+      for: DwarfReader<ElfImage>.Address(address)
+    )
   }
 }
 
+@available(BacktracingDT 6.2, *)
 typealias Elf32Image = ElfImage<Elf32Traits>
+
+@available(BacktracingDT 6.2, *)
 typealias Elf64Image = ElfImage<Elf64Traits>
 
 // .. Checking for ELF images ..................................................
@@ -1880,12 +1768,13 @@ typealias Elf64Image = ElfImage<Elf64Traits>
 /// Test if there is a valid ELF image at the specified address; if there is,
 /// extract the address range for the text segment and the UUID, if any.
 @_specialize(kind: full, where R == UnsafeLocalMemoryReader)
-#if os(macOS) || os(Linux)
+#if os(macOS) || os(Linux) || os(Android)
 @_specialize(kind: full, where R == RemoteMemoryReader)
 #endif
-#if os(Linux)
+#if os(Linux) || os(Android)
 @_specialize(kind: full, where R == MemserverMemoryReader)
 #endif
+@available(BacktracingDT 6.2, *)
 func getElfImageInfo<R: MemoryReader>(at address: R.Address,
                                       using reader: R)
   -> (endOfText: R.Address, uuid: [UInt8]?)?
@@ -1918,14 +1807,15 @@ func getElfImageInfo<R: MemoryReader>(at address: R.Address,
 
 @_specialize(kind: full, where R == UnsafeLocalMemoryReader, Traits == Elf32Traits)
 @_specialize(kind: full, where R == UnsafeLocalMemoryReader, Traits == Elf64Traits)
-#if os(macOS) || os(Linux)
+#if os(macOS) || os(Linux) || os(Android)
 @_specialize(kind: full, where R == RemoteMemoryReader, Traits == Elf32Traits)
 @_specialize(kind: full, where R == RemoteMemoryReader, Traits == Elf64Traits)
 #endif
-#if os(Linux)
+#if os(Linux) || os(Android)
 @_specialize(kind: full, where R == MemserverMemoryReader, Traits == Elf32Traits)
 @_specialize(kind: full, where R == MemserverMemoryReader, Traits == Elf64Traits)
 #endif
+@available(BacktracingDT 6.2, *)
 func getElfImageInfo<R: MemoryReader, Traits: ElfTraits>(
   at address: R.Address,
   using reader: R,
@@ -1952,79 +1842,223 @@ func getElfImageInfo<R: MemoryReader, Traits: ElfTraits>(
   var endOfText = address
   var uuid: [UInt8]? = nil
 
+  // The program header entries must be big enough to hold a header, otherwise
+  // they overlap one another and the header's fields are meaningless
+  if header.e_phnum > 0
+       && Int(header.e_phentsize) < MemoryLayout<Traits.Phdr>.size {
+    return nil
+  }
+
+  // Align a note offset to a multiple of four bytes; returns nil on overflow
+  func align4(_ addr: ImageSource.Address) -> ImageSource.Address? {
+    let pad = (4 - (addr & 3)) & 3
+    let (result, overflow) = addr.addingReportingOverflow(pad)
+    return overflow ? nil : result
+  }
+
   // Find the last loadable executable segment, and scan for PT_NOTE
   // segments that contain the UUID
-  var phAddr = ImageSource.Address(address) + ImageSource.Size(header.e_phoff)
+  let (firstPhAddr, phOverflow)
+    = address.addingReportingOverflow(ImageSource.Size(header.e_phoff))
+  if phOverflow {
+    return nil
+  }
+
+  // Segment addresses are relative to the lowest PT_LOAD address, which is
+  // zero for PIE/shared objects but the (absolute) load address for
+  // fixed-address executables.
+  var imageBase = ImageSource.Address(0)
+  do {
+    var scanAddr = firstPhAddr
+    var minVaddr: ImageSource.Address? = nil
+    for _ in 0..<header.e_phnum {
+      let phdr = maybeSwap(try reader.fetch(from: scanAddr,
+                                            as: Traits.Phdr.self))
+      if phdr.p_type == .PT_LOAD {
+        let vaddr = ImageSource.Address(phdr.p_vaddr)
+        minVaddr = minVaddr.map { min($0, vaddr) } ?? vaddr
+      }
+      let (nextAddr, overflow)
+        = scanAddr.addingReportingOverflow(ImageSource.Address(header.e_phentsize))
+      if overflow {
+        break
+      }
+      scanAddr = nextAddr
+    }
+    imageBase = minVaddr ?? 0
+  }
+
+  var phAddr = firstPhAddr
   for _ in 0..<header.e_phnum {
     let phdr = maybeSwap(try reader.fetch(from: phAddr, as: Traits.Phdr.self))
-    if phdr.p_type == .PT_LOAD && (phdr.p_flags & PF_X) != 0 {
-      endOfText = max(endOfText, address + ImageSource.Address(phdr.p_vaddr)
-                                   + ImageSource.Size(phdr.p_memsz))
-    }
-    if phdr.p_type == .PT_NOTE {
-      var noteAddr = address + ImageSource.Address(phdr.p_vaddr)
-      let noteEnd = noteAddr + ImageSource.Size(phdr.p_memsz)
 
-      while noteAddr < noteEnd {
-        let nhdr = maybeSwap(try reader.fetch(
-                               from: noteAddr, as: Traits.Nhdr.self))
+    // Ignore segments whose extent can't be represented
+    let vaddr = ImageSource.Address(phdr.p_vaddr)
+    let (segStart, startOverflow) = vaddr < imageBase
+      ? (address, true)
+      : address.addingReportingOverflow(vaddr - imageBase)
+    let (segEnd, endOverflow)
+      = segStart.addingReportingOverflow(ImageSource.Size(phdr.p_memsz))
 
-        noteAddr += ImageSource.Size(MemoryLayout<Traits.Nhdr>.size)
+    if !startOverflow && !endOverflow {
+      if phdr.p_type == .PT_LOAD && (phdr.p_flags & PF_X) != 0 {
+        endOfText = max(endOfText, segEnd)
+      }
+      if phdr.p_type == .PT_NOTE {
+        var noteAddr = segStart
+        let noteEnd = segEnd
 
-        if noteEnd - noteAddr < nhdr.n_namesz {
-          // This segment is probably corrupted, so skip it
-          noteAddr = noteEnd
-          continue
-        }
-
-        var isBuildId = false
-        let nameLen = nhdr.n_namesz > 0 ? nhdr.n_namesz - 1 : 0
-
-        // Test if this is a "GNU" NT_GNU_BUILD_ID note
-        if nameLen == 3 {
-          let byte0 = try reader.fetch(from: noteAddr, as: UInt8.self)
-          let byte1 = try reader.fetch(from: noteAddr + 1, as: UInt8.self)
-          let byte2 = try reader.fetch(from: noteAddr + 2, as: UInt8.self)
-
-          if byte0 == 0x47 && byte1 == 0x4e && byte2 == 0x55 &&
-               UInt32(nhdr.n_type) == NT_GNU_BUILD_ID {
-            isBuildId = true
+        while noteAddr < noteEnd {
+          if noteEnd - noteAddr < MemoryLayout<Traits.Nhdr>.size {
+            // This segment is corrupted, so skip it
+            break
           }
-        }
 
-        noteAddr += ImageSource.Size(nhdr.n_namesz)
-        if (noteAddr & 3) != 0 {
-          noteAddr += 4 - (noteAddr & 3)
-        }
+          let nhdr = maybeSwap(try reader.fetch(
+                                 from: noteAddr, as: Traits.Nhdr.self))
 
-        if noteEnd - noteAddr < nhdr.n_descsz {
-          // Corrupted segment, skip
-          noteAddr = noteEnd
-          continue
-        }
+          noteAddr += ImageSource.Size(MemoryLayout<Traits.Nhdr>.size)
 
-        if isBuildId {
-          uuid = try reader.fetch(from: noteAddr,
-                                  count: Int(nhdr.n_descsz),
-                                  as: UInt8.self)
-        }
+          if noteEnd - noteAddr < nhdr.n_namesz {
+            // This segment is probably corrupted, so skip it
+            break
+          }
 
-        noteAddr += ImageSource.Size(nhdr.n_descsz)
-        if (noteAddr & 3) != 0 {
-          noteAddr += 4 - (noteAddr & 3)
+          var isBuildId = false
+          let nameLen = nhdr.n_namesz > 0 ? nhdr.n_namesz - 1 : 0
+
+          // Test if this is a "GNU" NT_GNU_BUILD_ID note
+          if nameLen == 3 {
+            let byte0 = try reader.fetch(from: noteAddr, as: UInt8.self)
+            let byte1 = try reader.fetch(from: noteAddr + 1, as: UInt8.self)
+            let byte2 = try reader.fetch(from: noteAddr + 2, as: UInt8.self)
+
+            if byte0 == 0x47 && byte1 == 0x4e && byte2 == 0x55 &&
+                 UInt32(nhdr.n_type) == NT_GNU_BUILD_ID {
+              isBuildId = true
+            }
+          }
+
+          noteAddr += ImageSource.Size(nhdr.n_namesz)
+          guard let descAddr = align4(noteAddr),
+                descAddr <= noteEnd,
+                noteEnd - descAddr >= nhdr.n_descsz else {
+            // Corrupted segment, skip
+            break
+          }
+          noteAddr = descAddr
+
+          if isBuildId {
+            uuid = try reader.fetch(from: noteAddr,
+                                    count: Int(nhdr.n_descsz),
+                                    as: UInt8.self)
+          }
+
+          noteAddr += ImageSource.Size(nhdr.n_descsz)
+          guard let nextAddr = align4(noteAddr) else {
+            break
+          }
+          noteAddr = nextAddr
         }
       }
     }
 
-    phAddr += ImageSource.Address(header.e_phentsize)
+    let (nextPhAddr, nextOverflow)
+      = phAddr.addingReportingOverflow(ImageSource.Address(header.e_phentsize))
+    if nextOverflow {
+      break
+    }
+    phAddr = nextPhAddr
   }
 
   return (endOfText: endOfText, uuid: uuid)
 }
 
+// .. SymbolSource .............................................................
+
+@available(BacktracingDT 6.2, *)
+extension ElfImage: SymbolSource {
+  func lookupSymbol(address: SymbolSource.Address) -> SymbolSource.Symbol? {
+    let relativeAddress = Traits.Address(address - baseAddress)
+    guard let symbol = symbolTable.lookupSymbol(address: relativeAddress) else {
+      return nil
+    }
+
+    guard let offset = Int(exactly: relativeAddress - symbol.value) else {
+      return nil
+    }
+    let size = Int(exactly: symbol.size) ?? Int.max
+
+    return SymbolSource.Symbol(
+      name: symbol.name,
+      offset: offset,
+      size: size
+    )
+  }
+
+  func sourceLocation(
+    for address: SymbolSource.Address
+  ) -> SymbolSource.SourceLocation? {
+    guard let dwarfReader else {
+      return nil
+    }
+    return try? dwarfReader.sourceLocation(
+      for: DwarfReader<ElfImage>.Address(address)
+    )
+  }
+
+  func inlineCallSites(
+    at address: SymbolSource.Address
+  ) -> Array<SymbolSource.CallSiteInfo> {
+    guard let dwarfReader else {
+      return []
+    }
+
+    var result: [SymbolSource.CallSiteInfo] = []
+    for site in dwarfReader.lookupInlineCallSites(
+          at: DwarfReader<ElfImage>.Address(address)
+        ) {
+      result.append(SymbolSource.CallSiteInfo(rawName: site.rawName,
+                                              name: site.name,
+                                              location: SourceLocation(
+                                                path: site.filename,
+                                                line: site.line,
+                                                column: site.column
+                                              )))
+    }
+
+    return result
+  }
+}
+
+// .. SymbolLocator.Image ......................................................
+
+@_spi(SymbolLocation)
+@available(BacktracingDT 6.2, *)
+extension ElfImage: SymbolLocator.Image {
+
+  public var name: String? {
+    guard let path = self.path else {
+      return nil
+    }
+    let (_, filename) = splitpath(path)
+    return String(filename)
+  }
+
+  public var path: String? {
+    return source.path
+  }
+
+  public var age: UInt32? {
+    return nil
+  }
+
+}
+
 // .. Testing ..................................................................
 
 @_spi(ElfTest)
+@available(BacktracingDT 6.2, *)
 public func testElfImageAt(path: String) -> Bool {
   guard let source = try? ImageSource(path: path) else {
     print("\(path) was not accessible")
@@ -2052,14 +2086,8 @@ public func testElfImageAt(path: String) -> Bool {
       print("  uuid: <no uuid>")
     }
 
-    if let debugImage = elfImage.debugImage {
-      print("  debug image: \(debugImage.imageName)")
-    } else {
-      print("  debug image: <none>")
-    }
-
     for section in debugSections {
-      if let _ = elfImage.getSection(section, debug: true) {
+      if let _ = elfImage.getSection(section) {
         print("  \(section): found")
       } else {
         print("  \(section): not found")
@@ -2076,14 +2104,8 @@ public func testElfImageAt(path: String) -> Bool {
       print("  uuid: <no uuid>")
     }
 
-    if let debugImage = elfImage.debugImage {
-      print("  debug image: \(debugImage.imageName)")
-    } else {
-      print("  debug image: <none>")
-    }
-
     for section in debugSections {
-      if let _ = elfImage.getSection(section, debug: true) {
+      if let _ = elfImage.getSection(section) {
         print("  \(section): found")
       } else {
         print("  \(section): not found")
@@ -2094,5 +2116,42 @@ public func testElfImageAt(path: String) -> Bool {
   } else {
     print("\(path) is not an ELF image")
     return false
+  }
+}
+
+/// Run the ELF parsing code over an in-memory image and describe the result.
+///
+/// - Parameter bytes: The contents of a 64-bit ELF file.
+///
+/// - Returns: A one-line summary of what the parser made of the image.
+@_spi(ElfTest)
+@available(BacktracingDT 6.2, *)
+public func testElfImage(bytes: [UInt8]) -> String {
+  return bytes.withUnsafeBytes { buf in
+    var result: [String] = []
+
+    let source = ImageSource(unowned: buf, isMappedImage: false)
+    if let image = try? Elf64Image(source: source) {
+      result.append("image: loaded")
+
+      let uuid = image.uuid
+      _ = image.uuid
+      _ = image.ehFrameInfo
+      _ = image.getSection(".debug_info")
+      _ = image.lookupSymbol(address: 0)
+      result.append("uuid: \(uuid.map { hex($0) } ?? "none")")
+    } else {
+      result.append("image: rejected")
+    }
+
+    let base = UInt64(UInt(bitPattern: buf.baseAddress))
+    if let info = getElfImageInfo(at: base, using: UnsafeLocalMemoryReader()) {
+      result.append("info: endOfText=base+\(info.endOfText - base)")
+      result.append("info-uuid: \(info.uuid.map { hex($0) } ?? "none")")
+    } else {
+      result.append("info: none")
+    }
+
+    return result.joined(separator: ", ")
   }
 }

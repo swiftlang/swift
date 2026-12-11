@@ -58,11 +58,7 @@ struct NCNEHolder : ~Copyable, ~Escapable {
     borrowing get {
       _overrideLifetime(NCNE(p), borrowing: self)
     }
-    // CHECK-LABEL: sil{{.*}} @$s9accessors10NCNEHolderV10ncneBorrowAA4NCNEVvM : $@yield_once @convention(method) (@lifetime(copy 0) @inout NCNEHolder) -> @lifetime(borrow 0) @yields @inout NCNE {
-    @_lifetime(self: copy self)
-    set {
-      p = newValue._p
-    }
+    // No setter: a getter that borrows 'self' cannot be combined with a setter.
   }
 
   // this cannot be public in order to synthesize the _read accessor.
@@ -77,5 +73,25 @@ struct NCNEHolder : ~Copyable, ~Escapable {
     set {
       p = newValue._p
     }
+  }
+}
+
+protocol NEProjecting: ~Escapable {
+  associatedtype Projected: ~Escapable
+
+  var projected: Projected {
+    @_lifetime(borrow self)
+    get
+  }
+}
+
+// The getter synthesized for an 'unsafeAddress' accessor loads from an address
+// projected out of the borrowed 'self', so it borrows 'self'.
+struct NEAddressed: ~Escapable, NEProjecting {
+  let _p: UnsafeRawPointer
+
+  var projected: NE {
+    // CHECK-LABEL: sil hidden [transparent] @$s9accessors11NEAddressedV9projectedAA2NEVvg : $@convention(method) (@guaranteed NEAddressed) -> @lifetime(borrow 0) @owned NE {
+    unsafeAddress { fatalError() }
   }
 }

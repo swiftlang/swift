@@ -81,12 +81,10 @@ static void _buildNameForMetadata(const Metadata *type,
 #if SWIFT_OBJC_INTEROP
   if (type->getKind() == MetadataKind::Class) {
     auto classType = static_cast<const ClassMetadata *>(type);
-    // Look through artificial subclasses.
-    while (classType->isTypeMetadata() && classType->isArtificialSubclass())
-      classType = classType->Superclass;
-
-    // Ask the Objective-C runtime to name ObjC classes.
-    if (!classType->isTypeMetadata()) {
+    // Ask the Objective-C runtime to name ObjC classes. isTypeMetadata should
+    // always be true here (pure ObjC classes get ObjCClassWrappers), but check
+    // it just to be sure.
+    if (!classType->isTypeMetadata() || !classType->getDescription()) {
       result += class_getName(classType);
       return;
     }
@@ -269,12 +267,7 @@ swift::swift_getFunctionFullNameFromMangledName(
       return TypeNamePair{nullptr, 0};
   }
 
-  // Read-only lookup failed, we may need to demangle and cache the entry.
-  // We have to copy the string to be able to refer to it "forever":
-  auto copy = (char *)malloc(mangledNameLength);
-  memcpy(copy, mangledNameStart, mangledNameLength);
-  mangledName = StringRef(copy, mangledNameLength);
-
+  // Read-only lookup failed. Demangle and cache the entry.
   std::string demangled;
   StackAllocatedDemangler<1024> Dem;
   NodePointer node = Dem.demangleSymbol(mangledName);
@@ -363,6 +356,11 @@ swift::swift_getFunctionFullNameFromMangledName(
   }
   demangled += ")";
 
+  // We have to copy the string to be able to refer to it "forever":
+  auto copy = (char *)malloc(mangledNameLength);
+  memcpy(copy, mangledNameStart, mangledNameLength);
+  llvm::StringRef copiedMangledName(copy, mangledNameLength);
+
   // We have to copy the string to be able to refer to it;
   auto size = demangled.size();
   auto result = (char *)malloc(size + 1);
@@ -372,7 +370,15 @@ swift::swift_getFunctionFullNameFromMangledName(
   {
     LazyMutex::ScopedLock guard(MangledToPrettyFunctionNameCacheLock);
 
-    cache.insert({mangledName, {result, size}});
+    auto [it, inserted] = cache.insert({copiedMangledName, {result, size}});
+    if (!inserted) {
+      // We raced with another thread and lost. Free our data and return theirs.
+      free(copy);
+      free(result);
+      return {it->second.first, it->second.second};
+    }
+
+    // Successfully inserted into the cache. Return our cached value.
     return TypeNamePair{result, size};
   }
 }
@@ -731,6 +737,9 @@ findDynamicValueAndType(OpaqueValue *value, const Metadata *type,
                                      outValue, outType, inoutCanTake, false,
                                      isTargetExistentialMetatype);
     }
+    case ExistentialTypeRepresentation::COM:
+      swift::fatalError(/*flags=*/0,
+                        "A COM interface cannot be bridged to Objective-C without an explicit object-model projection");
     }
   }
 
@@ -843,7 +852,10 @@ swift_dynamicCastMetatypeToObjectUnconditional(const Metadata *metatype,
 static const void *
 _dynamicCastUnknownClassToExistential(const void *object,
                                     const ExistentialTypeMetadata *targetType) {
-  // FIXME: check superclass constraint here.
+  if (auto *superclass = targetType->getSuperclassConstraint()) {
+    if (swift_dynamicCastUnknownClass(object, superclass) == nullptr)
+      return nullptr;
+  }
 
   for (auto protocol : targetType->getProtocols()) {
     switch (protocol.getDispatchStrategy()) {
@@ -964,6 +976,19 @@ swift_dynamicCastUnknownClassUnconditionalImpl(const void *object,
   }
 }
 
+void swift::TARGET_TYPE_IS_NULL() {
+  swift::fatalError(0, "dynamic cast to a NULL type: the target type metadata "
+                       "is null. This usually means a type the compiler "
+                       "referred to by mangled name could not be resolved at "
+                       "run time.\n");
+}
+
+void swift::SOURCE_TYPE_IS_NULL() {
+  swift::fatalError(0, "dynamic cast from a NULL type: the source type "
+                       "metadata is null.\n");
+}
+
+
 /******************************************************************************/
 /********************************* Metatypes **********************************/
 /******************************************************************************/
@@ -971,6 +996,10 @@ swift_dynamicCastUnknownClassUnconditionalImpl(const void *object,
 static const Metadata *
 swift_dynamicCastMetatypeImpl(const Metadata *sourceType,
                               const Metadata *targetType) {
+  if (!targetType)
+    TARGET_TYPE_IS_NULL();
+  if (!sourceType)
+    SOURCE_TYPE_IS_NULL();
   auto origSourceType = sourceType;
 
   // Identical types always succeed
@@ -1062,6 +1091,10 @@ swift_dynamicCastMetatypeUnconditionalImpl(
     const Metadata *sourceType,
     const Metadata *targetType,
     const char *file, unsigned line, unsigned column) {
+  if (!targetType)
+    TARGET_TYPE_IS_NULL();
+  if (!sourceType)
+    SOURCE_TYPE_IS_NULL();
   auto origSourceType = sourceType;
 
   // Identical types always succeed
@@ -1170,6 +1203,9 @@ static void unwrapExistential(OpaqueValue *src,
                               bool &isOutOfLine,
                               bool &canTake) {
   switch (srcType->getRepresentation()) {
+    case ExistentialTypeRepresentation::COM:
+      swift::fatalError(/*flags=*/0,
+                        "A COM interface cannot be bridged to Objective-C without an explicit object-model projection");
     case ExistentialTypeRepresentation::Class: {
       auto classContainer =
         reinterpret_cast<ClassExistentialContainer*>(src);

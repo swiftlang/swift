@@ -9,7 +9,7 @@ func checkSendable(_: @Sendable () -> ()) {}
 struct NotAutomaticallySendableAndNotUsedAsSendable: ~Copyable {}
 
 @_rawLayout(size: 4, alignment: 4)
-struct NotAutomaticallySendable: ~Copyable {} // expected-note{{}}
+struct NotAutomaticallySendable: ~Copyable {} // expected-note{{consider making struct 'NotAutomaticallySendable' conform to the 'Sendable' protocol}}
 
 func testNotAutomaticallySendable() {
     let s = NotAutomaticallySendable()

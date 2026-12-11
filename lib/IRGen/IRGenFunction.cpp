@@ -16,7 +16,6 @@
 //===----------------------------------------------------------------------===//
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/IRGenOptions.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceLoc.h"
 #include "swift/IRGen/Linking.h"
 #include "llvm/IR/Instructions.h"
@@ -27,6 +26,7 @@
 
 #include "Callee.h"
 #include "Explosion.h"
+#include "GenConcurrency.h"
 #include "GenPointerAuth.h"
 #include "IRGenDebugInfo.h"
 #include "IRGenFunction.h"
@@ -161,14 +161,36 @@ llvm::Value *IRGenFunction::emitAllocRawCall(llvm::Value *size,
                             {size, alignMask}, name);
 }
 
+/// Emit a typed 'raw' allocation, which has no heap pointer and is
+/// not guaranteed to be zero-initialized.
+llvm::Value *IRGenFunction::emitAllocRawTypedCall(
+    llvm::Value *size, llvm::Value *alignMask, llvm::Value *typeDescriptor,
+    const llvm::Twine &name) {
+  return emitAllocatingCall(*this, IGM.getAllocRawTypedFunctionPointer(),
+                            {size, alignMask, typeDescriptor}, name);
+}
+
 /// Emit a heap allocation.
-llvm::Value *IRGenFunction::emitAllocObjectCall(llvm::Value *metadata,
-                                                llvm::Value *size,
-                                                llvm::Value *alignMask,
-                                                const llvm::Twine &name) {
+llvm::Value *IRGenFunction::emitAllocObjectCall(
+    llvm::Value *metadata, llvm::Value *size, llvm::Value *alignMask,
+    std::optional<uint64_t> mallocTypeId, const llvm::Twine &name) {
+  if (mallocTypeId) {
+    auto descriptorConst = llvm::ConstantInt::get(IGM.Int64Ty, *mallocTypeId);
+    return emitAllocObjectTypedCall(metadata, size, alignMask, descriptorConst,
+                                    name);
+  }
   // For now, all we have is swift_allocObject.
   return emitAllocatingCall(*this, IGM.getAllocObjectFunctionPointer(),
                             {metadata, size, alignMask}, name);
+}
+
+/// Emit a typed heap allocation.
+llvm::Value *IRGenFunction::emitAllocObjectTypedCall(
+    llvm::Value *metadata, llvm::Value *size, llvm::Value *alignMask,
+    llvm::Value *typeDescriptor, const llvm::Twine &name) {
+  // For now, all we have is swift_allocObjectTyped.
+  return emitAllocatingCall(*this, IGM.getAllocObjectTypedFunctionPointer(),
+                            {metadata, size, alignMask, typeDescriptor}, name);
 }
 
 llvm::Value *IRGenFunction::emitInitStackObjectCall(llvm::Value *metadata,
@@ -198,10 +220,29 @@ llvm::Value *IRGenFunction::emitVerifyEndOfLifetimeCall(llvm::Value *object,
 }
 
 void IRGenFunction::emitAllocBoxCall(llvm::Value *typeMetadata,
+                                      std::optional<uint64_t> mallocTypeId,
                                       llvm::Value *&box,
                                       llvm::Value *&valueAddress) {
+  if (mallocTypeId) {
+    auto *descriptorConst =
+        llvm::ConstantInt::get(IGM.Int64Ty, *mallocTypeId);
+    return emitAllocBoxTypedCall(typeMetadata, descriptorConst, box,
+                                 valueAddress);
+  }
   llvm::CallInst *call =
       Builder.CreateCall(IGM.getAllocBoxFunctionPointer(), typeMetadata);
+  call->addFnAttr(llvm::Attribute::NoUnwind);
+
+  box = Builder.CreateExtractValue(call, 0);
+  valueAddress = Builder.CreateExtractValue(call, 1);
+}
+
+void IRGenFunction::emitAllocBoxTypedCall(llvm::Value *typeMetadata,
+                                          llvm::Value *typeDescriptor,
+                                          llvm::Value *&box,
+                                          llvm::Value *&valueAddress) {
+  llvm::CallInst *call = Builder.CreateCall(
+      IGM.getAllocBoxTypedFunctionPointer(), {typeMetadata, typeDescriptor});
   call->addFnAttr(llvm::Attribute::NoUnwind);
 
   box = Builder.CreateExtractValue(call, 0);
@@ -215,6 +256,21 @@ void IRGenFunction::emitMakeBoxUniqueCall(llvm::Value *box,
                                           llvm::Value *&outValueAddress) {
   llvm::CallInst *call = Builder.CreateCall(
       IGM.getMakeBoxUniqueFunctionPointer(), {box, typeMetadata, alignMask});
+  call->addFnAttr(llvm::Attribute::NoUnwind);
+
+  outBox = Builder.CreateExtractValue(call, 0);
+  outValueAddress = Builder.CreateExtractValue(call, 1);
+}
+
+void IRGenFunction::emitMakeBoxUniqueTypedCall(llvm::Value *box,
+                                               llvm::Value *typeMetadata,
+                                               llvm::Value *alignMask,
+                                               llvm::Value *typeDescriptor,
+                                               llvm::Value *&outBox,
+                                               llvm::Value *&outValueAddress) {
+  llvm::CallInst *call = Builder.CreateCall(
+      IGM.getMakeBoxUniqueTypedFunctionPointer(),
+      {box, typeMetadata, alignMask, typeDescriptor});
   call->addFnAttr(llvm::Attribute::NoUnwind);
 
   outBox = Builder.CreateExtractValue(call, 0);
@@ -264,6 +320,16 @@ void IRGenFunction::emitDeallocRawCall(llvm::Value *pointer,
                               {pointer, size, alignMask});
 }
 
+/// Emit a typed 'raw' deallocation, which has no heap pointer and is not
+/// guaranteed to be zero-initialized.
+void IRGenFunction::emitDeallocRawTypedCall(llvm::Value *pointer,
+                                            llvm::Value *size,
+                                            llvm::Value *alignMask,
+                                            llvm::Value *typeDescriptor) {
+  return emitDeallocatingCall(*this, IGM.getDeallocRawTypedFunctionPointer(),
+                              {pointer, size, alignMask, typeDescriptor});
+}
+
 void IRGenFunction::emitTSanInoutAccessCall(llvm::Value *address) {
   auto fn = IGM.getTSanInoutAccessFunctionPointer();
 
@@ -299,7 +365,7 @@ static unsigned getBaseMachOPlatformID(const llvm::Triple &TT) {
   case llvm::Triple::XROS:
     return llvm::MachO::PLATFORM_XROS;
   default:
-    return /*Unknown platform*/ 0;
+    return llvm::MachO::PLATFORM_UNKNOWN;
   }
 }
 
@@ -307,11 +373,18 @@ llvm::Value *
 IRGenFunction::emitTargetOSVersionAtLeastCall(llvm::Value *major,
                                               llvm::Value *minor,
                                               llvm::Value *patch) {
-  auto fn = IGM.getPlatformVersionAtLeastFunctionPointer();
+  // compiler-rt in the NDK does not include __isPlatformVersionAtLeast
+  // but only __isOSVersionAtLeast
+  if (IGM.Triple.isAndroid()) {
+    auto fn = IGM.getOSVersionAtLeastFunctionPointer();
+    return Builder.CreateCall(fn, {major, minor, patch});
+  } else {
+    auto fn = IGM.getPlatformVersionAtLeastFunctionPointer();
 
-  llvm::Value *platformID =
-    llvm::ConstantInt::get(IGM.Int32Ty, getBaseMachOPlatformID(IGM.Triple));
-  return Builder.CreateCall(fn, {platformID, major, minor, patch});
+    llvm::Value *platformID =
+      llvm::ConstantInt::get(IGM.Int32Ty, getBaseMachOPlatformID(IGM.Triple));
+    return Builder.CreateCall(fn, {platformID, major, minor, patch});
+  }
 }
 
 llvm::Value *
@@ -404,7 +477,7 @@ llvm::Value *IRGenFunction::emitLoadOfCompactFunctionPointer(
 void IRGenFunction::emitFakeExplosion(const TypeInfo &type,
                                       Explosion &explosion) {
   if (!isa<LoadableTypeInfo>(type)) {
-    explosion.add(llvm::UndefValue::get(type.getStorageType()->getPointerTo()));
+    explosion.add(llvm::UndefValue::get(IGM.PtrTy));
     return;
   }
 
@@ -412,7 +485,7 @@ void IRGenFunction::emitFakeExplosion(const TypeInfo &type,
   for (auto &element : schema) {
     llvm::Type *elementType;
     if (element.isAggregate()) {
-      elementType = element.getAggregateType()->getPointerTo();
+      elementType = IGM.PtrTy;
     } else {
       elementType = element.getScalarType();
     }
@@ -465,13 +538,12 @@ Address IRGenFunction::emitAddressAtOffset(llvm::Value *base, Offset offset,
     Size objectSize(IGM.DataLayout.getTypeAllocSize(objectTy));
     if (byteOffset.isMultipleOf(objectSize)) {
       // Cast to T*.
-      auto objectPtrTy = objectTy->getPointerTo();
-      base = Builder.CreateBitCast(base, objectPtrTy);
+      base = Builder.CreateBitCast(base, IGM.PtrTy);
 
       // GEP to the slot, computing the index as a signed number.
       auto scaledIndex =
         int64_t(byteOffset.getValue()) / int64_t(objectSize.getValue());
-      auto indexValue = IGM.getSize(Size(scaledIndex));
+      auto indexValue = llvm::ConstantInt::getSigned(IGM.SizeTy, scaledIndex);
       auto slotPtr = Builder.CreateInBoundsGEP(objectTy, base, indexValue);
 
       return Address(slotPtr, objectTy, objectAlignment);
@@ -480,7 +552,7 @@ Address IRGenFunction::emitAddressAtOffset(llvm::Value *base, Offset offset,
 
   // GEP to the slot.
   auto offsetValue = offset.getAsValue(*this);
-  auto slotPtr = emitByteOffsetGEP(base, offsetValue, objectTy);
+  auto slotPtr = emitByteOffsetGEP(base, offsetValue);
   return Address(slotPtr, objectTy, objectAlignment);
 }
 
@@ -508,30 +580,18 @@ llvm::CallInst *IRBuilder::CreateNonMergeableTrap(IRGenModule &IGM,
     }
   }
 
-  if (IGM.IRGen.Opts.shouldOptimize() && !IGM.IRGen.Opts.MergeableTraps) {
-    // Emit unique side-effecting inline asm calls in order to eliminate
-    // the possibility that an LLVM optimization or code generation pass
-    // will merge these blocks back together again. We emit an empty asm
-    // string with the side-effect flag set, and with a unique integer
-    // argument for each cond_fail we see in the function.
-    llvm::IntegerType *asmArgTy = IGM.Int32Ty;
-    llvm::Type *argTys = {asmArgTy};
-    llvm::FunctionType *asmFnTy =
-        llvm::FunctionType::get(IGM.VoidTy, argTys, false /* = isVarArg */);
-    llvm::InlineAsm *inlineAsm =
-        llvm::InlineAsm::get(asmFnTy, "", "n", true /* = SideEffects */);
-    CreateAsmCall(inlineAsm,
-                  llvm::ConstantInt::get(asmArgTy, NumTrapBarriers++));
-  }
-
   // Emit the trap instruction.
-  llvm::Function *trapIntrinsic =
-      llvm::Intrinsic::getDeclaration(&IGM.Module, llvm::Intrinsic::trap);
+  llvm::Function *trapIntrinsic = llvm::Intrinsic::getOrInsertDeclaration(
+      &IGM.Module, llvm::Intrinsic::trap);
   if (EnableTrapDebugInfo && IGM.DebugInfo && !failureMsg.empty()) {
     IGM.DebugInfo->addFailureMessageToCurrentLoc(*this, failureMsg);
   }
   auto Call = IRBuilderBase::CreateCall(trapIntrinsic, {});
   setCallingConvUsingCallee(Call);
+
+  if (IGM.IRGen.Opts.shouldOptimize() && !IGM.IRGen.Opts.MergeableTraps) {
+    Call->addFnAttr(llvm::Attribute::NoMerge);
+  }
 
   if (!IGM.IRGen.Opts.TrapFuncName.empty()) {
     auto A = llvm::Attribute::get(getContext(), "trap-func-name",
@@ -633,7 +693,7 @@ static llvm::Value *emitLoadOfResumeContextFromTask(IRGenFunction &IGF,
   return resumeContext;
 }
 
-static Address emitLoadOfContinuationContext(IRGenFunction &IGF,
+Address irgen::emitLoadOfContinuationContext(IRGenFunction &IGF,
                                              llvm::Value *continuation) {
   auto ptr = emitLoadOfResumeContextFromTask(IGF, continuation);
   ptr = IGF.Builder.CreateBitCast(ptr, IGF.IGM.ContinuationAsyncContextPtrTy);
@@ -641,14 +701,21 @@ static Address emitLoadOfContinuationContext(IRGenFunction &IGF,
                  IGF.IGM.getAsyncContextAlignment());
 }
 
-static Address emitAddrOfContinuationNormalResultPointer(IRGenFunction &IGF,
+Address irgen::emitAddrOfContinuationErrorType(IRGenFunction &IGF,
+                                               Address context) {
+  assert(context.getType() == IGF.IGM.ContinuationAsyncContextPtrTy);
+  auto offset = 2 * IGF.IGM.getPointerSize();
+  return IGF.Builder.CreateStructGEP(context, 1, offset);
+}
+
+Address irgen::emitAddrOfContinuationNormalResultPointer(IRGenFunction &IGF,
                                                          Address context) {
   assert(context.getType() == IGF.IGM.ContinuationAsyncContextPtrTy);
   auto offset = 5 * IGF.IGM.getPointerSize();
   return IGF.Builder.CreateStructGEP(context, 4, offset);
 }
 
-static Address emitAddrOfContinuationErrorResultPointer(IRGenFunction &IGF,
+Address irgen::emitAddrOfContinuationErrorResultPointer(IRGenFunction &IGF,
                                                         Address context) {
   assert(context.getType() == IGF.IGM.ContinuationAsyncContextPtrTy);
   auto offset = 4 * IGF.IGM.getPointerSize();
@@ -656,13 +723,14 @@ static Address emitAddrOfContinuationErrorResultPointer(IRGenFunction &IGF,
 }
 
 void IRGenFunction::emitGetAsyncContinuation(SILType resumeTy,
-                                             StackAddress resultAddr,
+                                             Address resultAddr,
                                              Explosion &out,
                                              bool canThrow) {
   // A continuation is just a reference to the current async task,
   // parked with a special context:
   //
   // struct ContinuationAsyncContext : AsyncContext {
+  //   uintptr_t errorType;
   //   std::atomic<size_t> awaitSynchronization;
   //   SwiftError *errResult;
   //   Result *result;
@@ -702,13 +770,14 @@ void IRGenFunction::emitGetAsyncContinuation(SILType resumeTy,
   //   lifetime.end within the await after we take from the slot.
   auto normalResultAddr =
     emitAddrOfContinuationNormalResultPointer(*this, continuationContext);
-  if (!resultAddr.getAddress().isValid()) {
+  if (!resultAddr.isValid()) {
     auto &resumeTI = getTypeInfo(resumeTy);
     resultAddr =
-      resumeTI.allocateStack(*this, resumeTy, "async.continuation.result");
+      resumeTI.allocateStack(*this, resumeTy, "async.continuation.result")
+        .getAddress();
   }
   Builder.CreateStore(Builder.CreateBitOrPointerCast(
-                            resultAddr.getAddress().getAddress(),
+                            resultAddr.getAddress(),
                             IGM.OpaquePtrTy),
                       normalResultAddr);
 
@@ -878,8 +947,7 @@ void IRGenFunction::emitAwaitAsyncContinuation(
     auto &resumeTI = cast<LoadableTypeInfo>(getTypeInfo(resumeTy));
     auto resultStorageTy = resumeTI.getStorageType();
     auto resultAddr =
-        Address(Builder.CreateBitOrPointerCast(resultAddrVal,
-                                               resultStorageTy->getPointerTo()),
+        Address(Builder.CreateBitOrPointerCast(resultAddrVal, IGM.PtrTy),
                 resultStorageTy, resumeTI.getFixedAlignment());
     resumeTI.loadAsTake(*this, resultAddr, outDirectResult);
   }
@@ -893,25 +961,34 @@ void IRGenFunction::emitResumeAsyncContinuationReturning(
                         llvm::Value *continuation, llvm::Value *srcPtr,
                         SILType valueTy, bool throwing) {
   continuation = Builder.CreateBitCast(continuation, IGM.SwiftTaskPtrTy);
-  auto &valueTI = getTypeInfo(valueTy);
-  Address srcAddr = valueTI.getAddressForPointer(srcPtr);
-
-  // Extract the destination value pointer and cast it from an opaque
-  // pointer type.
-  Address context = emitLoadOfContinuationContext(*this, continuation);
-  auto destPtrAddr = emitAddrOfContinuationNormalResultPointer(*this, context);
-  auto destPtr = Builder.CreateBitCast(Builder.CreateLoad(destPtrAddr),
-                                     valueTI.getStorageType()->getPointerTo());
-  Address destAddr = valueTI.getAddressForPointer(destPtr);
-
-  valueTI.initializeWithTake(*this, destAddr, srcAddr, valueTy,
-                             /*outlined*/ false, /*zeroizeIfSensitive=*/ true);
+  emitInitializeAsyncContinuationResult(continuation, srcPtr, valueTy);
 
   auto call = Builder.CreateCall(
       throwing ? IGM.getContinuationThrowingResumeFunctionPointer()
                : IGM.getContinuationResumeFunctionPointer(),
       {continuation});
   call->setCallingConv(IGM.SwiftCC);
+}
+
+void IRGenFunction::emitInitializeAsyncContinuationResult(
+    llvm::Value *continuation, llvm::Value *srcPtr, SILType valueTy) {
+  continuation = Builder.CreateBitCast(continuation, IGM.SwiftTaskPtrTy);
+  auto &valueTI = getTypeInfo(valueTy);
+  Address srcAddr = valueTI.getAddressForPointer(srcPtr);
+
+  // Extract the destination value pointer and cast it from an opaque pointer
+  // type.
+  //
+  // A split continuation is created in another frame, laid out exactly as a
+  // task.
+  Address context = emitLoadOfContinuationContext(*this, continuation);
+  auto destPtrAddr = emitAddrOfContinuationNormalResultPointer(*this, context);
+  auto destPtr =
+      Builder.CreateBitCast(Builder.CreateLoad(destPtrAddr), IGM.PtrTy);
+  Address destAddr = valueTI.getAddressForPointer(destPtr);
+
+  valueTI.initializeWithTake(*this, destAddr, srcAddr, valueTy,
+                             /*outlined*/ false, /*zeroizeIfSensitive=*/ true);
 }
 
 void IRGenFunction::emitResumeAsyncContinuationThrowing(

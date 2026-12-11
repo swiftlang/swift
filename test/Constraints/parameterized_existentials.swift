@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -disable-availability-checking
+// RUN: %target-typecheck-verify-swift -target %target-swift-5.7-abi-triple
 
 protocol P<A> {
   associatedtype A
@@ -8,7 +8,7 @@ protocol P<A> {
 
 func f1(x: any P) -> any P<Int> {
   // FIXME: Bad diagnostic
-  return x // expected-error {{type of expression is ambiguous without a type annotation}}
+  return x // expected-error {{failed to produce diagnostic for expression}}
 }
 
 func f2(x: any P<Int>) -> any P {
@@ -48,8 +48,27 @@ func h2(x: (any P<Int>)?) -> (any P)? {
 
 func h3(x: (any P<Int>)?) -> (any P<String>)? {
   return x // expected-error {{cannot convert return expression of type '(any P<Int>)?' to return type '(any P<String>)?'}}
+  // expected-note@-1 {{arguments to generic parameter 'Wrapped' ('any P<Int>' and 'any P<String>') are expected to be equal}}
 }
 
 func generic1<T>(x: any P<T>) -> T {
   return x.f()
 }
+
+protocol P2<T> {
+  associatedtype T
+}
+
+final class P2Class<T> {}
+
+func makeP2<T>() -> any P2<T> {
+  P2Class<T>() // expected-error {{return expression of type 'P2Class<T>' does not conform to 'P2'}}
+}
+
+struct Conformer<A>: P {
+  init(_ x: A) {}
+  func f() -> A {}
+}
+// Make sure we don't emit a bogus "cannot convert value of type '_.A' to specified type 'Int'"
+let _: any P<Int> = Conformer(undefined)
+// expected-error@-1 {{cannot find 'undefined' in scope}}

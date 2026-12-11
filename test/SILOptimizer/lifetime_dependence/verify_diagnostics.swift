@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend %s -emit-sil \
+// RUN: %target-swift-frontend -primary-file %s -parse-as-library -emit-sil \
 // RUN:   -o /dev/null \
 // RUN:   -verify \
 // RUN:   -sil-verify-all \
@@ -8,7 +8,6 @@
 // RUN:   -enable-experimental-feature Lifetimes \
 // RUN:   -enable-experimental-feature AddressableParameters
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_Lifetimes
 // REQUIRES: swift_feature_AddressableParameters
 
@@ -38,9 +37,19 @@ func useA(_:A){}
 
 public struct NE : ~Escapable {}
 
+public struct NCE : ~Copyable & ~Escapable {}
+
 public struct NEImmortal: ~Escapable {
   @_lifetime(immortal)
   public init() {}
+}
+
+struct CNE<T: ~Escapable>: ~Escapable {
+    let ne: T
+    @_lifetime(copy ne)
+    init(ne: T) {
+        self.ne = ne
+    }
 }
 
 class C {}
@@ -121,6 +130,23 @@ struct TestDeinitCallsAddressor: ~Copyable, ~Escapable {
   }
 }
 
+struct NCBuffer: ~Copyable {
+  fileprivate let buffer: UnsafeMutableRawBufferPointer
+
+  public init() {
+    let ptr = UnsafeMutableRawPointer.init(bitPattern: 0)
+    self.buffer = UnsafeMutableRawBufferPointer(start: ptr, count: 0)
+  }
+
+  public var bytes: Span<UInt8> {
+    @_lifetime(borrow self)
+    borrowing get {
+      let span: Span<UInt8> = Span(_unsafeBytes: self.buffer.bytes)
+      return span
+    }
+  }
+}
+
 // Test a borrowed dependency on an address
 @_lifetime(immortal)
 public func testGenericDep<T: ~Escapable>(type: T.Type) -> T {
@@ -148,11 +174,11 @@ public struct ImplicitAccessors {
 public struct NoncopyableImplicitAccessors : ~Copyable & ~Escapable {
   public var ne: NE
 
-  public var neComputedBorrow: NE {
-    @_lifetime(borrow self)
+  public var neComputedCopy: NE {
+    @_lifetime(copy self)
     get { ne }
 
-    @_lifetime(&self)
+    @_lifetime(self: copy newValue)
     set {
       ne = newValue
     }
@@ -191,6 +217,19 @@ func testClosureCapture1(_ a: HasMethods) {
    */
 }
 
+public struct InlineInt: BitwiseCopyable {
+  var val: UInt64
+
+  var span: RawSpan {
+    @_addressableSelf
+    @_lifetime(borrow self) borrowing get {
+      let buf = UnsafeRawBufferPointer(start: UnsafeRawPointer(Builtin.addressOfBorrow(val)), count: 1)
+      let span = RawSpan(_unsafeBytes: buf)
+      return unsafe _overrideLifetime(span, borrowing: val)
+    }
+  }
+}
+
 // =============================================================================
 // Indirect ~Escapable results
 // =============================================================================
@@ -205,13 +244,6 @@ func testIndirectNonForwardedResult<T>(arg1: GNE<T>, arg2: GNE<T>) -> GNE<T> {
   // expected-error @-1{{lifetime-dependent variable 'arg2' escapes its scope}}
   // expected-note  @-2{{it depends on the lifetime of argument 'arg2'}}
   forward(arg2) // expected-note {{this use causes the lifetime-dependent value to escape}}
-}
-
-func testIndirectClosureResult<T>(f: () -> GNE<T>) -> GNE<T> {
-  f()
-  // expected-error @-1{{lifetime-dependent variable '$return_value' escapes its scope}}
-  // expected-note  @-3{{it depends on the lifetime of argument '$return_value'}}
-  // expected-note  @-3{{this use causes the lifetime-dependent value to escape}}
 }
 
 // =============================================================================
@@ -273,4 +305,295 @@ func testSwitchAddr<T>(holder: inout Holder, t: T) {
   var mutableView = addressOnlyMutableView(holder: &holder, with: t)! // expected-error {{overlapping accesses to 'holder', but modification requires exclusive access; consider copying to a local variable}}
   mutate(&holder) // expected-note {{conflicting access is here}}
   mutableView.modify()
+}
+
+// =============================================================================
+// Throwing
+// =============================================================================
+
+@available(Span 0.1, *)
+func mutableSpanMayThrow(_: borrowing MutableSpan<Int>) throws {}
+
+@available(Span 0.1, *)
+func testSpanMayThrow(buffer: inout [Int]) {
+  let bufferSpan = buffer.mutableSpan
+  try! mutableSpanMayThrow(bufferSpan)
+}
+
+// =============================================================================
+// inout
+// =============================================================================
+
+@available(Span 0.1, *)
+func inoutToImmortal(_ s: inout RawSpan) {
+  let tmp = RawSpan(_unsafeBytes: UnsafeRawBufferPointer(start: nil, count: 0))
+  s = _overrideLifetime(tmp, borrowing: ())
+}
+
+// rdar://192215241 ([lifedep] Miscompilation due to undiagnosed escaping span assigned to an immortal property)
+//
+// 'self: copy self' does not allow 'self' to depend on a borrow of its own storage.
+@available(Span 0.1, *)
+struct InoutSelfSpanHolder: ~Escapable {
+  var view: Span<UInt8>
+  var owned: [UInt8]
+
+  @_lifetime(immortal)
+  init(owned: [UInt8]) { view = Span(); self.owned = owned }
+
+  @_lifetime(self: copy self)
+  mutating func repoint() { // expected-error{{lifetime-dependent variable 'self' escapes its scope}}
+    view = owned.span // expected-note{{it depends on this scoped access to variable 'self'}}
+  } // expected-note{{this use causes the lifetime-dependent value to escape}}
+}
+
+// =============================================================================
+// addressable dependencies
+// =============================================================================
+
+@available(Span 0.1, *)
+var values: InlineArray<_, Int> = [0, 1, 2]
+
+@available(Span 0.1, *)
+func getValues() -> InlineArray<3, Int> { values }
+
+// Test a trivial global variable used by addressableForDependencies (InlineArray.span). This either requires a direct address
+// to the global or it requires extension of the local stack allocation by LifetimeDependenceScopeFixup.
+//
+// rdar://159680262 ([nonescapable] diagnose dependence on a temporary copy of a global array)
+@available(Span 0.1, *)
+func readGlobalSpan() -> Int {
+  let span = values.span
+  return span[3]
+}
+
+// Test a trivial global variable used by addressableForDependencies (InlineArray.span).
+//
+// TODO: This will no longer be an error when SILGen passes a direct address to the global instead of a temporary stack
+// allocation: rdar://151320168 ([nonescapable] support immortal span over global array)
+@available(Span 0.1, *)
+@_lifetime(immortal)
+func returnGlobalSpan() -> Span<Int> {
+  let span = values.span // expected-error{{lifetime-dependent variable 'span' escapes its scope}}
+  // expected-note@-1{{it depends on this scoped access to variable 'values'}}
+  return span // expected-note{{this use causes the lifetime-dependent value to escape}}
+}
+
+// Test a trivial temporary stack allocation used by addressableForDependencies
+// (InlineArray.span). LifetimeDependenceScopeFixup needs to extend the local stack allocation.
+@available(Span 0.1, *)
+func readTempSpan() -> Int {
+  let span = getValues().span
+  return span[3]
+}
+
+// Test a trivial temporary stack allocation used by addressableForDependencies (InlineArray.span). This illegally
+// returns an address into a temporary.
+@available(Span 0.1, *)
+@_lifetime(immortal)
+func returnTempSpan() -> Span<Int> {
+  let span = getValues().span // expected-error{{lifetime-dependent variable 'span' escapes its scope}}
+  // expected-note@-1{{it depends on the lifetime of this parent value}}
+  return span // expected-note{{this use causes the lifetime-dependent value to escape}}
+}
+
+// Test a trivial temporary stack allocation used by an addressable parameter
+// (Borrow.init). LifetimeDependenceScopeFixup needs to extend the local stack allocation.
+@available(Span 0.1, *)
+func readTempBorrow() -> Int {
+  let borrow = Borrow(3)
+  return borrow[]
+}
+
+// Test a trivial temporary stack allocation used by an addressable parameter (Borrow.init). This illegally returns an
+// address into a temporary.
+@available(Span 0.1, *)
+@_lifetime(immortal)
+func returnTempBorrow() -> Borrow<Int> {
+  let span = Borrow(3) // expected-error{{lifetime-dependent variable 'span' escapes its scope}}
+  // expected-note@-1{{it depends on the lifetime of this parent value}}
+  return span // expected-note{{this use causes the lifetime-dependent value to escape}}
+}
+
+// Test dependence on the temporary stack address of a trivial value. computeAddressableRange must extend the lifetime
+// of 'inline' into the unreachable.
+//
+// This test requires InlineInt to be a trivial value defined in this module so that inline.span generates:
+//
+//     %temp = alloc_stack
+//     store %arg to [trivial] temp
+//     apply %get_span(%temp)
+//
+// If we use InlineArray instead, we get a store_borrow, which is a completely different situation.
+func test(inline: InlineInt) {
+  inline.span.withUnsafeBytes { _ = $0 }
+}
+
+// =============================================================================
+// Closures
+//
+// TODO: Add more diagnostic tests when implementing closure context
+// dependencies, including SILOptimizer diagnostic tests such as the one this
+// originated as.
+// =============================================================================
+
+func takesEscapingClosure(_: @escaping ()->()) {}
+
+/// Test an autoclosure that invokes a mutable method where `Self: ~Escapable`.
+/// The @inout_aliasable argument has an implicit @_lifetime(capture: copy capture),
+/// and no begin_access [dynamic] is present in the closure.
+extension MutableSpan {
+  @_lifetime(self: copy self)
+  public mutating func canUpdate() -> Bool { return true }
+
+  @_lifetime(self: copy self)
+  public mutating func testAutoclosure(z: Bool) -> Bool {
+    if z && canUpdate() {
+      return true
+    }
+    return false
+  }
+}
+
+/// '_overrideLifetime(arg, copying: ())' quiets the diagnostics on the caller side. But, when diagnosing the closure
+/// body itself, lifetime analysis must handle the boxed value.
+///
+/// rdar://170592353 (lifetime-dependent variable 'overriddenLifetime' escapes its scope)
+func testMutableCapture(arg: consuming NCE, action: @escaping (inout NCE) -> ()) {
+  var item = _overrideLifetime(arg, copying: ())
+  takesEscapingClosure {
+    action(&item)
+  }
+}
+
+// Explicit dependence on a nonescaping closure context.
+@_lifetime(body)
+func testBasicExplicitClosureDependency(body: () -> NE) -> NE {
+  return body()
+}
+
+// Implicit dependence on a nonescaping closure context.
+func testBasicClosureDependency(body: () -> NE) -> NE {
+  return body()
+}
+
+// Implicit dependence on a nonescaping closure context. The result is escaping in the current generic context, so
+// should not be diagnosed as an escape.
+func testIndirectClosureResult<T>(f: () -> CNE<T>) -> CNE<T> {
+  return f()
+}
+
+// =============================================================================
+// Local variable analysis - address uses
+// =============================================================================
+
+func dynamicCastGood<T>(_ span: Span<T>) {
+  if let intSpan = span as? Span<Int> {
+    _ = intSpan
+  }
+}
+
+@_lifetime(immortal)
+func dynamicCastBad<T>(_ span: Span<T>) -> Span<Int> {
+  if let intSpan = span as? Span<Int> { // expected-error{{lifetime-dependent variable 'intSpan' escapes its scope}}
+    // expected-note @-2{{it depends on the lifetime of argument 'span'}}
+    return intSpan // expected-note{{this use causes the lifetime-dependent value to escape}}
+  }
+  return Span<Int>()
+}
+
+
+struct Wrapper<T: BitwiseCopyable>: ~Escapable {
+  private let span: Span<T>
+
+  @_lifetime(copy span)
+  init(span: borrowing Span<T>) {
+    self.span = copy span
+  }
+}
+
+struct SuperWrapper<T: BitwiseCopyable>: ~Escapable {
+  private let wrapper: Wrapper<T>
+
+  // An extra field forces a projection on 'self' within the initializer without any access scope.
+  var depth: Int = 0
+
+  // Make sure that LocalVariableUtils can successfully analyze 'self'. That's required to determine that the assignment
+  // of `wrapper` is returned without escaping
+  @_lifetime(copy span)
+  init(span: borrowing Span<T>) {
+    self.wrapper = Wrapper(span: span)
+  }
+}
+
+// =============================================================================
+// Static accessors
+// =============================================================================
+
+@available(Span 0.1, *)
+struct TestStaticProperty {
+  static let staticArray = [0, 1]
+
+  static let staticSpan = staticArray.span
+}
+
+@available(Span 0.1, *)
+class TestStaticClassProperty {
+  static let staticArray = [0, 1]
+
+  static let staticSpan = staticArray.span
+}
+
+// =============================================================================
+// Builtin.Borrow
+// =============================================================================
+
+// rdar://176564359 ([nonescapable] support Builtin.makeBorrow in lifetime diagnostics)
+struct TestBuiltinBorrowInit<T: ~Copyable & ~Escapable>: ~Escapable {
+  private let ref: Builtin.Borrow<T>
+
+  @_lifetime(borrow target)
+  init(_ target: borrowing T) {
+    self.ref = Builtin.makeBorrow(target)
+  }
+}
+
+// =============================================================================
+// Reassignment
+// =============================================================================
+
+// Test reassignment of a lifetime-dependent variable to a value that depends on a narrower scope.
+@available(Span 0.1, *)
+struct UniqueArray: ~Copyable {
+  var ptr: UnsafeMutablePointer<Int>
+
+  init() {
+    ptr = .allocate(capacity: 1)
+  }
+
+  var mutableSpan: MutableSpan<Int> {
+    @_lifetime(&self)
+    mutating get {
+      MutableSpan(_unsafeStart: ptr, count: 1)
+    }
+  }
+
+  deinit {
+    ptr.deallocate()
+  }
+}
+
+@available(Span 0.1, *)
+func useSpan(_: borrowing MutableSpan<Int>) {}
+
+@available(Span 0.1, *)
+func testReassignFromNarrowerScope() {
+  var ms = MutableSpan<Int>() // expected-error{{lifetime-dependent variable 'ms' escapes its scope}}
+  useSpan(ms)
+
+  do {
+    var ua = UniqueArray()
+    ms = ua.mutableSpan // expected-note{{it depends on this scoped access to variable 'ua'}}
+  }
+  useSpan(ms) // expected-note{{this use of the lifetime-dependent value is out of scope}}
 }

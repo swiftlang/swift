@@ -63,6 +63,7 @@ enum CastConsumptionKindEncoding : uint8_t {
   SIL_CAST_CONSUMPTION_TAKE_ON_SUCCESS,
   SIL_CAST_CONSUMPTION_COPY_ON_SUCCESS,
   SIL_CAST_CONSUMPTION_BORROW_ALWAYS,
+  SIL_CAST_CONSUMPTION_TEST_ONLY,
 };
 
 enum class KeyPathComponentKindEncoding : uint8_t {
@@ -79,6 +80,24 @@ enum class KeyPathComputedComponentIdKindEncoding : uint8_t {
   Property,
   Function,
   DeclRef,
+};
+
+enum class ExtraStringFlavor : uint8_t {
+  /// asmname attributes
+  AsmName,
+  /// section attribute
+  Section,
+  /// wasm import module name for @_extern(wasm)
+  WasmImportModule,
+  /// wasm import field/name for @_extern(wasm)
+  WasmImportName,
+  /// @_target string
+  TargetFeatures,
+};
+
+enum class IsNestedEncoding : uint8_t {
+  IsNotNested,
+  IsNested,
 };
 
 /// The record types within the "sil-index" block.
@@ -107,6 +126,7 @@ namespace sil_index_block {
     SIL_PROPERTY_OFFSETS,
     SIL_DIFFERENTIABILITY_WITNESS_NAMES,
     SIL_DIFFERENTIABILITY_WITNESS_OFFSETS,
+    SIL_ASM_NAMES,
   };
 
   using ListLayout = BCGenericRecordLayout<
@@ -147,6 +167,8 @@ namespace sil_block {
     SIL_INST_NO_OPERAND,
     SIL_VTABLE,
     SIL_VTABLE_ENTRY,
+    SIL_VTABLE_CONFORMANCE_ENTRY,
+    SIL_VTABLE_NO_CONFORMANCE_ENTRY,
     SIL_GLOBALVAR,
     SIL_INIT_EXISTENTIAL,
     SIL_WITNESS_TABLE,
@@ -186,7 +208,16 @@ namespace sil_block {
     SIL_SOURCE_LOC_REF,
     SIL_DEBUG_VALUE_DELIMITER,
     SIL_DEBUG_VALUE,
+    SIL_EXTRA_STRING,
+    SIL_DEBUG_RECONSTRUCTION_BLOCK,
+    SIL_STAGE,
   };
+
+  /// The module's SIL stage floor, written once at the head of the block, as a
+  /// single unabbreviated value. A function record carries its own stage, which
+  /// may be ahead of this one.
+  ///
+  /// The block has no abbrev ID left for this record. See writeSILBlock.
 
   using SILInstNoOperandLayout = BCRecordLayout<
     SIL_INST_NO_OPERAND,
@@ -205,6 +236,16 @@ namespace sil_block {
     SILVTableEntryKindField,  // Kind
     BCFixed<1>, // NonOverridden
     BCArray<ValueIDField> // SILDeclRef
+  >;
+
+  using VTableConformanceEntry = BCRecordLayout<
+    SIL_VTABLE_CONFORMANCE_ENTRY,
+    ProtocolConformanceIDField // ID of conformance
+  >;
+
+  using VTableNoConformanceEntry = BCRecordLayout<
+    SIL_VTABLE_NO_CONFORMANCE_ENTRY,
+    DeclIDField  // ProtocolDecl
   >;
 
   using MoveOnlyDeinitLayout = BCRecordLayout<
@@ -294,8 +335,12 @@ namespace sil_block {
     BCFixed<2>,          // serialized
     BCFixed<1>,          // Is this a declaration.
     BCFixed<1>,          // Is this a let variable.
+    BCFixed<1>,          // Is this marked as "used".
+    BCFixed<2>,          // code generation model
+    BCVBR<8>,            // # of trailing records
     TypeIDField,
-    DeclIDField
+    DeclIDField,
+    ModuleIDField        // Parent ModuleDecl *
   >;
 
   using DifferentiabilityWitnessLayout = BCRecordLayout<
@@ -304,6 +349,7 @@ namespace sil_block {
     SILLinkageField,            // Linkage
     BCFixed<1>,                 // Is declaration?
     BCFixed<2>,                 // Is serialized?
+    BCFixed<1>,                 // Is default?    
     DifferentiabilityKindField, // Differentiability kind
     GenericSignatureIDField,    // Derivative function generic signature
     DeclIDField,                // JVP function name
@@ -333,11 +379,10 @@ namespace sil_block {
   using SILDebugValueLayout = BCRecordLayout<
     SIL_DEBUG_VALUE,
 
-    SILTypeCategoryField, /// operand type category
     SILTypeCategoryField, /// debug var type category
-    BCFixed<11>,          /// poison, movableValueDebuginfo, trace,
-                          /// hasDebugVar, isLet, isDenseMapSingleton(two
-                          /// bits), hasSource, hasLoc, hasExpr
+    BCFixed<9>,           /// hasReconstructionBlock, movableValueDebuginfo,
+                          /// trace, hasDebugVar, isLet, hasType,
+                          /// hasScope, hasLoc, hasExpr
     BCArray<ValueIDField> /// operand info: operand, type, debug var info:
                           /// name, argno, optional stuff: typeid
   >;
@@ -345,6 +390,12 @@ namespace sil_block {
   using DebugValueDelimiterLayout = BCRecordLayout<
     SIL_DEBUG_VALUE_DELIMITER
     >;
+
+  // Has an optional argument list where each argument is a typed valueref.
+  using SILDebugReconstructionBlockLayout = BCRecordLayout<
+    SIL_DEBUG_RECONSTRUCTION_BLOCK,
+    BCArray<DeclIDField> // The array contains type-value pairs.
+  >;
 
   using SourceLocLayout = BCRecordLayout<
     SIL_SOURCE_LOC,
@@ -368,16 +419,19 @@ namespace sil_block {
                      BCFixed<2>,  // serializedKind
                      BCFixed<3>,  // thunk kind
                      BCFixed<1>,  // without_actually_escaping
+                     BCFixed<1>,  // closure
                      BCFixed<3>,  // specialPurpose
                      BCFixed<2>,  // inlineStrategy
                      BCFixed<2>,  // optimizationMode
                      BCFixed<3>,  // perfConstraints
                      BCFixed<2>,  // classSubclassScope
                      BCFixed<1>,  // hasCReferences
+                     BCFixed<1>,  // markedAsUsed
                      BCFixed<3>,  // side effect info.
-                     BCVBR<8>,    // number of specialize attributes
+                     BCVBR<8>,    // number of trailing records
                      BCFixed<1>,  // has qualified ownership
                      BCFixed<1>,  // force weak linking
+                     BCFixed<2>,  // code generation model
                      BC_AVAIL_TUPLE, // availability for weak linking
                      BCFixed<1>,  // is dynamically replacable
                      BCFixed<1>,  // exact self class
@@ -385,6 +439,8 @@ namespace sil_block {
                      BCFixed<1>,  // is runtime accessible
                      BCFixed<1>,  // are lexical lifetimes force-enabled
                      BCFixed<1>,  // only referenced by debug info
+                     BCFixed<2>,  // SIL stage
+                     BCFixed<1>,  // ownership for trivial values
                      TypeIDField, // SILFunctionType
                      DeclIDField,  // SILFunction name or 0 (replaced function)
                      DeclIDField,  // SILFunction name or 0 (used ad-hoc requirement witness function)
@@ -399,6 +455,7 @@ namespace sil_block {
   using SILSpecializeAttrLayout =
       BCRecordLayout<SIL_SPECIALIZE_ATTR,
                      BCFixed<1>, // exported
+                     BCFixed<1>, // written as '@specialized'
                      BCFixed<1>, // specialization kind
                      GenericSignatureIDField, // specialized signature
                      DeclIDField, // Target SILFunction name or 0.
@@ -414,6 +471,14 @@ namespace sil_block {
                      BCVBR<8>,          // argumentIndex
                      BCFixed<1>,        // argumentIndexValid
                      BCFixed<1>         // isDerived
+                     >;
+
+  /// Used for additional strings that can be associated with a record,
+  /// written out as records that trail
+  using SILExtraStringLayout =
+      BCRecordLayout<SIL_EXTRA_STRING,
+                     BCFixed<8>,    // string flavor
+                     BCBlob       // string data
                      >;
 
   // Has an optional argument list where each argument is a typed valueref.
@@ -510,18 +575,20 @@ namespace sil_block {
     SIL_INST_APPLY,
     BCFixed<3>,           // ApplyKind
     BCFixed<2>,           // ApplyOptions
+    BCFixed<1>,           // HasArgumentLocs (1 = NumCallArguments source-loc records follow)
     SubstitutionMapIDField,  // substitution map
     TypeIDField,          // callee unsubstituted type
     TypeIDField,          // callee substituted type
     ValueIDField,         // callee value
     ActorIsolationField, // Caller Isolation if we have one. Unspecified otherwise.
     ActorIsolationField, // Callee Isolation if we have one. Unspecified otherwise.
+    BCFixed<1>,          // unresolved
     BCArray<ValueIDField> // a list of arguments
   >;
 
-  // SIL instructions with one type. (alloc_stack)
+  // SIL instructions with one type. (alloc_stack, alloc_box)
   using SILOneTypeLayout = BCRecordLayout<SIL_ONE_TYPE, SILInstOpCodeField,
-                                          BCFixed<4>, // Optional attributes
+                                          BCFixed<6>, // Optional attributes
                                           TypeIDField, SILTypeCategoryField>;
 
   // SIL instructions with one typed valueref. (dealloc_stack, return)
@@ -533,7 +600,7 @@ namespace sil_block {
   using SILOneOperandExtraAttributeLayout = BCRecordLayout<
     SIL_ONE_OPERAND_EXTRA_ATTR,
     SILInstOpCodeField,
-    BCFixed<7>, // Optional attributes
+    BCFixed<8>, // Optional attributes
     TypeIDField, SILTypeCategoryField, ValueIDField
   >;
 

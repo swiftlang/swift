@@ -13,6 +13,7 @@
 #include "swift/Basic/Feature.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace swift;
 
@@ -42,7 +43,7 @@ llvm::StringRef Feature::getName() const {
 std::optional<Feature> Feature::getUpcomingFeature(llvm::StringRef name) {
   return llvm::StringSwitch<std::optional<Feature>>(name)
 #define LANGUAGE_FEATURE(FeatureName, SENumber, Description)
-#define UPCOMING_FEATURE(FeatureName, SENumber, Version)                       \
+#define UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)                  \
   .Case(#FeatureName, Feature::FeatureName)
 #include "swift/Basic/Features.def"
       .Default(std::nullopt);
@@ -57,12 +58,12 @@ std::optional<Feature> Feature::getExperimentalFeature(llvm::StringRef name) {
       .Default(std::nullopt);
 }
 
-std::optional<unsigned> Feature::getLanguageVersion() const {
+std::optional<LanguageMode> Feature::getLanguageMode() const {
   switch (kind) {
 #define LANGUAGE_FEATURE(FeatureName, SENumber, Description)
-#define UPCOMING_FEATURE(FeatureName, SENumber, Version)                       \
+#define UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)                  \
   case Feature::FeatureName:                                                   \
-    return Version;
+    return LanguageMode;
 #include "swift/Basic/Features.def"
   default:
     return std::nullopt;
@@ -71,7 +72,7 @@ std::optional<unsigned> Feature::getLanguageVersion() const {
 
 bool Feature::isMigratable() const {
   switch (kind) {
-#define MIGRATABLE_UPCOMING_FEATURE(FeatureName, SENumber, Version)
+#define MIGRATABLE_UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)
 #define MIGRATABLE_EXPERIMENTAL_FEATURE(FeatureName, AvailableInProd)
 #define MIGRATABLE_OPTIONAL_LANGUAGE_FEATURE(FeatureName, SENumber, Name)
 #define LANGUAGE_FEATURE(FeatureName, SENumber, Description)                   \
@@ -79,7 +80,7 @@ bool Feature::isMigratable() const {
 #include "swift/Basic/Features.def"
     return false;
 #define LANGUAGE_FEATURE(FeatureName, SENumber, Description)
-#define MIGRATABLE_UPCOMING_FEATURE(FeatureName, SENumber, Version)            \
+#define MIGRATABLE_UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)       \
   case Feature::FeatureName:
 #define MIGRATABLE_EXPERIMENTAL_FEATURE(FeatureName, AvailableInProd)          \
   case Feature::FeatureName:
@@ -88,6 +89,7 @@ bool Feature::isMigratable() const {
 #include "swift/Basic/Features.def"
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool Feature::includeInModuleInterface() const {
@@ -102,4 +104,8 @@ bool Feature::includeInModuleInterface() const {
 #include "swift/Basic/Features.def"
   }
   llvm_unreachable("covered switch");
+}
+
+void swift::simple_display(llvm::raw_ostream &out, const Feature &feature) {
+  out << feature.getName();
 }

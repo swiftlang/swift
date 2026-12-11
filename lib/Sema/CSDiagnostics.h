@@ -35,8 +35,6 @@
 namespace swift {
 namespace constraints {
 
-class FunctionArgApplyInfo;
-
 /// Base class for all of the possible diagnostics,
 /// provides most basic information such as location of
 /// the problem, parent expression and some utility methods.
@@ -114,18 +112,18 @@ protected:
   }
 
   Type getContextualType(ASTNode anchor) const {
-    auto &cs = getConstraintSystem();
-    return cs.getContextualType(anchor, /*forConstraint=*/false);
+    return getSolution().getContextualType(anchor);
   }
 
   TypeLoc getContextualTypeLoc(ASTNode anchor) const {
-    auto &cs = getConstraintSystem();
-    return cs.getContextualTypeLoc(anchor);
+    auto &solution = getSolution();
+    if (auto contextualInfo = solution.getContextualTypeInfo(anchor))
+      return contextualInfo->typeLoc;
+    return TypeLoc();
   }
 
   ContextualTypePurpose getContextualTypePurpose(ASTNode anchor) const {
-    auto &cs = getConstraintSystem();
-    return cs.getContextualTypePurpose(anchor);
+    return getSolution().getContextualTypePurpose(anchor);
   }
 
   DeclContext *getDC() const {
@@ -208,6 +206,15 @@ protected:
   /// type if specified.
   StringRef getEditorPlaceholder(StringRef description, Type ty,
                                  llvm::SmallVectorImpl<char> &scratch) const;
+};
+
+/// Emits a fallback diagnostic message if no other error has been emitted.
+class FallbackDiagnostic final : public FailureDiagnostic {
+public:
+  FallbackDiagnostic(const Solution &solution, ConstraintLocator *locator)
+      : FailureDiagnostic(solution, locator) {}
+
+  bool diagnoseAsError() override;
 };
 
 /// Base class for all of the diagnostics related to generic requirement
@@ -654,8 +661,7 @@ public:
             locator->isForContextualType()
                 ? locator->castLastElementTo<LocatorPathElt::ContextualType>()
                       .getPurpose()
-                : solution.getConstraintSystem().getContextualTypePurpose(
-                      locator->getAnchor()),
+                : solution.getContextualTypePurpose(locator->getAnchor()),
             lhs, rhs, locator, fixBehavior) {}
 
   ContextualFailure(const Solution &solution, ContextualTypePurpose purpose,
@@ -681,8 +687,18 @@ public:
 
   bool diagnoseAsNote() override;
 
+  /// If the type of a key path literal is read-only due to setter
+  /// availability restrictions but the context requires a writable
+  /// key path, let's produce a tailed availability diagnostic that
+  /// points to the offending setter.
+  bool diagnoseKeyPathLiteralMutabilityMismatch() const;
+
   /// If we're trying to convert something to `nil`.
   bool diagnoseConversionToNil() const;
+
+  /// If we're trying to convert `std::nullopt_t` to a `std::optional`, suggest
+  /// using Swift's `nil` literal instead.
+  bool diagnoseConversionFromStdNullopt() const;
 
   /// Diagnose failed conversion in a `CoerceExpr`.
   bool diagnoseCoercionToUnrelatedType() const;
@@ -726,7 +742,7 @@ protected:
 
   /// Try to add a fix-it to conform the decl context (if it's a type) to the
   /// protocol
-  bool tryProtocolConformanceFixIt(InFlightDiagnostic &diagnostic) const;
+  bool tryProtocolConformanceFixIt() const;
 
 private:
   Type resolve(Type rawType) const {
@@ -797,6 +813,30 @@ public:
   bool diagnoseAsError() override;
 };
 
+/// Diagnose errors related to using an array literal where a
+/// tuple is expected.
+class ArrayLiteralToTupleConversionFailure final : public ContextualFailure {
+public:
+  ArrayLiteralToTupleConversionFailure(const Solution &solution,
+                                       Type arrayTy, Type tupleTy,
+                                       ConstraintLocator *locator)
+      : ContextualFailure(solution, arrayTy, tupleTy, locator) {}
+
+  bool diagnoseAsError() override;
+};
+
+/// Diagnose errors related to using a tuple where an array literal
+/// is expected.
+class TupleToArrayConversionFailure final : public ContextualFailure {
+public:
+  TupleToArrayConversionFailure(const Solution &solution,
+                                Type arrayTy, Type tupleTy,
+                                ConstraintLocator *locator)
+      : ContextualFailure(solution, arrayTy, tupleTy, locator) {}
+
+  bool diagnoseAsError() override;
+};
+
 /// Diagnose errors related to converting function type which
 /// isn't explicitly '@escaping' or '@Sendable' to some other type.
 class AttributedFuncToTypeConversionFailure final : public ContextualFailure {
@@ -817,6 +857,7 @@ public:
         attributeKind(attributeKind) {}
 
   bool diagnoseAsError() override;
+  bool diagnoseAsNote() override;
 
 private:
   /// Emit tailored diagnostics for no-escape/non-sendable parameter
@@ -894,8 +935,10 @@ public:
                                   ConstraintLocator *locator)
       : ContextualFailure(solution, actualType, requiredType, locator),
         Mismatches(mismatches) {
-    assert(actualType->is<BoundGenericType>());
-    assert(requiredType->is<BoundGenericType>());
+    assert(actualType->is<NominalType>() &&
+           actualType->castTo<NominalType>()->hasGenericArgs());
+    assert(requiredType->is<NominalType>() &&
+           requiredType->castTo<NominalType>()->hasGenericArgs());
   }
 
   bool diagnoseAsError() override;
@@ -913,13 +956,13 @@ private:
   getDiagnosticFor(ContextualTypePurpose context);
 
   /// The actual type being used.
-  BoundGenericType *getActual() const {
-    return getFromType()->castTo<BoundGenericType>();
+  NominalType *getActual() const {
+    return getFromType()->castTo<NominalType>();
   }
 
   /// The type needed by the generic requirement.
-  BoundGenericType *getRequired() const {
-    return getToType()->castTo<BoundGenericType>();
+  NominalType *getRequired() const {
+    return getToType()->castTo<NominalType>();
   }
 };
 
@@ -939,7 +982,11 @@ public:
 #ifndef NDEBUG
     auto fnType1 = fromType->castTo<FunctionType>();
     auto fnType2 = toType->castTo<FunctionType>();
-    assert(fnType1->isThrowing() != fnType2->isThrowing());
+    // FIXME: `AnyFunctionType::isThrowing` is going to produce `true` for
+    // function that's with `throws(Never)`, we need to address that in
+    // `TypeSimplifier`.
+    assert(fnType1->getEffectiveThrownErrorType() &&
+           !fnType2->getEffectiveThrownErrorType());
 #endif
   }
 
@@ -983,6 +1030,25 @@ public:
     assert(fnType1->isAsync() != fnType2->isAsync());
 #endif
   }
+
+  bool diagnoseAsError() override;
+};
+
+/// Diagnose failures related to conversion between two types with different
+/// execution semantics, such as an at-most-once function and a regular one:
+///
+/// ```swift
+/// func test(_: () -> Void) {}
+/// let fn: @callable(once) () -> Void = {}
+/// test(fn) // error due to widening
+/// ```
+class ConversionBetweenFunctionsWithDifferentExecutionSemantics final
+    : public ContextualFailure {
+public:
+  ConversionBetweenFunctionsWithDifferentExecutionSemantics(
+      const Solution &solution, Type fromType, Type toType,
+      ConstraintLocator *locator)
+      : ContextualFailure(solution, fromType, toType, locator) {}
 
   bool diagnoseAsError() override;
 };
@@ -1293,6 +1359,15 @@ private:
   ///  ```
   bool diagnoseForSubscriptMemberWithTupleBase() const;
 
+  /// Tailored diagnostics for tuple element on a base type with an appropriate
+  /// subscript.
+  /// e.g
+  /// ```swift
+  ///   let ary: [2 of Int] = [0, 0]
+  ///   _ = ary.0 // -> ary[0]
+  ///  ```
+  bool diagnoseForTupleElementWithSubscriptMemberBase() const;
+
   static DeclName findCorrectEnumCaseName(Type Ty,
                                           TypoCorrectionResults &corrections,
                                           DeclNameRef memberName);
@@ -1369,6 +1444,26 @@ public:
       : MemberReferenceFailure(solution, locator),
         BaseType(baseType->getRValueType()), Member(member), Name(name) {
     assert(member);
+  }
+
+  bool diagnoseAsError() override;
+};
+
+/// Diagnose a member of a protocol metatype extension referenced through the
+/// metatype of a conforming type. Such members belong to the protocol metatype
+/// itself and are not inherited by conforming types.
+class InvalidMetatypeExtensionMemberRefFailure final
+    : public MemberReferenceFailure {
+  Type BaseType;
+  ValueDecl *Member;
+
+public:
+  InvalidMetatypeExtensionMemberRefFailure(
+      const Solution &solution, Type baseType, ValueDecl *member,
+      ConstraintLocator *locator)
+      : MemberReferenceFailure(solution, locator),
+        BaseType(baseType->getRValueType()), Member(member) {
+    ASSERT(member);
   }
 
   bool diagnoseAsError() override;
@@ -1504,6 +1599,7 @@ private:
   /// If missing arguments come from a closure,
   /// let's produce tailored diagnostics.
   bool diagnoseClosure(const ClosureExpr *closure);
+  bool diagnoseClosure(const ClosureExpr *closure, FunctionType *expectedType);
 
   /// Diagnose a single missing argument to a buildBlock call.
   bool diagnoseMissingResultBuilderElement() const;
@@ -1592,6 +1688,7 @@ public:
         PrevArgIdx(prevArgIdx), Bindings(bindings.begin(), bindings.end()) {}
 
   bool diagnoseAsError() override;
+  bool diagnoseAsNote() override;
 };
 
 /// Diagnose an attempt to destructure a single tuple closure parameter
@@ -1640,6 +1737,27 @@ public:
   InaccessibleMemberFailure(const Solution &solution, ValueDecl *member,
                             ConstraintLocator *locator)
       : FailureDiagnostic(solution, locator), Member(member) {}
+
+  bool diagnoseAsError() override;
+};
+
+/// Diagnose an attempt to reference member from the wrong module with a module
+/// selector, e.g.
+///
+/// ```swift
+/// import Foo
+/// import Bar
+///
+/// SomeType.Bar::methodDefinedInFoo()
+/// ```
+class MemberFromWrongModuleFailure final : public FailureDiagnostic {
+  ValueDecl *Member;
+  DeclNameRef Name;
+
+public:
+  MemberFromWrongModuleFailure(const Solution &solution, DeclNameRef name,
+                               ValueDecl *member, ConstraintLocator *locator)
+      : FailureDiagnostic(solution, locator), Member(member), Name(name) {}
 
   bool diagnoseAsError() override;
 };
@@ -1707,9 +1825,10 @@ public:
   KeyPathSubscriptIndexHashableFailure(const Solution &solution, Type type,
                                        ConstraintLocator *locator)
       : FailureDiagnostic(solution, locator), NonConformingType(type) {
-    assert((locator->isResultOfKeyPathDynamicMemberLookup() ||
-            locator->isKeyPathSubscriptComponent()) ||
-           locator->isKeyPathMemberComponent());
+    assert(locator->isResultOfKeyPathDynamicMemberLookup() ||
+           locator->isKeyPathSubscriptComponent() ||
+           locator->isKeyPathMemberComponent() ||
+           locator->isKeyPathApplyComponent());
   }
 
   SourceLoc getLoc() const override;
@@ -1766,6 +1885,20 @@ public:
         BaseType(resolveType(baseType)->getRValueType()) {}
 
   Type getBaseType() const { return BaseType; }
+
+  bool diagnoseAsError() override;
+};
+
+class InvalidProtocolMetatypeStaticMemberRefInKeyPath final
+    : public InvalidMemberRefInKeyPath {
+  Type BaseType;
+
+public:
+  InvalidProtocolMetatypeStaticMemberRefInKeyPath(
+      const Solution &solution, Type baseType, ValueDecl *member,
+      ConstraintLocator *locator)
+      : InvalidMemberRefInKeyPath(solution, member, locator),
+        BaseType(resolveType(baseType)->getRValueType()) {}
 
   bool diagnoseAsError() override;
 };
@@ -1884,6 +2017,27 @@ public:
                                          ConstraintLocator *locator)
       : InvalidMemberRefInKeyPath(solution, member, locator) {
     assert(isa<FuncDecl>(member));
+  }
+
+  bool diagnoseAsError() override;
+};
+
+/// Diagnose an attempt to reference a type as a key path component
+/// e.g.
+///
+/// ```swift
+/// struct S {
+///   enum Q {}
+/// }
+///
+/// _ = \S.Type.Q
+/// ```
+class InvalidTypeRefInKeyPath final : public InvalidMemberRefInKeyPath {
+public:
+  InvalidTypeRefInKeyPath(const Solution &solution, ValueDecl *member,
+                          ConstraintLocator *locator)
+      : InvalidMemberRefInKeyPath(solution, member, locator) {
+    assert(isa<TypeDecl>(member));
   }
 
   bool diagnoseAsError() override;
@@ -2164,13 +2318,29 @@ public:
 class ArgumentMismatchFailure : public ContextualFailure {
   FunctionArgApplyInfo Info;
 
-public:
+protected:
   ArgumentMismatchFailure(const Solution &solution, Type argType,
                           Type paramType, ConstraintLocator *locator,
-                          FixBehavior fixBehavior =
-                              FixBehavior::Error)
+                          FunctionArgApplyInfo info,
+                          FixBehavior fixBehavior = FixBehavior::Error)
       : ContextualFailure(solution, argType, paramType, locator, fixBehavior),
-        Info(*getFunctionArgApplyInfo(getLocator())) {}
+        Info(info) {}
+
+  static std::optional<FunctionArgApplyInfo>
+  buildInfo(const Solution &solution, ConstraintLocator *locator);
+
+public:
+  // FIXME: After Argument Synthesis, we're still generating Argument Mismatch
+  // fixes and related fixes that require a FunctionApplyArgInfo
+  //  But the locator for the ApplyArgument is not a suitable match for a
+  // FunctionApplyArgInfo This causes crashes when attempting to build one.
+  //  Aborting here when we are not in an apply argument allows us to identify
+  // other cases while we work on a better solution for ApplyArgument
+  // synthesized locators.
+  static std::optional<ArgumentMismatchFailure>
+  create(const Solution &solution, Type argType, Type paramType,
+         ConstraintLocator *locator,
+         FixBehavior fixBehavior = FixBehavior::Error);
 
   bool diagnoseAsError() override;
   bool diagnoseAsNote() override;
@@ -2200,6 +2370,10 @@ public:
   /// function parameter, but keypath value don't match the function parameter
   /// result value.
   bool diagnoseKeyPathAsFunctionResultMismatch() const;
+
+  /// Tailored diagnostic for `&x` passed to a subscript parameter of pointer
+  /// type, where the implicit inout-to-pointer conversion does not apply.
+  bool diagnoseInOutToPointerInSubscript() const;
 
   /// Situations like this:
   ///
@@ -2325,15 +2499,6 @@ public:
   bool diagnoseAsError() override;
 };
 
-class InvalidUseOfTrailingClosure final : public ArgumentMismatchFailure {
-public:
-  InvalidUseOfTrailingClosure(const Solution &solution, Type argType,
-                              Type paramType, ConstraintLocator *locator)
-      : ArgumentMismatchFailure(solution, argType, paramType, locator) {}
-
-  bool diagnoseAsError() override;
-};
-
 /// Diagnose the invalid conversion of a temporary pointer argument generated
 /// from an X-to-pointer conversion to an @_nonEphemeral parameter.
 ///
@@ -2346,18 +2511,23 @@ class NonEphemeralConversionFailure final : public ArgumentMismatchFailure {
   ConversionRestrictionKind ConversionKind;
 
 public:
+  bool diagnoseAsError() override;
+  bool diagnoseAsNote() override;
+  static std::optional<NonEphemeralConversionFailure>
+  create(const Solution &solution, ConstraintLocator *locator, Type fromType,
+         Type toType, ConversionRestrictionKind conversionKind,
+         FixBehavior fixBehavior);
+
+protected:
   NonEphemeralConversionFailure(const Solution &solution,
-                                ConstraintLocator *locator, Type fromType,
+                                ConstraintLocator *locator,
+                                FunctionArgApplyInfo info, Type fromType,
                                 Type toType,
                                 ConversionRestrictionKind conversionKind,
                                 FixBehavior fixBehavior)
-      : ArgumentMismatchFailure(
-            solution, fromType, toType, locator, fixBehavior),
-        ConversionKind(conversionKind) {
-  }
-
-  bool diagnoseAsError() override;
-  bool diagnoseAsNote() override;
+      : ArgumentMismatchFailure(solution, fromType, toType, locator, info,
+                                fixBehavior),
+        ConversionKind(conversionKind) {}
 
 private:
   /// Attempts to emit a specialized diagnostic for
@@ -2395,6 +2565,15 @@ public:
 
 private:
   bool diagnoseMissingConformance() const;
+};
+
+class NonMetatypeDynamicTypeFailure final : public ContextualFailure {
+public:
+  NonMetatypeDynamicTypeFailure(const Solution &solution, Type instanceTy,
+                                Type metatypeTy, ConstraintLocator *locator)
+      : ContextualFailure(solution, instanceTy, metatypeTy, locator) {}
+
+  bool diagnoseAsError() override;
 };
 
 class MissingContextualBaseInMemberRefFailure final : public FailureDiagnostic {
@@ -2505,11 +2684,12 @@ public:
 /// ```
 class MultiArgFuncKeyPathFailure final : public FailureDiagnostic {
   Type functionType;
+  Type expectedType;
 public:
   MultiArgFuncKeyPathFailure(const Solution &solution, Type functionType,
-                             ConstraintLocator *locator)
+                             Type expectedType, ConstraintLocator *locator)
   : FailureDiagnostic(solution, locator),
-  functionType(functionType) {}
+  functionType(functionType), expectedType(expectedType) {}
 
   bool diagnoseAsError() override;
 };
@@ -2948,7 +3128,8 @@ public:
   bool diagnoseAsError() override;
 };
 
-/// Emit a warning for mismatched tuple labels.
+/// Emit a warning for mismatched tuple labels, which is upgraded to an error
+/// for a future language mode.
 class TupleLabelMismatchWarning final : public ContextualFailure {
 public:
   TupleLabelMismatchWarning(const Solution &solution, Type fromType,
@@ -3250,6 +3431,19 @@ public:
   bool diagnoseAsError() override;
 };
 
+/// Diagnose an argument to \c withoutActuallyDeiniting(_:do:) that isn't an
+/// exactly-once function.
+class NonExactlyOnceDeinitArgumentFailure final : public FailureDiagnostic {
+  Type ArgType;
+
+public:
+  NonExactlyOnceDeinitArgumentFailure(const Solution &solution, Type argType,
+                                      ConstraintLocator *locator)
+      : FailureDiagnostic(solution, locator), ArgType(resolveType(argType)) {}
+
+  bool diagnoseAsError() override;
+};
+
 /// Diagnose attempts to specialize with invalid number of generic arguments:
 ///
 /// \code
@@ -3299,13 +3493,26 @@ public:
 /// let x: InlineArray<4, Int> = [1, 2] // expected '4' elements but got '2'
 /// \endcode
 class IncorrectInlineArrayLiteralCount final : public FailureDiagnostic {
-  Type lhsCount, rhsCount;
+  IntegerType *lhsCount;
+  unsigned rhsCount;
 
 public:
-  IncorrectInlineArrayLiteralCount(const Solution &solution, Type lhsCount,
-                            Type rhsCount, ConstraintLocator *locator)
-      : FailureDiagnostic(solution, locator), lhsCount(resolveType(lhsCount)),
-        rhsCount(resolveType(rhsCount)) {}
+  IncorrectInlineArrayLiteralCount(const Solution &solution,
+                                   IntegerType *lhsCount, unsigned rhsCount,
+                                   ConstraintLocator *locator)
+      : FailureDiagnostic(solution, locator), lhsCount(lhsCount),
+        rhsCount(rhsCount) {}
+
+  bool diagnoseAsError() override;
+};
+
+class TooManyDynamicMemberLookupsFailure final : public FailureDiagnostic {
+  DeclNameRef Name;
+
+public:
+  TooManyDynamicMemberLookupsFailure(const Solution &solution, DeclNameRef name,
+                                     ConstraintLocator *locator)
+      : FailureDiagnostic(solution, locator), Name(name) {}
 
   bool diagnoseAsError() override;
 };
@@ -3321,6 +3528,23 @@ public:
                                 ProtocolConformance *conformance,
                                 ConstraintLocator *locator)
       : FailureDiagnostic(solution, locator), conformance(conformance) {}
+
+  bool diagnoseAsError() override;
+};
+
+/// Diagnose situations when a key path dynamic member lookup expects
+/// a `ReferenceWritableKeyPath` but the base is not a class and so
+/// the argument is `WritableKeyPath`.
+class NonClassBaseInDynamicMemberLookup final : public FailureDiagnostic {
+  Type BaseType;
+  ValueDecl *Member;
+
+public:
+  NonClassBaseInDynamicMemberLookup(const Solution &solution, Type baseType,
+                                    ValueDecl *member,
+                                    ConstraintLocator *locator)
+      : FailureDiagnostic(solution, locator), BaseType(resolveType(baseType)),
+        Member(member) {}
 
   bool diagnoseAsError() override;
 };

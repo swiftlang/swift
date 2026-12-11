@@ -22,7 +22,6 @@
 #include "swift/Demangling/Demangler.h"
 #include "swift/Demangling/ManglingMacros.h"
 #include "swift/Demangling/ManglingUtils.h"
-#include "swift/Demangling/Punycode.h"
 #include "swift/Strings.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -59,13 +58,17 @@ bool SubstitutionEntry::identifierEquals(Node *lhs, Node *rhs) {
   return true;
 }
 
-bool SubstitutionEntry::deepEquals(Node *lhs, Node *rhs) const {
+bool SubstitutionEntry::deepEquals(Node *lhs, Node *rhs,
+                                   unsigned depth) const {
+  if (depth > MaxSubstitutionEntryDepth)
+    return false;
+
   if (!lhs->isSimilarTo(rhs))
     return false;
 
   for (auto li = lhs->begin(), ri = rhs->begin(), le = lhs->end();
        li != le; ++li, ++ri) {
-    if (!deepEquals(*li, *ri))
+    if (!deepEquals(*li, *ri, depth + 1))
       return false;
   }
 
@@ -77,8 +80,8 @@ static inline size_t combineHash(size_t currentHash, size_t newValue) {
 }
 
 /// Calculate the hash for a node.
-size_t RemanglerBase::hashForNode(Node *node,
-                                  bool treatAsIdentifier) {
+size_t RemanglerBase::hashForNode(Node *node, bool treatAsIdentifier,
+                                  unsigned depth) {
   size_t hash = 0;
 
   if (treatAsIdentifier) {
@@ -105,9 +108,12 @@ size_t RemanglerBase::hashForNode(Node *node,
       hash = combineHash(hash, (unsigned char) c);
     }
   }
-  for (Node *child : *node) {
-    SubstitutionEntry entry = entryForNode(child, treatAsIdentifier);
-    hash = combineHash(hash, entry.hash());
+  if (depth < MaxSubstitutionEntryDepth) {
+    for (Node *child : *node) {
+      SubstitutionEntry entry =
+          entryForNode(child, treatAsIdentifier, depth + 1);
+      hash = combineHash(hash, entry.hash());
+    }
   }
 
   return hash;
@@ -144,7 +150,8 @@ static inline size_t nodeHash(Node *node) {
 /// This will look in the HashHash to see if we already know the hash
 /// (which avoids recursive hashing on the Node tree).
 SubstitutionEntry RemanglerBase::entryForNode(Node *node,
-                                              bool treatAsIdentifier) {
+                                              bool treatAsIdentifier,
+                                              unsigned depth) {
   const size_t ident = treatAsIdentifier ? 4 : 0;
   const size_t hash = nodeHash(node) + ident;
 
@@ -154,7 +161,7 @@ SubstitutionEntry RemanglerBase::entryForNode(Node *node,
     SubstitutionEntry entry = HashHash[ndx];
 
     if (entry.isEmpty()) {
-      size_t entryHash = hashForNode(node, treatAsIdentifier);
+      size_t entryHash = hashForNode(node, treatAsIdentifier, depth);
       entry.setNode(node, treatAsIdentifier, entryHash);
       HashHash[ndx] = entry;
       return entry;
@@ -165,7 +172,7 @@ SubstitutionEntry RemanglerBase::entryForNode(Node *node,
 
   // Hash table is full at this hash value
   SubstitutionEntry entry;
-  size_t entryHash = hashForNode(node, treatAsIdentifier);
+  size_t entryHash = hashForNode(node, treatAsIdentifier, depth);
   entry.setNode(node, treatAsIdentifier, entryHash);
   return entry;
 }
@@ -207,7 +214,7 @@ namespace {
 
 class Remangler : public RemanglerBase {
   template <typename Mangler>
-  friend void Mangle::mangleIdentifier(Mangler &M, StringRef ident);
+  friend bool Mangle::mangleIdentifier(Mangler &M, StringRef ident);
   friend class Mangle::SubstitutionMerging;
 
   const ManglingFlavor Flavor = ManglingFlavor::Default;
@@ -232,9 +239,6 @@ class Remangler : public RemanglerBase {
   void addWord(const SubstitutionWord &word) {
     Words.push_back(word, Factory);
   }
-
-  template <typename Mangler>
-  friend void mangleIdentifier(Mangler &M, StringRef ident);
 
   class EntityContext {
     bool AsContext = false;
@@ -343,7 +347,7 @@ class Remangler : public RemanglerBase {
   bool trySubstitution(Node *node, SubstitutionEntry &entry,
                        bool treatAsIdentifier = false);
 
-  void mangleIdentifierImpl(Node *node, bool isOperator);
+  ManglingError mangleIdentifierImpl(Node *node, bool isOperator);
 
   bool mangleStandardSubstitution(Node *node);
 
@@ -358,6 +362,17 @@ class Remangler : public RemanglerBase {
   ManglingError mangleFunctionSignature(Node *FuncType, unsigned depth) {
     return mangleChildNodesReversed(FuncType, depth);
   }
+
+  /// Mangles a Swift function type with the given function kind operator. The
+  /// execution semantics are the first child, but they follow the operator.
+  /// If the function type has execution semantics, \p semanticsKindOp
+  /// replaces \p kindOp when it isn't empty.
+  ManglingError mangleSwiftFunctionType(Node *FuncType, StringRef kindOp,
+                                        unsigned depth,
+                                        StringRef semanticsKindOp = "");
+
+  ManglingError mangleAttachedMacro(Node *node, unsigned depth,
+                                    StringRef mangledChar);
 
   ManglingError mangleGenericSpecializationNode(Node *node,
                                                 char specKind,
@@ -432,16 +447,18 @@ bool Remangler::trySubstitution(Node *node, SubstitutionEntry &entry,
   return true;
 }
 
-void Remangler::mangleIdentifierImpl(Node *node, bool isOperator) {
+ManglingError Remangler::mangleIdentifierImpl(Node *node, bool isOperator) {
   SubstitutionEntry entry;
-  if (trySubstitution(node, entry, /*treatAsIdentifier*/ true)) return;
-  if (isOperator) {
-    Mangle::mangleIdentifier(*this,
-                              Mangle::translateOperator(node->getText()));
-  } else {
-    Mangle::mangleIdentifier(*this, node->getText());
-  }
+  if (trySubstitution(node, entry, /*treatAsIdentifier*/ true))
+    return ManglingError::Success;
+  bool mangled =
+      isOperator ? Mangle::mangleIdentifier(
+                       *this, Mangle::translateOperator(node->getText()))
+                 : Mangle::mangleIdentifier(*this, node->getText());
+  if (!mangled)
+    return MANGLING_ERROR(ManglingError::InvalidIdentifier, node);
   addSubstitution(entry);
+  return ManglingError::Success;
 }
 
 bool Remangler::mangleStandardSubstitution(Node *node) {
@@ -632,6 +649,7 @@ ManglingError Remangler::mangleGenericArgs(Node *node, char &Separator,
     case Node::Kind::DefaultArgumentInitializer:
     case Node::Kind::Initializer:
     case Node::Kind::PropertyWrapperBackingInitializer:
+    case Node::Kind::PropertyWrappedFieldInitAccessor:
     case Node::Kind::PropertyWrapperInitFromProjectedValue:
     case Node::Kind::Static:
       if (!fullSubstitutionMap)
@@ -816,26 +834,51 @@ ManglingError Remangler::mangleBaseWitnessTableAccessor(Node *node,
   return ManglingError::Success;
 }
 
+ManglingError Remangler::mangleSwiftFunctionType(Node *FuncType,
+                                                 StringRef kindOp,
+                                                 unsigned depth,
+                                                 StringRef semanticsKindOp) {
+  NodePointer semantics = nullptr;
+  if (FuncType->getNumChildren() > 0 &&
+      isFunctionExecutionSemantics(FuncType->getFirstChild()))
+    semantics = FuncType->getFirstChild();
+
+  // argument tuple, result type, and the other function signature components
+  for (size_t Idx = FuncType->getNumChildren(); Idx > (semantics ? 1 : 0);
+       --Idx)
+    RETURN_IF_ERROR(mangleChildNode(FuncType, Idx - 1, depth + 1));
+
+  if (!semantics) {
+    Buffer << kindOp;
+    return ManglingError::Success;
+  }
+  Buffer << (semanticsKindOp.empty() ? kindOp : semanticsKindOp);
+  return mangle(semantics, depth + 1);
+}
+
 ManglingError Remangler::mangleAutoClosureType(Node *node, unsigned depth) {
-  RETURN_IF_ERROR(
-      mangleChildNodesReversed(node, depth + 1)); // argument tuple, result type
-  Buffer << "XK";
-  return ManglingError::Success;
+  return mangleSwiftFunctionType(node, "XK", depth);
 }
 
 ManglingError Remangler::mangleEscapingAutoClosureType(Node *node,
                                                        unsigned depth) {
-  RETURN_IF_ERROR(
-      mangleChildNodesReversed(node, depth + 1)); // argument tuple, result type
-  Buffer << "XA";
-  return ManglingError::Success;
+  return mangleSwiftFunctionType(node, "XA", depth);
 }
 
 ManglingError Remangler::mangleNoEscapeFunctionType(Node *node,
                                                     unsigned depth) {
-  RETURN_IF_ERROR(
-      mangleChildNodesReversed(node, depth + 1)); // argument tuple, result type
-  Buffer << "XE";
+  return mangleSwiftFunctionType(node, "XE", depth);
+}
+
+ManglingError Remangler::mangleCalledOnceFunctionType(Node *node,
+                                                      unsigned depth) {
+  Buffer << "O";
+  return ManglingError::Success;
+}
+
+ManglingError Remangler::mangleCalledAtMostOnceFunctionType(Node *node,
+                                                            unsigned depth) {
+  Buffer << "Oo";
   return ManglingError::Success;
 }
 
@@ -891,7 +934,16 @@ ManglingError Remangler::mangleBoundGenericFunction(Node *node,
   if (!unspec.isSuccess())
     return unspec.error();
   NodePointer unboundFunction = unspec.result();
-  RETURN_IF_ERROR(mangleFunction(unboundFunction, depth + 1));
+  switch (unboundFunction->getKind()) {
+  case Node::Kind::Function:
+    RETURN_IF_ERROR(mangleFunction(unboundFunction, depth + 1));
+    break;
+  case Node::Kind::Constructor:
+    RETURN_IF_ERROR(mangleConstructor(unboundFunction, depth + 1));
+    break;
+  default:
+    return MANGLING_ERROR(ManglingError::BadNodeKind, unboundFunction);
+  }
   char Separator = 'y';
   RETURN_IF_ERROR(mangleGenericArgs(node, Separator, depth + 1));
   Buffer << 'G';
@@ -905,11 +957,19 @@ ManglingError Remangler::mangleBuiltinFixedArray(Node *node, unsigned depth) {
   return ManglingError::Success;
 }
 
+ManglingError Remangler::mangleBuiltinBorrow(Node *node, unsigned depth) {
+  RETURN_IF_ERROR(mangleChildNodes(node, depth + 1));
+  Buffer << "BW";
+  return ManglingError::Success;
+}
+
 ManglingError Remangler::mangleBuiltinTypeName(Node *node, unsigned depth) {
   Buffer << 'B';
   StringRef text = node->getText();
 
-  if (text == BUILTIN_TYPE_NAME_BRIDGEOBJECT) {
+  if (text == BUILTIN_TYPE_NAME_IMPLICITACTOR) {
+    Buffer << 'A';
+  } else if (text == BUILTIN_TYPE_NAME_BRIDGEOBJECT) {
     Buffer << 'b';
   } else if (text == BUILTIN_TYPE_NAME_UNSAFEVALUEBUFFER) {
     Buffer << 'B';
@@ -1005,11 +1065,14 @@ ManglingError Remangler::mangleCoroutineContinuationPrototype(Node *node,
 }
 
 ManglingError
-Remangler::manglePredefinedObjCAsyncCompletionHandlerImpl(Node *node,
-                                                          unsigned depth) {
-  RETURN_IF_ERROR(mangleChildNodes(node, depth + 1));
+Remangler::mangleCheckedObjCAsyncCompletionHandlerImpl(Node *node,
+                                                       unsigned depth) {
+  RETURN_IF_ERROR(mangleChildNode(node, 0, depth + 1));
+  RETURN_IF_ERROR(mangleChildNode(node, 1, depth + 1));
+  if (node->getNumChildren() == 4)
+    RETURN_IF_ERROR(mangleChildNode(node, 3, depth + 1));
   Buffer << "TZ";
-  return ManglingError::Success;
+  return mangleChildNode(node, 2, depth + 1);
 }
 
 ManglingError Remangler::mangleObjCAsyncCompletionHandlerImpl(Node *node,
@@ -1474,16 +1537,24 @@ ManglingError Remangler::mangleFullTypeMetadata(Node *node, unsigned depth) {
 }
 
 ManglingError Remangler::mangleFunction(Node *node, unsigned depth) {
+  // The node should have a context, a name, an optional list of parameter
+  // labels, and a type.
+  DEMANGLER_ASSERT(node->getNumChildren() >= 3, node);
+
   RETURN_IF_ERROR(mangleChildNode(node, 0, depth + 1)); // context
   RETURN_IF_ERROR(mangleChildNode(node, 1, depth + 1)); // name
 
   bool hasLabels = node->getChild(2)->getKind() == Node::Kind::LabelList;
+  if (hasLabels)
+    DEMANGLER_ASSERT(node->getNumChildren() >= 4, node);
   Node *FuncType = getSingleChild(node->getChild(hasLabels ? 3 : 2));
+  DEMANGLER_ASSERT(FuncType, node);
 
   if (hasLabels)
     RETURN_IF_ERROR(mangleChildNode(node, 2, depth + 1)); // parameter labels
 
   if (FuncType->getKind() == Node::Kind::DependentGenericType) {
+    DEMANGLER_ASSERT(FuncType->getNumChildren() >= 2, FuncType);
     RETURN_IF_ERROR(mangleFunctionSignature(
         getSingleChild(FuncType->getChild(1)), depth + 1));
     RETURN_IF_ERROR(
@@ -1500,40 +1571,24 @@ ManglingError Remangler::mangleFunction(Node *node, unsigned depth) {
 ManglingError Remangler::mangleFunctionSignatureSpecialization(Node *node,
                                                                unsigned depth) {
   for (NodePointer Param : *node) {
-    if (Param->getKind() == Node::Kind::FunctionSignatureSpecializationParam &&
-        Param->getNumChildren() > 0) {
-      Node *KindNd = Param->getChild(0);
-      switch (FunctionSigSpecializationParamKind(KindNd->getIndex())) {
-        case FunctionSigSpecializationParamKind::ConstantPropFunction:
-        case FunctionSigSpecializationParamKind::ConstantPropGlobal:
-          RETURN_IF_ERROR(mangleIdentifier(Param->getChild(1), depth + 1));
-          break;
-        case FunctionSigSpecializationParamKind::ConstantPropString: {
-          NodePointer TextNd = Param->getChild(2);
-          StringRef Text = TextNd->getText();
-          if (!Text.empty() && (isDigit(Text[0]) || Text[0] == '_')) {
-            std::string Buffer = "_";
-            Buffer.append(Text.data(), Text.size());
-            TextNd = Factory.createNode(Node::Kind::Identifier, Buffer);
-          }
-          RETURN_IF_ERROR(mangleIdentifier(TextNd, depth + 1));
-          break;
-        }
-        case FunctionSigSpecializationParamKind::ClosureProp:
-        case FunctionSigSpecializationParamKind::ConstantPropKeyPath:
-          RETURN_IF_ERROR(mangleIdentifier(Param->getChild(1), depth + 1));
-          for (unsigned i = 2, e = Param->getNumChildren(); i != e; ++i) {
-            RETURN_IF_ERROR(mangleType(Param->getChild(i), depth + 1));
-          }
-          break;
-        default:
-          break;
+    if (Param->getKind() != Node::Kind::FunctionSignatureSpecializationParam)
+      continue;
+
+    for (NodePointer paramChild : *Param) {
+      if (paramChild->getKind() == Node::Kind::FunctionSignatureSpecializationParamKind ||
+          paramChild->getKind() == Node::Kind::FunctionSignatureSpecializationParamPayload) {
+        continue;
       }
+      RETURN_IF_ERROR(mangle(paramChild, depth + 1));
     }
   }
+
   Buffer << "Tf";
   bool returnValMangled = false;
   for (NodePointer Child : *node) {
+    if (Child->getKind() == Node::Kind::RepresentationChanged) {
+      returnValMangled = true;
+    }
     if (Child->getKind() == Node::Kind::FunctionSignatureSpecializationReturn) {
       Buffer << '_';
       returnValMangled = true;
@@ -1567,26 +1622,37 @@ Remangler::mangleFunctionSignatureSpecializationParam(Node *node,
 
   // The first child is always a kind that specifies the type of param that we
   // have.
-  Node *KindNd = node->getChild(0);
-  unsigned kindValue = KindNd->getIndex();
-  auto kind = FunctionSigSpecializationParamKind(kindValue);
+  const char *constPropPrefix = "p";
 
-  switch (kind) {
+  size_t idx = 0, end = node->getNumChildren();
+  while (idx < end) {
+    Node *kindNd = node->getChild(idx++);
+    if (kindNd->getKind() != Node::Kind::FunctionSignatureSpecializationParamKind)
+      continue;
+  
+    unsigned kindValue = kindNd->getIndex();
+
+    switch (FunctionSigSpecializationParamKind(kindValue)) {
     case FunctionSigSpecializationParamKind::ConstantPropFunction:
-      Buffer << "pf";
+      Buffer << constPropPrefix << "f";
+      constPropPrefix = "";
       break;
     case FunctionSigSpecializationParamKind::ConstantPropGlobal:
-      Buffer << "pg";
+      Buffer << constPropPrefix << "g";
+      constPropPrefix = "";
       break;
     case FunctionSigSpecializationParamKind::ConstantPropInteger:
-      Buffer << "pi" << node->getChild(1)->getText();
+      Buffer << constPropPrefix << "i" << node->getChild(idx++)->getText();
+      constPropPrefix = "";
       break;
     case FunctionSigSpecializationParamKind::ConstantPropFloat:
-      Buffer << "pd" << node->getChild(1)->getText();
+      Buffer << constPropPrefix << "d" << node->getChild(idx++)->getText();
+      constPropPrefix = "";
       break;
     case FunctionSigSpecializationParamKind::ConstantPropString: {
-      Buffer << "ps";
-      StringRef encodingStr = node->getChild(1)->getText();
+      Buffer << constPropPrefix << "s";
+      constPropPrefix = "";
+      StringRef encodingStr = node->getChild(idx++)->getText();
       if (encodingStr == "u8") {
         Buffer << 'b';
       } else if (encodingStr == "u16") {
@@ -1599,10 +1665,24 @@ Remangler::mangleFunctionSignatureSpecializationParam(Node *node,
       break;
     }
     case FunctionSigSpecializationParamKind::ConstantPropKeyPath:
-      Buffer << "pk";
+      Buffer << constPropPrefix << "k";
+      constPropPrefix = "";
+      break;
+    case FunctionSigSpecializationParamKind::ConstantPropStruct:
+      Buffer << constPropPrefix << "S";
+      constPropPrefix = "";
       break;
     case FunctionSigSpecializationParamKind::ClosureProp:
       Buffer << 'c';
+      break;
+    case FunctionSigSpecializationParamKind::EscapingClosureProp:
+      Buffer << 'E';
+      break;
+    case FunctionSigSpecializationParamKind::ClosurePropPreviousArg:
+      Buffer << 'C' << node->getChild(idx++)->getIndex();
+      break;
+    case FunctionSigSpecializationParamKind::DifferentiableFunctionProp:
+      Buffer << 'a';
       break;
     case FunctionSigSpecializationParamKind::BoxToValue:
       Buffer << 'i';
@@ -1649,6 +1729,7 @@ Remangler::mangleFunctionSignatureSpecializationParam(Node *node,
       if (kindValue & unsigned(FunctionSigSpecializationParamKind::SROA))
         Buffer << 'X';
       break;
+    }
   }
 
   return ManglingError::Success;
@@ -1669,9 +1750,7 @@ Remangler::mangleFunctionSignatureSpecializationParamPayload(Node *node,
 }
 
 ManglingError Remangler::mangleFunctionType(Node *node, unsigned depth) {
-  RETURN_IF_ERROR(mangleFunctionSignature(node, depth + 1));
-  Buffer << 'c';
-  return ManglingError::Success;
+  return mangleSwiftFunctionType(node, "c", depth, /*semanticsKindOp=*/"X");
 }
 
 ManglingError Remangler::mangleGenericProtocolWitnessTable(Node *node,
@@ -1805,6 +1884,21 @@ ManglingError Remangler::mangleGetter(Node *node, unsigned depth) {
 }
 
 ManglingError Remangler::mangleGlobal(Node *node, unsigned depth) {
+  // An unmangled base name must not pick up a mangling prefix.
+  bool isAsyncMainEntryPoint = false;
+  for (Node *Child : *node)
+    isAsyncMainEntryPoint |=
+        Child->getKind() == Node::Kind::AsyncMainEntryPoint;
+
+  if (isAsyncMainEntryPoint) {
+    Buffer << ASYNC_MAIN_ENTRY_POINT_NAME;
+    for (Node *Child : *node) {
+      if (Child->getKind() != Node::Kind::AsyncMainEntryPoint)
+        RETURN_IF_ERROR(mangle(Child, depth + 1));
+    }
+    return ManglingError::Success;
+  }
+
   switch (Flavor) {
   case ManglingFlavor::Default:
     Buffer << MANGLING_PREFIX_STR;
@@ -1845,6 +1939,7 @@ ManglingError Remangler::mangleGlobal(Node *node, unsigned depth) {
       case Node::Kind::AccessibleFunctionRecord:
       case Node::Kind::BackDeploymentThunk:
       case Node::Kind::BackDeploymentFallback:
+      case Node::Kind::BackDeploymentCopy:
       case Node::Kind::HasSymbolQuery:
       case Node::Kind::CoroFunctionPointer:
       case Node::Kind::DefaultOverride:
@@ -1871,8 +1966,7 @@ ManglingError Remangler::mangleGlobalGetter(Node *node, unsigned depth) {
 }
 
 ManglingError Remangler::mangleIdentifier(Node *node, unsigned depth) {
-  mangleIdentifierImpl(node, /*isOperator*/ false);
-  return ManglingError::Success;
+  return mangleIdentifierImpl(node, /*isOperator*/ false);
 }
 
 ManglingError Remangler::mangleIndex(Node *node, unsigned depth) {
@@ -1908,8 +2002,27 @@ ManglingError Remangler::mangleImplEscaping(Node *node, unsigned depth) {
   return ManglingError::Success;
 }
 
+ManglingError
+Remangler::mangleImplNonisolatedNonsendingIsolation(Node *node,
+                                                    unsigned depth) {
+  Buffer << 'N';
+  return ManglingError::Success;
+}
+
 ManglingError Remangler::mangleImplErasedIsolation(Node *node, unsigned depth) {
   Buffer << 'A';
+  return ManglingError::Success;
+}
+
+ManglingError Remangler::mangleImplCalledOnceFunction(Node *node,
+                                                      unsigned depth) {
+  Buffer << 'O';
+  return ManglingError::Success;
+}
+
+ManglingError Remangler::mangleImplCalledAtMostOnceFunction(Node *node,
+                                                            unsigned depth) {
+  Buffer << "Oo";
   return ManglingError::Success;
 }
 
@@ -2002,6 +2115,7 @@ ManglingError Remangler::mangleImplFunctionConvention(Node *node,
                       .Case("objc_method", 'O')
                       .Case("closure", 'K')
                       .Case("witness_method", 'W')
+                      .Case("com_method", 'V')
                       .Default(0);
   DEMANGLER_ASSERT(FuncAttr && "invalid impl function convention", node);
   if ((FuncAttr == 'B' || FuncAttr == 'C') && node->getNumChildren() > 1 &&
@@ -2117,6 +2231,15 @@ ManglingError Remangler::mangleImplFunctionType(Node *node, unsigned depth) {
       case Node::Kind::ImplErasedIsolation:
         Buffer << 'A';
         break;
+      case Node::Kind::ImplNonisolatedNonsendingIsolation:
+        Buffer << 'N';
+        break;
+      case Node::Kind::ImplCalledOnceFunction:
+        Buffer << 'O';
+        break;
+      case Node::Kind::ImplCalledAtMostOnceFunction:
+        Buffer << "Oo";
+        break;
       case Node::Kind::ImplSendingResult:
         Buffer << 'T';
         break;
@@ -2222,14 +2345,18 @@ ManglingError Remangler::mangleImplFunctionType(Node *node, unsigned depth) {
         Buffer << 'z';
         LLVM_FALLTHROUGH;
       case Node::Kind::ImplResult: {
-        char ConvCh = llvm::StringSwitch<char>(Child->getFirstChild()->getText())
-                        .Case("@out", 'r')
-                        .Case("@owned", 'o')
-                        .Case("@unowned", 'd')
-                        .Case("@unowned_inner_pointer", 'u')
-                        .Case("@autoreleased", 'a')
-                        .Case("@pack_out", 'k')
-                        .Default(0);
+        char ConvCh =
+            llvm::StringSwitch<char>(Child->getFirstChild()->getText())
+                .Case("@out", 'r')
+                .Case("@owned", 'o')
+                .Case("@unowned", 'd')
+                .Case("@unowned_inner_pointer", 'u')
+                .Case("@autoreleased", 'a')
+                .Case("@pack_out", 'k')
+                .Case("@guaranteed_address", 'l')
+                .Case("@guaranteed", 'g')
+                .Case("@inout", 'm')
+                .Default(0);
         if (!ConvCh) {
           return MANGLING_ERROR(ManglingError::InvalidImplParameterConvention,
                                Child->getFirstChild());
@@ -2332,7 +2459,7 @@ ManglingError Remangler::mangleNoDerivative(Node *node, unsigned depth) {
 }
 
 ManglingError Remangler::mangleInfixOperator(Node *node, unsigned depth) {
-  mangleIdentifierImpl(node, /*isOperator*/ true);
+  RETURN_IF_ERROR(mangleIdentifierImpl(node, /*isOperator*/ true));
   Buffer << "oi";
   return ManglingError::Success;
 }
@@ -2351,6 +2478,13 @@ ManglingError
 Remangler::manglePropertyWrapperBackingInitializer(Node *node, unsigned depth) {
   RETURN_IF_ERROR(mangleChildNodes(node, depth + 1));
   Buffer << "fP";
+  return ManglingError::Success;
+}
+
+ManglingError
+Remangler::manglePropertyWrappedFieldInitAccessor(Node *node, unsigned depth) {
+  RETURN_IF_ERROR(mangleChildNodes(node, depth + 1));
+  Buffer << "fF";
   return ManglingError::Success;
 }
 
@@ -2424,7 +2558,13 @@ ManglingError Remangler::mangleModifyAccessor(Node *node, unsigned depth) {
   return mangleAbstractStorage(node->getFirstChild(), "M", depth + 1);
 }
 
-ManglingError Remangler::mangleModify2Accessor(Node *node, unsigned depth) {
+ManglingError Remangler::mangleYieldTypes(Node *node, unsigned depth) {
+  RETURN_IF_ERROR(mangleArgumentTuple(node, depth + 1));
+  Buffer << "Xy";
+  return ManglingError::Success;
+}
+
+ManglingError Remangler::mangleYieldingMutateAccessor(Node *node, unsigned depth) {
   return mangleAbstractStorage(node->getFirstChild(), "x", depth + 1);
 }
 
@@ -2679,14 +2819,19 @@ Remangler::mangleAsyncSuspendResumePartialFunction(Node *node, unsigned depth) {
   return mangleChildNode(node, 0, depth + 1);
 }
 
+ManglingError Remangler::mangleAsyncMainEntryPoint(Node *node, unsigned depth) {
+  Buffer << ASYNC_MAIN_ENTRY_POINT_NAME;
+  return ManglingError::Success;
+}
+
 ManglingError Remangler::manglePostfixOperator(Node *node, unsigned depth) {
-  mangleIdentifierImpl(node, /*isOperator*/ true);
+  RETURN_IF_ERROR(mangleIdentifierImpl(node, /*isOperator*/ true));
   Buffer << "oP";
   return ManglingError::Success;
 }
 
 ManglingError Remangler::manglePrefixOperator(Node *node, unsigned depth) {
-  mangleIdentifierImpl(node, /*isOperator*/ true);
+  RETURN_IF_ERROR(mangleIdentifierImpl(node, /*isOperator*/ true));
   Buffer << "op";
   return ManglingError::Success;
 }
@@ -2992,6 +3137,13 @@ ManglingError Remangler::mangleReabstractionThunkHelper(Node *node,
   return ManglingError::Success;
 }
 
+ManglingError Remangler::mangleValueConversionThunk(Node *node,
+                                                    unsigned depth) {
+  RETURN_IF_ERROR(mangleChildNodesReversed(node, depth + 1));
+  Buffer << "TTv";
+  return ManglingError::Success;
+}
+
 ManglingError
 Remangler::mangleReabstractionThunkHelperWithSelf(Node *node, unsigned depth) {
   RETURN_IF_ERROR(mangleChildNodesReversed(node, depth + 1));
@@ -3058,6 +3210,8 @@ ManglingError Remangler::mangleAutoDiffSubsetParametersThunk(Node *node,
   Buffer << 'r';
   RETURN_IF_ERROR(mangle(*childIt++, depth + 1)); // to parameter indices
   Buffer << 'P';
+  RETURN_IF_ERROR(mangle(*childIt++, depth + 1)); // to result indices
+  Buffer << 'R';
   return ManglingError::Success;
 }
 
@@ -3092,7 +3246,7 @@ ManglingError Remangler::mangleReadAccessor(Node *node, unsigned depth) {
   return mangleAbstractStorage(node->getFirstChild(), "r", depth + 1);
 }
 
-ManglingError Remangler::mangleRead2Accessor(Node *node, unsigned depth) {
+ManglingError Remangler::mangleYieldingBorrowAccessor(Node *node, unsigned depth) {
   return mangleAbstractStorage(node->getFirstChild(), "y", depth + 1);
 }
 
@@ -3178,6 +3332,11 @@ ManglingError Remangler::mangleAsyncRemoved(Node *node, unsigned depth) {
   return ManglingError::Success;
 }
 
+ManglingError Remangler::mangleRepresentationChanged(Node *node, unsigned depth) {
+  Buffer << 'r';
+  return ManglingError::Success;
+}
+
 ManglingError Remangler::mangleDroppedArgument(Node *node, unsigned depth) {
   Buffer << "t";
   int n = node->getIndex();
@@ -3220,15 +3379,22 @@ ManglingError Remangler::mangleFreestandingMacroExpansion(
   return mangleChildNode(node, 2, depth + 1);
 }
 
+ManglingError Remangler::mangleAttachedMacro(Node *node, unsigned depth,
+                                             StringRef mangledChar) {
+  unsigned idx = 0;
+  while (idx + 1 < node->getNumChildren()) {
+    RETURN_IF_ERROR(mangleChildNode(node, idx, depth));
+    idx += 1;
+  }
+  Buffer << "fM" << mangledChar;
+  return mangleChildNode(node, idx, depth);
+}
+
 #define FREESTANDING_MACRO_ROLE(Name, Description)
 #define ATTACHED_MACRO_ROLE(Name, Description, MangledChar)    \
 ManglingError Remangler::mangle##Name##AttachedMacroExpansion( \
     Node *node, unsigned depth) {                              \
-  RETURN_IF_ERROR(mangleChildNode(node, 0, depth + 1));        \
-  RETURN_IF_ERROR(mangleChildNode(node, 1, depth + 1));        \
-  RETURN_IF_ERROR(mangleChildNode(node, 2, depth + 1));        \
-  Buffer << "fM" MangledChar;                                  \
-  return mangleChildNode(node, 3, depth + 1);                  \
+  return mangleAttachedMacro(node, depth + 1, MangledChar);    \
 }
 #include "swift/Basic/MacroRoles.def"
 
@@ -3354,7 +3520,14 @@ ManglingError Remangler::mangleTypeMetadataCompletionFunction(Node *node,
 ManglingError Remangler::mangleTypeMetadataDemanglingCache(Node *node,
                                                            unsigned depth) {
   RETURN_IF_ERROR(mangleChildNodes(node, depth + 1));
-  Buffer << "MD";
+  Buffer << "Md";
+  return ManglingError::Success;
+}
+
+ManglingError Remangler::mangleTypeMetadataMangledNameRef(Node *node,
+                                                          unsigned depth) {
+  RETURN_IF_ERROR(mangleChildNodes(node, depth + 1));
+  Buffer << "MR";
   return ManglingError::Success;
 }
 
@@ -4038,6 +4211,12 @@ ManglingError Remangler::mangleBackDeploymentFallback(Node *node,
   return ManglingError::Success;
 }
 
+ManglingError Remangler::mangleBackDeploymentCopy(Node *node,
+                                                   unsigned depth) {
+  Buffer << "Twa";
+  return ManglingError::Success;
+}
+
 ManglingError Remangler::mangleUniquable(Node *node, unsigned depth) {
   RETURN_IF_ERROR(mangle(node->getChild(0), depth + 1));
   Buffer << "Mq";
@@ -4121,6 +4300,14 @@ ManglingError Remangler::mangleDependentGenericParamValueMarker(Node *node,
   return ManglingError::Success;
 }
 
+ManglingError Remangler::mangleBorrowAccessor(Node *node, unsigned depth) {
+  return mangleAbstractStorage(node->getFirstChild(), "b", depth + 1);
+}
+
+ManglingError Remangler::mangleMutateAccessor(Node *node, unsigned depth) {
+  return mangleAbstractStorage(node->getFirstChild(), "z", depth + 1);
+}
+
 } // anonymous namespace
 
 /// The top-level interface to the remangler.
@@ -4143,6 +4330,8 @@ ManglingErrorOr<std::string> Demangle::mangleNode(NodePointer node,
   ManglingError err = remangler.mangle(node, 0);
   if (!err.isSuccess())
     return err;
+  if (Factory.isTooComplex())
+    return ManglingError(ManglingError::TooComplex, node, 0);
 
   return remangler.str();
 }
@@ -4158,6 +4347,8 @@ ManglingErrorOr<llvm::StringRef> Demangle::mangleNode(NodePointer node,
   ManglingError err = remangler.mangle(node, 0);
   if (!err.isSuccess())
     return err;
+  if (Factory.isTooComplex())
+    return ManglingError(ManglingError::TooComplex, node, 0);
 
   return remangler.getBufferStr();
 }
@@ -4197,6 +4388,7 @@ bool Demangle::isSpecialized(Node *node) {
     case Node::Kind::ImplicitClosure:
     case Node::Kind::Initializer:
     case Node::Kind::PropertyWrapperBackingInitializer:
+    case Node::Kind::PropertyWrappedFieldInitAccessor:
     case Node::Kind::PropertyWrapperInitFromProjectedValue:
     case Node::Kind::DefaultArgumentInitializer:
     case Node::Kind::Getter:
@@ -4242,6 +4434,7 @@ ManglingErrorOr<NodePointer> Demangle::getUnspecialized(Node *node,
     case Node::Kind::ImplicitClosure:
     case Node::Kind::Initializer:
     case Node::Kind::PropertyWrapperBackingInitializer:
+    case Node::Kind::PropertyWrappedFieldInitAccessor:
     case Node::Kind::PropertyWrapperInitFromProjectedValue:
     case Node::Kind::DefaultArgumentInitializer:
     case Node::Kind::Static:

@@ -1,3 +1,6 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -enable-experimental-feature ThenStatements %s
+// RUN: %target-swift-emit-sil -sil-verify-all -enable-sil-opaque-values -enable-experimental-feature ThenStatements %s -o /dev/null
+
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -enable-experimental-feature ThenStatements %s | %FileCheck %s
 // RUN: %target-swift-emit-ir -enable-experimental-feature ThenStatements %s
 
@@ -225,7 +228,7 @@ func testClosure() throws -> Int {
   return try fn()
 }
 
-// CHECK-LABEL: sil private [ossa] @$s11switch_expr11testClosureSiyKFSiyKcfU_ : $@convention(thin) () -> (Int, @error any Error)
+// CHECK-LABEL: sil private [closure] [ossa] @$s11switch_expr11testClosureSiyKFSiyKcfU_ : $@convention(thin) () -> (Int, @error any Error)
 // CHECK:       [[RESULT:%[0-9]+]] = alloc_stack $Int
 // CHECK:       switch_value {{%[0-9]+}} : $Builtin.Int1, case {{%[0-9]+}}: [[TRUEBB:bb[0-9]+]], case {{%[0-9]+}}: [[FALSEBB:bb[0-9]+]]
 //
@@ -305,7 +308,7 @@ struct TestPropertyInit {
 // https://github.com/swiftlang/swift/issues/75294
 func testAsyncLet(_ x: Int?) async {
   async let _ = switch x { case let i?: i default: 0 }
-  // CHECK-LABEL: sil private [ossa] @$s11switch_expr12testAsyncLetyySiSgYaFSiyYaYbcfu_ : $@convention(thin) @Sendable @async @substituted <τ_0_0> (Optional<Int>) -> (@out τ_0_0, @error any Error) for <Int>
+  // CHECK-LABEL: sil private [closure] [ossa] @$s11switch_expr12testAsyncLetyySiSgYaFSiyYaYbcfu_ : $@convention(thin) @Sendable @async @substituted <τ_0_0> (Optional<Int>) -> (@out τ_0_0, @error any Error) for <Int>
 }
 
 func testNested(_ e: E) throws -> Int {
@@ -333,7 +336,7 @@ func testNested(_ e: E) throws -> Int {
 // CHECK:       br [[EXITBB:bb[0-9]+]]
 //
 // CHECK:       [[DEFBB]]({{.*}}):
-// CHECK:       [[NESTEDRESULT:%[0-9]+]] = alloc_stack $Int
+// CHECK-NOT:   {{.*}} = alloc_stack $Int
 // CHECK:       switch_enum %0 : $E, case #E.b!enumelt: [[BBB:bb[0-9]+]], default [[NESTEDDEFBB:bb[0-9]+]]
 
 // CHECK:       [[BBB]]:
@@ -342,9 +345,7 @@ func testNested(_ e: E) throws -> Int {
 // CHECK:       [[NESTEDDEFBB]]({{.*}}):
 // CHECK:       [[TWO_BUILTIN:%[0-9]+]] = integer_literal $Builtin.IntLiteral, 2
 // CHECK:       [[TWO:%[0-9]+]] = apply {{%[0-9]+}}([[TWO_BUILTIN]], {{%[0-9]+}}) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
-// CHECK:       store [[TWO]] to [trivial] [[NESTEDRESULT]] : $*Int
-// CHECK:       [[TMP:%[0-9]+]] = load [trivial] [[NESTEDRESULT]] : $*Int
-// CHECK:       store [[TMP]] to [trivial] [[RESULT]] : $*Int
+// CHECK:       store [[TWO]] to [trivial] [[RESULT]] : $*Int
 // CHECK:       br [[EXITBB:bb[0-9]+]]
 //
 // CHECK:       [[EXITBB]]:
@@ -837,11 +838,11 @@ struct Wrapper<T> {
 
 // rdar://119158202 - Make sure we correctly contextualize local bindings.
 func testLazyLocal(_ x: Int?) {
-  // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1aL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }, Optional<Int>) -> Int
+  // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1aL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }, Optional<Int>) -> Int
   lazy var a = switch x { case let x?: x case nil: 0 }
   _ = a
 
-  // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1bL_SSvg : $@convention(thin) (@guaranteed { var Optional<String> }) -> @owned String
+  // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1bL_SSvg : $@convention(thin) (@guaranteed { var Optional<String> }) -> @owned String
   lazy var b = switch Bool.random() {
   case true:
     let x = ""
@@ -851,10 +852,10 @@ func testLazyLocal(_ x: Int?) {
   }
   _ = b
 
-  // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1cL_SSvg : $@convention(thin) (@guaranteed { var Optional<String> }) -> @owned String
+  // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1cL_SSvg : $@convention(thin) (@guaranteed { var Optional<String> }) -> @owned String
   lazy var c = switch Bool.random() {
   case true:
-    // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1cL_SSvg1xL3_SSvg : $@convention(thin) (@guaranteed { var Optional<String> }) -> @owned String
+    // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1cL_SSvg1xL_SSvg : $@convention(thin) (@guaranteed { var Optional<String> }) -> @owned String
     lazy var x = ""
     then x
   case false:
@@ -862,10 +863,10 @@ func testLazyLocal(_ x: Int?) {
   }
   _ = c
 
-  // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1dL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }, Optional<Int>) -> Int
+  // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1dL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }, Optional<Int>) -> Int
   lazy var d = switch Bool.random() {
   case true:
-    // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1dL_Sivg1yL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }, Optional<Int>) -> Int
+    // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1dL_Sivg1yL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }, Optional<Int>) -> Int
     lazy var y = switch x { case let x?: x case nil: 0 }
     then y
   case false:
@@ -873,7 +874,7 @@ func testLazyLocal(_ x: Int?) {
   }
   _ = d
 
-  // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1eL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }) -> Int
+  // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1eL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }) -> Int
   lazy var e = switch Bool.random() {
   case true:
     @Wrapper
@@ -884,7 +885,7 @@ func testLazyLocal(_ x: Int?) {
   }
   _ = e
 
-  // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1fL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }) -> Int
+  // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr13testLazyLocalyySiSgF1fL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }) -> Int
   lazy var f = switch 0 {
   case 1:
     1
@@ -903,7 +904,7 @@ struct LazyProp {
   // CHECK-LABEL: sil hidden [lazy_getter] [noinline] [ossa] @$s11switch_expr8LazyPropV1cSivg : $@convention(method) (@inout LazyProp) -> Int
   lazy var c = switch Bool.random() {
   case true:
-    // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr8LazyPropV1cSivg1xL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }) -> Int
+    // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr8LazyPropV1cSivg1xL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }) -> Int
     lazy var x = 0
     then x
   case false:
@@ -913,10 +914,75 @@ struct LazyProp {
   // CHECK-LABEL: sil hidden [lazy_getter] [noinline] [ossa] @$s11switch_expr8LazyPropV1dSivg : $@convention(method) (@inout LazyProp) -> Int
   lazy var d = switch Bool.random() {
   case true:
-    // CHECK-LABEL: sil private [lazy_getter] [noinline] [ossa] @$s11switch_expr8LazyPropV1dSivg1xL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }, @inout_aliasable LazyProp) -> Int
+    // CHECK-LABEL: sil private [closure] [lazy_getter] [noinline] [ossa] @$s11switch_expr8LazyPropV1dSivg1xL_Sivg : $@convention(thin) (@guaranteed { var Optional<Int> }, @inout_aliasable LazyProp) -> Int
     lazy var x = switch a { case let a?: a case nil: 0 }
     then x
   case false:
     0
   }
+}
+
+// MARK: In-place Init
+
+// Implicit return of address-only generic type writes directly to @out
+
+// CHECK-LABEL: sil hidden [ossa] @$s11switch_expr29testImplicitReturnNoTemporaryyxx_xtlF : $@convention(thin) <T> (@in_guaranteed T, @in_guaranteed T) -> @out T
+// CHECK:       bb0([[RESULT:%0]] : $*T, [[X:%1]] : $*T, [[Y:%2]] : $*T):
+// CHECK-NOT:   alloc_stack $T
+// CHECK:       switch_value {{.*}}, case {{.*}}: [[TRUEBB:bb[0-9]+]], case {{.*}}: [[FALSEBB:bb[0-9]+]]
+// CHECK:       [[TRUEBB]]:
+// CHECK:       copy_addr [[X]] to [init] [[RESULT]] : $*T
+// CHECK:       [[FALSEBB]]:
+// CHECK:       copy_addr [[Y]] to [init] [[RESULT]] : $*T
+func testImplicitReturnNoTemporary<T>(_ x: T, _ y: T) -> T {
+  switch Bool.random() {
+  case true: x
+  case false: y
+  }
+}
+
+// Nested switch with address-only type — both levels write directly to %0
+
+// CHECK-LABEL: sil hidden [ossa] @$s11switch_expr21testNestedAddressOnlyyxx_xxtlF : $@convention(thin) <T> (@in_guaranteed T, @in_guaranteed T, @in_guaranteed T) -> @out T
+// CHECK:       bb0([[RESULT:%0]] : $*T, [[X:%1]] : $*T, [[Y:%2]] : $*T, [[Z:%3]] : $*T):
+// CHECK-NOT:   alloc_stack $T
+// CHECK:       switch_value {{.*}}, case {{.*}}: [[TRUEBB:bb[0-9]+]], case {{.*}}: [[FALSEBB:bb[0-9]+]]
+// CHECK:       [[TRUEBB]]:
+// CHECK:       copy_addr [[X]] to [init] [[RESULT]] : $*T
+// CHECK:       [[FALSEBB]]:
+// CHECK-NOT:   alloc_stack $T
+// CHECK:       switch_value {{.*}}, case {{.*}}: [[INNERTRUE:bb[0-9]+]], case {{.*}}: [[INNERFALSE:bb[0-9]+]]
+// CHECK:       [[INNERTRUE]]:
+// CHECK:       copy_addr [[Y]] to [init] [[RESULT]] : $*T
+// CHECK:       [[INNERFALSE]]:
+// CHECK:       copy_addr [[Z]] to [init] [[RESULT]] : $*T
+func testNestedAddressOnly<T>(_ x: T, _ y: T, _ z: T) -> T {
+  switch Bool.random() {
+  case true: x
+  case false:
+    switch Bool.random() {
+    case true: y
+    case false: z
+    }
+  }
+}
+
+// let binding with address-only type — switch writes into the binding,
+// not a separate temporary
+
+// CHECK-LABEL: sil hidden [ossa] @$s11switch_expr25testLetBindingAddressOnlyyxx_xtlF : $@convention(thin) <T> (@in_guaranteed T, @in_guaranteed T) -> @out T
+// CHECK:       bb0([[RETURN:%0]] : $*T, [[X:%1]] : $*T, [[Y:%2]] : $*T):
+// CHECK:       [[BINDING:%[0-9]+]] = alloc_stack [lexical] [var_decl] $T, let, name "result"
+// CHECK-NOT:   alloc_stack $T
+// CHECK:       switch_value {{.*}}, case {{.*}}: [[TRUEBB:bb[0-9]+]], case {{.*}}: [[FALSEBB:bb[0-9]+]]
+// CHECK:       [[TRUEBB]]:
+// CHECK:       copy_addr [[X]] to [init] [[BINDING]] : $*T
+// CHECK:       [[FALSEBB]]:
+// CHECK:       copy_addr [[Y]] to [init] [[BINDING]] : $*T
+func testLetBindingAddressOnly<T>(_ x: T, _ y: T) -> T {
+  let result = switch Bool.random() {
+  case true: x
+  case false: y
+  }
+  return result
 }

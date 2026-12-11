@@ -65,8 +65,14 @@ struct swiftscan_dependency_info_s {
   /// The list of source import infos.
   swiftscan_import_info_set_t *imports;
 
+  /// The list of source optional import infos.
+  swiftscan_import_info_set_t *optional_imports;
+
   /// Specific details of a particular kind of module.
   swiftscan_module_details_t details;
+
+  /// The library level of this module.
+  swiftscan_library_level_t library_level;
 };
 
 struct swiftscan_link_library_info_s {
@@ -202,8 +208,8 @@ typedef struct {
   /// Options to the compile command required to build this clang modulemap
   swiftscan_string_set_t *command_line;
 
-  /// The CASID for CASFileSystemRoot
-  swiftscan_string_ref_t cas_fs_root_id;
+  /// Directories whose contents this clang module enumerated
+  swiftscan_string_set_t *directory_deps;
 
   /// The CASID for CASFileSystemRoot
   swiftscan_string_ref_t clang_include_tree;
@@ -231,6 +237,7 @@ struct swiftscan_import_set_s {
 struct swiftscan_scan_invocation_s {
   swiftscan_string_ref_t working_directory;
   swiftscan_string_set_t *argv;
+  swiftscan_string_ref_t main_executable_path;
 };
 
 struct swiftscan_diagnostic_info_s {

@@ -43,6 +43,9 @@
       "name": "compilation-caching"
     },
     {
+      "name": "dependency-scan-cas-sandbox"
+    },
+    {
        "name": "emit-package-module-interface-path"
     },
     {
@@ -50,6 +53,21 @@
     },
     {
        "name": "Isystem"
+    },
+    {
+       "name": "internal-import-bridging-header"
+    },
+    {
+       "name": "api-digester-Xcc"
+    },
+    {
+       "name": "api-digester-cxx-interop"
+    },
+    {
+       "name": "debug-info-explicit-dependency"
+    },
+    {
+       "name": "ipi-clang-module"
     }
   ]
 }

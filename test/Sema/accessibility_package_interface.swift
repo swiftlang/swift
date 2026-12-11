@@ -2,7 +2,7 @@
 // RUN: split-file %s %t
 
 // RUN: %target-swift-frontend -emit-module %t/Utils.swift \
-// RUN:   -module-name Utils -swift-version 5 -I %t \
+// RUN:   -module-name Utils -I %t \
 // RUN:   -package-name swift-utils.log \
 // RUN:   -enable-library-evolution \
 // RUN:   -emit-module-path %t/Utils.swiftmodule \
@@ -52,7 +52,7 @@
 // CHECK-PRIVATE-UTILS: package var ufiPkgVar
 
 // RUN: %target-swift-frontend -emit-module %t/Client.swift \
-// RUN:   -module-name Client -swift-version 5 -I %t \
+// RUN:   -module-name Client -I %t \
 // RUN:   -package-name swift-utils.log \
 // RUN:   -enable-library-evolution \
 // RUN:   -emit-module-path %t/Client.swiftmodule \
@@ -70,11 +70,11 @@
 // CHECK-PUBLIC-CLIENT: ufiPackageFunc()
 // CHECK-PUBLIC-CLIENT: let u = UfiPackageKlass()
 // CHECK-PUBLIC-CLIENT: return u.ufiPkgVar
-// CHECK-PUBLIC-CLIENT: public class ClientKlass1 : Utils.UfiPackageProto
+// CHECK-PUBLIC-CLIENT: public class ClientKlass1 : Utils::UfiPackageProto
 // CHECK-PUBLIC-CLIENT: @usableFromInline
-// CHECK-PUBLIC-CLIENT: package var ufiPkgVar: Swift.String
-// CHECK-PUBLIC-CLIENT: public class ClientKlass2 : Utils.UfiPackageProto
-// CHECK-PUBLIC-CLIENT: public var ufiPkgVar: Swift.String
+// CHECK-PUBLIC-CLIENT: package var ufiPkgVar: Swift::String
+// CHECK-PUBLIC-CLIENT: public class ClientKlass2 : Utils::UfiPackageProto
+// CHECK-PUBLIC-CLIENT: public var ufiPkgVar: Swift::String
 
 // RUN: %target-swift-typecheck-module-from-interface(%t/Client.private.swiftinterface) -module-name Client -I %t -verify
 

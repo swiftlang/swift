@@ -18,20 +18,18 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTSynthesis.h"
 #include "swift/AST/ConformanceLookup.h"
-#include "swift/AST/FileUnit.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ParameterList.h"
+#include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Strings.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
-#include "llvm/Support/ManagedStatic.h"
-#include <tuple>
+#include "llvm/Support/ErrorHandling.h"
 
 using namespace swift;
 
@@ -49,23 +47,65 @@ bool BuiltinInfo::isReadNone() const {
   return strchr(BuiltinExtraInfo[(unsigned)ID].Attributes, 'n') != nullptr;
 }
 
-const llvm::AttributeList &
-IntrinsicInfo::getOrCreateAttributes(ASTContext &Ctx) const {
-  using DenseMapInfo = llvm::DenseMapInfo<llvm::AttributeList>;
-  if (DenseMapInfo::isEqual(Attrs, DenseMapInfo::getEmptyKey())) {
-    Attrs = llvm::Intrinsic::getAttributes(Ctx.getIntrinsicScratchContext(), ID);
+const llvm::AttributeSet &
+IntrinsicInfo::getOrCreateFnAttributes(ASTContext &Ctx) const {
+  if (!FnAttrs) {
+    FnAttrs =
+        llvm::Intrinsic::getFnAttributes(Ctx.getIntrinsicScratchContext(), ID);
   }
-  return Attrs;
+  return FnAttrs.value();
 }
 
 Type swift::getBuiltinType(ASTContext &Context, StringRef Name) {
-  if (Name == "FixedArray") {
-    return BuiltinUnboundGenericType::get(TypeKind::BuiltinFixedArray, Context);
+  // We first map to a kind using a StringSwitch so that we can perform an
+  // exhaustive switch making it easier to know to update this code.
+  auto kind =
+      llvm::StringSwitch<std::optional<BuiltinTypeKind>>(Name)
+          .Case("FixedArray", BuiltinTypeKind::BuiltinFixedArray)
+          .Case("Borrow", BuiltinTypeKind::BuiltinBorrow)
+          .StartsWith("Vec", BuiltinTypeKind::BuiltinVector)
+          .Case("RawPointer", BuiltinTypeKind::BuiltinRawPointer)
+          .Case("RawUnsafeContinuation",
+                BuiltinTypeKind::BuiltinRawUnsafeContinuation)
+          .Case("Job", BuiltinTypeKind::BuiltinJob)
+          .Case("DefaultActorStorage",
+                BuiltinTypeKind::BuiltinDefaultActorStorage)
+          .Case("NonDefaultDistributedActorStorage",
+                BuiltinTypeKind::BuiltinNonDefaultDistributedActorStorage)
+          .Case("Executor", BuiltinTypeKind::BuiltinExecutor)
+          .Case("NativeObject", BuiltinTypeKind::BuiltinNativeObject)
+          .Case("BridgeObject", BuiltinTypeKind::BuiltinBridgeObject)
+          .Case("UnsafeValueBuffer", BuiltinTypeKind::BuiltinUnsafeValueBuffer)
+          .Case("PackIndex", BuiltinTypeKind::BuiltinPackIndex)
+          .StartsWith("FP", BuiltinTypeKind::BuiltinFloat)
+          .Case("Word", BuiltinTypeKind::BuiltinInteger)
+          .Case("IntLiteral", BuiltinTypeKind::BuiltinIntegerLiteral)
+          .StartsWith("Int", BuiltinTypeKind::BuiltinInteger)
+          .Case("ImplicitActor", BuiltinTypeKind::BuiltinImplicitActor)
+          .Default({});
+
+  // Handle types that are not BuiltinTypeKinds.
+  if (!kind) {
+    if (Name == "SILToken")
+      return Context.TheSILTokenType;
+
+    // AnyObject is the empty class-constrained existential.
+    if (Name == "AnyObject")
+      return CanType(ProtocolCompositionType::theAnyObjectType(Context));
+
+    return Type();
   }
 
-  // Vectors are VecNxT, where "N" is the number of elements and
-  // T is the element type.
-  if (Name.starts_with("Vec")) {
+  switch (*kind) {
+  case BuiltinTypeKind::BuiltinFixedArray:
+    return BuiltinUnboundGenericType::get(TypeKind::BuiltinFixedArray, Context);
+
+  case BuiltinTypeKind::BuiltinBorrow:
+    return BuiltinUnboundGenericType::get(TypeKind::BuiltinBorrow, Context);
+
+  case BuiltinTypeKind::BuiltinVector: {
+    // Vectors are VecNxT, where "N" is the number of elements and
+    // T is the element type.
     Name = Name.substr(3);
     StringRef::size_type xPos = Name.find('x');
     if (xPos == StringRef::npos)
@@ -82,67 +122,64 @@ Type swift::getBuiltinType(ASTContext &Context, StringRef Name) {
 
     return BuiltinVectorType::get(Context, elementType, numElements);
   }
-
-  if (Name == "RawPointer")
+  case BuiltinTypeKind::BuiltinRawPointer:
     return Context.TheRawPointerType;
-  if (Name == "RawUnsafeContinuation")
+  case BuiltinTypeKind::BuiltinRawUnsafeContinuation:
     return Context.TheRawUnsafeContinuationType;
-  if (Name == "Job")
+  case BuiltinTypeKind::BuiltinJob:
     return Context.TheJobType;
-  if (Name == "DefaultActorStorage")
+  case BuiltinTypeKind::BuiltinDefaultActorStorage:
     return Context.TheDefaultActorStorageType;
-  if (Name == "NonDefaultDistributedActorStorage")
+  case BuiltinTypeKind::BuiltinNonDefaultDistributedActorStorage:
     return Context.TheNonDefaultDistributedActorStorageType;
-  if (Name == "Executor")
+  case BuiltinTypeKind::BuiltinExecutor:
     return Context.TheExecutorType;
-  if (Name == "NativeObject")
+  case BuiltinTypeKind::BuiltinNativeObject:
     return Context.TheNativeObjectType;
-  if (Name == "BridgeObject")
+  case BuiltinTypeKind::BuiltinBridgeObject:
     return Context.TheBridgeObjectType;
-  if (Name == "SILToken")
-    return Context.TheSILTokenType;
-  if (Name == "UnsafeValueBuffer")
+  case BuiltinTypeKind::BuiltinUnsafeValueBuffer:
     return Context.TheUnsafeValueBufferType;
-  if (Name == "PackIndex")
+  case BuiltinTypeKind::BuiltinPackIndex:
     return Context.ThePackIndexType;
-  
-  if (Name == "FPIEEE32")
-    return Context.TheIEEE32Type;
-  if (Name == "FPIEEE64")
-    return Context.TheIEEE64Type;
+  case BuiltinTypeKind::BuiltinFloat:
+    // Target specific FP types.
+    if (Name == "FPIEEE32")
+      return Context.TheIEEE32Type;
+    if (Name == "FPIEEE64")
+      return Context.TheIEEE64Type;
+    if (Name == "FPIEEE16")
+      return Context.TheIEEE16Type;
+    if (Name == "FPIEEE80")
+      return Context.TheIEEE80Type;
+    if (Name == "FPIEEE128")
+      return Context.TheIEEE128Type;
+    if (Name == "FPPPC128")
+      return Context.ThePPC128Type;
+    return Type();
+  case BuiltinTypeKind::BuiltinInteger:
+    if (Name == "Word")
+      return BuiltinIntegerType::getWordType(Context);
 
-  if (Name == "Word")
-    return BuiltinIntegerType::getWordType(Context);
+    if (Name == "Int") {
+      return BuiltinUnboundGenericType::get(TypeKind::BuiltinInteger, Context);
+    }
 
-  if (Name == "IntLiteral")
+    // Handle 'int8' and friends.
+    if (Name.substr(0, 3) == "Int") {
+      unsigned BitWidth;
+      if (!Name.substr(3).getAsInteger(10, BitWidth) && BitWidth <= 2048 &&
+          BitWidth != 0) // Cap to prevent unsound things.
+        return BuiltinIntegerType::get(BitWidth, Context);
+    }
+    return Type();
+  case BuiltinTypeKind::BuiltinIntegerLiteral:
     return Context.TheIntegerLiteralType;
-
-  if (Name == "Int") {
-    return BuiltinUnboundGenericType::get(TypeKind::BuiltinInteger, Context);
+  case BuiltinTypeKind::BuiltinUnboundGeneric:
+    return Type();
+  case BuiltinTypeKind::BuiltinImplicitActor:
+    return Context.TheImplicitActorType;
   }
-  
-  // Handle 'int8' and friends.
-  if (Name.substr(0, 3) == "Int") {
-    unsigned BitWidth;
-    if (!Name.substr(3).getAsInteger(10, BitWidth) &&
-        BitWidth <= 2048 && BitWidth != 0)  // Cap to prevent unsound things.
-      return BuiltinIntegerType::get(BitWidth, Context);
-  }
-  
-  // Target specific FP types.
-  if (Name == "FPIEEE16")
-    return Context.TheIEEE16Type;
-  if (Name == "FPIEEE80")
-    return Context.TheIEEE80Type;
-  if (Name == "FPIEEE128")
-    return Context.TheIEEE128Type;
-  if (Name == "FPPPC128")
-    return Context.ThePPC128Type;
-
-  // AnyObject is the empty class-constrained existential.
-  if (Name == "AnyObject")
-    return CanType(
-      ProtocolCompositionType::theAnyObjectType(Context));
 
   return Type();
 }
@@ -249,11 +286,13 @@ static const char * const GenericParamNames[] = {
   "Z"
 };
 
-static GenericTypeParamDecl*
-createGenericParam(ASTContext &ctx, const char *name, unsigned index,
-                   bool isParameterPack = false) {
+static GenericTypeParamDecl *createGenericParam(ASTContext &ctx,
+                                                const Twine &name,
+                                                unsigned index,
+                                                bool isParameterPack = false) {
+  SmallString<2> StrBuf;
   ModuleDecl *M = ctx.TheBuiltinModule;
-  Identifier ident = ctx.getIdentifier(name);
+  Identifier ident = ctx.getIdentifier(name.toStringRef(StrBuf));
 
   auto paramKind = GenericTypeParamKind::Type;
 
@@ -270,12 +309,12 @@ createGenericParam(ASTContext &ctx, const char *name, unsigned index,
 static GenericParamList *getGenericParams(ASTContext &ctx,
                                           unsigned numParameters,
                                           bool areParameterPacks = false) {
-  assert(numParameters <= std::size(GenericParamNames));
-
+  const unsigned numNamedParams = std::size(GenericParamNames);
   SmallVector<GenericTypeParamDecl *, 2> genericParams;
   for (unsigned i = 0; i != numParameters; ++i)
-    genericParams.push_back(createGenericParam(ctx, GenericParamNames[i], i,
-                                               areParameterPacks));
+    genericParams.push_back(createGenericParam(
+        ctx, i < numNamedParams ? GenericParamNames[i] : "T" + Twine(i), i,
+        areParameterPacks));
 
   auto paramList = GenericParamList::create(ctx, SourceLoc(), genericParams,
                                             SourceLoc());
@@ -338,7 +377,7 @@ synthesizeGenericSignature(SynthesisContext &SC,
                                GenericSignature(),
                                std::move(collector.GenericParamTypes),
                                std::move(collector.AddedRequirements),
-                               /*allowInverses=*/false);
+                               DefaultRequirementOptions());
 }
 
 /// Build a builtin function declaration.
@@ -436,7 +475,7 @@ enum class BuiltinThrowsKind : uint8_t {
   Rethrows
 };
 
-}
+} // anonymous namespace
 
 /// Build a builtin function declaration.
 static FuncDecl *getBuiltinGenericFunction(
@@ -478,7 +517,7 @@ static FuncDecl *getBuiltinGenericFunction(
   func->setAccess(AccessLevel::Public);
   func->setGenericSignature(Sig);
   if (Throws == BuiltinThrowsKind::Rethrows)
-    func->getAttrs().add(new (Context) RethrowsAttr(/*ThrowsLoc*/ SourceLoc()));
+    func->addAttribute(new (Context) RethrowsAttr(/*ThrowsLoc*/ SourceLoc()));
 
   return func;
 }
@@ -514,6 +553,15 @@ static ValueDecl *getBinaryOperationWithOverflow(ASTContext &ctx,
   return getBuiltinFunction(ctx, id, _thin,
                             _parameters(argType, argType, _int(1)),
                             _tuple(argType, _int(1)));
+}
+
+/// Build a declaration for a relaxed binary operation.
+static ValueDecl *getBinaryOperationRelaxed(ASTContext &ctx,
+                                            Identifier id,
+                                            Type argType) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(argType, argType),
+                            argType);
 }
 
 static ValueDecl *getUnaryOperation(ASTContext &ctx, Identifier id,
@@ -706,17 +754,10 @@ namespace {
 
   public:
     BuiltinFunctionBuilder(ASTContext &ctx, unsigned numGenericParams = 1,
-                           bool wantsAdditionalAnyObjectRequirement = false,
-                           bool areParametersPacks = false)
+                           bool areParameterPacks = false)
         : Context(ctx) {
       TheGenericParamList = getGenericParams(ctx, numGenericParams,
-                                             areParametersPacks);
-      if (wantsAdditionalAnyObjectRequirement) {
-        Requirement req(RequirementKind::Conformance,
-                        TheGenericParamList->getParams()[0]->getInterfaceType(),
-                        ctx.getAnyObjectConstraint());
-        addedRequirements.push_back(req);
-      }
+                                             areParameterPacks);
       for (auto gp : TheGenericParamList->getParams()) {
         genericParamTypes.push_back(
             gp->getDeclaredInterfaceType()->castTo<GenericTypeParamType>());
@@ -729,7 +770,8 @@ namespace {
                       bool isSending = false) {
       Type gTyIface = generator.build(*this);
       auto flags = ParameterTypeFlags().withOwnershipSpecifier(ownership);
-      auto p = AnyFunctionType::Param(gTyIface, Identifier(), flags);
+      auto p =
+          AnyFunctionType::Param::bodyAccess(gTyIface, Identifier(), flags);
       if (isSending) {
         p = p.withFlags(p.getParameterFlags().withSending(true));
       }
@@ -753,10 +795,18 @@ namespace {
 
     template <class G>
     void addConformanceRequirement(const G &generator, ProtocolDecl *proto) {
-      assert(proto && "missing protocol");
+      ASSERT(proto && "missing protocol");
       Requirement req(RequirementKind::Conformance,
                       generator.build(*this),
                       proto->getDeclaredInterfaceType());
+      addedRequirements.push_back(req);
+    }
+
+    template <class G>
+    void addAnyObjectRequirement(const G &generator) {
+      Requirement req(RequirementKind::Conformance,
+                      generator.build(*this),
+                      Context.getAnyObjectConstraint());
       addedRequirements.push_back(req);
     }
 
@@ -779,7 +829,7 @@ namespace {
           Context, GenericSignature(),
           std::move(genericParamTypes),
           std::move(addedRequirements),
-          /*allowInverses=*/false);
+          DefaultRequirementOptions());
       return getBuiltinGenericFunction(name, InterfaceParams, InterfaceResult,
                                        TheGenericParamList, GenericSig, Async,
                                        Throws, ThrownError, SendingResult);
@@ -851,20 +901,6 @@ makeTuple(const Gs & ...elementGenerators) {
   };
 }
 
-template <class... Gs>
-static BuiltinFunctionBuilder::LambdaGenerator
-makeBoundGenericType(NominalTypeDecl *decl,
-                     const Gs & ...argumentGenerators) {
-  return {
-    [=](BuiltinFunctionBuilder &builder) -> Type {
-      Type args[] = {
-        argumentGenerators.build(builder)...
-      };
-      return BoundGenericType::get(decl, Type(), args);
-    }
-  };
-}
-
 template <class T>
 static BuiltinFunctionBuilder::MetatypeGenerator<T>
 makeMetatype(const T &object,
@@ -876,6 +912,17 @@ template <class T>
 static BuiltinFunctionBuilder::PackExpansionGenerator<T>
 makePackExpansion(const T &object) {
   return { object };
+}
+
+template <class G>
+static BuiltinFunctionBuilder::LambdaGenerator
+makeBuiltinBorrowType(const G &referentGenerator) {
+  return {
+    [=](BuiltinFunctionBuilder &builder) -> Type {
+      auto referent = referentGenerator.build(builder)->getCanonicalType();
+      return BuiltinBorrowType::get(referent);
+    },
+  };
 }
 
 /// Create a function with type <T> T -> ().
@@ -890,16 +937,14 @@ static ValueDecl *getRefCountingOperation(ASTContext &ctx, Identifier id) {
 static ValueDecl *getLoadOperation(ASTContext &ctx, Identifier id) {
   return getBuiltinFunction(ctx, id, _thin,
                             _generics(_unrestricted,
-                                      _conformsTo(_typeparam(0), _copyable),
-                                      _conformsTo(_typeparam(0), _escapable)),
+                                      _conformsTo(_typeparam(0), _copyable)),
                             _parameters(_rawPointer),
                             _typeparam(0));
 }
 
 static ValueDecl *getTakeOperation(ASTContext &ctx, Identifier id) {
   return getBuiltinFunction(ctx, id, _thin,
-                            _generics(_unrestricted,
-                                      _conformsTo(_typeparam(0), _escapable)),
+                            _generics(_unrestricted),
                             _parameters(_rawPointer),
                             _typeparam(0));
 }
@@ -931,6 +976,11 @@ static ValueDecl *getDestroyArrayOperation(ASTContext &ctx, Identifier id) {
 
 static ValueDecl *getAssumeAlignment(ASTContext &ctx, Identifier id) {
   // This is always "(Builtin.RawPointer, Builtin.Word) -> Builtin.RawPointer"
+  return getBuiltinFunction(ctx, id, _thin, _parameters(_rawPointer, _word),
+                            _rawPointer);
+}
+
+static ValueDecl *getDereferenceable(ASTContext &ctx, Identifier id) {
   return getBuiltinFunction(ctx, id, _thin, _parameters(_rawPointer, _word),
                             _rawPointer);
 }
@@ -979,7 +1029,7 @@ static ValueDecl *getBindMemoryOperation(ASTContext &ctx, Identifier id) {
                                                 _word,
                                                 _metatype(_typeparam(0))),
                                     _word);
-  fd->getAttrs().add(new (ctx) DiscardableResultAttr(/*implicit*/true));
+  fd->addAttribute(new (ctx) DiscardableResultAttr(/*implicit*/ true));
   return fd;
 }
 
@@ -988,7 +1038,7 @@ static ValueDecl *getRebindMemoryOperation(ASTContext &ctx, Identifier id) {
                                     _parameters(_rawPointer,
                                                 _word),
                                     _word);
-  fd->getAttrs().add(new (ctx) DiscardableResultAttr(/*implicit*/true));
+  fd->addAttribute(new (ctx) DiscardableResultAttr(/*implicit*/ true));
   return fd;
 }
 
@@ -1078,6 +1128,14 @@ static ValueDecl *getSizeOrAlignOfOperation(ASTContext &ctx,
                             _word);
 }
 
+static ValueDecl *getTypedAllocationIDOperation(ASTContext &ctx,
+                                                Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _generics(_unrestricted),
+                            _parameters(_metatype(_typeparam(0))),
+                            _int(64));
+}
+
 static ValueDecl *getIsPODOperation(ASTContext &ctx, Identifier id) {
   return getBuiltinFunction(ctx, id, _thin,
                             _generics(_unrestricted),
@@ -1120,6 +1178,34 @@ static ValueDecl *getAllocOperation(ASTContext &ctx, Identifier id) {
 }
 
 static ValueDecl *getDeallocOperation(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(_rawPointer, _word, _word),
+                            _void);
+}
+
+static ValueDecl *getAllocRawTypedOperation(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _generics(_unrestricted),
+                            _parameters(_word, _word,
+                                        _metatype(_typeparam(0))),
+                            _rawPointer);
+}
+
+static ValueDecl *getDeallocRawTypedOperation(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _generics(_unrestricted),
+                            _parameters(_rawPointer, _word, _word,
+                                        _metatype(_typeparam(0))),
+                            _void);
+}
+
+static ValueDecl *getAllocErrorBoxTypedOperation(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(_rawPointer, _word, _word),
+                            _rawPointer);
+}
+
+static ValueDecl *getDeallocErrorBoxTypedOperation(ASTContext &ctx, Identifier id) {
   return getBuiltinFunction(ctx, id, _thin,
                             _parameters(_rawPointer, _word, _word),
                             _void);
@@ -1206,6 +1292,7 @@ static ValueDecl *getNativeObjectCast(ASTContext &Context, Identifier Id,
 
   case BuiltinValueKind::BridgeToRawPointer:
   case BuiltinValueKind::BridgeFromRawPointer:
+  case BuiltinValueKind::TakeFromRawPointer:
     builtinTy = Context.TheRawPointerType;
     ownership = ParamSpecifier::Default;
     break;
@@ -1286,13 +1373,15 @@ static ValueDecl *getValueToBridgeObject(ASTContext &ctx, Identifier id) {
                             _bridgeObject);
 }
 
+// FIXME: This builtin actually appears to be unused.
 static ValueDecl *getCOWBufferForReading(ASTContext &C, Identifier Id) {
   // <T : AnyObject> T -> T
   //
-  BuiltinFunctionBuilder builder(C, 1, true);
+  BuiltinFunctionBuilder builder(C, 1);
   auto T = makeGenericParam();
   builder.addConformanceRequirement(T, KnownProtocolKind::Escapable);
-  builder.addParameter(T);
+  builder.addAnyObjectRequirement(T);
+  builder.addParameter(T, ParamSpecifier::LegacyOwned);
   builder.setResult(T);
   return builder.build(Id);
 }
@@ -1357,17 +1446,21 @@ static ValueDecl *getGetObjCTypeEncodingOperation(ASTContext &Context,
   return builder.build(Id);
 }
 
-static ValueDecl *getAutoDiffApplyDerivativeFunction(
-    ASTContext &Context, Identifier Id, AutoDiffDerivativeFunctionKind kind,
-    unsigned arity, bool throws, Type thrownType) {
+static ValueDecl *
+getAutoDiffApplyDerivativeFunction(ASTContext &Context, Identifier Id,
+                                   AutoDiffDerivativeFunctionKind kind,
+                                   unsigned arity, bool throws, bool async) {
   assert(arity >= 1);
   // JVP:
-  //   <...T...(arity), R> (@differentiable(_forward) (...T) throws -> R, ...T)
-  //       rethrows -> (R, (...T.TangentVector) -> R.TangentVector)
+  //   <...T...(arity), R, E: Error> (@differentiable(_forward) (...T) throws(E) -> R, ...T)
+  //       throws(E) -> (R, (...T.TangentVector) -> R.TangentVector)
   // VJP:
-  //   <...T...(arity), R> (@differentiable(reverse) (...T) throws -> R, ...T)
-  //       rethrows -> (R, (R.TangentVector) -> ...T.TangentVector)
-  unsigned numGenericParams = 1 + arity;
+  //   <...T...(arity), R, E: Error> (@differentiable(reverse) (...T) throws(E) -> R, ...T)
+  //       throws(E) -> (R, (R.TangentVector) -> ...T.TangentVector)
+  unsigned numGenericParams =
+    1 + /* result */
+    arity + /* params */
+    (throws ? 1 : 0);
   BuiltinFunctionBuilder builder(Context, numGenericParams);
   // Get the `Differentiable` protocol.
   auto *diffableProto = Context.getProtocol(KnownProtocolKind::Differentiable);
@@ -1380,6 +1473,13 @@ static ValueDecl *getAutoDiffApplyDerivativeFunction(
     builder.addConformanceRequirement(T, diffableProto);
     fnParamGens.push_back(T);
   }
+
+  decltype(fnResultGen) fnThrownTypeGen;
+  if (throws) {
+    fnThrownTypeGen = makeGenericParam(arity + 1);
+    builder.addConformanceRequirement(fnThrownTypeGen, KnownProtocolKind::Error);
+  }
+
   // Generator for the first argument, i.e. the `@differentiable` function.
   BuiltinFunctionBuilder::LambdaGenerator firstArgGen{
       // Generator for the function type at the argument position, i.e. the
@@ -1390,12 +1490,16 @@ static ValueDecl *getAutoDiffApplyDerivativeFunction(
                 // TODO: Use `kind.getMinimalDifferentiabilityKind()`.
                 .withDifferentiabilityKind(DifferentiabilityKind::Reverse)
                 .withNoEscape()
-                .withThrows(throws, thrownType)
+                .withAsync(async)
+                .withThrows(throws,
+                            throws ? fnThrownTypeGen.build(builder) : Type())
                 .build();
         SmallVector<FunctionType::Param, 2> params;
         for (auto &paramGen : fnParamGens)
-          params.push_back(FunctionType::Param(paramGen.build(builder)));
-        return FunctionType::get(params, fnResultGen.build(builder), extInfo);
+          params.push_back(
+              FunctionType::Param::bodyAccess(paramGen.build(builder)));
+        return FunctionType::get(params, /* yields */ {},
+                                 fnResultGen.build(builder), extInfo);
       }};
   // Eagerly build the type of the first arg, then use that to compute the type
   // of the result.
@@ -1416,15 +1520,21 @@ static ValueDecl *getAutoDiffApplyDerivativeFunction(
   builder.addParameter(firstArgGen);
   for (auto argGen : fnParamGens)
     builder.addParameter(argGen);
-  if (throws)
-    builder.setRethrows();
   builder.setResult(resultGen);
+  if (throws) {
+    builder.setThrows();
+    builder.setThrownError(fnThrownTypeGen);
+  }
+  if (async)
+    builder.setAsync();
   return builder.build(Id);
 }
 
-static ValueDecl *getAutoDiffApplyTransposeFunction(
-    ASTContext &Context, Identifier Id, unsigned arity, bool throws,
-    Type thrownType) {
+static ValueDecl *getAutoDiffApplyTransposeFunction(ASTContext &Context,
+                                                    Identifier Id,
+                                                    unsigned arity, bool throws,
+                                                    Type thrownType,
+                                                    bool async) {
   assert(arity >= 1);
   // <...T...(arity), R>
   //     (@differentiable(_linear) (...T) throws -> R, ...R.TangentVector)
@@ -1456,15 +1566,17 @@ static ValueDecl *getAutoDiffApplyTransposeFunction(
           FunctionType::ExtInfoBuilder()
               .withDifferentiabilityKind(DifferentiabilityKind::Linear)
               .withNoEscape()
+              .withAsync(async)
               .withThrows(throws, thrownType)
               .build();
       SmallVector<FunctionType::Param, 2> params;
       for (auto &paramGen : linearFnParamGens)
-        params.push_back(FunctionType::Param(paramGen.build(builder)));
+        params.push_back(
+            FunctionType::Param::bodyAccess(paramGen.build(builder)));
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       FunctionType::ExtInfo info;
-      auto innerFunction =
-          FunctionType::get(params, linearFnResultGen.build(builder), info);
+      auto innerFunction = FunctionType::get(
+          params, /* yields */ {}, linearFnResultGen.build(builder), info);
       return innerFunction->withExtInfo(extInfo);
     }
   };
@@ -1541,11 +1653,6 @@ static ValueDecl *getGetCurrentExecutor(ASTContext &ctx, Identifier id) {
                             _optional(_executor));
 }
 
-static ValueDecl *getCancelAsyncTask(ASTContext &ctx, Identifier id) {
-  return getBuiltinFunction(
-      id, { ctx.TheNativeObjectType }, ctx.TheEmptyTupleType);
-}
-
 Type swift::getAsyncTaskAndContextType(ASTContext &ctx) {
   TupleTypeElt resultTupleElements[2] = {
     ctx.TheNativeObjectType, // task,
@@ -1580,27 +1687,38 @@ static ValueDecl *getCreateTask(ASTContext &ctx, Identifier id) {
       _tuple(_nativeObject, _rawPointer));
 }
 
-static ValueDecl *getCreateDiscardingTask(ASTContext &ctx, Identifier id) {
+/// Create of "discarding" tasks, i.e. those that discard their successful result.
+static ValueDecl *getCreateDiscardingTask(ASTContext &ctx, Identifier id,
+                                          bool hasSyncOperation) {
   auto taskExecutorIsAvailable =
       ctx.getProtocol(swift::KnownProtocolKind::TaskExecutor) != nullptr;
 
+  auto parameters = [&](auto operationType) {
+    return _parameters(
+        _label("flags", _swiftInt),
+        _label("initialSerialExecutor",
+               _defaulted(_optional(_executor), _nil)),
+        _label("taskGroup", _defaulted(_optional(_rawPointer), _nil)),
+        _label("initialTaskExecutor", _defaulted(_optional(_executor), _nil)),
+        _label("initialTaskExecutorConsuming",
+               _defaulted(_consuming(_optional(_bincompatType(
+                              /*if*/ taskExecutorIsAvailable,
+                              _existential(_taskExecutor),
+                              /*else*/ _executor))),
+                          _nil)),
+        _label("taskName", _defaulted(_optional(_rawPointer), _nil)),
+        _label("operation", _sending(operationType)));
+  };
+
+  if (hasSyncOperation) {
+    return getBuiltinFunction(
+        ctx, id, _thin,
+        parameters(_function(_thick, _void, _parameters())),
+        _tuple(_nativeObject, _rawPointer));
+  }
   return getBuiltinFunction(
       ctx, id, _thin,
-      _parameters(
-          _label("flags", _swiftInt),
-          _label("initialSerialExecutor",
-                 _defaulted(_optional(_executor), _nil)),
-          _label("taskGroup", _defaulted(_optional(_rawPointer), _nil)),
-          _label("initialTaskExecutor", _defaulted(_optional(_executor), _nil)),
-          _label("initialTaskExecutorConsuming",
-                 _defaulted(_consuming(_optional(_bincompatType(
-                                /*if*/ taskExecutorIsAvailable,
-                                _existential(_taskExecutor),
-                                /*else*/ _executor))),
-                            _nil)),
-          _label("taskName", _defaulted(_optional(_rawPointer), _nil)),
-          _label("operation", _sending(_function(_async(_throws(_thick)), _void,
-                                                 _parameters())))),
+      parameters(_function(_async(_throws(_thick)), _void, _parameters())),
       _tuple(_nativeObject, _rawPointer));
 }
 
@@ -1634,7 +1752,7 @@ static ValueDecl *getCreateAsyncTask(ASTContext &ctx, Identifier id,
     operationResultType = makeGenericParam().build(builder); // <T>
   }
   builder.addParameter(
-      makeConcrete(FunctionType::get({}, operationResultType, extInfo)),
+      makeConcrete(FunctionType::get({}, {}, operationResultType, extInfo)),
       ParamSpecifier::Default,
       areSendingArgsEnabled /*isSending*/); // operation
   builder.setResult(makeConcrete(getAsyncTaskAndContextType(ctx)));
@@ -1645,7 +1763,7 @@ static ValueDecl *getTaskRunInline(ASTContext &ctx, Identifier id) {
   return getBuiltinFunction(
       ctx, id, _thin, _generics(_unrestricted, _conformsToDefaults(0)),
       _parameters(
-          _function(_async(_noescape(_thick)), _typeparam(0), _parameters())),
+        _function(_async(_noescape(_thick)), _typeparam(0), _parameters())),
       _typeparam(0));
 }
 
@@ -1674,7 +1792,11 @@ static ValueDecl *getDistributedActorInitializeRemote(ASTContext &ctx,
 static ValueDecl *getResumeContinuationReturning(ASTContext &ctx,
                                                  Identifier id) {
   return getBuiltinFunction(ctx, id, _thin,
-                            _generics(_unrestricted, _conformsToDefaults(0)),
+                            _generics(_unrestricted,
+                                      _conformsTo(
+                                        _typeparam(0), _escapable)
+                                        // we allow ~Copyable, so we do not require Copyable conformance
+                                      ),
                             _parameters(_rawUnsafeContinuation,
                                         _owned(_typeparam(0))),
                             _void);
@@ -1720,11 +1842,17 @@ static ValueDecl *getStartAsyncLet(ASTContext &ctx, Identifier id) {
                      .withSendingResult(hasSendingResult)
                      .build();
   builder.addParameter(
-      makeConcrete(FunctionType::get({ }, genericParam, extInfo)));
+      makeConcrete(FunctionType::get({}, {}, genericParam, extInfo)));
 
   // -> Builtin.RawPointer
   builder.setResult(makeConcrete(synthesizeType(SC, _rawPointer)));
   return builder.build(id);
+}
+
+static ValueDecl *getFinishAsyncLet(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _async(_thin),
+                            _parameters(_rawPointer, _rawPointer),
+                            _void);
 }
 
 static ValueDecl *getEndAsyncLet(ASTContext &ctx, Identifier id) {
@@ -1856,8 +1984,8 @@ static ValueDecl *getAutoDiffAllocateSubcontext(ASTContext &ctx,
 
 static ValueDecl *getPoundAssert(ASTContext &Context, Identifier Id) {
   auto int1Type = BuiltinIntegerType::get(1, Context);
-  auto optionalRawPointerType = BoundGenericEnumType::get(
-      Context.getOptionalDecl(), Type(), {Context.TheRawPointerType});
+  auto optionalRawPointerType = EnumType::get(
+      Context.getOptionalDecl(), Type(), {Context.TheRawPointerType}, Context);
   return getBuiltinFunction(Id, {int1Type, optionalRawPointerType},
                             Context.TheEmptyTupleType);
 }
@@ -1888,25 +2016,6 @@ static ValueDecl *getAddressOfBorrowOperation(ASTContext &Context,
 }
 
 static ValueDecl *getTypeJoinOperation(ASTContext &Context, Identifier Id) {
-  // <T,U,V> (T.Type, U.Type) -> V.Type
-  BuiltinFunctionBuilder builder(Context, 3);
-  builder.addParameter(makeMetatype(makeGenericParam(0)));
-  builder.addParameter(makeMetatype(makeGenericParam(1)));
-  builder.setResult(makeMetatype(makeGenericParam(2)));
-  return builder.build(Id);
-}
-
-static ValueDecl *getTypeJoinInoutOperation(ASTContext &Context,
-                                            Identifier Id) {
-  // <T,U,V> (inout T, U.Type) -> V.Type
-  BuiltinFunctionBuilder builder(Context, 3);
-  builder.addParameter(makeGenericParam(0), ParamSpecifier::InOut);
-  builder.addParameter(makeMetatype(makeGenericParam(1)));
-  builder.setResult(makeMetatype(makeGenericParam(2)));
-  return builder.build(Id);
-}
-
-static ValueDecl *getTypeJoinMetaOperation(ASTContext &Context, Identifier Id) {
   // <T,U,V> (T.Type, U.Type) -> V.Type
   BuiltinFunctionBuilder builder(Context, 3);
   builder.addParameter(makeMetatype(makeGenericParam(0)));
@@ -1951,11 +2060,38 @@ static ValueDecl *getAssertConfOperation(ASTContext &C, Identifier Id) {
   return getBuiltinFunction(Id, {}, Int32Ty);
 }
 
+static ValueDecl *getInfiniteLoopTrueConditionOperation(ASTContext &C, Identifier Id) {
+  // () -> Int1
+  return getBuiltinFunction(Id, {}, BuiltinIntegerType::get(1, C));
+}
+
 static ValueDecl *getFixLifetimeOperation(ASTContext &C, Identifier Id) {
   // <T> T -> ()
   BuiltinFunctionBuilder builder(C);
   builder.addParameter(makeGenericParam());
   builder.setResult(makeConcrete(TupleType::getEmpty(C)));
+  return builder.build(Id);
+}
+
+static ValueDecl *
+getInitializeForeignReferenceSubclassVTablesOperation(ASTContext &C,
+                                                      Identifier Id) {
+  // <T> T -> ()
+  BuiltinFunctionBuilder builder(C);
+  auto genericParam = makeGenericParam(0);
+  builder.addParameter(genericParam);
+  builder.setResult(makeConcrete(TupleType::getEmpty(C)));
+  return builder.build(Id);
+}
+
+static ValueDecl *getMarkDependenceOperation(ASTContext &C, Identifier Id) {
+  // <T, V> (T, V) -> T
+  BuiltinFunctionBuilder builder(C, 2);
+  auto genericValueParam = makeGenericParam(0);
+  auto genericBaseParam = makeGenericParam(1);
+  builder.addParameter(genericValueParam);
+  builder.addParameter(genericBaseParam);
+  builder.setResult(genericValueParam);
   return builder.build(Id);
 }
 
@@ -2155,7 +2291,7 @@ static ValueDecl *getOnceOperation(ASTContext &Context,
   auto VoidTy = Context.TheEmptyTupleType;
   SmallVector<AnyFunctionType::Param, 1> CFuncParams;
   swift::CanType ContextTy = Context.TheRawPointerType;
-  auto ContextArg = FunctionType::Param(ContextTy);
+  auto ContextArg = FunctionType::Param::bodyAccess(ContextTy);
   CFuncParams.push_back(ContextArg);
   auto Rep = FunctionTypeRepresentation::CFunctionPointer;
   auto ClangType = Context.getClangFunctionType(CFuncParams, VoidTy, Rep);
@@ -2164,7 +2300,7 @@ static ValueDecl *getOnceOperation(ASTContext &Context,
                                    /*throws*/ false, Type())
           .withClangFunctionType(ClangType)
           .build();
-  auto BlockTy = FunctionType::get(CFuncParams, VoidTy, Thin);
+  auto BlockTy = FunctionType::get(CFuncParams, /* yields */ {}, VoidTy, Thin);
   SmallVector<swift::Type, 3> ArgTypes = {HandleTy, BlockTy};
   if (withContext) {
     ArgTypes.push_back(ContextTy);
@@ -2193,11 +2329,11 @@ static ValueDecl *getWithUnsafeContinuation(ASTContext &ctx,
 
   auto contTy = ctx.TheRawUnsafeContinuationType;
   SmallVector<AnyFunctionType::Param, 1> params;
-  params.emplace_back(contTy);
+  params.push_back(AnyFunctionType::Param::bodyAccess(contTy));
 
   auto voidTy = ctx.TheEmptyTupleType;
   auto extInfo = FunctionType::ExtInfoBuilder().withNoEscape().build();
-  auto *fnTy = FunctionType::get(params, voidTy, extInfo);
+  auto *fnTy = FunctionType::get(params, /* yields */ {}, voidTy, extInfo);
 
   builder.addParameter(makeConcrete(fnTy));
 
@@ -2211,6 +2347,151 @@ static ValueDecl *getWithUnsafeContinuation(ASTContext &ctx,
   builder.setSendingResult();
 
   return builder.build(id);
+}
+
+// createSplitContinuation<T: ~Copyable, F: Error> :
+//   (inout T, inout F) -> Builtin.RawUnsafeContinuation
+static ValueDecl *getCreateSplitContinuation(ASTContext &ctx,
+                                                Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 2);
+  // We allow ~Copyable results.
+  auto resultTy = makeGenericParam(0);
+  auto errorTy = makeGenericParam(1);
+  builder.addConformanceRequirement(resultTy, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(errorTy, KnownProtocolKind::Error);
+  builder.addParameter(resultTy, ParamSpecifier::InOut);
+  builder.addParameter(errorTy, ParamSpecifier::InOut);
+  builder.setResult(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  return builder.build(id);
+}
+
+// withSplitContinuation<T: ~Copyable, F: Error, R: ~Copyable, E: Error> :
+//   (T.Type, F.Type, nonisolated(nonsending) (Builtin.RawUnsafeContinuation)
+//    async throws(E) -> R) async throws(E) -> R
+static ValueDecl *getWithSplitContinuation(ASTContext &ctx, Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 4);
+
+  auto T = makeGenericParam(0);
+  auto F = makeGenericParam(1);
+  auto R = makeGenericParam(2);
+  auto E = makeGenericParam(3);
+  builder.addConformanceRequirement(T, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(F, KnownProtocolKind::Error);
+  builder.addConformanceRequirement(R, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(E, KnownProtocolKind::Error);
+
+  // The function runs on the caller's isolation, like the body of
+  // withContinuation.
+  auto extInfo = ASTExtInfoBuilder()
+      .withNoEscape()
+      .withAsync()
+      .withThrows(/* throws */ true, E.build(builder))
+      .withIsolation(FunctionTypeIsolation::forNonisolatedNonsending())
+      .build();
+  auto fnParamTy = FunctionType::get(
+      {FunctionType::Param::bodyAccess(ctx.TheRawUnsafeContinuationType)},
+      /* yields */ {}, R.build(builder), extInfo);
+
+  builder.addParameter(makeMetatype(T));
+  builder.addParameter(makeMetatype(F));
+  builder.addParameter(makeConcrete(fnParamTy));
+  builder.setResult(R);
+  builder.setAsync();
+  builder.setThrows();
+  builder.setThrownError(E);
+
+  return builder.build(id);
+}
+
+/// The handlers a split continuation is awaited with, which are nil if the
+/// await has no such handler:
+///   ((UInt8) -> ())?, ((UInt8, UInt8) -> ())?
+static void addSplitContinuationHandlerParameters(
+    ASTContext &ctx, BuiltinFunctionBuilder &builder) {
+  auto noEscape = ASTExtInfoBuilder().withNoEscape().build();
+  AnyFunctionType::Param cancellationParams[] = {
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+  };
+  builder.addParameter(makeConcrete(OptionalType::get(FunctionType::get(
+      cancellationParams, /* yields */ {}, ctx.TheEmptyTupleType, noEscape))));
+  AnyFunctionType::Param escalationParams[] = {
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+  };
+  builder.addParameter(makeConcrete(OptionalType::get(FunctionType::get(
+      escalationParams, /* yields */ {}, ctx.TheEmptyTupleType, noEscape))));
+}
+
+// awaitSplitThrowingContinuation<T: ~Copyable, F: Error> :
+//   (Builtin.RawUnsafeContinuation, F.Type, ((UInt8) -> ())?,
+//    ((UInt8, UInt8) -> ())?) async throws(F) -> sending T
+static ValueDecl *getAwaitSplitThrowingContinuation(ASTContext &ctx,
+                                                       Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 2);
+
+  auto resultTy = makeGenericParam(0);
+  auto errorTy = makeGenericParam(1);
+
+  builder.addParameter(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  builder.addParameter(makeMetatype(errorTy));
+  addSplitContinuationHandlerParameters(ctx, builder);
+
+  builder.addConformanceRequirement(resultTy, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(errorTy, KnownProtocolKind::Error);
+  builder.setResult(resultTy);
+
+  builder.setAsync();
+  builder.setThrows();
+  builder.setThrownError(errorTy);
+  builder.setSendingResult();
+
+  return builder.build(id);
+}
+
+// getSplitContinuationAddr<T: ~Copyable, F: Error> :
+//   (Builtin.RawUnsafeContinuation, inout T, inout F, ((UInt8) -> ())?,
+//    ((UInt8, UInt8) -> ())?) -> Builtin.RawUnsafeContinuation
+static ValueDecl *getGetSplitContinuationAddr(ASTContext &ctx,
+                                                 Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 2);
+  builder.addParameter(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  auto resumeTy = makeGenericParam(0);
+  auto errorTy = makeGenericParam(1);
+  builder.addConformanceRequirement(resumeTy, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(errorTy, KnownProtocolKind::Error);
+  builder.addParameter(resumeTy, ParamSpecifier::InOut);
+  builder.addParameter(errorTy, ParamSpecifier::InOut);
+  addSplitContinuationHandlerParameters(ctx, builder);
+  builder.setResult(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  return builder.build(id);
+}
+
+// initializeContinuationUnboxedError<F: Error> :
+//   (Builtin.RawUnsafeContinuation, __owned F) -> ()
+static ValueDecl *getInitializeContinuationUnboxedError(ASTContext &ctx,
+                                                        Identifier id) {
+  BuiltinFunctionBuilder builder(ctx);
+  auto errorTy = makeGenericParam();
+  builder.addConformanceRequirement(errorTy, KnownProtocolKind::Error);
+  builder.addParameter(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  builder.addParameter(errorTy, ParamSpecifier::LegacyOwned);
+  builder.setResult(makeConcrete(ctx.TheEmptyTupleType));
+  return builder.build(id);
+}
+
+// continuationHasUnboxedError : (Builtin.RawUnsafeContinuation) -> Builtin.Int1
+static ValueDecl *getContinuationHasUnboxedError(ASTContext &ctx,
+                                                 Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(_rawUnsafeContinuation), _int(1));
+}
+
+// destroySplitContinuation : (Builtin.RawUnsafeContinuation) -> ()
+static ValueDecl *getDestroySplitContinuation(ASTContext &ctx,
+                                                 Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(_rawUnsafeContinuation),
+                            _void);
 }
 
 static ValueDecl *getHopToActor(ASTContext &ctx, Identifier id) {
@@ -2242,6 +2523,8 @@ static ValueDecl *getDistributedActorAsAnyActor(ASTContext &ctx, Identifier id) 
   BuiltinFunctionBuilder builder(ctx);
   auto *distributedActorProto = ctx.getProtocol(KnownProtocolKind::DistributedActor);
   auto *actorProto = ctx.getProtocol(KnownProtocolKind::Actor);
+  if (!distributedActorProto || !actorProto)
+    return nullptr;
 
   // Create type parameters and add conformance constraints.
   auto actorParam = makeGenericParam();
@@ -2253,8 +2536,7 @@ static ValueDecl *getDistributedActorAsAnyActor(ASTContext &ctx, Identifier id) 
 
 static ValueDecl *getPackLength(ASTContext &ctx, Identifier id) {
   BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 1,
-                                 /* anyObject */ false,
-                                 /* areParametersPack */ true);
+                                 /* areParameterPacks */ true);
 
   auto paramTy = makeMetatype(makeTuple(makePackExpansion(makeGenericParam())));
   builder.addParameter(paramTy);
@@ -2310,9 +2592,9 @@ static ValueDecl *getEmplace(ASTContext &ctx, Identifier id) {
       .withThrows(/* throws */ true, E.build(builder))
       .build();
 
-  auto fnParamTy = FunctionType::get(FunctionType::Param(ctx.TheRawPointerType),
-                                     ctx.TheEmptyTupleType,
-                                     extInfo);
+  auto fnParamTy =
+      FunctionType::get(FunctionType::Param::bodyAccess(ctx.TheRawPointerType),
+                        /* yields */ {}, ctx.TheEmptyTupleType, extInfo);
 
   builder.addParameter(makeConcrete(fnParamTy), ParamSpecifier::Borrowing);
   builder.setResult(T);
@@ -2320,6 +2602,220 @@ static ValueDecl *getEmplace(ASTContext &ctx, Identifier id) {
   builder.setThrownError(E);
 
   return builder.build(id);
+}
+
+static ValueDecl *getApplyActorIsolatedUnchecked(ASTContext &ctx, Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 3);
+
+  // <A: AnyObject, T: ~Copyable, E: Error>(
+  //   _: (isolated A) throws(E) -> T, _: A
+  // ) throws(E) -> T
+
+  auto A = makeGenericParam(0);
+  auto T = makeGenericParam(1);
+  auto E = makeGenericParam(2);
+  builder.addAnyObjectRequirement(A);
+  builder.addConformanceRequirement(T, KnownProtocolKind::Escapable);
+  builder.addConformanceRequirement(E, KnownProtocolKind::Error);
+
+  auto extInfo = ASTExtInfoBuilder()
+      .withNoEscape()
+      .withThrows(/* throws */ true, E.build(builder))
+      .withIsolation(FunctionTypeIsolation::forParameter())
+      .build();
+
+  auto isolatedParam = FunctionType::Param::bodyAccess(
+      A.build(builder), Identifier(), ParameterTypeFlags().withIsolated(true));
+  auto fnParamTy = FunctionType::get({isolatedParam}, /* yields */ {},
+                                     T.build(builder), extInfo);
+
+  builder.addParameter(makeConcrete(fnParamTy));
+  builder.addParameter(A);
+  builder.setResult(T);
+  builder.setThrows();
+  builder.setThrownError(E);
+
+  return builder.build(id);
+}
+
+static ValueDecl *getApplyGlobalActorIsolatedUnchecked(ASTContext &ctx,
+                                                Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 3);
+
+  // <G: GlobalActor, T: ~Copyable, E: Error>(
+  //   _: @G () throws(E) -> T
+  // ) throws(E) -> T
+  //
+  // Note: `@G` is not valid source syntax today, although we'd like it to be.
+  // A function type cannot be isolated to a generic global actor in source.
+  // The type is constructed directly here; the solver binds `G` from the
+  // argument's concrete global actor isolation (e.g. `@MainActor`)
+
+  auto G = makeGenericParam(0);
+  builder.addConformanceRequirement(G, KnownProtocolKind::GlobalActor);
+  auto T = makeGenericParam(1);
+  builder.addConformanceRequirement(T, KnownProtocolKind::Escapable);
+  auto E = makeGenericParam(2);
+  builder.addConformanceRequirement(E, KnownProtocolKind::Error);
+
+  auto extInfo =
+      ASTExtInfoBuilder()
+          .withNoEscape()
+          .withThrows(/* throws */ true, E.build(builder))
+          .withIsolation(FunctionTypeIsolation::forGlobalActor(G.build(builder)))
+          .build();
+
+  auto fnParamTy =
+      FunctionType::get({}, /* yields */ {}, T.build(builder), extInfo);
+
+  builder.addParameter(makeConcrete(fnParamTy));
+  builder.setResult(T);
+  builder.setThrows();
+  builder.setThrownError(E);
+
+  return builder.build(id);
+}
+
+static ValueDecl *getTaskAddCancellationHandler(ASTContext &ctx,
+                                                Identifier id) {
+  auto extInfo = ASTExtInfoBuilder().withNoEscape().build();
+  auto fnType = FunctionType::get({}, {}, ctx.TheEmptyTupleType, extInfo);
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(_label("handler", fnType)),
+                            _unsafeRawPointer);
+}
+
+static ValueDecl *getTaskRemoveCancellationHandler(ASTContext &ctx,
+                                                   Identifier id) {
+  return getBuiltinFunction(
+      ctx, id, _thin, _parameters(_label("record", _unsafeRawPointer)), _void);
+}
+
+static ValueDecl *getTaskAddCancellationHandlerWithReason(ASTContext &ctx,
+                                                           Identifier id) {
+  // (UInt8) -> ()
+  std::array<AnyFunctionType::Param, 1> params = {
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+  };
+  auto extInfo = ASTExtInfoBuilder().withNoEscape().build();
+  auto *functionType = FunctionType::get(params, /* yields */ {},
+                                         ctx.TheEmptyTupleType, extInfo);
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(_label("handler", functionType)),
+                            _unsafeRawPointer);
+}
+
+static ValueDecl *getTaskAddPriorityEscalationHandler(ASTContext &ctx,
+                                                      Identifier id) {
+  std::array<AnyFunctionType::Param, 2> params = {
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+  };
+  // (UInt8, UInt8) -> ()
+  auto extInfo = ASTExtInfoBuilder().withNoEscape().build();
+  auto *functionType = FunctionType::get(params, /* yields */ {},
+                                         ctx.TheEmptyTupleType, extInfo);
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(_label("handler", functionType)),
+                            _unsafeRawPointer);
+}
+
+static ValueDecl *getTaskRemovePriorityEscalationHandler(ASTContext &ctx,
+                                                         Identifier id) {
+  return getBuiltinFunction(
+      ctx, id, _thin, _parameters(_label("record", _unsafeRawPointer)), _void);
+}
+
+static ValueDecl *getTaskPushDeadline(ASTContext &ctx, Identifier id) {
+  // <C: Clock & Identifiable, I> (clock: borrowing C, instant: borrowing I)
+  //   -> UnsafeRawPointer
+  //
+  // Operands are borrowed at +0. No copies of the clock or instant are made,
+  // the record stores borrowed pointers into the caller's frame.
+  return getBuiltinFunction(
+      ctx, id, _thin,
+      _generics(_unrestricted,
+                _conformsTo(_typeparam(0), _clock),
+                _conformsTo(_typeparam(0), _identifiable),
+                _unrestricted),
+      _parameters(_label("clock", _borrowing(_typeparam(0))),
+                  _label("instant", _borrowing(_typeparam(1)))),
+      _unsafeRawPointer);
+}
+
+static ValueDecl *getTaskPopDeadline(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(
+      ctx, id, _thin, _parameters(_label("record", _unsafeRawPointer)), _void);
+}
+
+static ValueDecl *getTaskCancellationScopePush(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin, _parameters(), _unsafeRawPointer);
+}
+
+static ValueDecl *getTaskCancellationScopePop(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(
+      ctx, id, _thin, _parameters(_label("record", _unsafeRawPointer)), _void);
+}
+
+static ValueDecl *getTaskLocalValuePush(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin, _generics(_unrestricted),
+                            _parameters(_rawPointer, _consuming(_typeparam(0))),
+                            _void);
+}
+
+static ValueDecl *getTaskLocalValuePop(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin, _parameters(), _void);
+}
+
+static ValueDecl *getAddTaskLocalValue(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin, _generics(_unrestricted),
+                            _parameters(_rawPointer, _consuming(_typeparam(0))),
+                            _rawPointer);
+}
+
+static ValueDecl *getRemoveTaskLocalValue(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin, _parameters(_rawPointer), _void);
+}
+
+static ValueDecl *getMakeBorrow(ASTContext &ctx, Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 1);
+
+  auto T = makeGenericParam(0);
+
+  builder.addParameter(T, ParamSpecifier::Borrowing);
+  builder.setResult(makeBuiltinBorrowType(T));
+
+  return builder.build(id);
+}
+
+static ValueDecl *getBorrowAt(ASTContext &ctx, Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 1);
+
+  auto T = makeGenericParam(0);
+
+  builder.addParameter(makeConcrete(ctx.TheRawPointerType));
+  builder.setResult(T);
+
+  return builder.build(id);
+}
+
+static ValueDecl *getDereferenceBorrow(ASTContext &ctx, Identifier id) {
+  BuiltinFunctionBuilder builder(ctx, /* genericParamCount */ 1);
+
+  auto T = makeGenericParam(0);
+
+  builder.addParameter(makeBuiltinBorrowType(T), ParamSpecifier::Borrowing);
+  builder.setResult(T);
+
+  return builder.build(id);
+}
+
+static ValueDecl *getTaskCancellationShieldPush(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin, _parameters(), _int(1));
+}
+
+static ValueDecl *getTaskCancellationShieldPop(ASTContext &ctx, Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin, _parameters(), _void);
 }
 
 /// An array of the overloaded builtin kinds.
@@ -2337,6 +2833,8 @@ static const OverloadedBuiltinKind OverloadedBuiltinKinds[] = {
 #define BUILTIN_BINARY_OPERATION_POLYMORPHIC(id, name)                         \
   OverloadedBuiltinKind::Special,
 #define BUILTIN_BINARY_OPERATION_WITH_OVERFLOW(id, name, _, attrs, overload) \
+   OverloadedBuiltinKind::overload,
+#define BUILTIN_BINARY_OPERATION_RELAXED(id, name, _, attrs, overload) \
    OverloadedBuiltinKind::overload,
 #define BUILTIN_BINARY_PREDICATE(id, name, attrs, overload) \
    OverloadedBuiltinKind::overload,
@@ -2357,7 +2855,7 @@ static const OverloadedBuiltinKind OverloadedBuiltinKinds[] = {
 };
 
 /// Determines if a builtin type falls within the given category.
-inline bool isBuiltinTypeOverloaded(Type T, OverloadedBuiltinKind OK) {
+static bool isBuiltinTypeOverloaded(Type T, OverloadedBuiltinKind OK) {
   switch (OK) {
   case OverloadedBuiltinKind::None:
     return false;  // always fail. 
@@ -2395,18 +2893,6 @@ bool swift::canBuiltinBeOverloadedForType(BuiltinValueKind ID, Type Ty) {
   return isBuiltinTypeOverloaded(Ty, OverloadedBuiltinKinds[unsigned(ID)]);
 }
 
-/// Table of string intrinsic names indexed by enum value.
-static const char *const IntrinsicNameTable[] = {
-    "not_intrinsic",
-#define GET_INTRINSIC_NAME_TABLE
-#include "llvm/IR/IntrinsicImpl.inc"
-#undef GET_INTRINSIC_NAME_TABLE
-};
-
-#define GET_INTRINSIC_TARGET_DATA
-#include "llvm/IR/IntrinsicImpl.inc"
-#undef GET_INTRINSIC_TARGET_DATA
-
 llvm::Intrinsic::ID swift::getLLVMIntrinsicID(StringRef InName) {
   using namespace llvm;
 
@@ -2422,10 +2908,8 @@ llvm::Intrinsic::ID swift::getLLVMIntrinsicID(StringRef InName) {
     NameS.push_back(C == '_' ? '.' : C);
 
   const char *Name = NameS.c_str();
-  ArrayRef<const char *> NameTable(&IntrinsicNameTable[1],
-                                   TargetInfos[1].Offset);
-  int Idx = Intrinsic::lookupLLVMIntrinsicByName(NameTable, Name);
-  return static_cast<Intrinsic::ID>(Idx + 1);
+
+  return Intrinsic::lookupIntrinsicID(Name);
 }
 
 llvm::Intrinsic::ID
@@ -2505,21 +2989,21 @@ Type IntrinsicTypeDecoder::decodeImmediate() {
   IITDescriptor D = Table.front();
   Table = Table.slice(1);
   switch (D.Kind) {
+  case IITDescriptor::WasmExternref:
+  case IITDescriptor::WasmFuncref:
   case IITDescriptor::BFloat:
   case IITDescriptor::MMX:
   case IITDescriptor::AMX:
   case IITDescriptor::Metadata:
-  case IITDescriptor::ExtendArgument:
-  case IITDescriptor::TruncArgument:
-  case IITDescriptor::HalfVecArgument:
   case IITDescriptor::VarArg:
   case IITDescriptor::Token:
   case IITDescriptor::VecOfAnyPtrsToElt:
   case IITDescriptor::VecOfBitcastsToInt:
-  case IITDescriptor::Subdivide2Argument:
-  case IITDescriptor::Subdivide4Argument:
+  case IITDescriptor::Subdivide2:
+  case IITDescriptor::Subdivide4:
   case IITDescriptor::PPCQuad:
   case IITDescriptor::AArch64Svcount:
+  case IITDescriptor::OneNthEltsVec:
     // These types cannot be expressed in swift yet.
     return Type();
 
@@ -2535,38 +3019,58 @@ Type IntrinsicTypeDecoder::decodeImmediate() {
   case IITDescriptor::Quad:
     return Context.TheIEEE128Type;
   case IITDescriptor::Integer:
-    return BuiltinIntegerType::get(D.Integer_Width, Context);
+    return BuiltinIntegerType::get(D.IntegerWidth, Context);
 
   // A vector of an immediate type.
   case IITDescriptor::Vector: {
     Type eltType = decodeImmediate();
     if (!eltType) return Type();
-    return makeVector(eltType, D.Vector_Width.getKnownMinValue());
+    return makeVector(eltType, D.VectorWidth.getKnownMinValue());
   }
   
   // The element type of a vector type.
-  case IITDescriptor::VecElementArgument: {
-    Type argType = getTypeArgument(D.getArgumentNumber());
+  case IITDescriptor::VecElement: {
+    Type argType = getTypeArgument(D.getOverloadIndex());
     if (!argType) return Type();
     auto vecType = argType->getAs<BuiltinVectorType>();
     if (!vecType) return Type();
     return vecType->getElementType();
   }
 
+  case IITDescriptor::Extend: {
+    Type argType = getTypeArgument(D.getOverloadIndex());
+    if (!argType) return Type();
+    if (auto vecType = argType->getAs<BuiltinVectorType>())
+      return vecType->getExtended(Context);
+    return Type();
+  }
+
+  case IITDescriptor::Trunc: {
+    Type argType = getTypeArgument(D.getOverloadIndex());
+    if (!argType) return Type();
+    if (auto vecType = argType->getAs<BuiltinVectorType>())
+      return vecType->getTruncated(Context);
+    return Type();
+  }
+
   // A pointer to an immediate type.
   case IITDescriptor::Pointer: {
     Type pointeeType = decodeImmediate();
     if (!pointeeType) return Type();
-    return makePointer(pointeeType, D.Pointer_AddressSpace);
+    return makePointer(pointeeType, D.PointerAddressSpace);
   }
 
   // A type argument.
-  case IITDescriptor::Argument:
-    return getTypeArgument(D.getArgumentNumber());
+  case IITDescriptor::Overloaded:
+    return getTypeArgument(D.getOverloadIndex());
+
+  // A fully dependent type that mirrors a previously specified overload type.
+  case IITDescriptor::Match:
+    return getTypeArgument(D.getOverloadIndex());
 
   // A vector of the same width as a type argument.
-  case IITDescriptor::SameVecWidthArgument: {
-    Type maybeVectorType = getTypeArgument(D.getArgumentNumber());
+  case IITDescriptor::SameVecWidth: {
+    Type maybeVectorType = getTypeArgument(D.getOverloadIndex());
     if (!maybeVectorType) return Type();
     Type eltType = decodeImmediate();
     if (!eltType) return Type();
@@ -2577,7 +3081,7 @@ Type IntrinsicTypeDecoder::decodeImmediate() {
   // A struct, which we translate as a tuple.
   case IITDescriptor::Struct: {
     SmallVector<TupleTypeElt, 5> Elts;
-    for (unsigned i = 0; i != D.Struct_NumElements; ++i) {
+    for (unsigned i = 0; i != D.StructNumElements; ++i) {
       Type T = decodeImmediate();
       if (!T) return Type();
       
@@ -2617,8 +3121,8 @@ getSwiftFunctionTypeForIntrinsic(llvm::Intrinsic::ID ID,
   // Translate LLVM function attributes to Swift function attributes.
   IntrinsicInfo II;
   II.ID = ID;
-  auto attrs = II.getOrCreateAttributes(Context);
-  if (attrs.hasFnAttr(llvm::Attribute::NoReturn)) {
+  auto &attrs = II.getOrCreateFnAttributes(Context);
+  if (attrs.hasAttribute(llvm::Attribute::NoReturn)) {
     ResultTy = Context.getNeverType();
     if (!ResultTy)
       return false;
@@ -2710,6 +3214,9 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
     return Context.synthesizeInvertibleProtocolDecl(InvertibleProtocolKind::Copyable);
   if (Id == Context.Id_Escapable)
     return Context.synthesizeInvertibleProtocolDecl(InvertibleProtocolKind::Escapable);
+  if (Id == Context.Id_Deinitable)
+    return Context.synthesizeInvertibleProtocolDecl(
+        InvertibleProtocolKind::Deinitable);
 
   SmallVector<Type, 4> Types;
   StringRef OperationName = getBuiltinBaseName(Context, Id.str(), Types);
@@ -2888,21 +3395,22 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
   if (OperationName.starts_with("applyDerivative_")) {
     AutoDiffDerivativeFunctionKind kind;
     unsigned arity;
-    bool throws;
-    if (!autodiff::getBuiltinApplyDerivativeConfig(
-            OperationName, kind, arity, throws))
+    bool throws, async;
+    if (!autodiff::getBuiltinApplyDerivativeConfig(OperationName, kind, arity,
+                                                   throws, async))
       return nullptr;
-    return getAutoDiffApplyDerivativeFunction(Context, Id, kind, arity,
-                                              throws, /*thrownType=*/Type());
+    return getAutoDiffApplyDerivativeFunction(Context, Id, kind, arity, throws,
+                                              async);
   }
   if (OperationName.starts_with("applyTranspose_")) {
     unsigned arity;
-    bool throws;
-    if (!autodiff::getBuiltinApplyTransposeConfig(
-            OperationName, arity, throws))
+    bool throws, async;
+    if (!autodiff::getBuiltinApplyTransposeConfig(OperationName, arity, throws,
+                                                  async))
       return nullptr;
+    // TODO: Support somehow typed throws
     return getAutoDiffApplyTransposeFunction(Context, Id, arity, throws,
-                                             /*thrownType=*/Type());
+                                             /*thrownType=*/Type(), async);
   }
 
   auto BV = llvm::StringSwitch<BuiltinValueKind>(OperationName)
@@ -2942,6 +3450,11 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
     if (Types.size() != 1) return nullptr;
     return getGepOperation(Context, Id, Types[0]);
 
+  case BuiltinValueKind::GepProjection:
+  case BuiltinValueKind::UnprotectedGepProjection:
+    if (Types.size() != 1) return nullptr;
+    return getGepOperation(Context, Id, Types[0]);
+
   case BuiltinValueKind::GetTailAddr:
     if (Types.size() != 1) return nullptr;
     return getGetTailAddrOperation(Context, Id, Types[0]);
@@ -2963,28 +3476,38 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
       return nullptr;
     return getAssumeAlignment(Context, Id);
 
+  case BuiltinValueKind::Dereferenceable:
+    if (!Types.empty())
+      return nullptr;
+    return getDereferenceable(Context, Id);
+
 #define BUILTIN(id, name, Attrs)
 #define BUILTIN_BINARY_OPERATION(id, name, attrs)
 #define BUILTIN_BINARY_OPERATION_OVERLOADED_STATIC(id, name, attrs, overload)  \
   case BuiltinValueKind::id:
 #include "swift/AST/Builtins.def"
     if (Types.size() != 1) return nullptr;
-      return getBinaryOperation(Context, Id, Types[0]);
+    return getBinaryOperation(Context, Id, Types[0]);
 
 #define BUILTIN(id, name, attrs)
 #define BUILTIN_BINARY_OPERATION(id, name, attrs)
 #define BUILTIN_BINARY_OPERATION_POLYMORPHIC(id, name)                         \
   case BuiltinValueKind::id:
 #include "swift/AST/Builtins.def"
-      if (!Types.empty())
-        return nullptr;
-      return getPolymorphicBinaryOperation(Context, Id);
+    if (!Types.empty()) return nullptr;
+    return getPolymorphicBinaryOperation(Context, Id);
 
 #define BUILTIN(id, name, Attrs)
 #define BUILTIN_BINARY_OPERATION_WITH_OVERFLOW(id, name, _, attrs, overload)  case BuiltinValueKind::id:
 #include "swift/AST/Builtins.def"
-      if (Types.size() != 1) return nullptr;
-      return getBinaryOperationWithOverflow(Context, Id, Types[0]);
+    if (Types.size() != 1) return nullptr;
+    return getBinaryOperationWithOverflow(Context, Id, Types[0]);
+    
+#define BUILTIN(id, name, Attrs)
+#define BUILTIN_BINARY_OPERATION_RELAXED(id, name, _, attrs, overload)  case BuiltinValueKind::id:
+#include "swift/AST/Builtins.def"
+    if (Types.size() != 1) return nullptr;
+    return getBinaryOperationRelaxed(Context, Id, Types[0]);
 
 #define BUILTIN(id, name, Attrs)
 #define BUILTIN_BINARY_PREDICATE(id, name, attrs, overload)  case BuiltinValueKind::id:
@@ -3099,6 +3622,21 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
   case BuiltinValueKind::DeallocRaw:
     return getDeallocOperation(Context, Id);
 
+  case BuiltinValueKind::AllocRawTyped:
+    return getAllocRawTypedOperation(Context, Id);
+
+  case BuiltinValueKind::DeallocRawTyped:
+    return getDeallocRawTypedOperation(Context, Id);
+
+  case BuiltinValueKind::AllocErrorBoxTyped:
+    return getAllocErrorBoxTypedOperation(Context, Id);
+
+  case BuiltinValueKind::DeallocErrorBoxTyped:
+    return getDeallocErrorBoxTypedOperation(Context, Id);
+
+  case BuiltinValueKind::TypedAllocationID:
+    return getTypedAllocationIDOperation(Context, Id);
+
   case BuiltinValueKind::StackAlloc:
   case BuiltinValueKind::UnprotectedStackAlloc:
     return getStackAllocOperation(Context, Id);
@@ -3113,6 +3651,7 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
   case BuiltinValueKind::CastFromNativeObject:
   case BuiltinValueKind::BridgeToRawPointer:
   case BuiltinValueKind::BridgeFromRawPointer:
+  case BuiltinValueKind::TakeFromRawPointer:
     if (!Types.empty()) return nullptr;
     return getNativeObjectCast(Context, Id, BV);
 
@@ -3153,8 +3692,17 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
   case BuiltinValueKind::AssertConf:
     return getAssertConfOperation(Context, Id);
       
+  case BuiltinValueKind::InfiniteLoopTrueCondition:
+    return getInfiniteLoopTrueConditionOperation(Context, Id);
+
   case BuiltinValueKind::FixLifetime:
     return getFixLifetimeOperation(Context, Id);
+
+  case BuiltinValueKind::InitializeForeignReferenceSubclassVTables:
+    return getInitializeForeignReferenceSubclassVTablesOperation(Context, Id);
+
+  case BuiltinValueKind::MarkDependence:
+    return getMarkDependenceOperation(Context, Id);
 
   case BuiltinValueKind::CanBeObjCClass:
     return getCanBeObjCClassOperation(Context, Id);
@@ -3268,14 +3816,14 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
   case BuiltinValueKind::GetCurrentExecutor:
     return getGetCurrentExecutor(Context, Id);
 
-  case BuiltinValueKind::CancelAsyncTask:
-    return getCancelAsyncTask(Context, Id);
-
   case BuiltinValueKind::CreateTask:
     return getCreateTask(Context, Id);
 
   case BuiltinValueKind::CreateDiscardingTask:
-    return getCreateDiscardingTask(Context, Id);
+    return getCreateDiscardingTask(Context, Id, /*hasSyncOperation=*/false);
+
+  case BuiltinValueKind::CreateSynchronousDiscardingTask:
+    return getCreateDiscardingTask(Context, Id, /*hasSyncOperation=*/true);
 
   case BuiltinValueKind::CreateAsyncTask:
     return getCreateAsyncTask(Context, Id, /*inGroup=*/false,
@@ -3340,12 +3888,6 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
   case BuiltinValueKind::TypeJoin:
     return getTypeJoinOperation(Context, Id);
 
-  case BuiltinValueKind::TypeJoinInout:
-    return getTypeJoinInoutOperation(Context, Id);
-
-  case BuiltinValueKind::TypeJoinMeta:
-    return getTypeJoinMetaOperation(Context, Id);
-
   case BuiltinValueKind::TriggerFallbackDiagnostic:
     return getTriggerFallbackDiagnosticOperation(Context, Id);
 
@@ -3357,11 +3899,12 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
   case BuiltinValueKind::InitializeDistributedRemoteActor:
     return getDistributedActorInitializeRemote(Context, Id);
 
-  case BuiltinValueKind::StartAsyncLet:
   case BuiltinValueKind::StartAsyncLetWithLocalBuffer:
     return getStartAsyncLet(Context, Id);
 
-  case BuiltinValueKind::EndAsyncLet:
+  case BuiltinValueKind::FinishAsyncLet:
+    return getFinishAsyncLet(Context, Id);
+
   case BuiltinValueKind::EndAsyncLetLifetime:
     return getEndAsyncLet(Context, Id);
 
@@ -3378,13 +3921,38 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
     return getResumeContinuationReturning(Context, Id);
 
   case BuiltinValueKind::ResumeThrowingContinuationThrowing:
+  case BuiltinValueKind::InitializeContinuationError:
     return getResumeContinuationThrowing(Context, Id);
+
+  case BuiltinValueKind::InitializeContinuationResult:
+    return getResumeContinuationReturning(Context, Id);
+
+  case BuiltinValueKind::InitializeContinuationUnboxedError:
+    return getInitializeContinuationUnboxedError(Context, Id);
+
+  case BuiltinValueKind::ContinuationHasUnboxedError:
+    return getContinuationHasUnboxedError(Context, Id);
 
   case BuiltinValueKind::WithUnsafeContinuation:
     return getWithUnsafeContinuation(Context, Id, /*throws=*/false);
 
   case BuiltinValueKind::WithUnsafeThrowingContinuation:
     return getWithUnsafeContinuation(Context, Id, /*throws=*/true);
+
+  case BuiltinValueKind::CreateSplitContinuation:
+    return getCreateSplitContinuation(Context, Id);
+
+  case BuiltinValueKind::WithSplitContinuation:
+    return getWithSplitContinuation(Context, Id);
+
+  case BuiltinValueKind::AwaitSplitThrowingContinuation:
+    return getAwaitSplitThrowingContinuation(Context, Id);
+
+  case BuiltinValueKind::GetSplitContinuationAddr:
+    return getGetSplitContinuationAddr(Context, Id);
+
+  case BuiltinValueKind::DestroySplitContinuation:
+    return getDestroySplitContinuation(Context, Id);
 
   case BuiltinValueKind::HopToActor:
     return getHopToActor(Context, Id);
@@ -3421,6 +3989,66 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
     
   case BuiltinValueKind::Emplace:
     return getEmplace(Context, Id);
+
+  case BuiltinValueKind::ApplyActorIsolatedUnchecked:
+    return getApplyActorIsolatedUnchecked(Context, Id);
+
+  case BuiltinValueKind::ApplyGlobalActorIsolatedUnchecked:
+    return getApplyGlobalActorIsolatedUnchecked(Context, Id);
+
+  case BuiltinValueKind::TaskAddCancellationHandler:
+    return getTaskAddCancellationHandler(Context, Id);
+
+  case BuiltinValueKind::TaskRemoveCancellationHandler:
+    return getTaskRemoveCancellationHandler(Context, Id);
+
+  case BuiltinValueKind::TaskAddCancellationHandlerWithReason:
+    return getTaskAddCancellationHandlerWithReason(Context, Id);
+
+  case BuiltinValueKind::TaskAddPriorityEscalationHandler:
+    return getTaskAddPriorityEscalationHandler(Context, Id);
+
+  case BuiltinValueKind::TaskRemovePriorityEscalationHandler:
+    return getTaskRemovePriorityEscalationHandler(Context, Id);
+
+  case BuiltinValueKind::TaskPushDeadline:
+    return getTaskPushDeadline(Context, Id);
+
+  case BuiltinValueKind::TaskPopDeadline:
+    return getTaskPopDeadline(Context, Id);
+
+  case BuiltinValueKind::TaskCancellationScopePush:
+    return getTaskCancellationScopePush(Context, Id);
+
+  case BuiltinValueKind::TaskCancellationScopePop:
+    return getTaskCancellationScopePop(Context, Id);
+
+  case BuiltinValueKind::TaskLocalValuePush:
+    return getTaskLocalValuePush(Context, Id);
+
+  case BuiltinValueKind::TaskLocalValuePop:
+    return getTaskLocalValuePop(Context, Id);
+
+  case BuiltinValueKind::AddTaskLocalValue:
+    return getAddTaskLocalValue(Context, Id);
+
+  case BuiltinValueKind::RemoveTaskLocalValue:
+    return getRemoveTaskLocalValue(Context, Id);
+
+  case BuiltinValueKind::MakeBorrow:
+    return getMakeBorrow(Context, Id);
+
+  case BuiltinValueKind::BorrowAt:
+    return getBorrowAt(Context, Id);
+
+  case BuiltinValueKind::DereferenceBorrow:
+    return getDereferenceBorrow(Context, Id);
+
+  case BuiltinValueKind::TaskCancellationShieldPush:
+    return getTaskCancellationShieldPush(Context, Id);
+
+  case BuiltinValueKind::TaskCancellationShieldPop:
+    return getTaskCancellationShieldPop(Context, Id);
   }
 
   llvm_unreachable("bad builtin value!");
@@ -3469,9 +4097,11 @@ bool BuiltinType::isBitwiseCopyable() const {
   case BuiltinTypeKind::BuiltinExecutor:
   case BuiltinTypeKind::BuiltinJob:
   case BuiltinTypeKind::BuiltinRawUnsafeContinuation:
+  case BuiltinTypeKind::BuiltinBorrow:
     return true;
   case BuiltinTypeKind::BuiltinNativeObject:
   case BuiltinTypeKind::BuiltinBridgeObject:
+  case BuiltinTypeKind::BuiltinImplicitActor:
   case BuiltinTypeKind::BuiltinUnsafeValueBuffer:
   case BuiltinTypeKind::BuiltinDefaultActorStorage:
   case BuiltinTypeKind::BuiltinNonDefaultDistributedActorStorage:
@@ -3487,6 +4117,7 @@ bool BuiltinType::isBitwiseCopyable() const {
         C.getProtocol(KnownProtocolKind::BitwiseCopyable));
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 StringRef BuiltinType::getTypeName(SmallVectorImpl<char> &result,
@@ -3526,6 +4157,9 @@ StringRef BuiltinType::getTypeName(SmallVectorImpl<char> &result,
     break;
   case BuiltinTypeKind::BuiltinBridgeObject:
     printer << MAYBE_GET_NAMESPACED_BUILTIN(BUILTIN_TYPE_NAME_BRIDGEOBJECT);
+    break;
+  case BuiltinTypeKind::BuiltinImplicitActor:
+    printer << MAYBE_GET_NAMESPACED_BUILTIN(BUILTIN_TYPE_NAME_IMPLICITACTOR);
     break;
   case BuiltinTypeKind::BuiltinUnsafeValueBuffer:
     printer << MAYBE_GET_NAMESPACED_BUILTIN(
@@ -3593,16 +4227,12 @@ StringRef BuiltinType::getTypeName(SmallVectorImpl<char> &result,
     }
     break;
   }
-  case BuiltinTypeKind::BuiltinFixedArray: {
-    auto bfa = cast<BuiltinFixedArrayType>(this);
-    printer << MAYBE_GET_NAMESPACED_BUILTIN(BUILTIN_TYPE_NAME_FIXEDARRAY)
-            << '<';
-    bfa->getSize()->print(printer);
-    printer << ", ";
-    bfa->getElementType()->print(printer);
-    printer << '>';
+  case BuiltinTypeKind::BuiltinFixedArray:
+    printer << MAYBE_GET_NAMESPACED_BUILTIN(BUILTIN_TYPE_NAME_FIXEDARRAY);
     break;
-  }
+  case BuiltinTypeKind::BuiltinBorrow:
+    printer << MAYBE_GET_NAMESPACED_BUILTIN(BUILTIN_TYPE_NAME_BORROW);
+    break;
   case BuiltinTypeKind::BuiltinUnboundGeneric: {
     auto bug = cast<BuiltinUnboundGenericType>(this);
     printer << MAYBE_GET_NAMESPACED_BUILTIN(bug->getBuiltinTypeName());
@@ -3619,6 +4249,8 @@ BuiltinUnboundGenericType::getBuiltinTypeName() const {
   switch (BoundGenericTypeKind) {
   case TypeKind::BuiltinFixedArray:
     return BUILTIN_TYPE_NAME_FIXEDARRAY;
+  case TypeKind::BuiltinBorrow:
+    return BUILTIN_TYPE_NAME_BORROW;
   case TypeKind::BuiltinInteger:
     return BUILTIN_TYPE_NAME_INT;
     
@@ -3632,11 +4264,10 @@ BuiltinUnboundGenericType::getBuiltinTypeNameString() const {
   return getBuiltinTypeName();
 }
 
-GenericSignature
-BuiltinUnboundGenericType::getGenericSignature() const {
-  auto &C = getASTContext();
-  
-  switch (BoundGenericTypeKind) {
+static GenericSignature
+getBuiltinGenericSignature(ASTContext &C,
+                           TypeKind kind) {
+  switch (kind) {
   case TypeKind::BuiltinFixedArray: {
     auto Count = GenericTypeParamType::get(C.getIdentifier("Count"),
                                            GenericTypeParamKind::Value,
@@ -3646,60 +4277,150 @@ BuiltinUnboundGenericType::getGenericSignature() const {
                                              0, 1, Type(), C);
     return GenericSignature::get({Count, Element}, {});
   }
-  
+
+  case TypeKind::BuiltinBorrow: {
+    auto Referent = GenericTypeParamType::get(C.getIdentifier("Referent"),
+                                             GenericTypeParamKind::Type,
+                                             0, 0, Type(), C);
+    return GenericSignature::get({Referent}, {});
+  }
+
   case TypeKind::BuiltinInteger: {
     auto bits = GenericTypeParamType::get(C.getIdentifier("Bits"),
                                           GenericTypeParamKind::Type,
                                           0, 0, C.getIntType(), C);
     return GenericSignature::get(bits, {});
+
   }
   default:
-    llvm_unreachable("not a generic builtin");
+    llvm_unreachable("not a generic builtin type");
   }
 }
 
-Type
-BuiltinUnboundGenericType::getBound(SubstitutionMap subs) const {
-  if (!subs.getGenericSignature()->isEqual(getGenericSignature())) {
-    return ErrorType::get(const_cast<BuiltinUnboundGenericType*>(this));
+GenericSignature
+BuiltinUnboundGenericType::getGenericSignature() const {
+  return getBuiltinGenericSignature(getASTContext(), BoundGenericTypeKind);
+}
+
+static Type
+getBuiltinBoundGenericType(ASTContext &C,
+                           TypeKind kind,
+                           SubstitutionMap subs,
+                           bool validate) {
+  if (!subs.getGenericSignature()->isEqual(getBuiltinGenericSignature(C, kind))) {
+    return ErrorType::get(BuiltinUnboundGenericType::get(kind, C));
   }
 
-  switch (BoundGenericTypeKind) {
+  switch (kind) {
   case TypeKind::BuiltinFixedArray: {
     auto types = subs.getReplacementTypes();
   
     auto size = types[0]->getCanonicalType();
-    if (size->getMatchingParamKind() != GenericTypeParamKind::Value) {
-      return ErrorType::get(const_cast<BuiltinUnboundGenericType*>(this));
+    if (validate &&
+        size->getMatchingParamKind() != GenericTypeParamKind::Value &&
+        !size->hasTypeVariableOrHole() && !size->is<PlaceholderType>()) {
+      return ErrorType::get(BuiltinUnboundGenericType::get(kind, C));
     }
     auto element = types[1]->getCanonicalType();
-    if (element->getMatchingParamKind() != GenericTypeParamKind::Type) {
-      return ErrorType::get(const_cast<BuiltinUnboundGenericType*>(this));
+    if (validate &&
+        element->getMatchingParamKind() != GenericTypeParamKind::Type &&
+        !element->hasTypeVariableOrHole() && !element->is<PlaceholderType>()) {
+      return ErrorType::get(BuiltinUnboundGenericType::get(kind, C));
     }
-    
+
     return BuiltinFixedArrayType::get(size, element);
+  }
+  
+  case TypeKind::BuiltinBorrow: {
+    auto types = subs.getReplacementTypes();
+  
+    auto referent = types[0]->getCanonicalType();
+
+    return BuiltinBorrowType::get(referent);
   }
   
   case TypeKind::BuiltinInteger: {
     auto size = subs.getReplacementTypes()[0];
-    if (size->getMatchingParamKind() != GenericTypeParamKind::Value) {
-      return ErrorType::get(const_cast<BuiltinUnboundGenericType*>(this));
+    if (validate
+        && size->getMatchingParamKind() != GenericTypeParamKind::Value) {
+      return ErrorType::get(BuiltinUnboundGenericType::get(kind, C));
     }
     
     // TODO: support actual generic parameters
     auto literalSize = size->getAs<IntegerType>();
     
     if (!literalSize) {
-      return ErrorType::get(const_cast<BuiltinUnboundGenericType*>(this));
+      assert(validate && "can't represent an unbound generic sized integer yet");
+      return ErrorType::get(BuiltinUnboundGenericType::get(kind, C));
     }
     
-    return BuiltinIntegerType::get(literalSize->getValue().getLimitedValue(),
-                                   getASTContext());
+    return BuiltinIntegerType::get(literalSize->getValue().getLimitedValue(),C);
   }
     
   default:
     llvm_unreachable("not a generic builtin kind");
   }
+}
+
+Type
+BuiltinUnboundGenericType::getBound(SubstitutionMap subs) const {
+  return getBuiltinBoundGenericType(getASTContext(), BoundGenericTypeKind,
+                                    subs, /*validate*/ true);
+}
+
+CanBuiltinGenericType
+BuiltinGenericType::getWithSubstitutions(SubstitutionMap subs) const {
+  auto t = getBuiltinBoundGenericType(getASTContext(), getKind(), subs,
+                                      /*validate*/ false);
+  return CanBuiltinGenericType(t->castTo<BuiltinGenericType>());
+}
+
+GenericSignature
+BuiltinGenericType::getGenericSignature() const {
+  auto &cached = getASTContext()
+    .getCachedBuiltinGenericTypeSignature(getKind());
+
+  if (!cached) {
+    cached = getBuiltinGenericSignature(getASTContext(), getKind());
+  }
+    
+  return cached;
+}
+
+SubstitutionMap
+BuiltinGenericType::getSubstitutions() const {
+  if (auto cached = CachedSubstitutionMap) {
+    return *cached;
+  }
+
+  auto buildSubstitutions = [&]() -> SubstitutionMap {
+#define BUILTIN_GENERIC_SUBCLASS(c) \
+    if (auto t = dyn_cast<c>(this)) { \
+      return t->c::buildSubstitutions(); \
+    }
+  
+    BUILTIN_GENERIC_SUBCLASS(BuiltinFixedArrayType)
+    BUILTIN_GENERIC_SUBCLASS(BuiltinBorrowType)
+    llvm_unreachable("unhandled BuiltinGenericType subclass");
+  };
+
+  auto subs = buildSubstitutions();
+  CachedSubstitutionMap = subs;
+  return subs;
+}
+
+SubstitutionMap
+BuiltinFixedArrayType::buildSubstitutions() const {
+  return SubstitutionMap::get(getGenericSignature(),
+                              {getSize(), getElementType()},
+                              ArrayRef<ProtocolConformanceRef>{});
+}
+
+SubstitutionMap
+BuiltinBorrowType::buildSubstitutions() const {
+  return SubstitutionMap::get(getGenericSignature(),
+                              {getReferentType()},
+                              ArrayRef<ProtocolConformanceRef>{});
 }
 
 std::optional<uint64_t>
@@ -3720,4 +4441,8 @@ BuiltinFixedArrayType::isFixedNegativeSize() const {
     return intSize->getValue().isNegative();
   }
   return false;
+}
+
+ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, StringRef Name) {
+  return getBuiltinValueDecl(Context, Context.getIdentifier(Name));
 }

@@ -127,6 +127,9 @@ internal var _emptyArrayStorage: __EmptyArrayStorage {
 }
 
 // The class that implements the storage for a ContiguousArray<Element>
+#if hasFeature(TailAllocatedAttribute)
+@_tailAllocated(counts: _tailCount, types: Element)
+#endif
 @_fixed_layout
 @usableFromInline
 internal final class _ContiguousArrayStorage<
@@ -141,6 +144,8 @@ internal final class _ContiguousArrayStorage<
 
 #if _runtime(_ObjC)
   
+  @_effects(releasenone)
+  @safe
   internal final override func withUnsafeBufferOfObjects<R>(
     _ body: (UnsafeBufferPointer<AnyObject>) throws -> R
   ) rethrows -> R {
@@ -164,7 +169,7 @@ internal final class _ContiguousArrayStorage<
       return 0
     }
     
-    return unsafe withUnsafeBufferOfObjects {
+    return withUnsafeBufferOfObjects {
       objects in
       unsafe enumerationState.mutationsPtr = _fastEnumerationStorageMutationsPtr
       unsafe enumerationState.itemsPtr =
@@ -178,7 +183,7 @@ internal final class _ContiguousArrayStorage<
   @inline(__always)
   @_effects(readonly)
   @nonobjc private func _objectAt(_ index: Int) -> Unmanaged<AnyObject> {
-    return unsafe withUnsafeBufferOfObjects {
+    return withUnsafeBufferOfObjects {
       objects in
       _precondition(
         _isValidArraySubscript(index, count: objects.count),
@@ -190,18 +195,18 @@ internal final class _ContiguousArrayStorage<
   @objc(objectAtIndexedSubscript:)
   @_effects(readonly)
   final override internal func objectAtSubscript(_ index: Int) -> Unmanaged<AnyObject> {
-    return _objectAt(index)
+    return unsafe _objectAt(index)
   }
   
   @objc(objectAtIndex:)
   @_effects(readonly)
   final override internal func objectAt(_ index: Int) -> Unmanaged<AnyObject> {
-    return _objectAt(index)
+    return unsafe _objectAt(index)
   }
   
   @objc internal override final var count: Int {
     @_effects(readonly) get {
-      return unsafe withUnsafeBufferOfObjects { $0.count }
+      return withUnsafeBufferOfObjects { $0.count }
     }
   }
 
@@ -209,7 +214,7 @@ internal final class _ContiguousArrayStorage<
   @objc internal override final func getObjects(
     _ aBuffer: UnsafeMutablePointer<AnyObject>, range: _SwiftNSRange
   ) {
-    return unsafe withUnsafeBufferOfObjects {
+    return withUnsafeBufferOfObjects {
       objects in
       _precondition(
         _isValidArrayIndex(range.location, count: objects.count),
@@ -305,15 +310,21 @@ internal final class _ContiguousArrayStorage<
   internal final var _elementPointer: UnsafeMutablePointer<Element> {
     return unsafe UnsafeMutablePointer(Builtin.projectTailElems(self, Element.self))
   }
+
+#if hasFeature(TailAllocatedAttribute)
+  /// The number of elements allocated, for typed deallocation.
+  @export(implementation)
+  internal final var _tailCount: Int { countAndCapacity.capacity }
+#endif
 }
 
-@_alwaysEmitIntoClient
+@export(implementation)
 @inline(__always)
 internal func _uncheckedUnsafeBitCast<T, U>(_ x: T, to type: U.Type) -> U {
   return Builtin.reinterpretCast(x)
 }
 
-@_alwaysEmitIntoClient
+@export(implementation)
 @inline(never)
 @_effects(readonly)
 @_semantics("array.getContiguousArrayStorageType")
@@ -434,7 +445,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// A mutable pointer to the first element.
   ///
   /// - Precondition: The buffer must be mutable.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal var mutableFirstElementAddress: UnsafeMutablePointer<Element> {
     return unsafe UnsafeMutablePointer(Builtin.projectTailElems(mutableOrEmptyStorage,
                                                          Element.self))
@@ -459,7 +470,8 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
 
   /// Call `body(p)`, where `p` is an `UnsafeBufferPointer` over the
   /// underlying contiguous storage.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  @safe
   internal func withUnsafeBufferPointer<R, E>(
     _ body: (UnsafeBufferPointer<Element>) throws(E) -> R
   ) throws(E) -> R {
@@ -482,7 +494,8 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
 
   /// Call `body(p)`, where `p` is an `UnsafeMutableBufferPointer`
   /// over the underlying contiguous storage.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  @safe
   internal mutating func withUnsafeMutableBufferPointer<R, E>(
     _ body: (UnsafeMutableBufferPointer<Element>) throws(E) -> R
   ) throws(E) -> R {
@@ -533,13 +546,13 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
     _internalInvariant(i >= 0 && i < count, "Array index out of range")
     let addr = unsafe UnsafePointer<Element>(
       Builtin.projectTailElems(immutableStorage, Element.self))
-    return unsafe addr[i]
+    return unsafe addr.project(i).pointee
   }
 
   /// The storage of an immutable buffer.
   ///
   /// - Precondition: The buffer must be immutable.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal var immutableStorage : __ContiguousArrayStorageBase {
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
@@ -551,7 +564,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// The storage of a mutable buffer.
   ///
   /// - Precondition: The buffer must be mutable.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal var mutableStorage : __ContiguousArrayStorageBase {
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
@@ -563,7 +576,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// The storage of a mutable or empty buffer.
   ///
   /// - Precondition: The buffer must be mutable or the empty array singleton.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal var mutableOrEmptyStorage : __ContiguousArrayStorageBase {
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
@@ -574,7 +587,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   }
 
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal var isImmutable: Bool {
     get {
       if (_COWChecksEnabled()) {
@@ -600,7 +613,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
     }
   }
   
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal var isMutable: Bool {
     if (_COWChecksEnabled()) {
       return !_swift_isImmutableCOWBuffer(_storage)
@@ -625,8 +638,9 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
       // firstElementAddress[i] = newValue
       var nv = newValue
       let tmp = nv
-      nv = unsafe firstElementAddress[i]
-      unsafe firstElementAddress[i] = tmp
+      let elemAddr = unsafe firstElementAddress.project(i)
+      nv = unsafe elemAddr.pointee
+      unsafe elemAddr.pointee = tmp
     }
   }
 
@@ -654,7 +668,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// The number of elements of the buffer.
   ///
   /// - Precondition: The buffer must be immutable.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal var immutableCount: Int {
     return immutableStorage.countAndCapacity.count
@@ -663,7 +677,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// The number of elements of the buffer.
   ///
   /// - Precondition: The buffer must be mutable.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal var mutableCount: Int {
     @inline(__always)
     get {
@@ -698,7 +712,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// `0 ≤ index < count`.
   ///
   /// - Precondition: The buffer must be mutable.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal func _checkValidSubscriptMutating(_ index: Int) {
     _precondition(
@@ -720,7 +734,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// The number of elements the buffer can store without reallocation.
   ///
   /// - Precondition: The buffer must be immutable.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal var immutableCapacity: Int {
     return immutableStorage.countAndCapacity.capacity
@@ -729,7 +743,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// The number of elements the buffer can store without reallocation.
   ///
   /// - Precondition: The buffer must be mutable.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal var mutableCapacity: Int {
     return mutableOrEmptyStorage.countAndCapacity.capacity
@@ -807,7 +821,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   ///
   /// - Warning: It's a requirement to call `beginCOWMutation` before the buffer
   ///   is mutated.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal mutating func beginCOWMutation() -> Bool {
     if Bool(Builtin.beginCOWMutation(&_storage)) {
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
@@ -819,7 +833,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   }
 
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
- @_alwaysEmitIntoClient
+  @export(implementation)
   internal mutating func beginCOWMutationUnchecked() -> Bool {
     if Bool(Builtin.beginCOWMutation(&_storage)) {
       return true
@@ -834,7 +848,7 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   ///
   /// - Warning: After a call to `endCOWMutation` the buffer must not be mutated
   ///   until the next call of `beginCOWMutation`.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal mutating func endCOWMutation() {
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
@@ -847,9 +861,10 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// this buffer.
   ///
   /// This buffer is consumed, i.e. it's released.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(never)
   @_semantics("optimize.sil.specialize.owned2guarantee.never")
+  @_semantics("realloc_array_buffer")
   internal __consuming func _consumeAndCreateNew() -> _ContiguousArrayBuffer {
     return _consumeAndCreateNew(bufferIsUnique: false,
                                 minimumCapacity: count,
@@ -867,9 +882,10 @@ internal struct _ContiguousArrayBuffer<Element>: _ArrayBufferProtocol {
   /// `_growArrayCapacity`, but at least kept at `minimumCapacity`.
   ///
   /// This buffer is consumed, i.e. it's released.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(never)
   @_semantics("optimize.sil.specialize.owned2guarantee.never")
+  @_semantics("realloc_array_buffer")
   internal __consuming func _consumeAndCreateNew(
     bufferIsUnique: Bool, minimumCapacity: Int, growForAppend: Bool
   ) -> _ContiguousArrayBuffer {
@@ -1136,6 +1152,10 @@ internal func _copyCollectionToContiguousArray<
     start: result.firstElementAddress,
     count: count)
   var (itr, end) = unsafe source._copyContents(initializing: p)
+  // `p` points into `result`'s storage. Keep `result` alive until all elements
+  // are written. Otherwise, if the returned array is unused, the optimizer may
+  // release the storage before `_copyContents` has initialized the elements.
+  _fixLifetime(result)
 
   _debugPrecondition(itr.next() == nil,
     "invalid Collection: more than 'count' elements in collection")

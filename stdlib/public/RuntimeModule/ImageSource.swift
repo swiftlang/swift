@@ -16,24 +16,32 @@
 
 import Swift
 
-#if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
+#if os(anyAppleOS)
 internal import Darwin
 #elseif os(Windows)
 internal import ucrt
+internal import WinSDK
 #elseif canImport(Glibc)
 internal import Glibc
 #elseif canImport(Musl)
 internal import Musl
+#elseif canImport(Android)
+internal import Android
 #endif
 
 enum ImageSourceError: Error {
   case outOfBoundsRead
+  #if os(Windows)
+  case win32Error(DWORD)
+  #else
   case posixError(Int32)
+  #endif
 }
 
-struct ImageSource {
+@available(BacktracingDT 6.2, *)
+struct ImageSource: CustomStringConvertible {
 
-  private class Storage {
+  private class Storage: CustomStringConvertible {
     /// Says how we allocated the buffer.
     private enum MemoryBufferKind {
       /// Currently empty
@@ -132,22 +140,68 @@ struct ImageSource {
     }
 
     convenience init(path: String) throws {
-      let fd = open(path, O_RDONLY, 0)
+      #if os(Windows)
+      let hFile =
+        path.withCString(encodedAs: UTF16.self) { lpwszPath in
+          CreateFileW(lpwszPath,
+                      GENERIC_READ,
+                      DWORD(FILE_SHARE_READ),
+                      nil,
+                      DWORD(OPEN_EXISTING),
+                      DWORD(FILE_ATTRIBUTE_NORMAL),
+                      nil)
+        }
+      if hFile == INVALID_HANDLE_VALUE {
+        throw ImageSourceError.win32Error(GetLastError())
+      }
+      defer {
+        CloseHandle(hFile)
+      }
+      var fileSize = LARGE_INTEGER()
+      if !GetFileSizeEx(hFile, &fileSize) {
+        throw ImageSourceError.win32Error(GetLastError())
+      }
+      let size = Int(fileSize.QuadPart)
+      let hMapping = CreateFileMappingW(hFile,
+                                        nil,
+                                        DWORD(PAGE_READONLY),
+                                        0, 0,
+                                        nil)
+      if hMapping == nil {
+        throw ImageSourceError.win32Error(GetLastError())
+      }
+      defer {
+        CloseHandle(hMapping)
+      }
+      let base = MapViewOfFile(hMapping,
+                               DWORD(FILE_MAP_READ),
+                               0, 0,
+                               0)
+      if base == nil {
+        CloseHandle(hMapping)
+        throw ImageSourceError.win32Error(GetLastError())
+      }
+
+      self.init(mapped: UnsafeRawBufferPointer(
+                  start: base, count: size))
+      #else
+      let fd = _swift_open(path, O_RDONLY, 0)
       if fd < 0 {
-        throw ImageSourceError.posixError(errno)
+        throw ImageSourceError.posixError(_swift_get_errno())
       }
       defer { close(fd) }
       let size = lseek(fd, 0, SEEK_END)
       if size < 0 {
-        throw ImageSourceError.posixError(errno)
+        throw ImageSourceError.posixError(_swift_get_errno())
       }
-      let base = mmap(nil, Int(size), PROT_READ, MAP_FILE|MAP_PRIVATE, fd, 0)
+      let base: UnsafeMutableRawPointer? = mmap(nil, Int(size), PROT_READ,
+                                                MAP_FILE|MAP_PRIVATE, fd, 0)
       if base == nil || base! == UnsafeRawPointer(bitPattern: -1)! {
-        throw ImageSourceError.posixError(errno)
+        throw ImageSourceError.posixError(_swift_get_errno())
       }
-
       self.init(mapped: UnsafeRawBufferPointer(
                   start: base, count: Int(size)))
+      #endif
     }
 
     deinit {
@@ -155,8 +209,12 @@ struct ImageSource {
         case .allocated:
           mutableBytes.deallocate()
         case .mapped:
-          munmap(UnsafeMutableRawPointer(mutating: bytes.baseAddress),
+          #if os(Windows)
+          UnmapViewOfFile(UnsafeMutableRawPointer(mutating: bytes.baseAddress))
+          #else
+          munmap(UnsafeMutableRawPointer(mutating: bytes.baseAddress!),
                  bytes.count)
+          #endif
         case .substorage, .unowned, .empty:
           break
       }
@@ -182,7 +240,9 @@ struct ImageSource {
           let oldPart = UnsafeMutableRawBufferPointer(
             rebasing: newBuffer[0..<count]
           )
-          oldPart.copyMemory(from: bytes)
+          oldPart.copyMemory(from:
+            UnsafeRawBufferPointer(rebasing: bytes[0..<count])
+          )
           mutableBytes.deallocate()
           kind = .allocated(count)
         default:
@@ -208,7 +268,7 @@ struct ImageSource {
       }
 
       if capacity >= byteCount {
-        return mutableBytes
+        return UnsafeMutableRawBufferPointer(mutating: bytes)
       }
 
       let extra = byteCount - capacity
@@ -236,7 +296,7 @@ struct ImageSource {
       guard case let .allocated(count) = kind else {
         fatalError("Cannot append to immutable image source storage")
       }
-      guard mutableBytes.count - count <= bytes else {
+      guard self.bytes.count - count >= bytes else {
         fatalError("Buffer overrun detected")
       }
       kind = .allocated(count + bytes)
@@ -264,6 +324,15 @@ struct ImageSource {
       dest.copyMemory(from: toAppend)
       kind = .allocated(newCount)
     }
+
+    var description: String {
+      switch kind {
+        case .empty:
+          return "Empty Storage"
+        default:
+          return "Storage of type \(kind) of \(count) bytes with buffer \(String(describing: bytes))"
+      }
+    }
   }
 
   /// The storage holding the image data.
@@ -286,6 +355,10 @@ struct ImageSource {
 
   /// If this ImageSource knows its path, this will be non-nil.
   private(set) var path: String?
+
+  var description: String {
+    return "ImageSource(storage: \(storage), isMappedImage: \(isMappedImage), path: \(String(describing: path))"
+  }
 
   /// Private initialiser, not for general use
   private init(storage: Storage, isMappedImage: Bool, path: String?) {
@@ -317,7 +390,7 @@ struct ImageSource {
               isMappedImage: isMappedImage, path: path)
   }
 
-  /// Initialise with a mapped file
+  /// Initialise with a mapped file (this is currently used by Linux)
   init(path: String) throws {
     self.init(storage: try Storage(path: path),
               isMappedImage: false, path: path)
@@ -325,11 +398,27 @@ struct ImageSource {
 
   /// Get a sub-range of this ImageSource as an ImageSource
   subscript(range: Range<Address>) -> ImageSource {
-    let intRange = Int(range.lowerBound)..<Int(range.upperBound)
-    return ImageSource(storage: storage[intRange],
-                       isMappedImage: isMappedImage,
-                       path: path)
+    get throws {
+      guard let lowerBound = Int(exactly: range.lowerBound),
+            let upperBound = Int(exactly: range.upperBound),
+            lowerBound <= count, upperBound <= count else {
+        throw ImageSourceError.outOfBoundsRead
+      }
+      return ImageSource(storage: storage[lowerBound..<upperBound],
+                         isMappedImage: isMappedImage,
+                         path: path)
+    }
   }
+
+  #if os(Android)
+  /// Get a sub-range of this ImageSource with a path of its own, for a
+  /// library stored in an APK.
+  func subrange(_ range: Range<Address>, path: String) throws -> ImageSource {
+    var result = try self[range]
+    result.path = path
+    return result
+  }
+  #endif
 
   /// Mark unused bytes in the storage as used
   func used(bytes: Int) {
@@ -343,12 +432,21 @@ struct ImageSource {
 }
 
 // MemoryReader support
+@available(BacktracingDT 6.2, *)
 extension ImageSource: MemoryReader {
+  public func prefetch(from address: Address, byteCount: Int) throws {
+    guard let offset = Int(exactly: address),
+          bytes.count >= byteCount,
+          offset <= bytes.count - byteCount else {
+      throw ImageSourceError.outOfBoundsRead
+    }
+  }
+
   public func fetch(from address: Address,
                     into buffer: UnsafeMutableRawBufferPointer) throws {
-    let offset = Int(address)
-    guard bytes.count >= buffer.count &&
-            offset <= bytes.count - buffer.count else {
+    guard let offset = Int(exactly: address),
+          bytes.count >= buffer.count &&
+            offset >= 0 && offset <= bytes.count - buffer.count else {
       throw ImageSourceError.outOfBoundsRead
     }
     buffer.copyMemory(from: UnsafeRawBufferPointer(
@@ -357,28 +455,40 @@ extension ImageSource: MemoryReader {
 
   public func fetch<T>(from address: Address, as type: T.Type) throws -> T {
     let size = MemoryLayout<T>.size
-    let offset = Int(address)
-    guard offset <= bytes.count - size else {
+    guard let offset = Int(exactly: address),
+            bytes.count >= size &&
+            offset >= 0 && offset <= bytes.count - size else {
       throw ImageSourceError.outOfBoundsRead
     }
     return bytes.loadUnaligned(fromByteOffset: offset, as: type)
   }
 
-  public func fetchString(from address: Address) throws -> String? {
-    let offset = Int(address)
-    let len = strnlen(bytes.baseAddress! + offset, bytes.count - offset)
+  public func fetchString(from address: Address) throws
+    -> (String?, consumedBytes: Int) {
+    guard let offset = Int(exactly: address),
+            offset >= 0 && offset <= bytes.count else {
+      throw ImageSourceError.outOfBoundsRead
+    }
+    let maxLen = bytes.count - offset
+    let len = strnlen(bytes.baseAddress! + offset, maxLen)
     let stringBytes = bytes[offset..<offset+len]
-    return String(decoding: stringBytes, as: UTF8.self)
+    return (String(decoding: stringBytes, as: UTF8.self),
+            consumedBytes: len == maxLen ? maxLen : len + 1)
   }
 
   public func fetchString(from address: Address, length: Int) throws -> String? {
-    let offset = Int(address)
+    guard let offset = Int(exactly: address),
+            bytes.count >= length &&
+            offset >= 0 && offset <= bytes.count - length else {
+      throw ImageSourceError.outOfBoundsRead
+    }
     let stringBytes = bytes[offset..<offset+length]
     return String(decoding: stringBytes, as: UTF8.self)
   }
 }
 
 /// Used as a cursor by the DWARF code
+@available(BacktracingDT 6.2, *)
 struct ImageSourceCursor {
   typealias Address = ImageSource.Address
   typealias Size = ImageSource.Size
@@ -419,10 +529,11 @@ struct ImageSourceCursor {
   }
 
   mutating func readString() throws -> String? {
-    guard let result = try source.fetchString(from: pos) else {
+    guard let (result, count) = try? source.fetchString(from: pos),
+          let result else {
       return nil
     }
-    pos += Size(result.utf8.count + 1) // +1 for the NUL
+    pos += Size(count) // +1 for the NUL
     return result
   }
 

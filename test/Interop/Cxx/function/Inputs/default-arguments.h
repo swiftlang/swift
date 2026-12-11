@@ -85,6 +85,89 @@ struct HasMethodWithDefaultArg {
 struct DerivedFromHasMethodWithDefaultArg : public HasMethodWithDefaultArg {};
 struct DerivedFromDerivedFromHasMethodWithDefaultArg : public DerivedFromHasMethodWithDefaultArg {};
 
+static constexpr int kVirtualDefaultValue = 42;
+
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+FRTWithVirtualMethodWithDefaultArg {
+  virtual int sum(int a, int b = 5) { return a * 100 + b; }
+  virtual int getValue(int a = kVirtualDefaultValue) { return a; }
+  virtual const char *getStr(const char *s = nullptr) { return s; }
+  int nonVirtualSum(int a, int b = 5) { return a * 100 + b; }
+  virtual int overridden(int a = 1) { return a; }
+};
+
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+DerivedFromFRTWithVirtualMethodWithDefaultArg
+    : public FRTWithVirtualMethodWithDefaultArg {
+  // C++ uses the default argument of the static type of the object.
+  int overridden(int a = 2) override { return a + 1000; }
+};
+
+inline FRTWithVirtualMethodWithDefaultArg *getFRTWithVirtualMethod() {
+  static FRTWithVirtualMethodWithDefaultArg value;
+  return &value;
+}
+
+inline DerivedFromFRTWithVirtualMethodWithDefaultArg *
+getDerivedFromFRTWithVirtualMethod() {
+  static DerivedFromFRTWithVirtualMethodWithDefaultArg value;
+  return &value;
+}
+
+inline FRTWithVirtualMethodWithDefaultArg *
+getDerivedFromFRTWithVirtualMethodAsBase() {
+  return getDerivedFromFRTWithVirtualMethod();
+}
+
+template <typename T>
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+TemplatedFRTWithVirtualMethodWithDefaultArg {
+  virtual int dependent(T v = T(5)) { return v; }
+  virtual int nonDependent(int v = 7) { return v; }
+};
+typedef TemplatedFRTWithVirtualMethodWithDefaultArg<int>
+    TemplatedFRTWithVirtualMethodWithDefaultArgInt;
+
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+DerivedFromTemplatedFRTWithVirtualMethodWithDefaultArgLong
+    : public TemplatedFRTWithVirtualMethodWithDefaultArg<long> {};
+
+inline TemplatedFRTWithVirtualMethodWithDefaultArgInt *
+getTemplatedFRTWithVirtualMethod() {
+  static TemplatedFRTWithVirtualMethodWithDefaultArgInt value;
+  return &value;
+}
+
+inline DerivedFromTemplatedFRTWithVirtualMethodWithDefaultArgLong *
+getDerivedFromTemplatedFRTWithVirtualMethod() {
+  static DerivedFromTemplatedFRTWithVirtualMethodWithDefaultArgLong value;
+  return &value;
+}
+
+struct NotConstructibleFromInt {
+  int value;
+};
+
+// The default argument can't be instantiated, so it should not be imported.
+template <typename T>
+struct __attribute__((swift_attr("import_reference"),
+                      swift_attr("retain:immortal"),
+                      swift_attr("release:immortal")))
+TemplatedFRTWithVirtualMethodWithInvalidDefaultArg {
+  virtual int invalidDefault(T v = T(5)) { return 1; }
+};
+typedef TemplatedFRTWithVirtualMethodWithInvalidDefaultArg<
+    NotConstructibleFromInt>
+    TemplatedFRTWithVirtualMethodWithInvalidDefaultArgNotConstructible;
+
 struct HasStaticMethodWithDefaultArg {
   static int value;
   static bool isNonZero(int v = value);
@@ -102,12 +185,21 @@ public:
   static bool isArgZeroRef(ArgTy &a = customTy) { return a.value == 0; }
 };
 
-// TODO: support default arguments of constructors
-// (https://github.com/apple/swift/issues/70124)
 struct HasCtorWithDefaultArg {
   int value;
 
   HasCtorWithDefaultArg(int a, int b = 456, int c = 123) : value(a + b + c) {}
+};
+
+// An unsafe projection of a self-contained type: this is imported twice, as
+// the method and its migration stub, and the two imports have to share one
+// default argument generator.
+struct SelfContainedHasMethodWithDefaultArg {
+  int x;
+  SelfContainedHasMethodWithDefaultArg(
+      const SelfContainedHasMethodWithDefaultArg &);
+
+  int *withDefault(int a = 3);
 };
 
 template <typename T>
@@ -125,6 +217,8 @@ inline int ambiguous(int a) { return a; }
 
 inline int nonTrailing(int a, int b = 2) { return a + b; }
 inline int nonTrailing(int a = 1, int b);
+
+inline int takesUnnamedParam(int = 123) { return 456; }
 
 // MARK: - Un-instantiatable default expressions
 
@@ -146,3 +240,17 @@ struct InvalidStruct {
   void invalidDefaultExprMethod(Base<T> x = RequiresDef<T>()) const {}
 };
 typedef InvalidStruct<NoDefinition> InvalidStructNoDef;
+
+struct NonDefaultConstructible {
+  int value;
+  NonDefaultConstructible(int value) : value(value) {}
+};
+
+template <typename T>
+struct HasTemplatedCtorWithDefaultArg {
+  int value;
+  HasTemplatedCtorWithDefaultArg(int a, T t = T()) : value(a) {}
+};
+typedef HasTemplatedCtorWithDefaultArg<int> HasTemplatedCtorWithDefaultArgInt;
+typedef HasTemplatedCtorWithDefaultArg<NonDefaultConstructible>
+    HasTemplatedCtorWithDefaultArgNonDefaultConstructible;

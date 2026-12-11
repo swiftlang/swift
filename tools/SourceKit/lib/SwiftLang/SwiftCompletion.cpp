@@ -13,14 +13,9 @@
 #include "CodeCompletionOrganizer.h"
 #include "SwiftASTManager.h"
 #include "SwiftLangSupport.h"
-#include "SwiftEditorDiagConsumer.h"
-#include "SourceKit/Support/FileSystemProvider.h"
 #include "SourceKit/Support/Logging.h"
 #include "SourceKit/Support/UIdent.h"
 
-#include "swift/AST/ASTPrinter.h"
-#include "swift/Frontend/Frontend.h"
-#include "swift/Frontend/PrintingDiagnosticConsumer.h"
 #include "swift/IDE/CodeCompletionCache.h"
 #include "swift/IDE/CodeCompletionResultPrinter.h"
 #include "swift/IDETool/IDEInspectionInstance.h"
@@ -102,6 +97,7 @@ static void swiftCodeCompleteImpl(
   CompletionContext.setIncludeObjectLiterals(opts.includeObjectLiterals);
   CompletionContext.setAddInitsToTopLevel(opts.addInitsToTopLevel);
   CompletionContext.setAddCallWithNoDefaultArgs(opts.addCallWithNoDefaultArgs);
+  CompletionContext.setVerifyUSRToDecl(opts.verifyUSRToDecl);
 
   Lang.performWithParamsToCompletionLikeOperation(
       UnresolvedInputFile, Offset, /*InsertCodeCompletionToken=*/true, Args,
@@ -728,6 +724,7 @@ static void translateCodeCompletionOptions(OptionsDictionary &from,
   static UIdent KeyPopularityBonus("key.codecomplete.sort.popularitybonus");
   static UIdent KeyAnnotatedDescription("key.codecomplete.annotateddescription");
   static UIdent KeyIncludeObjectLiterals("key.codecomplete.includeobjectliterals");
+  static UIdent KeyVerifyUSRToDecl("key.codecomplete.verifyusrtodecl");
 
   from.valueForOption(KeySortByName, to.sortByName);
   from.valueForOption(KeyUseImportDepth, to.useImportDepth);
@@ -753,6 +750,7 @@ static void translateCodeCompletionOptions(OptionsDictionary &from,
   from.valueForOption(KeyTopNonLiteral, to.showTopNonLiteralResults);
   from.valueForOption(KeyAnnotatedDescription, to.annotatedDescription);
   from.valueForOption(KeyIncludeObjectLiterals, to.includeObjectLiterals);
+  from.valueForOption(KeyVerifyUSRToDecl, to.verifyUSRToDecl);
 }
 
 /// Canonicalize a name that is in the format of a reference to a function into
@@ -914,7 +912,8 @@ static void transformAndForwardResults(
             CodeCompletionDiagnosticSeverity::None,
             /*DiagnosticMessage=*/"");
     auto *paren = new (innerSink.allocator) CodeCompletion::SwiftResult(
-        *contextFreeResult, SemanticContextKind::CurrentNominal,
+        *contextFreeResult, /*DeclOrCtx=*/nullptr,
+        SemanticContextKind::CurrentNominal,
         CodeCompletionFlairBit::ExpressionSpecific,
         exactMatch ? exactMatch->getNumBytesToErase() : 0,
         CodeCompletionResultTypeRelation::Unrelated,

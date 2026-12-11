@@ -1,5 +1,6 @@
 
-// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -swift-version 5 -target %target-swift-5.1-abi-triple -Xllvm -sil-full-demangle -parse-as-library -disable-objc-attr-requires-foundation-module -enable-objc-interop %s | %FileCheck %s
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -Xllvm -sil-print-types -target %target-swift-5.1-abi-triple -Xllvm -sil-full-demangle -parse-as-library -disable-objc-attr-requires-foundation-module -enable-objc-interop %s
+// RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -target %target-swift-5.1-abi-triple -Xllvm -sil-full-demangle -parse-as-library -disable-objc-attr-requires-foundation-module -enable-objc-interop %s | %FileCheck %s
 
 // REQUIRES: concurrency
 
@@ -31,7 +32,7 @@ public struct DidSetWillSetTests {
     // appears in an init/deinit for non-actor types.
     defer { a = x }
 
-    // CHECK-LABEL: sil private [ossa] @$s9observers010DidSetWillC5TestsV1xACSi_tcfc6$deferL_yyF
+    // CHECK-LABEL: sil private [closure] [ossa] @$s9observers010DidSetWillC5TestsV1xACSi_tcfc6$deferL_yyF
     // CHECK-NOT:   assign
     // CHECK:       [[SETTER:%.*]] = function_ref @$s9observers010DidSetWillC5TestsV1aSivs
     // CHECK-NEXT:  apply [[SETTER]]
@@ -109,8 +110,9 @@ public struct DidSetWillSetTests {
     // CHECK-LABEL: sil [transparent] [serialized] [ossa] @$s9observers010DidSetWillC5TestsV1aSivg
     // CHECK: bb0(%0 : $DidSetWillSetTests):
     // CHECK-NEXT:   debug_value %0
-    // CHECK-NEXT:   %2 = struct_extract %0 : $DidSetWillSetTests, #DidSetWillSetTests.a
-    // CHECK-NEXT:   return %2 : $Int{{.*}}                      // id: %3
+    // CHECK-NEXT:   [[FIELD:%.*]] = struct_extract %0 : $DidSetWillSetTests, #DidSetWillSetTests.a
+    // CHECK-NEXT:   end_formal_scope
+    // CHECK-NEXT:   return [[FIELD]] : $Int{{.*}}
 
 
     // CHECK-LABEL: sil [ossa] @$s9observers010DidSetWillC5TestsV1aSivs : $@convention(method) (Int, @inout DidSetWillSetTests) -> () {
@@ -134,6 +136,8 @@ public struct DidSetWillSetTests {
     // CHECK-NEXT: [[DIDSETFN:%.*]] = function_ref @$s9observers010DidSetWillC5TestsV1aSivW : $@convention(method) (@inout DidSetWillSetTests) -> ()
     // CHECK-NEXT: [[RESULT:%.*]] = apply [[DIDSETFN]]([[MODIFY_THREE]]) : $@convention(method) (@inout DidSetWillSetTests) -> ()
     // CHECK-NEXT: end_access [[MODIFY_THREE]] : $*DidSetWillSetTests
+    // CHECK-NEXT: end_formal_scope
+    // CHECK-NEXT: end_formal_scope
     // CHECK-NEXT: [[TUPLE:%.*]] = tuple ()
     // CHECK-NEXT: return [[TUPLE]] : $()
   }
@@ -143,6 +147,7 @@ public struct DidSetWillSetTests {
   // CHECK-NEXT:    [[PROP:%.*]] = struct_element_addr [[SELF]] : $*DidSetWillSetTests
   // CHECK-NEXT:    [[LOAD:%.*]] = load [trivial] [[PROP]] : $*Int
   // CHECK-NEXT:    end_access [[SELF]] : $*DidSetWillSetTests
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:    return [[LOAD]] : $Int
   mutating func testRead() -> Int {
     return a
@@ -154,6 +159,8 @@ public struct DidSetWillSetTests {
   // CHECK-NEXT:    [[SETTER:%.*]] = function_ref @$s9observers010DidSetWillC5TestsV1aSivs
   // CHECK-NEXT:    apply [[SETTER]](%0, [[SELF]])
   // CHECK-NEXT:    end_access [[SELF]] : $*DidSetWillSetTests
+  // CHECK-NEXT: end_formal_scope
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:    [[RET:%.*]] = tuple ()
   // CHECK-NEXT:    return [[RET]] : $()
   mutating func testWrite(input: Int) {
@@ -173,6 +180,8 @@ public struct DidSetWillSetTests {
   // CHECK-NEXT:    apply [[SETTER]]([[RELOAD]], [[SELF]])
   // CHECK-NEXT:    end_access [[SELF]] : $*DidSetWillSetTests
   // CHECK-NEXT:    dealloc_stack [[TEMP]] : $*Int
+  // CHECK-NEXT: end_formal_scope
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:    [[RET:%.*]] = tuple ()
   // CHECK-NEXT:    return [[RET]] : $()
   mutating func testReadWrite(input: Int) {
@@ -190,7 +199,7 @@ actor Pop {
   }
   // In Swift 5, a defer in an actor init or deinit matches its enclosing context,
   // which is direct-to-storage.
-  // CHECK-LABEL: sil private [ossa] @$s9observers3PopC5inputACSi_tcfc6$deferL_yyF
+  // CHECK-LABEL: sil private [closure] [ossa] @$s9observers3PopC5inputACSi_tcfc6$deferL_yyF
   // CHECK-NOT:     apply
   // CHECK:         assign {{%.*}} to {{%.*}} : $*Int
   // CHECK-NOT:     apply
@@ -200,7 +209,7 @@ actor Pop {
     defer { a = 0 }
   }
 
-  // CHECK-LABEL: sil private [ossa] @$s9observers3PopCfd6$deferL_yyF
+  // CHECK-LABEL: sil private [closure] [ossa] @$s9observers3PopCfd6$deferL_yyF
   // CHECK:         [[INT:%.*]] = apply {{.*}} : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int
   // CHECK-NOT:     apply
   // CHECK:         assign [[INT]] to {{.*}} : $*Int
@@ -219,7 +228,7 @@ class SaltNVinegar {
 
     // In Swift 5, an actor-isolated type has its defers match-up. So, we're
     // direct-to-storage here...
-    // CHECK-LABEL: sil private [ossa] @$s9observers12SaltNVinegarC7regularACSi_tcfc6$deferL_yyF
+    // CHECK-LABEL: sil private [closure] [ossa] @$s9observers12SaltNVinegarC7regularACSi_tcfc6$deferL_yyF
     // CHECK-NOT:     apply
     // CHECK:         assign {{%.*}} to {{%.*}} : $*Int
     // CHECK-NOT:     apply
@@ -238,7 +247,7 @@ class BBQ {
 
     // ... but if the type is using unsafe global-actor isolation, then we preserve
     // the non-direct access in the defer.
-    // CHECK-LABEL: sil private [ossa] @$s9observers3BBQC7regularACSi_tcfc6$deferL_yyF
+    // CHECK-LABEL: sil private [closure] [ossa] @$s9observers3BBQC7regularACSi_tcfc6$deferL_yyF
     // CHECK-NOT:     assign
     // CHECK:         [[SETTER:%.*]] = class_method {{%.*}} : $BBQ, #BBQ.a!setter
     // CHECK-NEXT:    apply [[SETTER]]
@@ -326,7 +335,7 @@ func local_observing_property(_ arg: Int) {
 // didSet of localproperty (above)
 // Ensure that setting the variable from within its own didSet doesn't recursively call didSet.
 
-// CHECK-LABEL: sil private [ossa] @$s9observers24local_observing_property{{[_0-9a-zA-Z]*}}SiF13localproperty{{[_0-9a-zA-Z]*}}SivW
+// CHECK-LABEL: sil private [closure] [ossa] @$s9observers24local_observing_property{{[_0-9a-zA-Z]*}}SiF13localproperty{{[_0-9a-zA-Z]*}}SivW
 // CHECK: bb0(%0 : @closureCapture @guaranteed ${ var Int })
 // CHECK: [[POINTER:%.*]] = project_box %0 : ${ var Int }, 0
 // CHECK: // function_ref observers.zero.unsafeMutableAddressor : Swift.Int
@@ -390,7 +399,7 @@ func propertyWithDidSetTakingOldValue() {
   p = zero
 }
 
-// CHECK-LABEL: sil private [ossa] @$s9observers32propertyWithDidSetTakingOldValueyyF1pL_Sivs
+// CHECK-LABEL: sil private [closure] [ossa] @$s9observers32propertyWithDidSetTakingOldValueyyF1pL_Sivs
 // CHECK: bb0([[ARG1:%.*]] : $Int, [[ARG2:%.*]] : @closureCapture @guaranteed ${ var Int }):
 // CHECK-NEXT:  debug_value [[ARG1]] : $Int, let, name "value", argno 1
 // CHECK-NEXT:  [[ARG2_PB:%.*]] = project_box [[ARG2]]
@@ -407,7 +416,10 @@ func propertyWithDidSetTakingOldValue() {
 // CHECK-NEXT:  // function_ref
 // CHECK-NEXT:  [[FUNC:%.*]] = function_ref @$s9observers32propertyWithDidSetTakingOldValueyyF1pL_SivW : $@convention(thin) (Int, @guaranteed { var Int }) -> ()
 // CHECK-NEXT:  %{{.*}} = apply [[FUNC]]([[MV_ARG2_PB_VAL]], [[ARG2]]) : $@convention(thin) (Int, @guaranteed { var Int }) -> ()
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:  extend_lifetime [[MV_ARG2_PB_VAL]] : $Int
+// CHECK-NEXT: end_formal_scope
+// CHECK-NEXT: end_formal_scope
 // CHECK-NEXT:  %{{.*}} = tuple ()
 // CHECK-NEXT:  return %{{.*}} : $()
 // CHECK-NEXT:} // end sil function '$s9observers32propertyWithDidSetTakingOldValue{{[_0-9a-zA-Z]*}}'

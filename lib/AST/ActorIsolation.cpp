@@ -19,27 +19,30 @@
 using namespace swift;
 
 ActorIsolation ActorIsolation::forMainActor(ASTContext &ctx) {
-  return ActorIsolation::forGlobalActor(
-      ctx.getMainActorType()->mapTypeOutOfContext());
+  return ActorIsolation::forGlobalActor(ctx.getMainActorType());
 }
 
+// These constructors are defined out-of-line so that including ActorIsolation.h
+// doesn't require a bunch of other headers to be included.
+
 ActorIsolation::ActorIsolation(Kind kind, NominalTypeDecl *actor,
-                               unsigned parameterIndex)
+                               EncodedParameterIndex parameterIndex)
     : actorInstance(actor), kind(kind), isolatedByPreconcurrency(false),
-      silParsed(false), parameterIndex(parameterIndex) {}
+      silParsed(false), encodedParameterIndex(parameterIndex.getOpaqueValue()) {}
 
 ActorIsolation::ActorIsolation(Kind kind, VarDecl *actor,
-                               unsigned parameterIndex)
+                               EncodedParameterIndex parameterIndex)
     : actorInstance(actor), kind(kind), isolatedByPreconcurrency(false),
-      silParsed(false), parameterIndex(parameterIndex) {}
+      silParsed(false), encodedParameterIndex(parameterIndex.getOpaqueValue()) {}
 
-ActorIsolation::ActorIsolation(Kind kind, Expr *actor, unsigned parameterIndex)
+ActorIsolation::ActorIsolation(Kind kind, Expr *actor,
+                               EncodedParameterIndex parameterIndex)
     : actorInstance(actor), kind(kind), isolatedByPreconcurrency(false),
-      silParsed(false), parameterIndex(parameterIndex) {}
+      silParsed(false), encodedParameterIndex(parameterIndex.getOpaqueValue()) {}
 
 ActorIsolation::ActorIsolation(Kind kind, Type globalActor)
     : globalActor(globalActor), kind(kind), isolatedByPreconcurrency(false),
-      silParsed(false), parameterIndex(0) {}
+      silParsed(false), encodedParameterIndex(0) {}
 
 ActorIsolation
 ActorIsolation::forActorInstanceParameter(Expr *actor,
@@ -67,25 +70,29 @@ ActorIsolation::forActorInstanceParameter(Expr *actor,
     }
   }
 
-  return ActorIsolation(ActorInstance, actor, parameterIndex + 1);
+  return ActorIsolation(ActorInstance, actor,
+                        EncodedParameterIndex::parameter(parameterIndex));
 }
 
 ActorIsolation ActorIsolation::forActorInstanceSelf(ValueDecl *decl) {
   if (auto *fn = dyn_cast<AbstractFunctionDecl>(decl))
-    return ActorIsolation(ActorInstance, fn->getImplicitSelfDecl(), 0);
+    return ActorIsolation(ActorInstance, fn->getImplicitSelfDecl(),
+                          EncodedParameterIndex::self());
 
   if (auto *storage = dyn_cast<AbstractStorageDecl>(decl)) {
     if (auto *fn = storage->getAccessor(AccessorKind::Get)) {
-      return ActorIsolation(ActorInstance, fn->getImplicitSelfDecl(), 0);
+      return ActorIsolation(ActorInstance, fn->getImplicitSelfDecl(),
+                            EncodedParameterIndex::self());
     }
   }
 
   auto *dc = decl->getDeclContext();
-  return ActorIsolation(ActorInstance, dc->getSelfNominalTypeDecl(), 0);
+  return ActorIsolation(ActorInstance, dc->getSelfNominalTypeDecl(),
+                        EncodedParameterIndex::self());
 }
 
 ActorIsolation ActorIsolation::forActorInstanceSelf(NominalTypeDecl *selfDecl) {
-  return ActorIsolation(ActorInstance, selfDecl, 0);
+  return ActorIsolation(ActorInstance, selfDecl, EncodedParameterIndex::self());
 }
 
 NominalTypeDecl *ActorIsolation::getActor() const {
@@ -100,9 +107,9 @@ NominalTypeDecl *ActorIsolation::getActor() const {
 
   Type actorType;
 
-  if (auto *instance = actorInstance.dyn_cast<VarDecl *>()) {
+  if (auto *instance = dyn_cast_if_present<VarDecl *>(actorInstance)) {
     actorType = instance->getTypeInContext();
-  } else if (auto *expr = actorInstance.dyn_cast<Expr *>()) {
+  } else if (auto *expr = dyn_cast_if_present<Expr *>(actorInstance)) {
     actorType = expr->getType()->getRValueType();
   }
 
@@ -113,7 +120,7 @@ NominalTypeDecl *ActorIsolation::getActor() const {
     return actorType->getReferenceStorageReferent()->getAnyActor();
   }
 
-  return actorInstance.get<NominalTypeDecl *>();
+  return cast<NominalTypeDecl *>(actorInstance);
 }
 
 VarDecl *ActorIsolation::getActorInstance() const {
@@ -122,7 +129,7 @@ VarDecl *ActorIsolation::getActorInstance() const {
   if (silParsed)
     return nullptr;
 
-  return actorInstance.dyn_cast<VarDecl *>();
+  return dyn_cast_if_present<VarDecl *>(actorInstance);
 }
 
 Expr *ActorIsolation::getActorInstanceExpr() const {
@@ -131,7 +138,7 @@ Expr *ActorIsolation::getActorInstanceExpr() const {
   if (silParsed)
     return nullptr;
 
-  return actorInstance.dyn_cast<Expr *>();
+  return dyn_cast_if_present<Expr *>(actorInstance);
 }
 
 bool ActorIsolation::isMainActor() const {
@@ -163,6 +170,7 @@ bool ActorIsolation::isEqual(const ActorIsolation &lhs,
 
   switch (lhs.getKind()) {
   case Nonisolated:
+  case NonisolatedConcurrent:
   case NonisolatedUnsafe:
   case Unspecified:
     return true;
@@ -174,7 +182,7 @@ bool ActorIsolation::isEqual(const ActorIsolation &lhs,
     // to answer.
     return false;
 
-  case CallerIsolationInheriting:
+  case NonisolatedNonsending:
     // This returns false for the same reason as erased. The caller has to check
     // against the actual caller isolation.
     return false;
@@ -183,6 +191,9 @@ bool ActorIsolation::isEqual(const ActorIsolation &lhs,
     auto *lhsActor = lhs.getActorInstance();
     auto *rhsActor = rhs.getActorInstance();
     if (lhsActor && rhsActor) {
+      if (lhsActor == rhsActor)
+        return true;
+
       // FIXME: This won't work for arbitrary isolated parameter captures.
       if ((lhsActor->isSelfParameter() && rhsActor->isSelfParamCapture()) ||
           (lhsActor->isSelfParamCapture() && rhsActor->isSelfParameter())) {
@@ -199,4 +210,5 @@ bool ActorIsolation::isEqual(const ActorIsolation &lhs,
   case GlobalActor:
     return areTypesEqual(lhs.globalActor, rhs.globalActor);
   }
+  llvm_unreachable("covered switch");
 }

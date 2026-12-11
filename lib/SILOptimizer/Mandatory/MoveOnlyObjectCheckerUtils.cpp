@@ -12,50 +12,32 @@
 
 #define DEBUG_TYPE "sil-move-only-checker"
 
-#include "swift/AST/DiagnosticsSIL.h"
-#include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/FrozenMultiMap.h"
-#include "swift/Basic/STLExtras.h"
-#include "swift/SIL/BasicBlockBits.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/DebugUtils.h"
-#include "swift/SIL/FieldSensitivePrunedLiveness.h"
-#include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/NodeBits.h"
 #include "swift/SIL/OwnershipUtils.h"
-#include "swift/SIL/PostOrder.h"
 #include "swift/SIL/PrunedLiveness.h"
 #include "swift/SIL/SILArgument.h"
-#include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILLocation.h"
 #include "swift/SIL/SILUndef.h"
 #include "swift/SIL/SILValue.h"
 #include "swift/SIL/StackList.h"
-#include "swift/SILOptimizer/Analysis/ClosureScope.h"
 #include "swift/SILOptimizer/Analysis/DeadEndBlocksAnalysis.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Analysis/NonLocalAccessBlockAnalysis.h"
 #include "swift/SILOptimizer/Analysis/PostOrderAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
-#include "swift/SILOptimizer/Utils/CanonicalizeOSSALifetime.h"
 #include "swift/SILOptimizer/Utils/InstructionDeleter.h"
+#include "swift/SILOptimizer/Utils/OSSACanonicalizeOwned.h"
 #include "swift/SILOptimizer/Utils/SILSSAUpdater.h"
-#include "clang/AST/DeclTemplate.h"
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/IntervalMap.h"
-#include "llvm/ADT/PointerIntPair.h"
-#include "llvm/ADT/PointerUnion.h"
-#include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/Allocator.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/RecyclingAllocator.h"
 
 #include "MoveOnlyBorrowToDestructureUtils.h"
 #include "MoveOnlyDiagnostics.h"
@@ -102,7 +84,7 @@ void OSSACanonicalizer::computeBoundaryData(SILValue value) {
   // Then use that information to stash for our diagnostics the boundary
   // consuming/non-consuming users as well as enter the boundary consuming users
   // into the boundaryConsumignUserSet for quick set testing later.
-  using IsInterestingUser = CanonicalizeOSSALifetime::IsInterestingUser;
+  using IsInterestingUser = OSSACanonicalizeOwned::IsInterestingUser;
   InstructionSet boundaryConsumingUserSet(value->getFunction());
   for (auto *lastUser : originalBoundary.lastUsers) {
     LLVM_DEBUG(llvm::dbgs() << "Looking at boundary use: " << *lastUser);
@@ -232,6 +214,7 @@ bool MoveOnlyObjectCheckerPImpl::checkForSameInstMultipleUseErrors(
     case OperandOwnership::TrivialUse:
     case OperandOwnership::InstantaneousUse:
     case OperandOwnership::UnownedInstantaneousUse:
+    case OperandOwnership::DebugUse:
       // Look through copy_value.
       if (auto *cvi = dyn_cast<CopyValueInst>(nextUse->getUser())) {
         for (auto *use : cvi->getUses())
@@ -487,6 +470,33 @@ void MoveOnlyObjectCheckerPImpl::check(
   }
 }
 
+/// A `begin_borrow` of an already-`@guaranteed` value is a redundant nested
+/// borrow. Replace it with its operand.
+///
+/// This mirrors `tryReplaceInnerBorrowScope` from SimplifyBeginBorrow.swift
+static void foldRedundantBeginBorrow(BeginBorrowInst *bbi) {
+  // We must not remove `begin_borrow [lexical]` when preserving debug info,
+  // because it is important for diagnostic passes.
+  if (bbi->isLexical() && bbi->getFunction()->preserveDebugInfo())
+    return;
+
+  // Only fold if every scope-ending use is an end_borrow.
+  BorrowedValue borrowedValue(bbi);
+  if (!borrowedValue.visitLocalScopeEndingUses(
+          [](Operand *use) { return isa<EndBorrowInst>(use->getUser()); })) {
+    return;
+  }
+
+  // Erase the end_borrows.
+  // make_early_inc_range advances past each element before the body runs, so
+  // erasing the current instruction during iteration is safe.
+  for (auto *ebi : llvm::make_early_inc_range(bbi->getEndBorrows())) {
+    ebi->eraseFromParent();
+  }
+  bbi->replaceAllUsesWith(bbi->getOperand());
+  bbi->eraseFromParent();
+}
+
 /// Erase a copy_value operand of MarkUnresolvedNonCopyableValueInst.
 bool MoveOnlyObjectCheckerPImpl::eraseMarkWithCopiedOperand(
   MarkUnresolvedNonCopyableValueInst *markedInst)
@@ -505,6 +515,23 @@ bool MoveOnlyObjectCheckerPImpl::eraseMarkWithCopiedOperand(
     }
     if (auto *markDep = dyn_cast<MarkDependenceInst>(orig)) {
       orig = markDep->getValue();
+      continue;
+    }
+    // Look through `destructure_tuple` so that a bindBorrow `copy_value`
+    // of a destructured tuple element (e.g., the `let l, let r` binding
+    // under a `borrowing` switch over a `~Copyable` enum case with a tuple
+    // payload) finds its underlying @guaranteed source. Destructure
+    // results are `MultipleValueInstruction` results, not the defining
+    // instruction itself, so look through `getDefiningInstruction()`.
+    //
+    // `destructure_struct` is intentionally NOT handled here: SILGen's
+    // bindBorrow path doesn't reach it from any source-level construct
+    // today (noncopyable struct payloads bind as a whole; positional
+    // struct destructuring isn't accepted in switch patterns). Add it
+    // alongside a regression test if a new SILGen path ever does emit it.
+    if (auto *destructure = dyn_cast_or_null<DestructureTupleInst>(
+            orig->getDefiningInstruction())) {
+      orig = destructure->getOperand();
       continue;
     }
     break;
@@ -532,6 +559,16 @@ bool MoveOnlyObjectCheckerPImpl::eraseMarkWithCopiedOperand(
       }
       while (!destroys.empty())
         destroys.pop_back_val()->eraseFromParent();
+
+      // Once the mark is replaced by the guaranteed argument, any begin_borrow
+      // of it becomes a redundant nested borrow; fold those away.
+      auto borrowUsers = markedInst->getUsersOfType<BeginBorrowInst>();
+      SmallVector<BeginBorrowInst *, 2> borrows(borrowUsers.begin(),
+                                                borrowUsers.end());
+      for (auto *bbi : borrows) {
+        foldRedundantBeginBorrow(bbi);
+      }
+
       markedInst->replaceAllUsesWith(replacement);
       markedInst->eraseFromParent();
       cvi->eraseFromParent();
@@ -556,12 +593,39 @@ bool MoveOnlyObjectCheckerPImpl::eraseMarkWithCopiedOperand(
     return true;
   }
 
+  // Handle the borrowed subject of a `switch consume`, whose `where` clause
+  // borrows the pattern variables while it is evaluated.
+  //
+  //   %1 = begin_borrow [fixed] %0
+  //   %2 = copy_value %1
+  //   %3 = mark_unresolved_non_copyable_value [no_consume_or_assign] %2
+  if (auto *bbi = dyn_cast<BeginBorrowInst>(orig); bbi && bbi->isFixed()) {
+    // The destroys go away with the copy. Any other consuming use needs an
+    // owned operand, which the borrow can't provide.
+    if (!llvm::all_of(markedInst->getConsumingUses(), [](Operand *use) {
+          return isa<DestroyValueInst>(use->getUser());
+        }))
+      return false;
+    for (auto *use : llvm::make_early_inc_range(markedInst->getConsumingUses()))
+      use->getUser()->eraseFromParent();
+    markedInst->replaceAllUsesWith(replacement);
+    markedInst->eraseFromParent();
+    cvi->eraseFromParent();
+    return true;
+  }
+
   // Handle:
   //   (%yield, ..., %handle) = begin_apply
   //   %copy = copy_value %yield
   //   %mark = mark_unresolved_noncopyable_value [no_consume_or_assign]
   //   %copy
-  if (isa_and_nonnull<BeginApplyInst>(orig->getDefiningInstruction())) {
+  //   Borrow accessors:
+  //   %borrowed_return = apply
+  //   %copy = copy_value %borrowed_return
+  //   %mark = mark_unresolved_noncopyable_value [no_consume_or_assign]
+  //   %copy
+  if (isa_and_nonnull<BeginApplyInst>(orig->getDefiningInstruction()) ||
+      isa_and_nonnull<ApplyInst>(orig->getDefiningInstruction())) {
     if (orig->getOwnershipKind() == OwnershipKind::Guaranteed) {
       for (auto *use : markedInst->getConsumingUses()) {
         destroys.push_back(cast<DestroyValueInst>(use->getUser()));
@@ -574,6 +638,7 @@ bool MoveOnlyObjectCheckerPImpl::eraseMarkWithCopiedOperand(
       return true;
     }
   }
+
   return false;
 }
 

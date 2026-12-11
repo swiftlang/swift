@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2025 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -97,14 +97,14 @@ public struct Substring: Sendable {
   @usableFromInline
   internal var _slice: Slice<String>
 
-  @_alwaysEmitIntoClient // Swift 5.7
+  @export(implementation) // Swift 5.7
   @inline(__always)
   internal init(_unchecked slice: Slice<String>) {
     self._slice = slice
     _invariantCheck()
   }
 
-  @_alwaysEmitIntoClient // Swift 5.7
+  @export(implementation) // Swift 5.7
   @inline(__always)
   internal init(_unchecked guts: _StringGuts, bounds: Range<Index>) {
     self.init(_unchecked: Slice(base: String(guts), bounds: bounds))
@@ -132,7 +132,7 @@ public struct Substring: Sendable {
 
 extension Substring {
   /// Returns the underlying string from which this substring was derived.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public var base: String { return _slice._base }
 
   @inlinable @inline(__always)
@@ -141,7 +141,7 @@ extension Substring {
   @inlinable @inline(__always)
   internal var _offsetRange: Range<Int> { _slice._bounds._encodedOffsetRange }
 
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal var _bounds: Range<Index> { _slice._bounds }
 }
 
@@ -403,6 +403,10 @@ extension Substring: StringProtocol {
     return count
   }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter i: The position of the element to access. `i` must be a valid
+  ///   index of the collection that is not equal to the `endIndex` property.
   public subscript(i: Index) -> Character {
     // Note: SE-0180 requires us not to round `i` down to the nearest whole
     // `Character` boundary.
@@ -517,13 +521,29 @@ extension Substring: StringProtocol {
   ///   `withCString(_:)` method. The pointer argument is valid only for the
   ///   duration of the method's execution.
   /// - Returns: The return value, if any, of the `body` closure parameter.
-  @inlinable // specialization
-  public func withCString<Result>(
-    _ body: (UnsafePointer<CChar>) throws -> Result) rethrows -> Result {
+  @export(implementation) // (Primarily @inlinable) specialization
+  @safe
+  public func withCString<Result, E: Error>(
+    _ body: (UnsafePointer<CChar>) throws(E) -> Result) throws(E) -> Result {
     // TODO(String performance): Detect when we cover the rest of a nul-
     // terminated String, and thus can avoid a copy.
-    return try unsafe String(self).withCString(body)
+    return try String(self).withCString(body)
   }
+
+#if !hasFeature(Embedded)
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @abi(
+    func withCString<Result>(
+      _ body: (UnsafePointer<CChar>) throws -> Result
+    ) throws -> Result
+  )
+  @usableFromInline
+  internal func __rethrows_withCString<Result>(
+    _ body: (UnsafePointer<CChar>) throws -> Result
+  ) throws -> Result {
+    return try withCString(body)
+  }
+#endif // !hasFeature(Embedded)
 
   /// Calls the given closure with a pointer to the contents of the string,
   /// represented as a null-terminated sequence of code units.
@@ -541,15 +561,33 @@ extension Substring: StringProtocol {
   ///   - targetEncoding: The encoding in which the code units should be
   ///     interpreted.
   /// - Returns: The return value, if any, of the `body` closure parameter.
-  @inlinable // specialization
-  public func withCString<Result, TargetEncoding: _UnicodeEncoding>(
+  @export(implementation) // (Primarily @inlinable) specialization
+  @safe
+  public func withCString<Result, TargetEncoding: _UnicodeEncoding, E: Error>(
     encodedAs targetEncoding: TargetEncoding.Type,
-    _ body: (UnsafePointer<TargetEncoding.CodeUnit>) throws -> Result
-  ) rethrows -> Result {
+    _ body: (UnsafePointer<TargetEncoding.CodeUnit>) throws(E) -> Result
+  ) throws(E) -> Result {
     // TODO(String performance): Detect when we cover the rest of a nul-
     // terminated String, and thus can avoid a copy.
-    return try unsafe String(self).withCString(encodedAs: targetEncoding, body)
+    return try String(self).withCString(encodedAs: targetEncoding, body)
   }
+
+#if !hasFeature(Embedded)
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @abi(
+    func withCString<Result, TargetEncoding: Unicode.Encoding>(
+      encodedAs targetEncoding: TargetEncoding.Type,
+      _ body: (UnsafePointer<TargetEncoding.CodeUnit>) throws -> Result
+    ) throws -> Result
+  )
+  @usableFromInline
+  internal func __rethrows_withCString<Result, TargetEncoding: Unicode.Encoding>(
+    encodedAs targetEncoding: TargetEncoding.Type,
+    _ body: (UnsafePointer<TargetEncoding.CodeUnit>) throws -> Result
+  ) throws -> Result {
+    return try withCString(encodedAs: targetEncoding, body)
+  }
+#endif // !hasFeature(Embedded)
 }
 
 extension Substring {
@@ -640,13 +678,13 @@ extension Substring {
       _slice = Slice(base: base, bounds: _bounds)
     }
 
-    @_alwaysEmitIntoClient @inline(__always)
+    @export(implementation) @inline(__always)
     internal var _wholeGuts: _StringGuts { _slice._base._guts }
 
-    @_alwaysEmitIntoClient @inline(__always)
+    @export(implementation) @inline(__always)
     internal var _base: String.UTF8View { _slice._base }
 
-    @_alwaysEmitIntoClient @inline(__always)
+    @export(implementation) @inline(__always)
     internal var _bounds: Range<Index> { _slice._bounds }
   }
 }
@@ -663,6 +701,11 @@ extension Substring.UTF8View: BidirectionalCollection {
   @inlinable
   public var endIndex: Index { _slice._endIndex }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable
   public subscript(index: Index) -> Element {
     let index = _wholeGuts.ensureMatchingEncoding(index)
@@ -686,12 +729,32 @@ extension Substring.UTF8View: BidirectionalCollection {
     _base.formIndex(after: &i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     // Note: deferred bounds check
     return _base.index(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -705,12 +768,11 @@ extension Substring.UTF8View: BidirectionalCollection {
     return _base.distance(from: start, to: end)
   }
 
-  @_alwaysEmitIntoClient
-  @inlinable
+  @export(implementation)
   public func withContiguousStorageIfAvailable<R>(
     _ body: (UnsafeBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
-    return try unsafe _slice.withContiguousStorageIfAvailable(body)
+    return try _slice.withContiguousStorageIfAvailable(body)
   }
 
   @inlinable
@@ -741,6 +803,10 @@ extension Substring.UTF8View: BidirectionalCollection {
     _base.formIndex(before: &i)
   }
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @inlinable
   public subscript(r: Range<Index>) -> Substring.UTF8View {
     // FIXME(strings): tests.
@@ -752,7 +818,7 @@ extension Substring.UTF8View: BidirectionalCollection {
 @available(SwiftStdlib 6.2, *)
 extension Substring.UTF8View {
 
-  @lifetime(borrow self)
+  @_lifetime(borrow self)
   private borrowing func _underlyingSpan() -> Span<UTF8.CodeUnit> {
 #if _runtime(_ObjC)
     // handle non-UTF8 Objective-C bridging cases here
@@ -760,7 +826,7 @@ extension Substring.UTF8View {
       let base: String.UTF8View = self._base
       let first = base._foreignDistance(from: base.startIndex, to: startIndex)
       let count = base._foreignDistance(from: startIndex, to: endIndex)
-      let span = base._underlyingSpan()._extracting(first..<(first &+ count))
+      let span = base._underlyingSpan().extracting(first..<(first &+ count))
       return unsafe _overrideLifetime(span, borrowing: self)
     }
 #endif // _runtime(_ObjC)
@@ -776,65 +842,83 @@ extension Substring.UTF8View {
     let isFastUTF8 = _wholeGuts.isFastUTF8
     _precondition(isFastUTF8, "Substring must be contiguous UTF8")
     var span = unsafe Span(_unsafeElements: _wholeGuts._object.fastUTF8)
-    span = span._extracting(first..<end)
+    span = span.extracting(first..<end)
     return unsafe _overrideLifetime(span, borrowing: self)
   }
 
 #if !(os(watchOS) && _pointerBitWidth(_32))
-  /// A span over the UTF8 code units that make up this substring.
+  /// A span over the UTF-8 code units that make up this substring.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property needs to transcode the code units every time
-  /// it is called.
-  /// For example, if `string` has the bridged UTF16 representation,
-  ///     for word in string.split(separator: " ") {
-  ///         useSpan(word.span)
-  ///     }
-  ///  is accidentally quadratic because of this issue. A workaround is to
-  ///  explicitly convert the string into its native UTF8 representation:
-  ///      var nativeString = consume string
-  ///      nativeString.makeContiguousUTF8()
-  ///      for word in nativeString.split(separator: " ") {
-  ///          useSpan(word.span)
-  ///      }
-  ///  This second option has linear time complexity, as expected.
+  /// - Note: On Apple platforms, this property must transcode the code
+  ///   units of bridged UTF-16 `String` instances on every access.
   ///
-  ///  Returns: a `Span` over the UTF8 code units of this Substring.
+  ///   For example, if `string` has the bridged UTF-16 representation,
   ///
-  ///  Complexity: O(1) for native UTF8 Strings, O(n) for bridged UTF16 Strings.
+  /// ```swift
+  ///   for word in string.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   is accidentally quadratic because of this issue. A workaround is to
+  ///   explicitly convert the string into its native UTF-8 representation:
+  ///
+  /// ```swift
+  ///   var nativeString = consume string
+  ///   nativeString.makeContiguousUTF8()
+  ///   for word in nativeString.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   This second option has linear time complexity, as expected.
+  ///
+  /// - Returns: A `Span` over the UTF-8 code units of this `Substring`.
+  ///
+  /// - Complexity: O(1) for native UTF-8 strings, O(*n*) for bridged UTF-16
+  ///   strings.
   @available(SwiftStdlib 6.2, *)
   public var span: Span<UTF8.CodeUnit> {
-    @lifetime(borrow self)
+    @_lifetime(borrow self)
     borrowing get {
       _underlyingSpan()
     }
   }
 
-  /// A span over the UTF8 code units that make up this substring.
+  /// A span over the UTF-8 code units that make up this substring.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property needs to transcode the code units every time
-  /// it is called.
-  /// For example, if `string` has the bridged UTF16 representation,
-  ///     for word in string.split(separator: " ") {
-  ///         useSpan(word.span)
-  ///     }
-  ///  is accidentally quadratic because of this issue. A workaround is to
-  ///  explicitly convert the string into its native UTF8 representation:
-  ///      var nativeString = consume string
-  ///      nativeString.makeContiguousUTF8()
-  ///      for word in nativeString.split(separator: " ") {
-  ///          useSpan(word.span)
-  ///      }
-  ///  This second option has linear time complexity, as expected.
+  /// - Note: On Apple platforms, this property must transcode the code
+  ///   units of bridged UTF-16 `String` instances on every access.
   ///
-  ///  Returns: a `Span` over the UTF8 code units of this Substring.
+  ///   For example, if `string` has the bridged UTF-16 representation,
   ///
-  ///  Complexity: O(1) for native UTF8 Strings, O(n) for bridged UTF16 Strings.
+  /// ```swift
+  ///   for word in string.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   is accidentally quadratic because of this issue. A workaround is to
+  ///   explicitly convert the string into its native UTF-8 representation:
+  ///
+  /// ```swift
+  ///   var nativeString = consume string
+  ///   nativeString.makeContiguousUTF8()
+  ///   for word in nativeString.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   This second option has linear time complexity, as expected.
+  ///
+  /// - Returns: A `Span` over the UTF-8 code units of this `Substring`.
+  ///
+  /// - Complexity: O(1) for native UTF-8 strings, O(*n*) for bridged UTF-16
+  ///   strings.
   @available(SwiftStdlib 6.2, *)
   public var _span: Span<UTF8.CodeUnit>? {
-    @_alwaysEmitIntoClient @inline(__always)
-    @lifetime(borrow self)
+    @export(implementation) @inline(__always)
+    @_lifetime(borrow self)
     borrowing get {
       span
     }
@@ -845,31 +929,40 @@ extension Substring.UTF8View {
     fatalError("\(#function) unavailable on 32-bit watchOS")
   }
 
-  /// A span over the UTF8 code units that make up this substring.
+  /// A span over the UTF-8 code units that make up this substring.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property needs to transcode the code units every time
-  /// it is called.
-  /// For example, if `string` has the bridged UTF16 representation,
-  ///     for word in string.split(separator: " ") {
-  ///         useSpan(word.span)
-  ///     }
-  ///  is accidentally quadratic because of this issue. A workaround is to
-  ///  explicitly convert the string into its native UTF8 representation:
-  ///      var nativeString = consume string
-  ///      nativeString.makeContiguousUTF8()
-  ///      for word in nativeString.split(separator: " ") {
-  ///          useSpan(word.span)
-  ///      }
-  ///  This second option has linear time complexity, as expected.
+  /// - Note: On Apple platforms, this property must transcode the code
+  ///   units of bridged UTF-16 `String` instances on every access.
   ///
-  ///  Returns: a `Span` over the UTF8 code units of this Substring, or `nil`
-  ///           if the Substring does not have a contiguous representation.
+  ///   For example, if `string` has the bridged UTF-16 representation,
   ///
-  ///  Complexity: O(1) for native UTF8 Strings, O(n) for bridged UTF16 Strings.
+  /// ```swift
+  ///   for word in string.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   is accidentally quadratic because of this issue. A workaround is to
+  ///   explicitly convert the string into its native UTF-8 representation:
+  ///
+  /// ```swift
+  ///   var nativeString = consume string
+  ///   nativeString.makeContiguousUTF8()
+  ///   for word in nativeString.split(separator: " ") {
+  ///       useSpan(word.span)
+  ///   }
+  /// ```
+  ///
+  ///   This second option has linear time complexity, as expected.
+  ///
+  /// - Returns: A `Span` over the UTF-8 code units of this `Substring`, or
+  ///   `nil` if the `Substring`'s representation is non-contiguous.
+  ///
+  /// - Complexity: O(1) for native UTF-8 strings, O(*n*) for bridged UTF-16
+  ///   strings.
   @available(SwiftStdlib 6.2, *)
   public var _span: Span<UTF8.CodeUnit>? {
-    @lifetime(borrow self)
+    @_lifetime(borrow self)
     borrowing get {
       if _wholeGuts.isSmall,
          _wholeGuts.count > _SmallString.contiguousCapacity() {
@@ -880,6 +973,18 @@ extension Substring.UTF8View {
     }
   }
 #endif // !(os(watchOS) && _pointerBitWidth(_32))
+}
+
+extension Substring.UTF8View {
+  /// Returns a boolean value indicating whether this UTF8 view
+  /// is trivially identical to `other`.
+  ///
+  /// - Complexity: O(1)
+  @available(StdlibDeploymentTarget 6.4, *)
+  public func isTriviallyIdentical(to other: Self) -> Bool {
+    self._base.isTriviallyIdentical(to: other._base)
+    && self._bounds == other._bounds
+  }
 }
 
 extension Substring {
@@ -937,13 +1042,13 @@ extension Substring {
       _slice = Slice(base: base, bounds: _bounds)
     }
 
-    @_alwaysEmitIntoClient @inline(__always)
+    @export(implementation) @inline(__always)
     internal var _wholeGuts: _StringGuts { _slice._base._guts }
 
-    @_alwaysEmitIntoClient @inline(__always)
+    @export(implementation) @inline(__always)
     internal var _base: String.UTF16View { _slice._base }
 
-    @_alwaysEmitIntoClient @inline(__always)
+    @export(implementation) @inline(__always)
     internal var _bounds: Range<Index> { _slice._bounds }
   }
 }
@@ -960,6 +1065,11 @@ extension Substring.UTF16View: BidirectionalCollection {
   @inlinable
   public var endIndex: Index { _slice._endIndex }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable
   public subscript(index: Index) -> Element {
     let index = _wholeGuts.ensureMatchingEncoding(index)
@@ -983,12 +1093,32 @@ extension Substring.UTF16View: BidirectionalCollection {
     _base.formIndex(after: &i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     // Note: deferred bounds check
     return _base.index(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -1030,10 +1160,76 @@ extension Substring.UTF16View: BidirectionalCollection {
     _base.formIndex(before: &i)
   }
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @inlinable
   public subscript(r: Range<Index>) -> Substring.UTF16View {
     let r = _wholeGuts.validateSubscalarRange(r, in: _bounds)
     return Substring.UTF16View(_slice.base, _bounds: r)
+  }
+}
+
+extension Substring.UTF16View {
+  @available(SwiftStdlib 6.5, *)
+  public __consuming func _copyContents(
+    initializing buffer: UnsafeMutableBufferPointer<Unicode.UTF16.CodeUnit>
+  ) -> (Iterator, UnsafeMutableBufferPointer<Unicode.UTF16.CodeUnit>.Index) {
+    let count = self.count
+    // An empty slice needs no storage, so tolerate a nil/empty destination.
+    guard count > 0 else {
+      return (Substring().utf16.makeIterator(), 0)
+    }
+    guard unsafe buffer.baseAddress != nil else {
+      _preconditionFailure(
+        "Attempt to copy string contents into nil buffer pointer")
+    }
+    guard buffer.count >= count else {
+      _preconditionFailure(
+        "Insufficient space to copy string contents")
+    }
+
+    // UTF-16 offset of this slice's start within the base (whole-string) view.
+    let lower = _base.distance(from: _base.startIndex, to: _bounds.lowerBound)
+    let range = lower ..< (lower &+ count)
+
+    if _fastPath(_wholeGuts.isFastUTF8) {
+      unsafe _base._nativeCopy(
+        into: unsafe UnsafeMutableBufferPointer(
+          start: buffer.baseAddress,
+          count: count
+        ),
+        offsetRange: range
+      )
+      return (Substring().utf16.makeIterator(), count)
+    }
+
+#if _runtime(_ObjC)
+    // Foreign (bridged) strings can't use `_nativeCopy`, but can use ObjC.
+    _wholeGuts._object.withCocoaObject { ns in
+      unsafe _cocoaStringCopyCharacters(
+        from: ns,
+        range: range,
+        into: buffer.baseAddress._unsafelyUnwrappedUnchecked
+      )
+    }
+    return (Substring().utf16.makeIterator(), count)
+#else
+    fatalError("No foreign strings on non-ObjC platforms in this version of Swift")
+#endif
+  }
+}
+
+extension Substring.UTF16View {
+  /// Returns a boolean value indicating whether this UTF16 view
+  /// is trivially identical to `other`.
+  ///
+  /// - Complexity: O(1)
+  @available(StdlibDeploymentTarget 6.4, *)
+  public func isTriviallyIdentical(to other: Self) -> Bool {
+    self._base.isTriviallyIdentical(to: other._base)
+    && self._bounds == other._bounds
   }
 }
 
@@ -1086,7 +1282,7 @@ extension Substring {
     internal var _slice: Slice<String.UnicodeScalarView>
 
     /// Creates an instance that slices `base` at `_bounds`.
-    @_alwaysEmitIntoClient
+    @export(implementation)
     internal init(
       _unchecked base: String.UnicodeScalarView, bounds: Range<Index>
     ) {
@@ -1108,23 +1304,23 @@ extension Substring {
 }
 
 extension Substring.UnicodeScalarView {
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal var _wholeGuts: _StringGuts { _slice._base._guts }
 
   @inline(__always)
   internal var _offsetRange: Range<Int> { _slice._bounds._encodedOffsetRange }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal var _bounds: Range<Index> { _slice._bounds }
 }
 
 extension Substring.UnicodeScalarView {
   #if !INTERNAL_CHECKS_ENABLED
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal func _invariantCheck() {}
   #else
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(never) @_effects(releasenone)
   internal func _invariantCheck() {
     _internalInvariant(endIndex <= _wholeGuts.endIndex)
@@ -1153,6 +1349,11 @@ extension Substring.UnicodeScalarView: BidirectionalCollection {
   @inlinable @inline(__always)
   public var endIndex: Index { _slice._endIndex }
 
+  /// Accesses the element at the specified position.
+  ///
+  /// - Parameter index: The position of the element to access. `index` must be
+  ///   a valid index of the collection that is not equal to the `endIndex`
+  ///   property.
   @inlinable
   public subscript(index: Index) -> Element {
     let index = _wholeGuts.validateScalarIndex(index, in: _bounds)
@@ -1174,11 +1375,31 @@ extension Substring.UnicodeScalarView: BidirectionalCollection {
     _slice._base.formIndex(after: &i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     _slice._base.index(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -1213,6 +1434,10 @@ extension Substring.UnicodeScalarView: BidirectionalCollection {
     _slice._base.formIndex(before: &i)
   }
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   public subscript(r: Range<Index>) -> Substring.UnicodeScalarView {
     // Note: This used to be inlinable until Swift 5.7
     let r = _wholeGuts.validateScalarRange(r, in: _bounds)
@@ -1281,6 +1506,18 @@ extension Substring.UnicodeScalarView: RangeReplaceableCollection {
   }
 }
 
+extension Substring.UnicodeScalarView {
+  /// Returns a boolean value indicating whether this unicode scalar view
+  /// is trivially identical to `other`.
+  ///
+  /// - Complexity: O(1)
+  @available(StdlibDeploymentTarget 6.4, *)
+  public func isTriviallyIdentical(to other: Self) -> Bool {
+    self._slice._base.isTriviallyIdentical(to: other._slice._base)
+    && self._bounds == other._bounds
+  }
+}
+
 extension Substring: RangeReplaceableCollection {
   @_specialize(where S == String)
   @_specialize(where S == Substring)
@@ -1298,6 +1535,9 @@ extension Substring: RangeReplaceableCollection {
     self.init(String(elements))
   }
 
+  /// Appends the elements of a sequence to the end of the substring.
+  ///
+  /// - Parameter elements: The sequence of elements to append.
   @inlinable // specialize
   public mutating func append<S: Sequence>(contentsOf elements: S)
   where S.Element == Character {
@@ -1317,11 +1557,26 @@ extension Substring {
     return String(self).uppercased()
   }
 
-  public func filter(
-    _ isIncluded: (Element) throws -> Bool
-  ) rethrows -> String {
-    return try String(self.lazy.filter(isIncluded))
+  @export(implementation)
+  public func filter<E: Error>(
+    _ isIncluded: (Element) throws(E) -> Bool
+  ) throws(E) -> String {
+    try String(self.lazy.filter(isIncluded))
   }
+
+#if !$Embedded
+  // ABI-only entrypoint for the rethrows version of filter, which has been
+  // superseded by the typed-throws version. Expressed as "throws", which is
+  // ABI-compatible with "rethrows".
+  @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
+  @abi(func filter(_ isIncluded: (Element) throws -> Bool) throws -> String)
+  @usableFromInline
+  internal func __legacyABI_filter(
+    _ isIncluded: (Element) throws -> Bool
+  ) throws -> String {
+    try filter(isIncluded)
+  }
+#endif // !$Embedded
 }
 
 extension Substring: TextOutputStream {
@@ -1359,6 +1614,10 @@ extension Substring: ExpressibleByStringLiteral {
 
 // String/Substring Slicing
 extension String {
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @available(swift, introduced: 4)
   public subscript(r: Range<Index>) -> Substring {
     var r = _guts.validateScalarRange(r)
@@ -1379,9 +1638,53 @@ extension String {
 }
 
 extension Substring {
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @available(swift, introduced: 4)
   public subscript(r: Range<Index>) -> Substring {
     let r = _wholeGuts.validateScalarRange(r, in: _bounds)
     return Substring(_unchecked: Slice(base: base, bounds: r))
+  }
+}
+
+extension Substring {
+  /// Returns a boolean value indicating whether this substring is identical to
+  /// `other`.
+  ///
+  /// Two substring values are identical if there is no way to distinguish
+  /// between them.
+  /// 
+  /// For any values `a`, `b`, and `c`:
+  ///
+  /// - `a.isTriviallyIdentical(to: a)` is always `true`. (Reflexivity)
+  /// - `a.isTriviallyIdentical(to: b)` implies `b.isTriviallyIdentical(to: a)`.
+  /// (Symmetry)
+  /// - If `a.isTriviallyIdentical(to: b)` and `b.isTriviallyIdentical(to: c)`
+  /// are both `true`, then `a.isTriviallyIdentical(to: c)` is also `true`.
+  /// (Transitivity)
+  /// - `a.isTriviallyIdentical(b)` implies `a == b`. `a == b` does not imply `a.isTriviallyIdentical(b)`
+  ///
+  /// Values produced by copying the same value, with no intervening mutations,
+  /// will compare identical:
+  ///
+  /// ```swift
+  /// let d = c
+  /// print(c.isTriviallyIdentical(to: d))
+  /// // Prints true
+  /// ```
+  ///
+  /// Comparing substrings this way includes comparing (normally) hidden
+  /// implementation details such as the memory location of any underlying
+  /// substring storage object. Therefore, identical substrings are guaranteed
+  /// to compare equal with `==`, but not all equal substrings are considered
+  /// identical.
+  ///
+  /// - Complexity: O(1)
+  @available(StdlibDeploymentTarget 6.4, *)
+  public func isTriviallyIdentical(to other: Self) -> Bool {
+    self._wholeGuts.isTriviallyIdentical(to: other._wholeGuts) &&
+    self._offsetRange == other._offsetRange
   }
 }

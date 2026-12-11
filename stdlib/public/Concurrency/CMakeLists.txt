@@ -10,7 +10,10 @@
 #
 #===----------------------------------------------------------------------===#
 
-set(SWIFT_RUNTIME_CONCURRENCY_C_FLAGS)
+# ExecutorImpl.h includes SwiftPlatform/ExecutorTypes.h from the
+# EmbeddedPlatform headers.
+set(SWIFT_RUNTIME_CONCURRENCY_C_FLAGS
+  -I${SWIFT_SOURCE_DIR}/stdlib/public/EmbeddedPlatform/include)
 set(SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS -I${CMAKE_CURRENT_SOURCE_DIR}/InternalShims)
 
 set(swift_concurrency_private_link_libraries)
@@ -25,8 +28,21 @@ set(swift_concurrency_incorporate_object_libraries_so swiftThreading)
 
 if("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "dispatch")
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    include_directories(AFTER
-                          ${SWIFT_PATH_TO_LIBDISPATCH_SOURCE})
+    set(swift_concurrency_dispatch_include_directories
+      ${SWIFT_PATH_TO_LIBDISPATCH_SOURCE})
+    if(TARGET dispatch)
+      get_target_property(dispatch_include_directories
+        dispatch INTERFACE_INCLUDE_DIRECTORIES)
+      if(dispatch_include_directories)
+        list(APPEND swift_concurrency_dispatch_include_directories
+          ${dispatch_include_directories})
+      endif()
+    endif()
+    list(REMOVE_DUPLICATES swift_concurrency_dispatch_include_directories)
+    foreach(directory ${swift_concurrency_dispatch_include_directories})
+      list(APPEND SWIFT_RUNTIME_CONCURRENCY_C_FLAGS
+        "-I${directory}")
+    endforeach()
 
     # FIXME: we can't rely on libdispatch having been built for the
     # target at this point in the process.  Currently, we're relying
@@ -68,6 +84,13 @@ list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS
 list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-strict-memory-safety")
 list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-enable-experimental-feature" "AllowUnsafeAttribute")
 
+list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-enable-experimental-feature" "Extern")
+list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-enable-experimental-feature" "BackDeployFrozenValueTypes")
+
+if(SWIFT_STDLIB_ENABLE_LAZY_LINK)
+  list(APPEND SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS "-DSWIFT_STDLIB_ENABLE_LAZY_LINK")
+endif()
+
 list(APPEND SWIFT_RUNTIME_CONCURRENCY_C_FLAGS
   "-D__STDC_WANT_LIB_EXT1__=1")
 
@@ -76,28 +99,29 @@ set(SWIFT_RUNTIME_CONCURRENCY_C_SOURCES
   Actor.cpp
   AsyncLet.cpp
   Clock.cpp
-  GlobalExecutor.cpp
   ConcurrencyHooks.cpp
+  GlobalExecutor.cpp
   EmbeddedSupport.cpp
   Error.cpp
   ExecutorBridge.cpp
   ExecutorChecks.cpp
-  Setup.cpp
+  SplitContinuation.cpp
   Task.cpp
   TaskAlloc.cpp
   TaskStatus.cpp
   TaskGroup.cpp
   TaskLocal.cpp
+  TaskRegistry.cpp
   ThreadingError.cpp
   TracingSignpost.cpp
   AsyncStream.cpp
-  linker-support/magic-symbols-for-install-name.c
 )
 
 set(SWIFT_RUNTIME_CONCURRENCY_SWIFT_SOURCES
   Actor.swift
   AsyncLet.swift
   CheckedContinuation.swift
+  Continuation.swift
   Errors.swift
   Executor.swift
   ExecutorBridge.swift
@@ -127,7 +151,9 @@ set(SWIFT_RUNTIME_CONCURRENCY_SWIFT_SOURCES
   Task.swift
   Task+PriorityEscalation.swift
   Task+TaskExecutor.swift
+  Task+Deadline.swift
   TaskCancellation.swift
+  TaskCancellationScope.swift
   TaskGroup.swift
   DiscardingTaskGroup.swift
   TaskLocal.swift
@@ -165,10 +191,12 @@ set(SWIFT_RUNTIME_CONCURRENCY_SWIFT_SOURCES
   PlatformExecutorWindows.swift
   PlatformExecutorOpenBSD.swift
   PlatformExecutorFreeBSD.swift
+  Result+AsyncInit.swift
 )
 
 set(SWIFT_RUNTIME_CONCURRENCY_NONEMBEDDED_C_SOURCES
   ExecutorImpl.cpp
+  linker-support/magic-symbols-for-install-name.c
 )
 
 set(SWIFT_RUNTIME_CONCURRENCY_EXECUTOR_SOURCES)
@@ -183,6 +211,9 @@ if("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "dispatch")
     CFExecutor.swift
     ExecutorImpl.swift
   )
+  if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    list(APPEND SWIFT_RUNTIME_CONCURRENCY_NONEMBEDDED_C_SOURCES CFExecutor.cpp)
+  endif()
 elseif("${SWIFT_CONCURRENCY_GLOBAL_EXECUTOR}" STREQUAL "singlethreaded")
   set(SWIFT_RUNTIME_CONCURRENCY_NONEMBEDDED_SWIFT_SOURCES
     ExecutorImpl.swift
@@ -195,14 +226,11 @@ else()
   )
 endif()
 
-set(SWIFT_RUNTIME_CONCURRENCY_EMBEDDED_SWIFT_SOURCES
-  PlatformExecutorNone.swift
-  )
-
 set(LLVM_OPTIONAL_SOURCES
   DispatchGlobalExecutor.cpp
   CooperativeGlobalExecutor.cpp
   DispatchGlobalExecutor.cpp
+  CFExecutor.cpp
 )
 
 set(SWIFT_CONCURRENCY_DEPENDENCIES)
@@ -254,10 +282,14 @@ add_swift_target_library(swift_Concurrency ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} I
   C_COMPILE_FLAGS
     -Dswift_Concurrency_EXPORTS ${SWIFT_RUNTIME_CONCURRENCY_C_FLAGS}
     -I${SWIFT_SOURCE_DIR}/stdlib/include
+  # WASI's libc++abi has no exception runtime, even in non-embedded builds.
+  C_COMPILE_FLAGS_WASI
+    -fno-exceptions
   SWIFT_COMPILE_FLAGS
     ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
     -parse-stdlib
     ${SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS}
+    -Xfrontend -enable-sil-opaque-values
   ${swift_concurrency_options}
   LINK_FLAGS "${SWIFT_RUNTIME_SWIFT_LINK_FLAGS}"
   INSTALL_IN_COMPONENT stdlib
@@ -276,60 +308,120 @@ elseif(SWIFT_HOST_VARIANT STREQUAL "windows") # For now, don't build embedded Co
 endif()
 if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND SWIFT_SHOULD_BUILD_EMBEDDED_CONCURRENCY)
   add_custom_target(embedded-concurrency)
+  add_custom_target(embedded-concurrency-default-executor)
   add_dependencies(embedded-libraries embedded-concurrency)
+  add_dependencies(embedded-concurrency embedded-concurrency-default-executor)
+  if(SWIFT_HOST_VARIANT STREQUAL "macosx" OR
+     SWIFT_HOST_VARIANT STREQUAL "linux")
+    add_custom_target(embedded-concurrency-dispatch-executor)
+    add_dependencies(embedded-concurrency-dispatch-executor
+      "copy_embedded_swift_platform_header")
+    if(TARGET dispatch)
+      add_dependencies(embedded-concurrency-dispatch-executor dispatch)
+    endif()
+    add_dependencies(embedded-libraries
+      embedded-concurrency-dispatch-executor)
+  endif()
 
-  set(SWIFT_ENABLE_REFLECTION OFF)
-  set(SWIFT_STDLIB_SUPPORT_BACK_DEPLOYMENT OFF)
-  set(SWIFT_STDLIB_STABLE_ABI OFF)
-  set(SWIFT_STDLIB_ENABLE_OBJC_INTEROP OFF)
   set(SWIFT_CONCURRENCY_USES_DISPATCH FALSE)
-  set(SWIFT_STDLIB_SINGLE_THREADED_CONCURRENCY TRUE)
-  set(SWIFT_STDLIB_CONCURRENCY_TRACING FALSE)
+  set(SWIFT_STDLIB_TRACING FALSE)
   set(SWIFT_STDLIB_HAS_ENVIRON FALSE)
   set(SWIFT_STDLIB_HAS_ASL FALSE)
+  set(SWIFT_SDK_embedded_THREADING_PACKAGE embedded)
   list(APPEND LLVM_OPTIONAL_SOURCES ExecutorImpl.cpp)
 
-  foreach(entry ${EMBEDDED_STDLIB_TARGET_TRIPLES})
+  set(_concurrency_all_triples "${EMBEDDED_STDLIB_TARGET_TRIPLES}")
+
+  foreach(entry ${_concurrency_all_triples})
     string(REGEX REPLACE "[ \t]+" ";" list "${entry}")
     list(GET list 0 arch)
     list(GET list 1 mod)
     list(GET list 2 triple)
 
     set(extra_c_compile_flags)
-    set(extra_swift_compile_flags)
+
+    # Skip Concurrency for freestanding Wasm (no libc/libc++ available).
+    if("${triple}" MATCHES "-none-wasm$")
+      continue()
+    endif()
 
     if (SWIFT_HOST_VARIANT STREQUAL "linux")
       if(NOT "${mod}" MATCHES "-linux-gnu$")
         continue()
       endif()
     elseif (SWIFT_HOST_VARIANT STREQUAL "macosx")
-      if(NOT "${mod}" MATCHES "x86_64|arm64|arm64e|armv7|armv7m|armv7em")
+      if(NOT "${mod}" MATCHES "x86_64|arm64|arm64e|armv7|armv7m|armv7em|armv8m.main|armv8.1m.main")
         continue()
       endif()
 
-      if(NOT "${mod}" MATCHES "-apple-" OR "${mod}" MATCHES "-none-macho" OR "${arch}" STREQUAL "armv7m" OR "${arch}" STREQUAL "armv7em")
+      if(NOT "${mod}" MATCHES "-apple-" OR "${mod}" MATCHES "-none-macho" OR "${arch}" STREQUAL "armv7m" OR "${arch}" STREQUAL "armv7em" OR "${arch}" STREQUAL "armv8m.main" OR "${arch}" STREQUAL "armv8.1m.main")
         # Host is macOS with a macOS SDK. To be able to build the C++ Concurrency runtime for non-Darwin targets using the macOS SDK,
         # we need to pass some extra flags and search paths.
         set(extra_c_compile_flags -stdlib=libc++ -isystem${SWIFT_SDK_OSX_PATH}/usr/include/c++/v1 -isystem${SWIFT_SDK_OSX_PATH}/usr/include -D__APPLE__)
+        # Before Xcode 26.4, we were getting these macros from TargetConditionals.h
+        # now it's on us to define those to keep using the macOS SDK for non Darwin targets
+        if("${arch}" MATCHES "armv7")
+          list(APPEND extra_c_compile_flags -DTARGET_CPU_ARM=1)
+        elseif("${arch}" MATCHES "armv8")
+          list(APPEND extra_c_compile_flags -DTARGET_CPU_ARM=1)
+        elseif("${arch}" MATCHES "arm64")
+          list(APPEND extra_c_compile_flags -DTARGET_CPU_ARM64=1)
+        elseif("${arch}" MATCHES "x86_64")
+          list(APPEND extra_c_compile_flags -DTARGET_CPU_X86_64=1)
+        endif()
       endif()
     endif()
 
-    set(SWIFT_SDK_embedded_THREADING_PACKAGE none)
-    set(SWIFT_SDK_embedded_ARCH_${arch}_MODULE "${mod}")
-    set(SWIFT_SDK_embedded_ARCH_${mod}_MODULE "${mod}")
-    set(SWIFT_SDK_embedded_LIB_SUBDIR "embedded")
-    set(SWIFT_SDK_embedded_ARCH_${arch}_TRIPLE "${triple}")
-    set(SWIFT_SDK_embedded_ARCH_${mod}_TRIPLE "${triple}")
+    # Enable the embedded platform abstraction layer when either the
+    # global option is on, or this triple matches the per-triple regex.
+    if(SWIFT_USE_SWIFT_EMBEDDED_PLATFORM
+       OR (SWIFT_EMBEDDED_PLATFORM_ABSTRACTION_LAYER_TRIPLE_REGEX
+           AND "${triple}" MATCHES
+               "${SWIFT_EMBEDDED_PLATFORM_ABSTRACTION_LAYER_TRIPLE_REGEX}"))
+      list(APPEND extra_c_compile_flags "-DSWIFT_USE_EMBEDDED_SWIFT_PLATFORM=1")
+    endif()
+
+    if(NOT "${triple}" MATCHES "-none-")
+      list(APPEND extra_c_compile_flags
+        "-DSWIFT_CONCURRENCY_EMBEDDED_CUSTOM_SERIAL_EXECUTORS=1")
+    endif()
+
+    if("${arch}" MATCHES "wasm32")
+      set(SWIFT_RUNTIME_CONCURRENCY_EMBEDDED_SWIFT_SOURCES
+        ExecutorImpl.swift
+        PlatformExecutorCooperative.swift
+      )
+      set(SWIFT_RUNTIME_CONCURRENCY_EMBEDDED_C_SOURCES
+        ${SWIFT_RUNTIME_CONCURRENCY_C_SOURCES}
+        ExecutorImpl.cpp
+      )
+    else()
+      set(SWIFT_RUNTIME_CONCURRENCY_EMBEDDED_SWIFT_SOURCES
+        PlatformExecutorNone.swift
+      )
+      set(SWIFT_RUNTIME_CONCURRENCY_EMBEDDED_C_SOURCES
+        ${SWIFT_RUNTIME_CONCURRENCY_C_SOURCES}
+      )
+    endif()
+
+    # Restrict each call below to the current triple by temporarily narrowing
+    # the triple list visible to add_embedded_swift_target_library.
+    set(EMBEDDED_STDLIB_TARGET_TRIPLES "${entry}")
+
+    # Record that embedded Concurrency is available for this triple, so that
+    # libraries built on top of it (e.g. Observation) can build for exactly the
+    # same set of triples instead of duplicating the filtering above.
+    set_property(GLOBAL APPEND PROPERTY
+      SWIFT_EMBEDDED_CONCURRENCY_TARGET_TRIPLES "${entry}")
 
     # lib/swift/embedded/_Concurrency.swiftmodule
     # lib/swift/embedded/<triple>/libswift_Concurrency.a
-    add_swift_target_library_single(
-      embedded-concurrency-${mod}
+    add_embedded_swift_target_library(
+      embedded-concurrency
       swift_Concurrency
-      STATIC
-      IS_STDLIB IS_FRAGILE
+      IS_STDLIB
 
-      ${SWIFT_RUNTIME_CONCURRENCY_C_SOURCES}
+      ${SWIFT_RUNTIME_CONCURRENCY_EMBEDDED_C_SOURCES}
       ${SWIFT_RUNTIME_CONCURRENCY_SWIFT_SOURCES}
       ${SWIFT_RUNTIME_CONCURRENCY_EMBEDDED_SWIFT_SOURCES}
 
@@ -337,67 +429,69 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND SWIFT_SHOULD_BUILD_EMBEDDED_CONCURRENC
         ${SWIFT_CONCURRENCY_GYB_SOURCES}
 
       SWIFT_COMPILE_FLAGS
-        ${extra_swift_compile_flags} -enable-experimental-feature Embedded
         -parse-stdlib -DSWIFT_CONCURRENCY_EMBEDDED
-        -Xfrontend -emit-empty-object-file
         ${SWIFT_RUNTIME_CONCURRENCY_SWIFT_FLAGS}
+        -Xfrontend -enable-sil-opaque-values
       C_COMPILE_FLAGS
-        ${extra_c_compile_flags} ${SWIFT_RUNTIME_CONCURRENCY_C_FLAGS} -DSWIFT_CONCURRENCY_EMBEDDED=1 -DSWIFT_RUNTIME_EMBEDDED=1
-        -ffunction-sections -fdata-sections -fno-exceptions -fno-cxx-exceptions -fno-unwind-tables
-      MODULE_DIR "${CMAKE_BINARY_DIR}/lib/swift/embedded"
-      SDK "embedded"
-      ARCHITECTURE "${arch}"
-      ARCHITECTURE_SUBDIR_NAME "${mod}"
-      DEPENDS embedded-stdlib-${mod}
+        ${extra_c_compile_flags} ${SWIFT_RUNTIME_CONCURRENCY_C_FLAGS}
+        -DSWIFT_CONCURRENCY_EMBEDDED=1 -DSWIFT_RUNTIME_EMBEDDED=1
+        -fno-exceptions -fno-cxx-exceptions -fno-unwind-tables
       INSTALL_IN_COMPONENT stdlib
       )
-    swift_install_in_component(
-      TARGETS embedded-concurrency-${mod}
-      DESTINATION "lib/swift/embedded/${mod}"
-      COMPONENT "stdlib"
-      )
-    swift_install_in_component(
-      FILES "${SWIFTLIB_DIR}/embedded/${mod}/libswift_Concurrency.a"
-      DESTINATION "lib/swift/embedded/${mod}/"
-      COMPONENT "stdlib"
-      PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-      )
-
-    if(NOT "${arch}" MATCHES "wasm32")
-      set_property(TARGET embedded-concurrency-${mod} PROPERTY OSX_ARCHITECTURES "${arch}")
-    endif()
-    add_dependencies(embedded-concurrency embedded-concurrency-${mod})
 
     # lib/swift/embedded/<triple>/libswift_ConcurrencyDefaultExecutor.a
-    add_swift_target_library_single(
-      embedded-concurrency-default-executor-${mod}
+    add_embedded_swift_target_library(
+      embedded-concurrency-default-executor
       swift_ConcurrencyDefaultExecutor
-      STATIC
-      IS_FRAGILE
 
       CooperativeGlobalExecutor.cpp
 
-      C_COMPILE_FLAGS ${extra_c_compile_flags}
-      MODULE_DIR "${CMAKE_BINARY_DIR}/lib/swift/embedded"
-      SDK "embedded"
-      ARCHITECTURE "${mod}"
-      DEPENDS embedded-stdlib-${mod}
+      C_COMPILE_FLAGS
+        ${extra_c_compile_flags} ${SWIFT_RUNTIME_CONCURRENCY_C_FLAGS}
+        -DSWIFT_CONCURRENCY_EMBEDDED=1 -DSWIFT_RUNTIME_EMBEDDED=1
       INSTALL_IN_COMPONENT stdlib
       )
-    swift_install_in_component(
-      TARGETS embedded-concurrency-default-executor-${mod}
-      DESTINATION "lib/swift/embedded/${mod}"
-      COMPONENT "stdlib"
-      )
-    swift_install_in_component(
-      FILES "${SWIFTLIB_DIR}/embedded/${mod}/libswift_ConcurrencyDefaultExecutor.a"
-      DESTINATION "lib/swift/embedded/${mod}/"
-      COMPONENT "stdlib"
-      PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-      )
-    set_property(TARGET embedded-concurrency-default-executor-${mod} PROPERTY OSX_ARCHITECTURES "${arch}")
-    add_dependencies(embedded-concurrency embedded-concurrency-default-executor-${mod})
+
+    set(build_embedded_dispatch_executor FALSE)
+    if(SWIFT_HOST_VARIANT STREQUAL "macosx" AND
+       "${mod}" MATCHES "-apple-macos$")
+      set(build_embedded_dispatch_executor TRUE)
+    elseif(SWIFT_HOST_VARIANT STREQUAL "linux" AND
+           "${mod}" MATCHES "-linux-gnu$")
+      set(build_embedded_dispatch_executor TRUE)
+    endif()
+
+    if(build_embedded_dispatch_executor)
+      # lib/swift/embedded/<host-triple>/libswift_ConcurrencyDispatchExecutor.a
+      add_embedded_swift_target_library(
+        embedded-concurrency-dispatch-executor
+        swift_ConcurrencyDispatchExecutor
+        PARTIAL_SOURCES_INTENDED
+        NON_EMPTY_OBJECT_FILE
+        # Dispatch requires a hosted environment, including hosted C++ headers.
+        NO_FREESTANDING_CXX
+
+        DispatchGlobalExecutor.cpp
+        DispatchExecutor.swift
+
+        DEPENDS
+          "embedded-concurrency-${mod}"
+
+        SWIFT_COMPILE_FLAGS
+          -Xfrontend -enable-sil-opaque-values
+        C_COMPILE_FLAGS
+          ${extra_c_compile_flags} ${SWIFT_RUNTIME_CONCURRENCY_C_FLAGS}
+          -DSWIFT_CONCURRENCY_EMBEDDED=1 -DSWIFT_RUNTIME_EMBEDDED=1
+          -DSWIFT_CONCURRENCY_USES_DISPATCH=1
+          -ffunction-sections -fdata-sections -fno-exceptions
+          -fno-cxx-exceptions -fno-unwind-tables
+        INSTALL_IN_COMPONENT stdlib
+        )
+    endif()
   endforeach()
+
+  # Restore the full triple list for any later consumers.
+  set(EMBEDDED_STDLIB_TARGET_TRIPLES "${_concurrency_all_triples}")
 
   # Copy the ExecutorImpl.h header into the local include directory
   # and install it in the compiler toolchain
@@ -415,6 +509,11 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB AND SWIFT_SHOULD_BUILD_EMBEDDED_CONCURRENC
   swift_install_in_component(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/ExecutorImpl.h"
     DESTINATION "include/swift"
+    COMPONENT compiler)
+
+  swift_install_in_component(FILES
+    "${SWIFT_SOURCE_DIR}/stdlib/public/EmbeddedPlatform/include/SwiftPlatform/ExecutorTypes.h"
+    DESTINATION "include/SwiftPlatform"
     COMPONENT compiler)
 
   add_dependencies(embedded-concurrency "copy_executor_impl_header")

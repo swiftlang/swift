@@ -13,7 +13,7 @@
 //===--- Compiler conversion/casting entry points for Dictionary<K, V> ----===//
 
 extension Dictionary {
-  @_alwaysEmitIntoClient @inlinable // Introduced in 5.1
+  @export(implementation) // Introduced in 5.1
   @inline(__always)
   internal init?<C: Collection>(
     _mapping source: C,
@@ -54,6 +54,23 @@ public func _dictionaryUpCast<DerivedKey, DerivedValue, BaseKey, BaseValue>(
     allowingDuplicates: (BaseKey.self == String.self)
   ) { k, v in
     (k as! BaseKey, v as! BaseValue)
+  }!
+}
+
+@_alwaysEmitIntoClient
+public func _dictionaryWitnessCast<SourceKey, SourceValue, TargetKey, TargetValue>(
+  _ source: Dictionary<SourceKey, SourceValue>,
+  _ keyWitness: (SourceKey) -> TargetKey,
+  _ valueWitness: (SourceValue) -> TargetValue
+) -> Dictionary<TargetKey, TargetValue> {
+  return Dictionary(
+    _mapping: source,
+    // String and NSString have different concepts of equality, so
+    // NSString-keyed Dictionaries may generate key collisions when "upcasted"
+    // to String. See rdar://problem/35995647
+    allowingDuplicates: (TargetKey.self == String.self)
+  ) { k, v in
+    (keyWitness(k), valueWitness(v))
   }!
 }
 

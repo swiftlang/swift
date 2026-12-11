@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -typecheck %s -module-name themodule -enable-source-import -I %S/../decl/enum -sdk "" -verify -show-diagnostics-after-fatal -verify-ignore-unknown
+// RUN: %target-swift-frontend -typecheck %s -module-name themodule -enable-source-import -I %S/../decl/enum -sdk "" -verify -verify-ignore-unrelated -show-diagnostics-after-fatal -verify-ignore-unknown
 
 // -verify-ignore-unknown is for
 // <unknown>:0: error: unexpected note produced: did you forget to set an SDK using -sdk or SDKROOT?
@@ -210,10 +210,9 @@ class ForwardReference {
 
 func questionablyValidForwardReference() { print(qvfrVar, terminator: ""); }; var qvfrVar: Int = 0
 
-// FIXME: This should warn too.
 print(forwardReferenceVar, terminator: ""); var forwardReferenceVar: Int = 0
-
-
+// expected-error@-1:7 {{use of global variable 'forwardReferenceVar' before its declaration}}
+// expected-note@-2:49 {{'forwardReferenceVar' declared here}}
 
 // <rdar://problem/23248290> Name lookup: "Cannot convert type 'Int' to expected argument type 'Int'" while trying to initialize ivar of generic type in class scope
 // https://gist.github.com/erynofwales/61768899502b7ac83c6e

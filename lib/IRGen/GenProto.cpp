@@ -28,18 +28,15 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/CanTypeVisitor.h"
 #include "swift/AST/Types.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
-#include "swift/AST/DiagnosticsIRGen.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/LazyResolver.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/PackConformance.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/SubstitutionMap.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Platform.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/IRGen/Linking.h"
@@ -59,8 +56,8 @@
 #include "CallEmission.h"
 #include "ConformanceDescription.h"
 #include "ConstantBuilder.h"
+#include "ComputedWitnessIndex.h"
 #include "EntryPointArgumentEmission.h"
-#include "EnumPayload.h"
 #include "Explosion.h"
 #include "FixedTypeInfo.h"
 #include "Fulfillment.h"
@@ -68,6 +65,7 @@
 #include "GenCall.h"
 #include "GenCast.h"
 #include "GenClass.h"
+#include "GenDecl.h"
 #include "GenEnum.h"
 #include "GenHeap.h"
 #include "GenMeta.h"
@@ -422,7 +420,7 @@ void PolymorphicConvention::considerParameter(SILParameterInfo param,
     case ParameterConvention::Indirect_InoutAliasable:
     case ParameterConvention::Indirect_In_CXX:
       if (!isSelfParameter) return;
-      if (type->getNominalOrBoundGenericNominal()) {
+      if (type->getNominalDecl()) {
         considerNewTypeSource(IsExact,
                               MetadataSource::Kind::GenericLValueMetadata,
                               type, paramIndex);
@@ -442,7 +440,7 @@ void PolymorphicConvention::considerParameter(SILParameterInfo param,
     case ParameterConvention::Direct_Unowned:
     case ParameterConvention::Direct_Guaranteed:
       // Classes are sources of metadata.
-      if (type->getClassOrBoundGenericClass()) {
+      if (type->getClassDecl()) {
         considerNewTypeSource(IsInexact, MetadataSource::Kind::ClassPointer,
                               type, paramIndex);
         return;
@@ -465,7 +463,7 @@ void PolymorphicConvention::considerParameter(SILParameterInfo param,
         // Thick metatypes for Objective-C parameterized classes are not
         // sources of metadata.
         CanType objTy = metatypeTy.getInstanceType();
-        if (auto classDecl = objTy->getClassOrBoundGenericClass())
+        if (auto classDecl = objTy->getClassDecl())
           if (classDecl->isTypeErasedGenericClass())
             return;
 
@@ -597,7 +595,7 @@ EmitPolymorphicParameters::EmitPolymorphicParameters(IRGenFunction &IGF,
 
 
 CanType EmitPolymorphicParameters::getTypeInContext(CanType type) const {
-  return Fn.mapTypeIntoContext(type)->getCanonicalType();
+  return Fn.mapTypeIntoEnvironment(type)->getCanonicalType();
 }
 
 CanType EmitPolymorphicParameters::getArgTypeInContext(unsigned paramIndex) const {
@@ -635,7 +633,7 @@ void EmitPolymorphicParameters::bindExtraSource(
           IGM.getSILModule(), IGM.getMaximalTypeExpansionContext());
       CanType argTy = getTypeInContext(selfTy);
       setTypeMetadataName(IGF.IGM, metadata, argTy);
-      auto *CD = selfTy.getClassOrBoundGenericClass();
+      auto *CD = selfTy.getClassDecl();
       // The self metadata here corresponds to the conforming type.
       // For an inheritable conformance, that may be a subclass of the static
       // type, and so the self metadata will be inexact. Currently, all
@@ -769,7 +767,7 @@ void EmitPolymorphicParameters::injectAdHocDistributedRequirements() {
   auto loc = Fn.getLocation();
 
   auto *funcDecl = dyn_cast_or_null<FuncDecl>(loc.getAsDeclContext());
-  if (!(funcDecl && funcDecl->isGeneric()))
+  if (!(funcDecl && funcDecl->hasGenericParamList()))
     return;
 
   if (!funcDecl->isDistributedWitnessWithAdHocSerializationRequirement())
@@ -949,7 +947,8 @@ namespace {
       // ProtocolDescriptorBuilder::getRequirementInfo.
       assert((isa<ConstructorDecl>(func.getDecl())
                   ? (func.kind == SILDeclRef::Kind::Allocator)
-                  : (func.kind == SILDeclRef::Kind::Func)) &&
+                  : (func.kind == SILDeclRef::Kind::Func ||
+                     func.kind == SILDeclRef::Kind::DistributedThunk)) &&
              "unexpected kind for protocol witness declaration ref");
       Entries.push_back(WitnessTableEntry::forFunction(func));
     }
@@ -962,20 +961,10 @@ namespace {
     }
 
     void addAssociatedType(AssociatedTypeDecl *assocType) {
-      // In Embedded Swift witness tables don't have associated-types entries.
-      if (assocType->getASTContext().LangOpts.hasFeature(Feature::Embedded))
-        return;
       Entries.push_back(WitnessTableEntry::forAssociatedType(assocType));
     }
 
     void addAssociatedConformance(const AssociatedConformance &req) {
-      if (req.getAssociation()->getASTContext().LangOpts.hasFeature(Feature::Embedded) &&
-          !req.getAssociatedRequirement()->requiresClass()) {
-        // If it's not a class protocol, the associated type can never be used to create
-        // an existential. Therefore this witness entry is never used at runtime
-        // in embedded swift.
-        return;
-      }
       Entries.push_back(WitnessTableEntry::forAssociatedConformance(req));
     }
 
@@ -983,28 +972,21 @@ namespace {
   };
 } // end anonymous namespace
 
-/// Return true if the witness table requires runtime instantiation to
-/// handle resiliently-added requirements with default implementations.
-///
-/// If disableOptimizations is true, skip optimizations that treat
-/// formally-resilient conformances as non-resilient.
-bool IRGenModule::isResilientConformance(
-    const NormalProtocolConformance *conformance,
-    bool disableOptimizations
-) {
+bool irgen::isResilientConformance(const NormalProtocolConformance *conformance,
+                                   ModuleDecl *currentModule,
+                                   bool useFragileResilientProtocolWitnesses,
+                                   bool disableOptimizations) {
   // If the protocol is not resilient, the conformance is not resilient
   // either.
-  bool shouldTreatProtocolNonResilient =
-    IRGen.Opts.UseFragileResilientProtocolWitnesses;
   if (!conformance->getProtocol()->isResilient() ||
-      shouldTreatProtocolNonResilient)
+      useFragileResilientProtocolWitnesses)
     return false;
 
   auto *conformanceModule = conformance->getDeclContext()->getParentModule();
 
   // If the protocol and the conformance are both in the current module,
   // they're not resilient.
-  if (conformanceModule == getSwiftModule() &&
+  if (conformanceModule == currentModule &&
       conformanceModule == conformance->getProtocol()->getParentModule())
     return false;
 
@@ -1012,31 +994,64 @@ bool IRGenModule::isResilientConformance(
   // consider the conformance non-resilient, because we used to consider it
   // non-resilient before the symbol moved. This is to ensure ABI stability
   // across module boundaries.
-  if (conformanceModule == getSwiftModule() &&
+  if (conformanceModule == currentModule &&
       conformanceModule->getName().str() ==
-      conformance->getProtocol()->getAlternateModuleName())
+          conformance->getProtocol()->getAlternateModuleName())
     return false;
+
+  // A copy of a conformance declared alongside a back-deployed type from
+  // another module doesn't get the optimizations below, which assume the
+  // conformance is emitted by its own module.
+  if (conformanceModule != currentModule) {
+    if (auto *nominal =
+            conformance->getDeclContext()->getSelfNominalTypeDecl()) {
+      if (nominal->emitsConformanceIntoClient(conformance->getDeclContext()))
+        return true;
+    }
+  }
 
   // If the protocol and the conformance are in the same module and the
   // conforming type is not generic, they're not resilient.
   //
   // This is an optimization -- a conformance of a non-generic type cannot
   // resiliently become dependent.
-  if (!conformance->getDeclContext()->isGenericContext() &&
+  // Also check the @_originallyDefinedIn attribute to make sure the conforming
+  // type wasn't moved into the protocol's module. In that case, we need to keep
+  // the conformance resilient.
+  if (!disableOptimizations &&
+      !conformance->getDeclContext()->isGenericContext() &&
       conformanceModule == conformance->getProtocol()->getParentModule() &&
-      !disableOptimizations)
+      conformance->isOriginallyInSameModuleAsProtocol())
     return false;
 
   // We have a resilient conformance.
   return true;
 }
 
-bool IRGenModule::isResilientConformance(const RootProtocolConformance *root,
-                                         bool disableOptimizations) {
+bool irgen::isResilientConformance(const RootProtocolConformance *root,
+                                   ModuleDecl *currentModule,
+                                   bool useFragileResilientProtocolWitnesses,
+                                   bool disableOptimizations) {
   if (auto normal = dyn_cast<NormalProtocolConformance>(root))
-    return isResilientConformance(normal, disableOptimizations);
+    return isResilientConformance(normal, currentModule,
+                                  useFragileResilientProtocolWitnesses,
+                                  disableOptimizations);
   // Self-conformances never require this.
   return false;
+}
+
+bool IRGenModule::isResilientConformance(
+    const NormalProtocolConformance *conformance, bool disableOptimizations) {
+  return irgen::isResilientConformance(
+      conformance, getSwiftModule(),
+      IRGen.Opts.UseFragileResilientProtocolWitnesses, disableOptimizations);
+}
+
+bool IRGenModule::isResilientConformance(const RootProtocolConformance *root,
+                                         bool disableOptimizations) {
+  return irgen::isResilientConformance(
+      root, getSwiftModule(), IRGen.Opts.UseFragileResilientProtocolWitnesses,
+      disableOptimizations);
 }
 
 /// Whether this protocol conformance has a dependent type witness.
@@ -1073,6 +1088,18 @@ static bool isSynthesizedNonUnique(const RootProtocolConformance *conformance) {
   return false;
 }
 
+/// Whether this is a conformance, declared alongside a back-deployed type from
+/// another module, that this module emits a copy of along with the type.
+static bool isBackDeployedIntoClient(
+    const RootProtocolConformance *conformance) {
+  auto normal = dyn_cast<NormalProtocolConformance>(conformance);
+  if (!normal)
+    return false;
+  auto nominal = normal->getType()->getAnyNominal();
+  return nominal &&
+         nominal->emitsConformanceIntoClient(normal->getDeclContext());
+}
+
 /// Determine whether a protocol can ever have a dependent conformance.
 static bool protocolCanHaveDependentConformance(
     ProtocolDecl *proto,
@@ -1101,18 +1128,18 @@ static bool protocolCanHaveDependentConformance(
 }
 
 static bool isDependentConformance(
-              IRGenModule &IGM,
-              const RootProtocolConformance *rootConformance,
-              bool isResilient,
-              llvm::SmallPtrSet<const NormalProtocolConformance *, 4> &visited){
+    const RootProtocolConformance *rootConformance, ModuleDecl *currentModule,
+    bool useFragileResilientProtocolWitnesses,
+    bool lazyInitializeProtocolConformances, bool isResilient,
+    llvm::SmallPtrSet<const NormalProtocolConformance *, 4> &visited) {
   // Self-conformances are never dependent.
   auto conformance = dyn_cast<NormalProtocolConformance>(rootConformance);
   if (!conformance)
     return false;
 
-  if (IGM.getOptions().LazyInitializeProtocolConformances) {
+  if (lazyInitializeProtocolConformances) {
     const auto *MD = rootConformance->getDeclContext()->getParentModule();
-    if (!(MD == IGM.getSwiftModule() || MD->isStaticLibrary()))
+    if (!(MD == currentModule || MD->isStaticLibrary()))
       return true;
   }
 
@@ -1122,8 +1149,10 @@ static bool isDependentConformance(
     return false;
 
   // If the conformance is resilient or synthesized, this is always true.
-  if (IGM.isResilientConformance(conformance)
-      || isSynthesizedNonUnique(conformance))
+  if (isResilientConformance(conformance, currentModule,
+                             useFragileResilientProtocolWitnesses) ||
+      isSynthesizedNonUnique(conformance) ||
+      isBackDeployedIntoClient(conformance))
     return true;
 
   // Check whether any of the conformances are dependent.
@@ -1144,12 +1173,17 @@ static bool isDependentConformance(
     if (assocConformance.isInvalid())
       return false;
 
-    if (assocConformance.isAbstract() ||
-        isDependentConformance(IGM,
-                               assocConformance.getConcrete()
-                                 ->getRootConformance(),
-                               isResilient,
-                               visited))
+    if (assocConformance.isAbstract())
+      return true;
+
+    auto *assocRoot = assocConformance.getConcrete()->getRootConformance();
+    if (isDependentConformance(
+            assocRoot, currentModule, useFragileResilientProtocolWitnesses,
+            lazyInitializeProtocolConformances,
+            isResilientConformance(assocRoot, currentModule,
+                                   useFragileResilientProtocolWitnesses,
+                                   /*disableOptimizations=*/true),
+            visited))
       return true;
   }
 
@@ -1214,13 +1248,33 @@ static bool hasConditionalConformances(IRGenModule &IGM,
 }
 /// Is there anything about the given conformance that requires witness
 /// tables to be dependently-generated?
-bool IRGenModule::isDependentConformance(
-    const RootProtocolConformance *conformance) {
+bool irgen::isDependentConformance(const RootProtocolConformance *conformance,
+                                   ModuleDecl *currentModule,
+                                   bool useFragileResilientProtocolWitnesses,
+                                   bool lazyInitializeProtocolConformances) {
+  // A dependent conformance requires its witness table to be instantiated at runtime.
+  // This is not possible in Embedded Swift, which has no such runtime. It's also not
+  // needed: the mandatory pipeline specializes all witness tables, so that every
+  // conformance which is used at runtime is fully concrete.
+  if (currentModule->getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return false;
+
   llvm::SmallPtrSet<const NormalProtocolConformance *, 4> visited;
   return ::isDependentConformance(
-      *this, conformance,
-      isResilientConformance(conformance, /*disableOptimizations=*/true),
+      conformance, currentModule, useFragileResilientProtocolWitnesses,
+      lazyInitializeProtocolConformances,
+      isResilientConformance(conformance, currentModule,
+                             useFragileResilientProtocolWitnesses,
+                             /*disableOptimizations=*/true),
       visited);
+}
+
+bool IRGenModule::isDependentConformance(
+    const RootProtocolConformance *conformance) {
+  return irgen::isDependentConformance(
+      conformance, getSwiftModule(),
+      IRGen.Opts.UseFragileResilientProtocolWitnesses,
+      getOptions().LazyInitializeProtocolConformances);
 }
 
 static llvm::Value *
@@ -1281,6 +1335,9 @@ static llvm::Value *emitWitnessTableAccessorCall(
 
   // Emit the source metadata if we haven't yet.
   if (!*srcMetadataCache) {
+    // Witness table accesses only require abstract type metadata; this
+    // is so that we can create the witness tables without introducing
+    // cycle problems.
     *srcMetadataCache = IGF.emitAbstractTypeMetadataRef(conformingType);
   }
 
@@ -1418,6 +1475,45 @@ public:
   }
 };
 
+/// Conformance info for a copy of a conformance declared alongside a
+/// back-deployed type from another module.
+///
+/// Each image that emits a copy of the type has its own copy of the
+/// conformance, and generic metadata caches compare witness tables by address.
+/// Ask the runtime for the witness table, so that every image uses the one the
+/// runtime's own conformance lookup picks: the defining module's when it
+/// provides the type, and otherwise one of the copies.
+class RuntimeLookupConformanceInfo : public ConformanceInfo {
+  const ProtocolConformance *Conformance;
+
+public:
+  RuntimeLookupConformanceInfo(const ProtocolConformance *C)
+      : Conformance(C) {}
+
+  llvm::Value *getTable(IRGenFunction &IGF,
+                        llvm::Value **typeMetadataCache) const override {
+    llvm::Value *metadata = typeMetadataCache ? *typeMetadataCache : nullptr;
+    if (!metadata) {
+      auto conformingType = Conformance->getType()->getCanonicalType();
+      metadata = IGF.emitTypeMetadataRef(conformingType);
+      if (typeMetadataCache)
+        *typeMetadataCache = metadata;
+    }
+
+    auto protocol = IGF.IGM.getAddrOfProtocolDescriptor(
+        Conformance->getProtocol());
+    auto call = IGF.Builder.CreateCall(
+        IGF.IGM.getConformsToProtocolFunctionPointer(), {metadata, protocol});
+    call->setDoesNotThrow();
+    return call;
+  }
+
+  llvm::Constant *tryGetConstantTable(IRGenModule &IGM,
+                                      CanType conformingType) const override {
+    return nullptr;
+  }
+};
+
 /// Conformance info for a witness table that is (or may be) dependent.
 class AccessorConformanceInfo : public ConformanceInfo {
   friend ProtocolInfo;
@@ -1431,9 +1527,18 @@ public:
                         llvm::Value **typeMetadataCache) const override {
     auto conformingType = Conformance->getType()->getCanonicalType();
 
-    if (isa<NormalProtocolConformance>(Conformance)) {
+    if (auto *normalConf = dyn_cast<NormalProtocolConformance>(Conformance)) {
       conformingType = conformingType->getReducedType(
         Conformance->getGenericSignature());
+
+      // For reparented conformances, we need to replace generic type parameters
+      // with archetypes, as the type conforming to this new parent protocol
+      // is whatever runtime type conforms to the child protocol.
+      if (normalConf->isReparented()) {
+        conformingType = normalConf->getDeclContext()
+                             ->mapTypeIntoEnvironment(conformingType)
+                             ->getCanonicalType();
+      }
     }
 
     // If we're looking up a dependent type, we can't cache the result.
@@ -1461,6 +1566,16 @@ public:
   }
 };
 
+static bool isSpecializedConformance(ProtocolConformance *c) {
+  if (isa<SpecializedProtocolConformance>(c))
+    return true;
+
+  if (auto *ic = dyn_cast<InheritedProtocolConformance>(c))
+    return isa<SpecializedProtocolConformance>(ic->getInheritedConformance());
+
+  return false;
+}
+
   /// A base class for some code shared between fragile and resilient witness
   /// table layout.
   class WitnessTableBuilderBase {
@@ -1478,7 +1593,7 @@ public:
           Conformance(*SILWT->getConformance()->getRootConformance()),
           ConformanceInContext(*mapConformanceIntoContext(SILWT->getConformance()->getRootConformance())),
           ConcreteType(Conformance.getDeclContext()
-                         ->mapTypeIntoContext(Conformance.getType())
+                         ->mapTypeIntoEnvironment(Conformance.getType())
                          ->getCanonicalType()) {}
 
     void defineAssociatedTypeWitnessTableAccessFunction(
@@ -1609,9 +1724,8 @@ public:
 
       // Look for conformance info.
       ProtocolConformance *astConf = nullptr;
-      if (isa<SpecializedProtocolConformance>(SILWT->getConformance())) {
+      if (isSpecializedConformance(SILWT->getConformance())) {
         astConf = entry.getBaseProtocolWitness().Witness;
-        ASSERT(isa<SpecializedProtocolConformance>(astConf));
       } else {
         astConf = ConformanceInContext.getInheritedConformance(baseProto);
         assert(astConf->getType()->isEqual(ConcreteType));
@@ -1630,6 +1744,9 @@ public:
       }
 
       // Otherwise, we'll need to derive it at instantiation time.
+      // A specialized witness table is never instantiated at runtime.
+      assert(!SILWT->isSpecialized() &&
+             "base protocol of specialized witness table must be constant");
       SpecializedBaseConformances.push_back({Table.size(), &conf});
 
       if (isRelative) {
@@ -1661,6 +1778,17 @@ public:
 #endif
 
       SILFunction *Func = entry.getMethodWitness().Witness;
+
+      // In Embedded Swift, a witness thunk's signature must be valid for
+      // embedded (only fully-specialized or class-bound generic parameters).
+      // Requirements that take unspecialized non-class-bound generics can't
+      // be dispatched through the witness table at runtime in embedded, so
+      // treat the slot as if dead-method elimination had removed it.
+      if (Func && IGM.Context.LangOpts.hasFeature(Feature::Embedded) &&
+          !hasValidSignatureForEmbedded(Func)) {
+        Func = nullptr;
+      }
+
       llvm::Constant *witness = nullptr;
       if (Func) {
         assert(Func->isAsync() == isAsyncRequirement);
@@ -1688,7 +1816,7 @@ public:
         // It should be never called. We add a pointer to an error function.
         if (isAsyncRequirement) {
           witness = llvm::ConstantExpr::getBitCast(
-              IGM.getDeletedAsyncMethodErrorAsyncFunctionPointer(),
+              IGM.getOrCreateDeadAsyncMethodErrorFunctionPointer(),
               IGM.FunctionPtrTy);
         } else if (isCalleeAllocatedCoroutineRequirement) {
           witness = llvm::ConstantExpr::getBitCast(
@@ -1725,10 +1853,6 @@ public:
       auto &entry = SILEntries.front();
       SILEntries = SILEntries.slice(1);
 
-      // In Embedded Swift witness tables don't have associated-types entries.
-      if (IGM.Context.LangOpts.hasFeature(Feature::Embedded))
-        return;
-
 #ifndef NDEBUG
       assert(entry.getKind() == SILWitnessTable::AssociatedType
              && "sil witness table does not match protocol");
@@ -1742,12 +1866,36 @@ public:
       (void)entry;
 #endif
 
-      auto typeWitness = Conformance.getTypeWitness(assocType);
+      Type typeWitness;
+      if (SILWT->isSpecialized())
+        typeWitness = entry.getAssociatedTypeWitness().Witness;
+      else
+        typeWitness = Conformance.getTypeWitness(assocType);
+
+      if (IGM.isEmbeddedWithExistentials()) {
+        // In Embedded Swift associated type witness point to the metadata.
+        // The type witness can be an opaque result type, which has no metadata of its
+        // own. Its underlying type is always known in Embedded Swift.
+        CanType canTypeWitness = typeWitness->getCanonicalType();
+        if (canTypeWitness->hasOpaqueArchetype())
+          canTypeWitness = IGM.substOpaqueTypesWithUnderlyingTypes(canTypeWitness);
+        llvm::Constant *witnessEntry = IGM.getAddrOfTypeMetadata(canTypeWitness);
+        auto &schema = IGM.getOptions().PointerAuth
+                          .ProtocolAssociatedTypeAccessFunctions;
+        Table.addSignedPointer(witnessEntry, schema, assocType);
+        return;
+      }
+
+      // For associated type witnesses of reparented conformances,
+      // the metadata is relative to the protocol itself, rather than
+      // found in the conforming type's metadata.
+      bool inProtocolContext = Conformance.isReparented();
+
       llvm::Constant *typeWitnessAddr =
           IGM.getAssociatedTypeWitness(
             typeWitness,
             Conformance.getDeclContext()->getGenericSignatureOfContext(),
-            /*inProtocolContext=*/false);
+            inProtocolContext);
       typeWitnessAddr = llvm::ConstantExpr::getBitCast(typeWitnessAddr, IGM.Int8PtrTy);
 
       if (isRelative) {
@@ -1767,18 +1915,20 @@ public:
       (void)entry;
       SILEntries = SILEntries.slice(1);
 
-      if (IGM.Context.LangOpts.hasFeature(Feature::Embedded) &&
-          !requirement.getAssociatedRequirement()->requiresClass()) {
-        // If it's not a class protocol, the associated type can never be used to create
-        // an existential. Therefore this witness entry is never used at runtime
-        // in embedded swift.
-        return;
-      }
-
       ProtocolConformanceRef associatedConformance =
         ConformanceInContext.getAssociatedConformance(
           requirement.getAssociation(),
           requirement.getAssociatedRequirement());
+
+      // Map the conformance into the reparented conformance's environment, to
+      // replace type parameters with archetypes.
+      if (ConformanceInContext.isReparented()) {
+        auto *genericEnv = ConformanceInContext.getDeclContext()
+                               ->getGenericEnvironmentOfContext();
+        auto newConf = associatedConformance
+                           .subst(genericEnv->getForwardingSubstitutionMap());
+        associatedConformance = newConf;
+      }
 
 #ifndef NDEBUG
       assert(entry.getKind() == SILWitnessTable::AssociatedConformance
@@ -1799,8 +1949,36 @@ public:
       if (IGM.Context.LangOpts.hasFeature(Feature::Embedded)) {
         // In Embedded Swift associated-conformance entries simply point to the witness table
         // of the associated conformance.
-        ProtocolConformance *assocConf = associatedWitness.Witness.getConcrete();
+        ProtocolConformanceRef assocConfRef = associatedWitness.Witness;
+        // An associated type which is an opaque result type has an abstract conformance.
+        // In Embedded Swift the underlying type of an opaque type is always known, so
+        // replace the opaque type to get the concrete conformance.
+        if (assocConfRef.isAbstract() &&
+            assocConfRef.getType()->hasOpaqueArchetype()) {
+          assocConfRef = IGM.substOpaqueTypesWithUnderlyingTypes(assocConfRef);
+        }
+        ProtocolConformance *assocConf = assocConfRef.getConcrete();
         llvm::Constant *witnessEntry = IGM.getAddrOfWitnessTable(assocConf);
+        auto &schema = IGM.getOptions().PointerAuth
+                          .ProtocolAssociatedTypeWitnessTableAccessFunctions;
+        Table.addSignedPointer(witnessEntry, schema, requirement);
+        return;
+      }
+
+      if (SILWT->isSpecialized()) {
+        // A specialized witness table has no conditional conformances in its
+        // private area, which an associated conformance access function of the
+        // generic conformance would need. But all associated conformances are
+        // concrete and have a constant witness table, which the runtime can
+        // directly use (see swift_getAssociatedConformanceWitness).
+        ProtocolConformance *assocConf = associatedWitness.Witness.getConcrete();
+        llvm::Constant *witnessEntry =
+            IGM.getConformanceInfo(assocConf->getProtocol(), assocConf)
+                .tryGetConstantTable(IGM, assocConf->getType()->getCanonicalType());
+        assert(witnessEntry &&
+               "associated conformance of specialized witness table must be "
+               "constant");
+        assert(!isRelative && "specialized relative witness tables not supported");
         auto &schema = IGM.getOptions().PointerAuth
                           .ProtocolAssociatedTypeWitnessTableAccessFunctions;
         Table.addSignedPointer(witnessEntry, schema, requirement);
@@ -1953,7 +2131,7 @@ void WitnessTableBuilderBase::defineAssociatedTypeWitnessTableAccessFunction(
         &Conformance,
         destTable.getAddress(),
         [&](CanType type) {
-          return Conformance.getDeclContext()->mapTypeIntoContext(type)
+          return Conformance.getDeclContext()->mapTypeIntoEnvironment(type)
                    ->getCanonicalType();
         });
 
@@ -2121,7 +2299,7 @@ llvm::Function *FragileWitnessTableBuilder::buildInstantiationFunction() {
     const auto &condConformance = SILConditionalConformances[idx];
     CanType reqTypeInContext =
       Conformance.getDeclContext()
-        ->mapTypeIntoContext(condConformance.getType())
+        ->mapTypeIntoEnvironment(condConformance.getType())
         ->getCanonicalType();
     if (auto archetype = dyn_cast<ArchetypeType>(reqTypeInContext)) {
       auto condProto = condConformance.getProtocol();
@@ -2162,6 +2340,7 @@ static TypeEntityReference getConformingEntityReference(
       cast<NormalProtocolConformance>(conformance)->isConformanceOfProtocol()) {
     auto ext = cast<ExtensionDecl>(conformance->getDeclContext());
     auto linkEntity = LinkEntity::forExtensionDescriptor(ext);
+    IGM.IRGen.AllConformanceOfProtocolExtensionDescriptors.insert(ext);
     IGM.IRGen.noteUseOfExtensionDescriptor(ext);
     return IGM.getContextDescriptorEntityReference(linkEntity);
   }
@@ -2179,6 +2358,7 @@ namespace {
     SILWitnessTable *SILWT;
     ConformanceDescription Description;
     ConformanceFlags Flags;
+    bool ForDefiningModuleType;
 
     using PlaceholderPosition =
       ConstantAggregateBuilderBase::PlaceholderPosition;
@@ -2188,9 +2368,11 @@ namespace {
     ProtocolConformanceDescriptorBuilder(
                                  IRGenModule &IGM,
                                  ConstantStructBuilder &B,
-                                 const ConformanceDescription &description)
+                                 const ConformanceDescription &description,
+                                 bool forDefiningModuleType = false)
       : IGM(IGM), B(B), Conformance(description.conformance),
-        SILWT(description.wtable), Description(description) { }
+        SILWT(description.wtable), Description(description),
+        ForDefiningModuleType(forDefiningModuleType) { }
 
     void layout() {
       addProtocol();
@@ -2220,6 +2402,18 @@ namespace {
     }
 
     void addConformingType() {
+      // Refer to the defining module's descriptor for a back-deployed type,
+      // through a slot that is null when that module doesn't provide the
+      // type at runtime.
+      if (ForDefiningModuleType) {
+        auto *nominal = Conformance->getDeclContext()->getSelfNominalTypeDecl();
+        auto *slot = IGM.getAddrOfDefiningModuleTypeDescriptorSlot(nominal);
+        B.addRelativeAddress(slot);
+        Flags = Flags.withTypeReferenceKind(
+            TypeReferenceKind::IndirectTypeDescriptor);
+        return;
+      }
+
       // Add a relative reference to the type, with the type reference
       // kind stored in the flags.
       auto ref = getConformingEntityReference(IGM, Conformance);
@@ -2277,30 +2471,40 @@ namespace {
       }
       condReqs.clear();
 
+      // Enumerate the conditional requirements from the conformance.
       for (auto condReq : normal->getConditionalRequirements()) {
-        // We don't need to collect conditional requirements for invertible
-        // protocol requirements here, since they are encoded in the inverse
-        // list above.
-        if (!condReq.isInvertibleProtocolRequirement()) {
-          condReqs.push_back(condReq);
+        // We don't need to collect conditional requirements for
+        // GenericTypeParamType here, since they are encoded in the inverse
+        // list above. But we do need to include those for DependentMemberType.
+        if (condReq.getKind() == RequirementKind::Conformance &&
+            condReq.getFirstType()->getAs<GenericTypeParamType>() &&
+            condReq.getProtocolDecl()->getInvertibleProtocolKind()) {
+          continue;
         }
+        condReqs.push_back(condReq);
       }
-      if (condReqs.empty()) {
+      if (condReqs.empty() || Conformance->isReparented()) {
         // For a protocol P that conforms to another protocol, introduce a
         // conditional requirement for that P's Self: P. This aligns with
         // SILWitnessTable::enumerateWitnessTableConditionalConformances().
         if (auto selfProto = normal->getDeclContext()->getSelfProtocolDecl()) {
-          auto selfType = selfProto->getSelfInterfaceType()->getCanonicalType();
+          auto selfType = selfProto->getASTContext().TheSelfType;
           condReqs.emplace_back(RequirementKind::Conformance, selfType,
                                    selfProto->getDeclaredInterfaceType());
+
+          // Maintain canonical ordering.
+          llvm::array_pod_sort(
+              condReqs.begin(), condReqs.end(),
+              [](const Requirement *lhs, const Requirement *rhs) -> int {
+                return lhs->compare(*rhs);
+              });
         }
 
         if (condReqs.empty() && inverses.empty())
           return;
       }
 
-      auto nominal = normal->getDeclContext()->getSelfNominalTypeDecl();
-      auto sig = nominal->getGenericSignatureOfContext();
+      auto sig = normal->getGenericSignature();
       auto metadata = irgen::addGenericRequirements(
           IGM, B, sig, condReqs, inverses);
 
@@ -2413,11 +2617,16 @@ namespace {
         auto symbolName =
           mangler.mangleProtocolConformanceInstantiationCache(Conformance);
         
-        auto privateData =
-          new llvm::GlobalVariable(IGM.Module, privateDataTy,
-                                   /*constant*/ false,
-                                   llvm::GlobalVariable::InternalLinkage,
-                                   privateDataInit, symbolName);
+        // The descriptors for a conformance that refer to the type in
+        // different ways share the cache, so that they produce the same
+        // witness tables.
+        llvm::Constant *privateData = IGM.Module.getNamedGlobal(symbolName);
+        if (!privateData)
+          privateData =
+            new llvm::GlobalVariable(IGM.Module, privateDataTy,
+                                     /*constant*/ false,
+                                     llvm::GlobalVariable::InternalLinkage,
+                                     privateDataInit, symbolName);
         B.addRelativeAddress(privateData);
       }
     }
@@ -2478,6 +2687,48 @@ void IRGenModule::emitProtocolConformance(
                                                  init.finishAndCreateFuture()));
   var->setConstant(true);
   setTrueConstGlobal(var);
+}
+
+/// Whether the conformance is declared by this module for a back-deployed
+/// type from another module.
+static bool isConformanceOfBackDeployedType(
+    const RootProtocolConformance *conformance) {
+  auto normal = dyn_cast<NormalProtocolConformance>(conformance);
+  if (!normal || normal->isConformanceOfProtocol())
+    return false;
+
+  auto *nominal = normal->getDeclContext()->getSelfNominalTypeDecl();
+  return nominal && nominal->isBackDeployedIntoClient() &&
+         !nominal->emitsConformanceIntoClient(normal->getDeclContext());
+}
+
+llvm::Constant *IRGenModule::emitCanonicalTypeProtocolConformance(
+    const ConformanceDescription &record) {
+  if (!isConformanceOfBackDeployedType(record.conformance))
+    return nullptr;
+
+  // The runtime only matches the conformance records of a type to the
+  // metadata of the defining module's copy of the type, which has a unique
+  // descriptor, when they refer to that descriptor. Emit a second record that
+  // does so, which is ignored when the defining module doesn't provide the
+  // type. The other record, which refers to this module's copy of the
+  // descriptor, applies in that case.
+  ConstantInitBuilder initBuilder(*this);
+  auto init = initBuilder.beginStruct();
+  ProtocolConformanceDescriptorBuilder builder(*this, init, record,
+                                               /*forDefiningModuleType=*/true);
+  builder.layout();
+
+  auto name =
+      "__swift_back_deployment_canonical_conformance_" +
+      LinkEntity::forProtocolConformanceDescriptor(record.conformance)
+          .mangleAsString(Context);
+  auto var = init.finishAndCreateGlobal(name, Alignment(4),
+                                        /*isConstant*/ true,
+                                        llvm::GlobalValue::InternalLinkage);
+  setTrueConstGlobal(var);
+  addUsedGlobal(var);
+  return var;
 }
 
 void IRGenerator::ensureRelativeSymbolCollocation(SILWitnessTable &wt) {
@@ -2568,6 +2819,179 @@ ProtocolInfo::create(ArrayRef<WitnessTableEntry> table, ProtocolInfoKind kind) {
 // Provide a unique home for the ConformanceInfo vtable.
 void ConformanceInfo::anchor() {}
 
+/// Returns the specialized witness table of \p conformance, if there is one.
+/// Specialized witness tables are shared by conformances which only differ in
+/// type sugar.
+static SILWitnessTable *
+lookUpSpecializedWitnessTable(IRGenModule &IGM,
+                              const ProtocolConformance *conformance) {
+  auto canonical = [](const ProtocolConformance *c) {
+    return const_cast<ProtocolConformance *>(c)->getCanonicalConformance();
+  };
+  SILWitnessTable *wt = IGM.getSILModule().lookUpWitnessTable(conformance);
+  if (wt && wt->isSpecialized() &&
+      canonical(wt->getConformance()) == canonical(conformance))
+    return wt;
+  return nullptr;
+}
+
+/// Returns the specialized witness table which getConformanceInfo uses for
+/// \p conformance, if it can be emitted statically.
+static SILWitnessTable *
+getSpecializedWitnessTableCandidate(IRGenModule &IGM,
+                                    const ProtocolConformance *conformance) {
+  if (auto *inheritedC = dyn_cast<InheritedProtocolConformance>(conformance)) {
+    if (auto *wt = lookUpSpecializedWitnessTable(IGM, inheritedC))
+      return wt;
+    conformance = inheritedC->getInheritedConformance();
+  }
+  if (isa<SpecializedProtocolConformance>(conformance))
+    return lookUpSpecializedWitnessTable(IGM, conformance);
+  return nullptr;
+}
+
+/// Checks if the specialized witness table \p wt can be emitted statically,
+/// except for nested specialized witness tables of base protocol and associated
+/// conformance entries, which are added to \p nestedTables.
+static bool canEmitStaticSpecializedWitnessTableIgnoringNestedTables(
+    IRGenModule &IGM, SILWitnessTable *wt,
+    SmallVectorImpl<SILWitnessTable *> &nestedTables) {
+  if (IGM.IRGen.Opts.UseRelativeProtocolWitnessTables)
+    return false;
+
+  // The layout of a resilient witness table is not known.
+  auto *rootConformance = wt->getConformance()->getRootConformance();
+  if (IGM.isResilientConformance(rootConformance))
+    return false;
+
+  // The header of the witness table statically references the conformance
+  // descriptor (see DirectConformanceInfo::tryGetConstantTable).
+  if (IGM.getOptions().LazyInitializeProtocolConformances) {
+    const auto *MD = rootConformance->getDeclContext()->getParentModule();
+    if (!(MD == IGM.getSwiftModule() || MD->isStaticLibrary()))
+      return false;
+  }
+
+  // An unspecialized generic witness gets the generic parameters of the
+  // conformance from the metadata of the self type. But it would need the
+  // conditional conformances from the private area of the witness table, which
+  // only exists in a witness table which is instantiated at runtime.
+  bool hasConditionalConformances =
+      SILWitnessTable::enumerateWitnessTableConditionalConformances(
+          rootConformance, [](unsigned, CanType, ProtocolDecl *) { return true; });
+
+  // Base protocol and associated conformance entries directly reference the
+  // witness tables, which therefore must be constant.
+  auto hasConstantWitnessTable = [&](ProtocolConformance *conf) -> bool {
+    if (auto *nestedTable = getSpecializedWitnessTableCandidate(IGM, conf)) {
+      nestedTables.push_back(nestedTable);
+      return true;
+    }
+    return IGM.getConformanceInfo(conf->getProtocol(), conf)
+        .tryGetConstantTable(IGM, conf->getType()->getCanonicalType());
+  };
+
+  for (const SILWitnessTable::Entry &entry : wt->getEntries()) {
+    switch (entry.getKind()) {
+    case SILWitnessTable::Invalid:
+    case SILWitnessTable::AssociatedType:
+      break;
+
+    case SILWitnessTable::Method:
+      if (auto *witness = entry.getMethodWitness().Witness) {
+        if (hasConditionalConformances &&
+            witness->getLoweredFunctionType()->isPolymorphic())
+          return false;
+      }
+      break;
+
+    case SILWitnessTable::BaseProtocol: {
+      auto &baseEntry = entry.getBaseProtocolWitness();
+      if (Lowering::TypeConverter::protocolRequiresWitnessTable(
+              baseEntry.Requirement) &&
+          !hasConstantWitnessTable(baseEntry.Witness))
+        return false;
+      break;
+    }
+
+    case SILWitnessTable::AssociatedConformance: {
+      auto &assocEntry = entry.getAssociatedConformanceWitness();
+      if (!Lowering::TypeConverter::protocolRequiresWitnessTable(
+              assocEntry.Witness.getProtocol()))
+        break;
+      // E.g. the conformance of an opaque result type.
+      if (!assocEntry.Witness.isConcrete() ||
+          !hasConstantWitnessTable(assocEntry.Witness.getConcrete()))
+        return false;
+      break;
+    }
+    }
+  }
+  return true;
+}
+
+/// In Embedded Swift all specialized witness tables are emitted statically.
+/// In regular Swift, a specialized witness table is an optimization. It is
+/// emitted statically if it doesn't need to be completed at runtime, because
+/// it's never instantiated by the runtime. Otherwise the witness table of the
+/// conformance is instantiated at runtime from the generic witness table, like
+/// without specialization.
+bool IRGenModule::canEmitStaticSpecializedWitnessTable(SILWitnessTable *wt) {
+  assert(wt->isSpecialized());
+  if (Context.LangOpts.hasFeature(Feature::Embedded))
+    return true;
+
+  auto found = StaticSpecializedWitnessTables.find(wt);
+  if (found != StaticSpecializedWitnessTables.end())
+    return found->second;
+
+  // A witness table can only be emitted statically if all nested specialized
+  // witness tables can be emitted statically. Nested witness tables can form
+  // cycles, e.g. if an associated conformance is the conformance itself.
+  // Therefore compute the result for all reachable witness tables at once,
+  // optimistically assuming that a cycle is fine.
+  llvm::SetVector<SILWitnessTable *> tables;
+  llvm::DenseMap<SILWitnessTable *, SmallVector<SILWitnessTable *, 4>>
+      nestedTablesOf;
+  llvm::DenseSet<SILWitnessTable *> failed;
+  tables.insert(wt);
+  for (unsigned i = 0; i < tables.size(); ++i) {
+    SILWitnessTable *table = tables[i];
+    auto cached = StaticSpecializedWitnessTables.find(table);
+    if (cached != StaticSpecializedWitnessTables.end()) {
+      if (!cached->second)
+        failed.insert(table);
+      continue;
+    }
+    SmallVector<SILWitnessTable *, 4> nestedTables;
+    if (!canEmitStaticSpecializedWitnessTableIgnoringNestedTables(
+            *this, table, nestedTables))
+      failed.insert(table);
+    tables.insert(nestedTables.begin(), nestedTables.end());
+    nestedTablesOf[table] = std::move(nestedTables);
+  }
+
+  // Propagate failures to the witness tables which reference failed tables.
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (auto &tableAndNested : nestedTablesOf) {
+      if (failed.count(tableAndNested.first))
+        continue;
+      if (llvm::any_of(tableAndNested.second, [&](SILWitnessTable *nested) {
+            return failed.count(nested);
+          })) {
+        failed.insert(tableAndNested.first);
+        changed = true;
+      }
+    }
+  }
+
+  for (SILWitnessTable *table : tables)
+    StaticSpecializedWitnessTables[table] = !failed.count(table);
+  return !failed.count(wt);
+}
+
 /// Find the conformance information for a protocol.
 const ConformanceInfo &
 IRGenModule::getConformanceInfo(const ProtocolDecl *protocol,
@@ -2592,8 +3016,8 @@ IRGenModule::getConformanceInfo(const ProtocolDecl *protocol,
 
   auto *specConf = conformance;
   if (auto *inheritedC = dyn_cast<InheritedProtocolConformance>(conformance)) {
-    SILWitnessTable *wt = getSILModule().lookUpWitnessTable(inheritedC);
-    if (wt && wt->getConformance() == inheritedC) {
+    SILWitnessTable *wt = lookUpSpecializedWitnessTable(*this, inheritedC);
+    if (wt && canEmitStaticSpecializedWitnessTable(wt)) {
       info = new SpecializedConformanceInfo(inheritedC);
       Conformances.try_emplace(conformance, info);
       return *info;
@@ -2604,8 +3028,8 @@ IRGenModule::getConformanceInfo(const ProtocolDecl *protocol,
   // If there is a specialized SILWitnessTable for the specialized conformance,
   // directly use it.
   if (auto *sc = dyn_cast<SpecializedProtocolConformance>(specConf)) {
-    SILWitnessTable *wt = getSILModule().lookUpWitnessTable(specConf);
-    if (wt && wt->getConformance() == sc) {
+    SILWitnessTable *wt = lookUpSpecializedWitnessTable(*this, sc);
+    if (wt && canEmitStaticSpecializedWitnessTable(wt)) {
       info = new SpecializedConformanceInfo(sc);
       Conformances.try_emplace(conformance, info);
       return *info;
@@ -2624,6 +3048,10 @@ IRGenModule::getConformanceInfo(const ProtocolDecl *protocol,
   // a good one for us to use. (The ASTContext's outlives the IRGenModule in
   // batch mode.)
   if (!IRGen.Opts.UseRelativeProtocolWitnessTables &&
+      isBackDeployedIntoClient(rootConformance)) {
+    info = new RuntimeLookupConformanceInfo(conformance);
+    Conformances.try_emplace(conformance, info);
+  } else if (!IRGen.Opts.UseRelativeProtocolWitnessTables &&
       (isDependentConformance(rootConformance) ||
       // Foreign types need to go through the accessor to unique the witness
       // table.
@@ -2702,7 +3130,16 @@ static void addWTableTypeMetadata(IRGenModule &IGM,
   auto linkage = stripExternalFromLinkage(wt->getLinkage());
   switch (linkage) {
   case SILLinkage::Private:
-    vis = VCallVisibility::VCallVisibilityTranslationUnit;
+    // A private conformance can escape its defining module as an existential.
+    // If the protocol is defined in another module, the dispatch thunks that
+    // make witness method uses visible to VFE are not in this translation
+    // unit. Only assume they are in the linkage unit when the user explicitly
+    // allows link-time internalization.
+    if (conf->getProtocol()->getModuleContext() == IGM.getSwiftModule()) {
+      vis = VCallVisibility::VCallVisibilityTranslationUnit;
+    } else if (IGM.getOptions().InternalizeAtLink) {
+      vis = VCallVisibility::VCallVisibilityLinkageUnit;
+    }
     break;
   case SILLinkage::Hidden:
   case SILLinkage::Shared:
@@ -2727,12 +3164,6 @@ static void addWTableTypeMetadata(IRGenModule &IGM,
 }
 
 void IRGenModule::emitSILWitnessTable(SILWitnessTable *wt) {
-  if (Context.LangOpts.hasFeature(Feature::Embedded)) {
-    // In Embedded Swift, only class-bound wtables are allowed.
-    if (!wt->getConformance()->getProtocol()->requiresClass())
-      return;
-  }
-
   // Don't emit a witness table if it is a declaration.
   if (wt->isDeclaration())
     return;
@@ -2742,6 +3173,43 @@ void IRGenModule::emitSILWitnessTable(SILWitnessTable *wt) {
   // metadata access functions.
   // Also, it is not a big benefit for LLVM to emit such witness tables.
   if (isAvailableExternally(wt->getLinkage()))
+    return;
+
+  // In Embedded Swift, an `@export(interface)` conformance has a unique
+  // strong definition in the module that owns it. Importing modules must
+  // reference that definition externally rather than emit their own copy.
+  if (Context.LangOpts.hasFeature(Feature::Embedded)) {
+    if (auto *normal =
+            dyn_cast<NormalProtocolConformance>(wt->getConformance())) {
+      if (normal->getEffectiveCodeGenerationModel() ==
+              CodeGenerationModel::Interface &&
+          wt->getDeclContext()->getParentModule() != getSwiftModule())
+        return;
+    }
+
+    // Likewise for an exported conformance specialization of another module.
+    if (SpecializedAttr::isExportedConformanceSpecialization(
+            wt->getConformance()) &&
+        SpecializedAttr::getExportedTypeSpecializationOwner(
+            wt->getConformance()->getType()->getCanonicalType()) !=
+            getSwiftModule())
+      return;
+
+    // A conformance can have both an unspecialized witness table and a
+    // specialized one, e.g. when a default implementation in a protocol
+    // extension had to be specialized for the conforming type. Both mangle to
+    // the same symbol, and lookups use the specialized one (see
+    // SILModule::lookUpWitnessTable), so only that one may be emitted. This
+    // matters when witness tables are emitted eagerly rather than on demand.
+    if (!wt->isSpecialized() &&
+        getSILModule().lookUpWitnessTable(wt->getConformance(),
+                                          /*isSpecialized=*/true))
+      return;
+  }
+
+  // A specialized witness table which cannot be emitted statically is never
+  // referenced (see getConformanceInfo).
+  if (wt->isSpecialized() && !canEmitStaticSpecializedWitnessTable(wt))
     return;
 
   // Ensure that relatively-referenced symbols for witness thunks are collocated
@@ -2814,7 +3282,9 @@ void IRGenModule::emitSILWitnessTable(SILWitnessTable *wt) {
     wtableBuilder.collectResilientWitnesses(resilientWitnesses);
   }
 
-  if (!Context.LangOpts.hasFeature(Feature::Embedded)) {
+  // The protocol conformance descriptor is emitted for the witness table of the
+  // generic conformance. A specialized witness table only refers to it.
+  if (!Context.LangOpts.hasFeature(Feature::Embedded) && !wt->isSpecialized()) {
     // Collect the information that will go into the protocol conformance
     // descriptor.
     unsigned tablePrivateSize = wt->getConditionalConformances().size();
@@ -2855,6 +3325,7 @@ bool irgen::hasPolymorphicParameters(CanSILFunctionType ty) {
 
   case SILFunctionTypeRepresentation::CFunctionPointer:
   case SILFunctionTypeRepresentation::ObjCMethod:
+  case SILFunctionTypeRepresentation::COMMethod:
   case SILFunctionTypeRepresentation::CXXMethod:
     // May be polymorphic at the SIL level, but no type metadata is actually
     // passed.
@@ -3049,29 +3520,11 @@ llvm::Value *IRGenFunction::optionallyLoadFromConditionalProtocolWitnessTable(
   return phi;
 }
 
-llvm::Value *irgen::loadParentProtocolWitnessTable(IRGenFunction &IGF,
-                                            llvm::Value *wtable,
-                                            WitnessIndex index) {
+static void createRelativeWitnessTableAccessorFuncBody(
+    IRGenFunction &IGF, llvm::Value *wtable, ComputedWitnessIndex index) {
   auto &IGM = IGF.IGM;
-  if (!IGM.IRGen.Opts.UseRelativeProtocolWitnessTables) {
-    auto baseWTable =
-      emitInvariantLoadOfOpaqueWitness(IGF,/*isProtocolWitness*/true, wtable,
-                                       index);
-    return baseWTable;
-  }
 
-  llvm::SmallString<40> fnName;
-  llvm::raw_svector_ostream(fnName)
-    << "__swift_relative_protocol_witness_table_parent_"
-    << index.getValue();
-
-  auto helperFn = cast<llvm::Function>(IGM.getOrCreateHelperFunction(
-    fnName, IGM.WitnessTablePtrTy, {IGM.WitnessTablePtrTy},
-    [&](IRGenFunction &subIGF) {
-
-  auto it = subIGF.CurFn->arg_begin();
-  llvm::Value *wtable =  &*it;
-  auto &Builder = subIGF.Builder;
+  auto &Builder = IGF.Builder;
   auto *ptrVal = Builder.CreatePtrToInt(wtable, IGM.IntPtrTy);
   auto *one = llvm::ConstantInt::get(IGM.IntPtrTy, 1);
   auto *isCond = Builder.CreateAnd(ptrVal, one);
@@ -3085,29 +3538,29 @@ llvm::Value *irgen::loadParentProtocolWitnessTable(IRGenFunction &IGF,
   auto *mask = Builder.CreateNot(one);
   auto *wtableAddr = Builder.CreateAnd(ptrVal, mask);
   wtableAddr = Builder.CreateIntToPtr(wtableAddr, IGM.WitnessTablePtrTy);
-  auto addr = slotForLoadOfOpaqueWitness(subIGF, wtableAddr, index,
+  auto addr = slotForLoadOfOpaqueWitness(IGF, wtableAddr, index,
                                          false /*isRelative*/);
   llvm::Value *baseWTable = Builder.CreateLoad(addr);
-  baseWTable = subIGF.Builder.CreateBitCast(baseWTable, IGM.WitnessTablePtrTy);
+  baseWTable = IGF.Builder.CreateBitCast(baseWTable, IGM.WitnessTablePtrTy);
   Builder.CreateBr(endBB);
 
   Builder.emitBlock(isNotCondBB);
-  if (auto &schema = subIGF.getOptions().PointerAuth.RelativeProtocolWitnessTable) {
-    auto info = PointerAuthInfo::emit(subIGF, schema, nullptr,
+  if (auto &schema = IGF.getOptions().PointerAuth.RelativeProtocolWitnessTable) {
+    auto info = PointerAuthInfo::emit(IGF, schema, nullptr,
                                       PointerAuthEntity());
-    wtable = emitPointerAuthAuth(subIGF, wtable, info);
+    wtable = emitPointerAuthAuth(IGF, wtable, info);
   }
   auto baseWTable2 =
-      emitInvariantLoadOfOpaqueWitness(subIGF,/*isProtocolWitness*/true, wtable,
+      emitInvariantLoadOfOpaqueWitness(IGF,/*isProtocolWitness*/true, wtable,
                                        index);
-  baseWTable2 = subIGF.Builder.CreateBitCast(baseWTable2,
-                                          subIGF.IGM.WitnessTablePtrTy);
-  if (auto &schema = subIGF.getOptions().PointerAuth.RelativeProtocolWitnessTable) {
-    auto info = PointerAuthInfo::emit(subIGF, schema, nullptr,
+  baseWTable2 = IGF.Builder.CreateBitCast(baseWTable2,
+                                          IGF.IGM.WitnessTablePtrTy);
+  if (auto &schema = IGF.getOptions().PointerAuth.RelativeProtocolWitnessTable) {
+    auto info = PointerAuthInfo::emit(IGF, schema, nullptr,
                                       PointerAuthEntity());
-    baseWTable2 = emitPointerAuthSign(subIGF, baseWTable2, info);
+    baseWTable2 = emitPointerAuthSign(IGF, baseWTable2, info);
 
-    baseWTable2 = subIGF.Builder.CreateBitCast(baseWTable2,
+    baseWTable2 = IGF.Builder.CreateBitCast(baseWTable2,
                                             IGM.WitnessTablePtrTy);
   }
 
@@ -3118,11 +3571,63 @@ llvm::Value *irgen::loadParentProtocolWitnessTable(IRGenFunction &IGF,
   phi->addIncoming(baseWTable, isCondBB);
   phi->addIncoming(baseWTable2, isNotCondBB);
   Builder.CreateRet(phi);
+}
 
-  }, true /*noinline*/));
+static void
+createDynamicIndexRelativeWitnessTableAccessorFunc(IRGenFunction &IGF) {
+  auto it = IGF.CurFn->arg_begin();
+  llvm::Value *wtable = &*it++;
+  llvm::Value *indexValue = &*it++;
+  createRelativeWitnessTableAccessorFuncBody(IGF, wtable,
+                                             ComputedWitnessIndex(indexValue));
+}
 
-  auto *call = IGF.Builder.CreateCallWithoutDbgLoc(
-    helperFn->getFunctionType(), helperFn, {wtable});
+llvm::Value *irgen::loadParentProtocolWitnessTable(IRGenFunction &IGF,
+                                                   llvm::Value *wtable,
+                                                   ComputedWitnessIndex index) {
+  auto &IGM = IGF.IGM;
+  if (!IGM.IRGen.Opts.UseRelativeProtocolWitnessTables) {
+    auto baseWTable = emitInvariantLoadOfOpaqueWitness(
+        IGF, /*isProtocolWitness*/ true, wtable, index);
+    return baseWTable;
+  }
+
+  if (!index.isStatic()) {
+    llvm::Value *dynamicIdx = index.getDynamicIndex();
+    llvm::Type *indexType = dynamicIdx->getType();
+
+    llvm::SmallString<70> fnName;
+    llvm::raw_svector_ostream(fnName)
+        << "__swift_relative_protocol_witness_table_parent_dynamic_index_i"
+        << indexType->getIntegerBitWidth();
+
+    auto helperFn = cast<llvm::Function>(IGM.getOrCreateHelperFunction(
+        fnName, IGM.WitnessTablePtrTy, {IGM.WitnessTablePtrTy, indexType},
+        createDynamicIndexRelativeWitnessTableAccessorFunc, true /*noinline*/));
+    auto *call = IGF.Builder.CreateCallWithoutDbgLoc(
+        helperFn->getFunctionType(), helperFn, {wtable, dynamicIdx});
+    call->setCallingConv(IGF.IGM.DefaultCC);
+    call->setDoesNotThrow();
+    return call;
+  }
+
+  assert(index.isStatic());
+  llvm::SmallString<50> fnName;
+  llvm::raw_svector_ostream(fnName)
+      << "__swift_relative_protocol_witness_table_parent_"
+      << index.getStaticIndex()->getValue();
+
+  auto helperFn = cast<llvm::Function>(IGM.getOrCreateHelperFunction(
+      fnName, IGM.WitnessTablePtrTy, {IGM.WitnessTablePtrTy},
+      [&](IRGenFunction &subIGF) {
+        auto it = subIGF.CurFn->arg_begin();
+        llvm::Value *wtableArg = &*it;
+        createRelativeWitnessTableAccessorFuncBody(subIGF, wtableArg, index);
+      },
+      true /*noinline*/));
+
+  auto *call = IGF.Builder.CreateCallWithoutDbgLoc(helperFn->getFunctionType(),
+                                                   helperFn, {wtable});
   call->setCallingConv(IGF.IGM.DefaultCC);
   call->setDoesNotThrow();
   return call;
@@ -3175,6 +3680,31 @@ emitAssociatedTypeWitnessTableRef(IRGenFunction &IGF,
   call->setDoesNotThrow();
   call->setDoesNotAccessMemory();
   return call;
+}
+
+/// Witness tables for inherited protocols that are reparentable must be
+/// accessed using resilient witness table indexing, rather than a compile-time
+/// known index. This ensures that future newly-added (reparentable) parents
+/// of a protocol in a resilient module do not visibly change the order
+/// of its base protocol witness table entries.
+static llvm::Value *computeReparentableBaseWitnessTableIndex(
+    IRGenFunction &IGF, ProtocolDecl *Proto, ProtocolDecl *Base) {
+  // Non-reparentable bases are expected to use constant offsets, though this
+  // indexing scheme could work for them, too.
+  assert(Base->getAttrs().hasAttribute<ReparentableAttr>());
+
+  BaseConformance baseConf(Proto, Base);
+  auto baseConfDescriptor =
+      IGF.IGM.getAddrOfBaseConformanceDescriptor(baseConf);
+
+  // The offset into the witness table;
+  // corresponds to this in swift_getAssociatedConformanceWitness:
+  //     unsigned witnessIndex = assocConformance - reqBase;
+  // where the assocConformance is our base conformance descriptor.
+  auto witnessIndex =
+      computeResilientWitnessTableIndex(IGF, Proto, baseConfDescriptor);
+  witnessIndex->setName("witnessIndex");
+  return witnessIndex;
 }
 
 /// Drill down on a single stage of component.
@@ -3394,9 +3924,18 @@ MetadataResponse MetadataPath::followComponent(IRGenFunction &IGF,
     if (!source) return MetadataResponse();
 
     auto wtable = source.getMetadata();
-    WitnessIndex index(component.getPrimaryIndex(), /*prefix*/ false);
-    auto baseWTable = loadParentProtocolWitnessTable(IGF, wtable,
-                                       index.forProtocolWitnessTable());
+    WitnessIndex primaryIndex(component.getPrimaryIndex(), /*prefix*/ false);
+
+    // For ordinary inherited protocols, the entry can be accessed using
+    // a static offset into the table. But for reparentable protocols, we need
+    // a dynamic offset that is computed at runtime.
+    ComputedWitnessIndex index =
+        inheritedProtocol->getAttrs().hasAttribute<ReparentableAttr>()
+            ? ComputedWitnessIndex(computeReparentableBaseWitnessTableIndex(
+                  IGF, protocol, inheritedProtocol))
+            : primaryIndex.forProtocolWitnessTable();
+
+    auto baseWTable = loadParentProtocolWitnessTable(IGF, wtable, index);
     baseWTable =
       IGF.Builder.CreateBitCast(baseWTable, IGF.IGM.WitnessTablePtrTy);
     setProtocolWitnessTableName(IGF.IGM, baseWTable, sourceKey.Type,
@@ -3445,6 +3984,7 @@ MetadataResponse MetadataPath::followComponent(IRGenFunction &IGF,
       return MetadataResponse::forComplete(associatedWTable);
     }
 
+    // Witness table lookups only require abstract metadata.
     auto *sourceMetadata =
         IGF.emitAbstractTypeMetadataRef(sourceType);
 
@@ -3512,6 +4052,7 @@ MetadataResponse MetadataPath::followComponent(IRGenFunction &IGF,
         associatedMetadata = response.getMetadata();
       } else {
         // Ok, fall back to realizing the (possibly concrete) type.
+        // Witness table lookups only require abstract metadata.
         associatedMetadata =
           IGF.emitAbstractTypeMetadataRef(sourceKey.Type);
       }
@@ -3747,18 +4288,13 @@ llvm::Value *irgen::emitWitnessTableRef(IRGenFunction &IGF,
                                         ProtocolConformanceRef conformance) {
   auto proto = conformance.getProtocol();
 
-  // In Embedded Swift, only class-bound wtables are allowed.
-  if (srcType->getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
-    assert(proto->requiresClass());
-  }
-
   assert(Lowering::TypeConverter::protocolRequiresWitnessTable(proto)
          && "protocol does not have witness tables?!");
 
   // Look through any opaque types we're allowed to.
   if (srcType->hasOpaqueArchetype()) {
-    std::tie(srcType, conformance) =
-      IGF.IGM.substOpaqueTypesWithUnderlyingTypes(srcType, conformance);
+    srcType = IGF.IGM.substOpaqueTypesWithUnderlyingTypes(srcType);
+    conformance = IGF.IGM.substOpaqueTypesWithUnderlyingTypes(conformance);
   }
   
   // If we don't have concrete conformance information, the type must be
@@ -3766,6 +4302,25 @@ llvm::Value *irgen::emitWitnessTableRef(IRGenFunction &IGF,
   // requirements of the archetype. Look at what's locally bound.
   ProtocolConformance *concreteConformance;
   if (conformance.isAbstract()) {
+    if (proto->isCOMInterface()) {
+      auto archetype = cast<ArchetypeType>(srcType);
+      for (auto *required : archetype->getConformsTo()) {
+        if (!required->isCOMInterface())
+          continue;
+        auto *hierarchy = required->getCOMInterfaceHierarchy();
+        assert(hierarchy && !hierarchy->isInvalid());
+        if (!llvm::is_contained(hierarchy->getABIChain(), proto))
+          continue;
+        auto *adjustment =
+            emitArchetypeWitnessTableRef(IGF, archetype, required);
+        // Pack elements use pointer-sized slots shared with native witnesses.
+        if (adjustment->getType()->isPointerTy())
+          adjustment = IGF.Builder.CreatePtrToInt(adjustment, IGF.IGM.IntPtrTy);
+        return adjustment;
+      }
+      llvm_unreachable("COM archetype is missing an interface adjustment");
+    }
+
     auto archetype = cast<ArchetypeType>(srcType);
     return emitArchetypeWitnessTableRef(IGF, archetype, proto);
 
@@ -4011,7 +4566,7 @@ GenericTypeRequirements::GenericTypeRequirements(IRGenModule &IGM,
                                                  GenericSignature ncGenerics) {
   // We only need to do something here if the declaration context is
   // somehow generic.
-  if (!ncGenerics || ncGenerics->areAllParamsConcrete()) return;
+  if (!ncGenerics.isEffectivelyGeneric()) return;
 
   // Construct a representative function type.
   auto generics = ncGenerics.getCanonicalSignature();
@@ -4122,6 +4677,7 @@ irgen::emitGenericRequirementFromSubstitutions(IRGenFunction &IGF,
   case GenericRequirement::Kind::Value:
     return IGF.emitValueGenericRef(argType);
   }
+  llvm_unreachable("covered switch");
 }
 
 void GenericTypeRequirements::bindFromBuffer(IRGenFunction &IGF,
@@ -4174,6 +4730,13 @@ llvm::Type *GenericRequirement::typeForKind(IRGenModule &IGM,
   case GenericRequirement::Kind::WitnessTablePack:
     return IGM.WitnessTablePtrPtrTy;
   }
+  llvm_unreachable("covered switch");
+}
+
+llvm::Type *GenericRequirement::getType(IRGenModule &IGM) const {
+  if (isCOMInterfaceAdjustment())
+    return IGM.IntPtrTy;
+  return typeForKind(IGM, getKind());
 }
 
 void irgen::bindGenericRequirement(IRGenFunction &IGF,
@@ -4198,6 +4761,10 @@ void irgen::bindGenericRequirement(IRGenFunction &IGF,
     }
   }
 
+  // A conformance loaded from a pack uses a pointer-sized storage slot. Restore
+  // the integer representation used for individual COM requirements.
+  if (requirement.isCOMInterfaceAdjustment() && value->getType()->isPointerTy())
+    value = IGF.Builder.CreatePtrToInt(value, IGF.IGM.IntPtrTy);
   assert(value->getType() == requirement.getType(IGF.IGM));
   switch (requirement.getKind()) {
   case GenericRequirement::Kind::Shape: {
@@ -4392,6 +4959,8 @@ static FunctionPointer emitRelativeProtocolWitnessTableAccess(IRGenFunction &IGF
     IGF.IGM.getMaximalTypeExpansionContext(), member);
   Signature signature = IGF.IGM.getSignature(fnType);
 
+  auto authInfo = PointerAuthInfo::forFunctionPointer(IGF.IGM, fnType);
+
   auto helperFn = cast<llvm::Function>(IGM.getOrCreateHelperFunction(
     fnName, IGM.Int8PtrTy, {witnessTableTy},
     [&](IRGenFunction &subIGF) {
@@ -4402,10 +4971,13 @@ static FunctionPointer emitRelativeProtocolWitnessTableAccess(IRGenFunction &IGF
     auto slot = slotForLoadOfOpaqueWitness(subIGF, wtable,
                                            index.forProtocolWitnessTable(),
                                            true);
+
     llvm::Value *witnessFnPtr = emitWTableSlotLoad(subIGF, wtable, member, slot,
                                                    true);
+    auto witnessFnPtrSigned =
+        emitPointerAuthSign(subIGF, witnessFnPtr, authInfo);
 
-    subIGF.Builder.CreateRet(witnessFnPtr);
+    subIGF.Builder.CreateRet(witnessFnPtrSigned);
 
   }, true /*noinline*/));
 
@@ -4413,8 +4985,19 @@ static FunctionPointer emitRelativeProtocolWitnessTableAccess(IRGenFunction &IGF
     helperFn->getFunctionType(), helperFn, {wtable});
   call->setCallingConv(IGF.IGM.DefaultCC);
   call->setDoesNotThrow();
-  auto fn = IGF.Builder.CreateBitCast(call, signature.getType()->getPointerTo());
-  return FunctionPointer::createUnsigned(fnType, fn, signature, true);
+  auto fn = IGF.Builder.CreateBitCast(call, IGM.PtrTy);
+  return FunctionPointer::createSigned(fnType, fn, authInfo, signature);
+}
+
+llvm::Value *irgen::emitGenericCOMInterfaceProjection(IRGenFunction &IGF,
+                                                      llvm::Value *value,
+                                                      CanType type,
+                                                      ProtocolDecl *protocol) {
+  assert(protocol->isCOMInterface());
+  auto conformance = ProtocolConformanceRef::forAbstract(type, protocol);
+  auto *adjustment = emitWitnessTableRef(IGF, type, conformance);
+  return IGF.Builder.CreateInBoundsGEP(IGF.IGM.Int8Ty, value, adjustment,
+                                       "com.interface");
 }
 
 FunctionPointer irgen::emitWitnessMethodValue(IRGenFunction &IGF,
@@ -4443,8 +5026,7 @@ FunctionPointer irgen::emitWitnessMethodValue(IRGenFunction &IGF,
   auto fnType = IGF.IGM.getSILTypes().getConstantFunctionType(
       IGF.IGM.getMaximalTypeExpansionContext(), member);
   Signature signature = IGF.IGM.getSignature(fnType);
-  witnessFnPtr = IGF.Builder.CreateBitCast(witnessFnPtr,
-                                           signature.getType()->getPointerTo());
+  witnessFnPtr = IGF.Builder.CreateBitCast(witnessFnPtr, IGF.IGM.PtrTy);
 
   auto &schema = fnType->isAsync()
                      ? IGF.getOptions().PointerAuth.AsyncProtocolWitnesses
@@ -4528,6 +5110,28 @@ irgen::emitAssociatedTypeMetadataRef(IRGenFunction &IGF,
                                      DynamicMetadataRequest request) {
   auto &IGM = IGF.IGM;
 
+  // Im embedded with existentials mode the type metadata is directly referenced
+  // by the witness table.
+  if (IGM.isEmbeddedWithExistentials()) {
+    auto proto = assocType->getProtocol();
+    assert(!IGF.IGM.isResilient(proto, ResilienceExpansion::Maximal));
+    assert(!IGF.IGM.IRGen.Opts.UseRelativeProtocolWitnessTables);
+
+    auto &protoInfo = IGF.IGM.getProtocolInfo(proto, ProtocolInfoKind::Full);
+    auto index = protoInfo.getAssociatedTypeIndex(IGM, assocType);
+    auto slot =
+      slotForLoadOfOpaqueWitness(IGF, wtable, index.forProtocolWitnessTable(),
+                                 false/*isRelativeTable*/);
+    llvm::Value *assocTypeMetadata = IGF.emitInvariantLoad(slot);
+
+    if (auto &schema = IGF.getOptions().PointerAuth.ProtocolAssociatedTypeAccessFunctions) {
+      auto authInfo = PointerAuthInfo::emit(IGF, schema, slot.getAddress(), assocType);
+      assocTypeMetadata = emitPointerAuthAuth(IGF, assocTypeMetadata, authInfo);
+
+    }
+
+    return MetadataResponse::forComplete(assocTypeMetadata);
+  }
   // Extract the requirements base descriptor.
   auto reqBaseDescriptor =
     IGM.getAddrOfProtocolRequirementsBaseDescriptor(
@@ -4619,9 +5223,13 @@ llvm::Constant *IRGenModule::getAddrOfGenericEnvironment(
         }
         genericParamCounts.push_back(genericParamCount);
 
+        SmallVector<Requirement, 2> reqs;
+        SmallVector<InverseRequirement, 2> inverses;
+        signature->getRequirementsWithInverses(reqs, inverses);
+
         auto flags = GenericEnvironmentFlags()
           .withNumGenericParameterLevels(genericParamCounts.size())
-          .withNumGenericRequirements(signature.getRequirements().size());
+          .withNumGenericRequirements(reqs.size());
 
         ConstantStructBuilder fields = builder.beginStruct();
         fields.setPacked(true);
@@ -4648,7 +5256,7 @@ llvm::Constant *IRGenModule::getAddrOfGenericEnvironment(
         fields.addAlignmentPadding(Alignment(4));
 
         // Generic requirements
-        irgen::addGenericRequirements(*this, fields, signature);
+        irgen::addGenericRequirements(*this, fields, signature, reqs, inverses);
         return fields.finishAndCreateFuture();
       });
 }

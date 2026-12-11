@@ -12,9 +12,9 @@
 
 #include "swift/IDE/CodeCompletionResult.h"
 #include "CodeCompletionDiagnostics.h"
+#include "swift/AST/ASTDemangler.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Module.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/IDE/CodeCompletionResultPrinter.h"
 #include "swift/IDE/CodeCompletionResultSink.h"
 
@@ -135,7 +135,8 @@ ContextFreeCodeCompletionResult *
 ContextFreeCodeCompletionResult::createPatternOrBuiltInOperatorResult(
     CodeCompletionResultSink &Sink, CodeCompletionResultKind Kind,
     CodeCompletionString *CompletionString,
-    CodeCompletionOperatorKind KnownOperatorKind, NullTerminatedStringRef BriefDocComment,
+    CodeCompletionOperatorKind KnownOperatorKind,
+    NullTerminatedStringRef BriefDocComment,
     CodeCompletionResultType ResultType,
     ContextFreeNotRecommendedReason NotRecommended,
     CodeCompletionDiagnosticSeverity DiagnosticSeverity,
@@ -151,11 +152,10 @@ ContextFreeCodeCompletionResult::createPatternOrBuiltInOperatorResult(
   }
   return new (Sink.getAllocator()) ContextFreeCodeCompletionResult(
       Kind, /*AssociatedKind=*/0, KnownOperatorKind, /*MacroRoles=*/{},
-      /*IsSystem=*/false, /*HasAsyncAlternative=*/false,
-      CompletionString,
+      /*IsSystem=*/false, /*HasAsyncAlternative=*/false, CompletionString,
       /*ModuleName=*/"", BriefDocComment,
-      /*AssociatedUSRs=*/{}, ResultType, NotRecommended, DiagnosticSeverity,
-      DiagnosticMessage,
+      /*AssociatedUSRs=*/{}, /*SwiftUSR=*/"", ResultType, NotRecommended,
+      DiagnosticSeverity, DiagnosticMessage,
       getCodeCompletionResultFilterName(CompletionString, Sink.getAllocator()),
       NameForDiagnostics);
 }
@@ -173,8 +173,8 @@ ContextFreeCodeCompletionResult::createKeywordResult(
       CodeCompletionResultKind::Keyword, static_cast<uint8_t>(Kind),
       CodeCompletionOperatorKind::None, /*MacroRoles=*/{},
       /*IsSystem=*/false, /*HasAsyncAlternative=*/false, CompletionString,
-      /*ModuleName=*/"", BriefDocComment,
-      /*AssociatedUSRs=*/{}, ResultType, ContextFreeNotRecommendedReason::None,
+      /*ModuleName=*/"", BriefDocComment, /*AssociatedUSRs=*/{},
+      /*SwiftUSR=*/"", ResultType, ContextFreeNotRecommendedReason::None,
       CodeCompletionDiagnosticSeverity::None, /*DiagnosticMessage=*/"",
       getCodeCompletionResultFilterName(CompletionString, Sink.getAllocator()),
       /*NameForDiagnostics=*/"");
@@ -191,11 +191,10 @@ ContextFreeCodeCompletionResult::createLiteralResult(
   return new (Sink.getAllocator()) ContextFreeCodeCompletionResult(
       CodeCompletionResultKind::Literal, static_cast<uint8_t>(LiteralKind),
       CodeCompletionOperatorKind::None, /*MacroRoles=*/{},
-      /*IsSystem=*/false, /*HasAsyncAlternative=*/false,
-      CompletionString,
-      /*ModuleName=*/"",
-      /*BriefDocComment=*/"",
-      /*AssociatedUSRs=*/{}, ResultType, ContextFreeNotRecommendedReason::None,
+      /*IsSystem=*/false, /*HasAsyncAlternative=*/false, CompletionString,
+      /*ModuleName=*/"", /*BriefDocComment=*/"",
+      /*AssociatedUSRs=*/{}, /*SwiftUSR=*/"", ResultType,
+      ContextFreeNotRecommendedReason::None,
       CodeCompletionDiagnosticSeverity::None, /*DiagnosticMessage=*/"",
       getCodeCompletionResultFilterName(CompletionString, Sink.getAllocator()),
       /*NameForDiagnostics=*/"");
@@ -207,7 +206,6 @@ getDeclNameForDiagnostics(const Decl *D, CodeCompletionResultSink &Sink) {
     llvm::SmallString<64> Name;
     llvm::raw_svector_ostream NameOS(Name);
     NameOS << "'";
-    llvm::SmallString<64> Scratch;
     VD->getName().printPretty(NameOS);
     NameOS << "'";
     return NullTerminatedStringRef(NameOS.str(), Sink.getAllocator());
@@ -222,7 +220,7 @@ ContextFreeCodeCompletionResult::createDeclResult(
     const Decl *AssociatedDecl, bool HasAsyncAlternative,
     NullTerminatedStringRef ModuleName, NullTerminatedStringRef BriefDocComment,
     ArrayRef<NullTerminatedStringRef> AssociatedUSRs,
-    CodeCompletionResultType ResultType,
+    NullTerminatedStringRef SwiftUSR, CodeCompletionResultType ResultType,
     ContextFreeNotRecommendedReason NotRecommended,
     CodeCompletionDiagnosticSeverity DiagnosticSeverity,
     NullTerminatedStringRef DiagnosticMessage) {
@@ -234,8 +232,8 @@ ContextFreeCodeCompletionResult::createDeclResult(
       CodeCompletionResultKind::Declaration,
       static_cast<uint8_t>(getCodeCompletionDeclKind(AssociatedDecl)),
       CodeCompletionOperatorKind::None, getCompletionMacroRoles(AssociatedDecl),
-      getDeclIsSystem(AssociatedDecl), HasAsyncAlternative,
-      CompletionString, ModuleName, BriefDocComment, AssociatedUSRs, ResultType,
+      getDeclIsSystem(AssociatedDecl), HasAsyncAlternative, CompletionString,
+      ModuleName, BriefDocComment, AssociatedUSRs, SwiftUSR, ResultType,
       NotRecommended, DiagnosticSeverity, DiagnosticMessage,
       getCodeCompletionResultFilterName(CompletionString, Sink.getAllocator()),
       /*NameForDiagnostics=*/getDeclNameForDiagnostics(AssociatedDecl, Sink));
@@ -315,7 +313,8 @@ ContextFreeCodeCompletionResult::getCodeCompletionDeclKind(const Decl *D) {
   case DeclKind::OpaqueType:
   case DeclKind::BuiltinTuple:
   case DeclKind::MacroExpansion:
-  case DeclKind::Using:
+  case DeclKind::FileDefault:
+  case DeclKind::HiddenTypeLayoutInfo:
     llvm_unreachable("not expecting such a declaration result");
   case DeclKind::Module:
     return CodeCompletionDeclKind::Module;
@@ -436,11 +435,23 @@ ContextFreeCodeCompletionResult::calculateContextualTypeRelation(
 
 // MARK: - CodeCompletionResult
 
+const Decl *CodeCompletionResult::getAssociatedDecl() const {
+  if (auto *Ctx = dyn_cast_if_present<ASTContext *>(DeclOrCtx)) {
+    auto SwiftUSR = ContextFree.getSwiftUSR();
+    if (SwiftUSR.empty())
+      return nullptr;
+
+    DeclOrCtx = Demangle::getDeclForUSR(*Ctx, SwiftUSR);
+  }
+
+  return dyn_cast_if_present<const Decl *>(DeclOrCtx);
+}
+
 CodeCompletionResult *
 CodeCompletionResult::withFlair(CodeCompletionFlair NewFlair,
                                 CodeCompletionResultSink &Sink) const {
   return new (*Sink.Allocator)
-      CodeCompletionResult(ContextFree, SemanticContext, NewFlair,
+      CodeCompletionResult(ContextFree, DeclOrCtx, SemanticContext, NewFlair,
                            NumBytesToErase, TypeDistance, NotRecommended);
 }
 
@@ -449,9 +460,9 @@ CodeCompletionResult::withContextFreeResultSemanticContextAndFlair(
     const ContextFreeCodeCompletionResult &NewContextFree,
     SemanticContextKind NewSemanticContext, CodeCompletionFlair NewFlair,
     CodeCompletionResultSink &Sink) const {
-  return new (*Sink.Allocator)
-      CodeCompletionResult(NewContextFree, NewSemanticContext, NewFlair,
-                           NumBytesToErase, TypeDistance, NotRecommended);
+  return new (*Sink.Allocator) CodeCompletionResult(
+      NewContextFree, DeclOrCtx, NewSemanticContext, NewFlair, NumBytesToErase,
+      TypeDistance, NotRecommended);
 }
 
 std::pair<CodeCompletionDiagnosticSeverity, NullTerminatedStringRef>

@@ -55,8 +55,6 @@ class G<T> {
   @_specialize(where T == S<T>)
   // expected-error@-1 {{cannot build rewrite system for generic signature; concrete type nesting limit exceeded}}
   // expected-note@-2 {{failed rewrite rule is τ_0_0.[concrete: S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<τ_0_0>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>] => τ_0_0}}
-  // expected-error@-3 {{too few generic parameters are specified in '_specialize' attribute (got 0, but expected 1)}}
-  // expected-note@-4 {{missing constraint for 'T' in '_specialize' attribute}}
   @_specialize(where T == Int, U == Int) // expected-error{{cannot find type 'U' in scope}}
 
   func noGenericParams() {}
@@ -200,7 +198,7 @@ public func funcWithComplexSpecializeRequirements<T: ProtocolWithDep>(t: T) -> I
   return 55555
 }
 
-public protocol Proto: class {
+public protocol Proto: AnyObject {
 }
 
 @_specialize(where T: _RefCountedObject)
@@ -266,6 +264,12 @@ struct OuterStruct<S> {
 @_specialize(exported: true, where S: _TrivialAtMost(64))
 @inline(never)
 public func copy2<S>(_ t: S, s: inout S) -> S where S: P{
+  return s
+}
+
+@_specialize(where S: _TrivialAtMost(64))
+@inline(never)
+public func copy2NonExported<S>(_ s: S) -> S where S: P {
   return s
 }
 
@@ -404,6 +408,23 @@ public func twoGenericParams2<T, U>(_ t: T, u: U) -> (T, U) {
 @specialized(where T == Int) // expected-error{{trailing 'where' clause in 'specialized' attribute of non-generic function 'nonGenericParam2(x:)'}}
 func nonGenericParam2(x: Int) {}
 
+// 'exported:' needs the ExtendedSpecializedAttribute feature.
+// expected-error@+2 {{unsupported parameter exported in 'specialized attribute'}}
+// expected-error@+1 {{expected declaration}}
+@specialized(exported: false, where T == Int)
+public func exportedFalse<T>(_ t: T) {}
+
+// expected-error@+2 {{unsupported parameter kind in 'specialized attribute'}}
+// expected-error@+1 {{expected declaration}}
+@specialized(kind: full, where T == Int)
+public func unsupportedKind<T>(_ t: T) {}
+
 @_specialize(where T == Int)
 @_specialize(where T == Int)
 func genericParamDuplicate<T>(t: T) {}
+
+struct GG<T: P> {}
+
+// expected-error@+1 {{type 'String' does not conform to protocol 'P'}}
+@_specialize(where T == GG<String>)
+func genericArgInvalidSpecialize<T>(t: T) {}

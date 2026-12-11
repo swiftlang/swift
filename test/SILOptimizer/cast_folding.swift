@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -O -Xllvm -sil-print-types -Xllvm -sil-disable-pass=function-signature-opts -emit-sil %s | %FileCheck %s
+// RUN: %target-swift-frontend -O -Xllvm -sil-print-types -Xllvm -sil-print-transform-blocks=false -Xllvm -sil-disable-pass=function-signature-opts -emit-sil %s | %FileCheck %s %if objc_interop %{ --check-prefixes=CHECK,CHECK-OBJC %} %else %{ --check-prefixes=CHECK,CHECK-NOOBJC %}
 
 // We want to check two things here:
 // - Correctness
@@ -230,9 +230,10 @@ func cast42(_ p: P) -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding5test0SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "a", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test0() -> Bool {
   return cast0(A())
@@ -241,9 +242,10 @@ func test0() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding5test1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "a", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test1() -> Bool {
   return cast1(A())
@@ -251,9 +253,11 @@ func test1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding5test2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "a", argno 1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "ao"
+// CHECK-NEXT: %2 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %3 = struct $Bool
+// CHECK-NEXT: return %3
 @inline(never)
 func test2() -> Bool {
   return cast2(A())
@@ -261,9 +265,10 @@ func test2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding5test3SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "p", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test3() -> Bool {
   return cast3(A())
@@ -271,9 +276,10 @@ func test3() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding5test4SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "p", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test4() -> Bool {
   return cast4(A())
@@ -281,9 +287,10 @@ func test4() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding7test5_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test5_1() -> Bool {
     return cast5(B.self)
@@ -291,9 +298,10 @@ func test5_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding7test5_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test5_2() -> Bool {
     return cast5(AnyObject.self)
@@ -302,9 +310,10 @@ func test5_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding7test6_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test6_1() -> Bool {
     return cast6(B.self)
@@ -313,9 +322,10 @@ func test6_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding7test6_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test6_2() -> Bool {
     return cast6(AnyObject.self)
@@ -323,9 +333,10 @@ func test6_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding7test7_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test7_1() -> Bool {
     return cast7(B.self)
@@ -333,9 +344,10 @@ func test7_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding7test7_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test7_2() -> Bool {
     return cast7(AnyObject.self)
@@ -344,9 +356,10 @@ func test7_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding5test8SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "a", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test8() -> Bool {
   return cast8(A())
@@ -354,9 +367,11 @@ func test8() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding5test9SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "a", argno 1
+// FIXME: cast9's local variable "ao" is missing
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test9() -> Bool {
   return cast9(A())
@@ -364,9 +379,10 @@ func test9() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test10SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "p", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test10() -> Bool {
   return cast10(A())
@@ -374,9 +390,10 @@ func test10() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test11SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "p", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test11() -> Bool {
   return cast11(A())
@@ -384,9 +401,10 @@ func test11() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test12SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test12() -> Bool {
     return cast12(A.self)
@@ -395,9 +413,10 @@ func test12() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test13_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test13_1() -> Bool {
     return cast13(A.self)
@@ -405,9 +424,10 @@ func test13_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test13_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test13_2() -> Bool {
     return cast13(P.self)
@@ -415,6 +435,7 @@ func test13_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test13_3SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
+// FIXME: cast13's parameter "t" is missing
 // CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
 // CHECK-NEXT: %1 = struct $Bool
 // CHECK-NEXT: return %1
@@ -426,9 +447,10 @@ func test13_3() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test14_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test14_1() -> Bool {
     return cast14(A.self)
@@ -436,9 +458,10 @@ func test14_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test14_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test14_2() -> Bool {
     return cast14(P.self)
@@ -446,9 +469,10 @@ func test14_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test15_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test15_1() -> Bool {
     return cast15(A())
@@ -456,6 +480,7 @@ func test15_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test15_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
+// FIXME: cast15's parameter "t" is missing
 // CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
 // CHECK-NEXT: %1 = struct $Bool
 // CHECK-NEXT: return %1
@@ -466,9 +491,10 @@ func test15_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test16_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test16_1() -> Bool {
     return cast16(A())
@@ -476,6 +502,7 @@ func test16_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test16_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
+// FIXME: cast16's parameter "t" is missing
 // CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
 // CHECK-NEXT: %1 = struct $Bool
 // CHECK-NEXT: return %1
@@ -487,9 +514,10 @@ func test16_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test17_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test17_1() -> Bool {
     return cast17(A())
@@ -497,9 +525,10 @@ func test17_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test17_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test17_2() -> Bool {
     return cast17(A() as AnyObject)
@@ -507,9 +536,10 @@ func test17_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test18_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test18_1() -> Bool {
     return cast18(A())
@@ -517,9 +547,10 @@ func test18_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test18_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test18_2() -> Bool {
     return cast18(A() as AnyObject)
@@ -527,6 +558,7 @@ func test18_2() -> Bool {
 
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test19SbyF : $@convention(thin) () -> Bool
+// CHECK:         debug_value undef {{.*}}, let, name "t"
 // CHECK:         [[I1:%.*]] = integer_literal $Builtin.Int1, -1
 // CHECK:         [[B:%.*]] = struct $Bool ([[I1]]
 // CHECK:         return [[B]]
@@ -538,6 +570,8 @@ func test19() -> Bool {
 }
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test20_1SbyF : $@convention(thin) () -> Bool
+// CHECK: bb0
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
 @inline(never)
 func test20_1() -> Bool {
     return cast20(S.self)
@@ -545,9 +579,11 @@ func test20_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test20_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: debug_value (), let, name "t", argno 1, transform
+// CHECK-NEXT: %2 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %3 = struct $Bool
+// CHECK-NEXT: return %3
 @inline(never)
 func test20_2() -> Bool {
     return cast20(U())
@@ -556,9 +592,10 @@ func test20_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test21_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test21_1() -> Bool {
     return cast21(S.self)
@@ -566,6 +603,7 @@ func test21_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test21_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
+// FIXME: cast21's parameter "t" is missing
 // CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
 // CHECK-NEXT: %1 = struct $Bool
 // CHECK-NEXT: return %1
@@ -576,9 +614,10 @@ func test21_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test22_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "existential", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test22_1() -> Bool {
     return cast22(T.self)
@@ -586,15 +625,17 @@ func test22_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test22_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "existential", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test22_2() -> Bool {
     return cast22(S.self)
 }
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test23SbyF : $@convention(thin) () -> Bool
+// CHECK:         debug_value undef {{.*}}, let, name "concrete", argno 1
 // CHECK:         [[I0:%.*]] = integer_literal $Builtin.Int1, 0
 // CHECK:         [[B:%.*]] = struct $Bool ([[I0]]
 // CHECK:         return [[B]]
@@ -606,9 +647,10 @@ func test23() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test24_1SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "existential", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test24_1() -> Bool {
     return cast24(T.self)
@@ -616,9 +658,10 @@ func test24_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test24_2SbyF : $@convention(thin) () -> Bool
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "existential", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test24_2() -> Bool {
     return cast24(S.self)
@@ -626,6 +669,7 @@ func test24_2() -> Bool {
 
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test25SbyF : $@convention(thin) () -> Bool
+// CHECK:         debug_value undef {{.*}}, let, name "concrete", argno 1
 // CHECK:         [[I0:%.*]] = integer_literal $Builtin.Int1, 0
 // CHECK:         [[B:%.*]] = struct $Bool ([[I0]]
 // CHECK:         return [[B]]
@@ -637,9 +681,10 @@ func test25() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test26SbyF
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "existential", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test26() -> Bool {
     return cast26(T.self)
@@ -647,6 +692,7 @@ func test26() -> Bool {
 
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test27SbyF
+// CHECK:         debug_value undef {{.*}}, let, name "existential", argno 1
 // CHECK:         [[I0:%.*]] = integer_literal $Builtin.Int1, 0
 // CHECK:         [[B:%.*]] = struct $Bool ([[I0]]
 // CHECK:         return [[B]]
@@ -657,6 +703,7 @@ func test27() -> Bool {
 }
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test28_1SbyF
+// CHECK: debug_value undef {{.*}}, let, name "existential", argno 1
 // CHECK: checked_cast
 // CHECK: return
 @inline(never)
@@ -666,9 +713,10 @@ func test28_1() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test28_2SbyF
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "existential", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test28_2() -> Bool {
     return cast28(E.self)
@@ -676,9 +724,10 @@ func test28_2() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding8test28_3SbyF
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "existential", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 func test28_3() -> Bool {
     return cast28(F.self)
@@ -686,7 +735,10 @@ func test28_3() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test29SbyF
 // CHECK: bb0
-// CHECK: checked_cast
+// WITH Objective-C interop the source might contain a metatype
+// represented as an ObjC object, so the runtime cast is not eliminated.
+// CHECK-OBJC: checked_cast
+// CHECK-NOOBJC-NOT: checked_cast
 // CHECK: return
 @inline(never)
 func test29() -> Bool {
@@ -704,7 +756,10 @@ func test30() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test32SbyF
 // CHECK: bb0
-// CHECK: checked_cast
+// WITH Objective-C interop the source might contain a metatype
+// represented as an ObjC object, so the runtime cast is not eliminated.
+// CHECK-OBJC: checked_cast
+// CHECK-NOOBJC-NOT: checked_cast
 // CHECK: return
 @inline(never)
 func test32() -> Bool {
@@ -715,7 +770,10 @@ func test32() -> Bool {
 
 // CHECK-LABEL: sil hidden [noinline] @$s12cast_folding6test33SbyF
 // CHECK: bb0
-// CHECK: checked_cast
+// WITH Objective-C interop the source might contain a metatype
+// represented as an ObjC object, so the runtime cast is not eliminated.
+// CHECK-OBJC: checked_cast
+// CHECK-NOOBJC-NOT: checked_cast
 // CHECK: return
 @inline(never)
 func test33() -> Bool {
@@ -840,9 +898,10 @@ public func test37<T>(ah: T) {
 
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test38a{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 public func test38a() -> Bool {
   return cast38((1, 2))
@@ -850,9 +909,10 @@ public func test38a() -> Bool {
 
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test38b{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 public func test38b() -> Bool {
   return cast38((x: 1, y: 2))
@@ -860,9 +920,10 @@ public func test38b() -> Bool {
 
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test38c{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 public func test38c() -> Bool {
   return cast38((z: 1, y: 2))
@@ -870,9 +931,10 @@ public func test38c() -> Bool {
 
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test39a{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 public func test39a() -> Bool {
   return cast39((1, 2))
@@ -880,9 +942,10 @@ public func test39a() -> Bool {
 
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test39b{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, -1
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 public func test39b() -> Bool {
   return cast39((x: 1, y: 2))
@@ -890,9 +953,10 @@ public func test39b() -> Bool {
 
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test39c{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 public func test39c() -> Bool {
   return cast39((z: 1, y: 2))
@@ -900,29 +964,36 @@ public func test39c() -> Bool {
 
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test39d{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 public func test39d() -> Bool {
   return cast39((1, 2, 3))
 }
 
+// The `is` here now folds to a constant: SILGen emits a test_only cast, which
+// SimplifyCheckedCast can replace with a branch once the outcome is known, and
+// the branch then folds away.
+
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test40a{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// FIXME: Would love to fold this to just "true"
-// CHECK-NOT: return:
-// CHECK: unconditional_checked_cast_addr
+// CHECK: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NOT: checked_cast
 @inline(never)
 public func test40a() -> Bool {
   return cast40((1, A()))
 }
 
+// The `is` here now folds to a constant: SILGen emits a test_only cast, which
+// SimplifyCheckedCast can replace with a branch once the outcome is known, and
+// the branch then folds away.
+
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test40b{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// FIXME: Would love to fold this to just "true"
-// CHECK-NOT: return:
-// CHECK: unconditional_checked_cast_addr
+// CHECK: %1 = integer_literal $Builtin.Int1, -1
+// CHECK-NOT: checked_cast
 @inline(never)
 public func test40b() -> Bool {
   return cast40((1, AA()))
@@ -930,9 +1001,10 @@ public func test40b() -> Bool {
 
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test40c{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
-// CHECK-NEXT: %0 = integer_literal $Builtin.Int1, 0
-// CHECK-NEXT: %1 = struct $Bool
-// CHECK-NEXT: return %1
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "t", argno 1
+// CHECK-NEXT: %1 = integer_literal $Builtin.Int1, 0
+// CHECK-NEXT: %2 = struct $Bool
+// CHECK-NEXT: return %2
 @inline(never)
 public func test40c() -> Bool {
   return cast40((1, S()))
@@ -941,7 +1013,7 @@ public func test40c() -> Bool {
 // CHECK-LABEL: sil [noinline] @$s12cast_folding7test40d{{[_0-9a-zA-Z]*}}F
 // CHECK: bb0
 // CHECK-NOT: return
-// CHECK: checked_cast_addr_br take_always (Int, Any) in
+// CHECK: checked_cast_addr_br test_only (Int, Any) in
 @inline(never)
 public func test40d(_ a: Any) -> Bool {
   return cast40((1, a))
@@ -1033,8 +1105,10 @@ func cast<U, V>(_ u: U.Type) -> V? {
 }
 
 // CHECK-LABEL: sil [noinline] @{{.*}}testCastAnyObjectProtocolTo{{.*}}Type
-// CHECK: %0 = enum $Optional{{.*}}, #Optional.none!enumelt
-// CHECK-NEXT: return %0
+// CHECK: bb0
+// CHECK-NEXT: debug_value undef {{.*}}, let, name "u", argno 1
+// CHECK-NEXT: %1 = enum $Optional{{.*}}, #Optional.none!enumelt
+// CHECK-NEXT: return %1
 @inline(never)
 public func testCastAnyObjectProtocolToAnyObjectType() -> AnyObject.Type? {
   return cast(AnyObject.self)
@@ -1063,6 +1137,8 @@ func testCastToPForOptional<T>(_ t: T) -> Bool {
 }
 
 // CHECK-LABEL: // testCastToPForOptionalSuccess()
+// CHECK: debug_value {{.*}}, let, name "t"
+// CHECK: debug_value undef {{.*}}, let, name "t", argno 1
 // CHECK: [[RES:%.*]] = integer_literal $Builtin.Int1, -1
 // CHECK: [[RET:%.*]] = struct $Bool ([[RES]] : $Builtin.Int1)
 // CHECK: return [[RET]] : $Bool
@@ -1073,6 +1149,8 @@ public func testCastToPForOptionalSuccess() -> Bool {
 }
 
 // CHECK-LABEL: // testCastToPForOptionalFailure()
+// CHECK: debug_value {{.*}}, let, name "t"
+// CHECK: debug_value undef {{.*}}, let, name "t", argno 1
 // CHECK: [[RES:%.*]] = integer_literal $Builtin.Int1, 0
 // CHECK: [[RET:%.*]] = struct $Bool ([[RES]] : $Builtin.Int1)
 // CHECK: return [[RET]] : $Bool

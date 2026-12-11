@@ -27,9 +27,9 @@ address of the allocated memory.
 `alloc_stack` always allocates memory on the stack even for
 runtime-sized type.
 
-`alloc_stack` is a stack allocation instruction. See the section above
-on stack discipline. The corresponding stack deallocation instruction is
-`dealloc_stack`.
+`alloc_stack` is a stack allocation instruction. See [Stack
+Discipline](SIL.md#stack-discipline). The corresponding stack deallocation
+instruction is `dealloc_stack`.
 
 The `dynamic_lifetime` attribute specifies that the initialization and
 destruction of the stored value cannot be verified at compile time. This
@@ -68,9 +68,9 @@ Allocates uninitialized memory on the stack for a value pack of the
 given type, which must be a pack type. The result of the instruction is
 the address of the allocated memory.
 
-`alloc_pack` is a stack allocation instruction. See the section above on
-stack discipline. The corresponding stack deallocation instruction is
-`dealloc_pack`.
+`alloc_pack` is a stack allocation instruction. See [Stack
+Discipline](SIL.md#stack-discipline). The corresponding stack deallocation
+instruction is `dealloc_pack`.
 
 ### alloc_pack_metadata
 
@@ -81,9 +81,9 @@ sil-instruction ::= 'alloc_pack_metadata' $()
 Inserted as the last SIL lowering pass of IRGen, indicates that the next
 instruction may have on-stack pack metadata allocated on its behalf.
 
-Notionally, `alloc_pack_metadata` is a stack allocation instruction. See
-the section above on stack discipline. The corresponding stack
-deallocation instruction is `dealloc_pack_metadata`.
+Notionally, `alloc_pack_metadata` is a stack allocation instruction. See [Stack
+Discipline](SIL.md#stack-discipline). The corresponding stack deallocation
+instruction is `dealloc_pack_metadata`.
 
 Only valid in Lowered SIL.
 
@@ -507,10 +507,15 @@ Marks the deallocation of the stack space for an `alloc_ref [stack]`.
 ### dealloc_ref
 
 ```
-sil-instruction ::= 'dealloc_ref' sil-operand
+sil-instruction ::= 'dealloc_ref'
+                      ('[' 'tail_elems' sil-type '*' sil-operand ']')*
+                      sil-operand
 
 dealloc_ref %0 : $T
+dealloc_ref [tail_elems $E * %1 : $Builtin.Int64] %0 : $T
 // $T must be a class type
+// $E is the type of the tail-allocated elements
+// %1 must be of a builtin integer type
 ```
 
 Deallocates an uninitialized class type instance, bypassing the
@@ -518,6 +523,13 @@ reference counting mechanism.
 
 The type of the operand must match the allocated type exactly, or else
 undefined behavior results.
+
+The optional `tail_elems` attributes specify the element types and element
+counts of the tail-allocated arrays, which must be the ones the instance was
+allocated with, in the same order, so that the deallocation can pass the
+allocation's size (and, with typed allocation, its type ID). The
+count-operand must be of a builtin integer type. The `tail_elems` attributes
+are required for a class with `@_tailAllocated` in Embedded Swift.
 
 The instance must have a retain count of one.
 
@@ -570,10 +582,11 @@ SILLocation.
 ### debug_value
 
 ```
-sil-instruction ::= debug_value sil-debug-value-option* sil-operand (',' debug-var-attr)* advanced-debug-var-attr* (',' 'expr' debug-info-expr)?
-sil-debug-value-option ::= [poison]
+sil-instruction ::= debug_value sil-debug-value-option* sil-operand (',' debug-var-attr)* advanced-debug-var-attr* (',' 'expr' debug-info-expr)? (',' 'transform' debug-transform-block)?
 sil-debug-value-option ::= [moveable_value_debuginfo]
 sil-debug-value-option ::= [trace]
+
+debug-transform-block ::= '{' sil-basic-block '}'
 
 debug_value %1 : $Int
 ```
@@ -602,15 +615,6 @@ variable that is being described, including the name of the variable.
 For function and closure arguments `argno` is the number of the function
 argument starting with 1. A compiler-generated source variable will be
 marked `implicit` and optimizers are free to remove it even in -Onone.
-
-If the '[poison]' flag is set, then all references within this debug
-value will be overwritten with a sentinel at this point in the program.
-This is used in debug builds when shortening non-trivial value lifetimes
-to ensure the debugger cannot inspect invalid memory. `debug_value`
-instructions with the poison flag are not generated until OSSA is
-lowered. They are not expected to be serialized within the module, and
-the pipeline is not expected to do any significant code motion after
-lowering.
 
 ```
 advanced-debug-var-attr ::= '(' 'name' string-literal (',' sil-instruction-source-info)? ')'
@@ -645,28 +649,12 @@ It means: "You can get the value of source variable 'x' by
 *dereferencing* SSA value `%a`". The `op_deref` is a SIL DIExpression
 operator that represents "dereference". If there are multiple SIL
 DIExpression operators (or arguments), they are evaluated from left to
-right:
-
-```
-debug_value %b : $**Int, name "y", expr op_deref:op_deref
-```
-
-In the snippet above, two `op_deref` operators will be applied on SSA
-value `%b` sequentially.
+right.
 
 Note that normally when the SSA value has an address type, there will be
-a `op_deref` in the SIL DIExpression. Because there is no pointer in
-Swift so you always need to dereference an address-type SSA value to get
-the value of a source variable. However, if the SSA value is a
-`alloc_stack`, the `debug_value` is used to indicate the *declaration*
-of a source variable. Or, you can say, used to specify the location
-(memory address) of the source variable. Therefore, we don't need to
-add a `op_deref` in this case:
-
-```
-%a = alloc_stack $Int, ...
-debug_value %a : $*Int, name "my_var"
-```
+a `op_deref` in the SIL DIExpression, as there is no address types in
+Swift source code. There can only be one `op_deref`, as double address types
+don't exist in SIL.
 
 The `op_fragment` operator is used to specify the SSA value of a
 specific field in an aggregate-type source variable. This SIL
@@ -705,6 +693,18 @@ It is worth noting that a SIL DIExpression is similar to
 LLVM debug info metadata. While LLVM represents `!DIExpression` are a
 list of 64-bit integers, SIL DIExpression can have elements with various
 types, like AST nodes or strings.
+
+A `debug_value` can have an attached **transform block**: a standalone `SILBasicBlock` containing SIL instructions that describe how to reconstruct the variable's value. See [DebugBasicBlocks.md](DebugBasicBlocks.md) for the full design.
+
+```
+debug_value undef : $Builtin.Int64, let, name "x", type $Int, expr op_fragment:#Int._value, transform {
+bb0:
+  %0 = integer_literal $Builtin.Int64, 42
+  return %0 : $Builtin.Int64
+}
+```
+
+When both a transform block and a DIExpression are present, the transform block is evaluated first.
 
 The `[trace]` flag is available for compiler unit testing. It is not
 produced during normal compilation. It is used combination with internal
@@ -832,7 +832,7 @@ load-ownership-kind ::= 'take'
 ```
 
 Loads the value at address `%0` from memory. `T` must be a loadable
-type. This does not affect the reference count, if any, of the loaded
+type. An unqualified load does not affect the reference count, if any, of the loaded
 value; the value must be retained explicitly if necessary. It is
 undefined behavior to load from uninitialized memory or to load from an
 address that points to deallocated storage.
@@ -840,8 +840,8 @@ address that points to deallocated storage.
 In OSSA the ownership kind specifies how to handle ownership:
 -  **trivial**: the loaded value is trivial and no further action must be taken
                 than to load the raw bits of the value
--  **copy**: the loaded value is copied and the original value stays in the
-             memory location.
+-  **copy**: the loaded value is copied (e.g., retained) and the original value
+                stays in the memory location.
 -  **take**: the value is _moved_ from the memory location without copying.
              After the `load`, the memory location remains uninitialized.
 
@@ -873,9 +873,10 @@ In OSSA the ownership kind specifies how to handle ownership:
 ### load_borrow
 
 ```
-sil-instruction ::= 'load_borrow' sil-value
+sil-instruction ::= 'load_borrow' sil-value (',' 'value_hint' sil-operand)?
 
 %1 = load_borrow %0 : $*T
+%3 = load_borrow %0 : $*T, value_hint %2 : $T
 // $T must be a loadable type
 ```
 
@@ -887,6 +888,30 @@ instruction. All [load_borrow](#load_borrow) instructions must be paired
 with exactly one [end_borrow](#end_borrow) instruction along any path
 through the program. Until [end_borrow](#end_borrow), it is illegal to
 invalidate or store to `%0`.
+
+The optional `value_hint` operand states that the loaded value is exactly
+the value of the `value_hint` operand (`%2`), i.e. memory location `%0`
+contains `%2` at the point of the `load_borrow`. Its type must match the
+result type of the `load_borrow`.
+
+This is useful if the `load_borrow` cannot be replaced by the `value_hint`
+in OSSA, because that would violate ownership rules. For example, if the
+`value_hint` is consumed (e.g. by a `store`) before the `load_borrow`:
+
+```
+store %2 to [init] %0 : $*T      // consumes %2
+...
+%3 = load_borrow %0 : $*T, value_hint %2 : $T
+```
+
+The `value_hint` operand is not an ownership use: it does not require
+`%2` to be alive at the `load_borrow` and does not extend its lifetime.
+However, `%2` must dominate the `load_borrow`.
+
+Once OSSA is lowered, the `load_borrow` is replaced by the `value_hint`
+instead of being lowered to a `load`.
+
+The `value_hint` is purely an optimization hint and can always be dropped.
 
 ### store_borrow
 
@@ -1032,7 +1057,7 @@ extend_lifetime %0 : $X
 ```
 
 Indicates that a value's linear lifetime extends to this point.
-Inserted by OSSALifetimeCompletion(AvailabilityBoundary) in order to
+Inserted by OSSACompleteLifetime(AvailabilityBoundary) in order to
 provide the invariant that a value is either consumed OR has an
 `extend_lifetime` user on all paths and furthermore that all
 uses are within the boundary defined by that set of instructions (the
@@ -1064,43 +1089,49 @@ a sequence that also correctly destroys the current value.
 This instruction is only valid in Raw SIL and is rewritten as
 appropriate by the definitive initialization pass.
 
-### assign_by_wrapper
+### assign_or_init 
 
 ```
-sil-instruction ::= 'assign_by_wrapper' sil-operand 'to' mode? sil-operand ',' 'init' sil-operand ',' 'set' sil-operand
+sil-instruction ::= 'assign_or_init' mode? attached-property ',' self-or-local ',' sil-operand ',' 'value' ',' sil-operand ',' 'init' sil-operand ',' 'set' sil-operand
 
-mode ::= '[init]' | '[assign]' | '[assign_wrapped_value]'
+mode ::= '[init]' | '[assign]'
+attached-property ::= '#' sil-decl-ref
+self-or-local ::= 'self' | 'local'
 
-assign_by_wrapper %0 : $S to %1 : $*T, init %2 : $F, set %3 : $G
-// $S can be a value or address type
-// $T must be the type of a property wrapper.
-// $F must be a function type, taking $S as a single argument (or multiple arguments in case of a tuple) and returning $T
-// $G must be a function type, taking $S as a single argument (or multiple arguments in case of a tuple) and without a return value
+// Nominal Context:
+assign_or_init #MyStruct.x, self %A, value %V, init %I, set %S
+// Local Context (only emitted with compiler synthesized thunks currently):   
+assign_or_init #x, local %L, value %V, init %I, set %S
 ```
 
-Similar to the [assign](#assign) instruction, but the assignment is done
-via a delegate.
+Assigns or initializes a computed property with an attached init accessor. 
+This instruction is emitted during SILGen without an explicit mode. 
+The definitive initialization (DI) pass resolves the mode and rewrites
+the instruction accordingly:
 
-Initially the instruction is created with no mode. Once the mode is
-decided (by the definitive initialization pass), the instruction is
-lowered as follows:
+- `[init]`: In this mode, the init accessor `%I` is called with `%V` 
+as an argument. 
+- `[assign]`: In this mode, the setter function `%S` is called with `%V`
+as an argument.
 
-If the mode is `initialization`, the function `%2` is called with `%0`
-as argument. The result is stored to `%1`. In case of an address type,
-`%1` is simply passed as a first out-argument to `%2`.
+This instruction is only valid in Raw SIL and is rewritten as appropriate by
+the DI pass.
 
-The `assign` mode works similar to `initialization`, except that the
-destination is "assigned" rather than "initialized". This means that
-the existing value in the destination is destroyed before the new value
-is stored.
-
-If the mode is `assign_wrapped_value`, the function `%3` is called with
-`%0` as argument. As `%3` is a setter (e.g. for the property in the
-containing nominal type), the destination address `%1` is not used in
-this case.
-
-This instruction is only valid in Raw SIL and is rewritten as
-appropriate by the definitive initialization pass.
+Operand Roles:
+- `attached-property`: The property being written to. For nominal contexts, this 
+refers to a property with an attached init accessor (e.g. `#MyStruct.x`). For local 
+contexts, it refers to a local variable name (e.g. `#x`).
+- `self-or-local`: 
+  - `self %A`: Refers to the instance of the type that owns the property with the 
+  attached init accessor.
+  - `local %L`: Indicates the assignment is to a local variable (`%L`) rather than 
+  a property of a nominal type. While init accessors are not currently available to be 
+  used in local contexts in user-authored code, the compiler can synthesize an `assign_or_init`
+  in local contexts using an init accessor thunk in special cases.
+- `value %V`: The input value passed to either the `init` or `set` function, depending on 
+the selected DI mode.
+- `init %I`: A partially applied function implementing the property's init accessor.
+- `set %S`: A partially applied function implementing the property's setter.
 
 ### mark_uninitialized
 
@@ -1192,6 +1223,49 @@ It is expected that the `init-case` is passed some sort of storage and
 the `set` case is passed `self`.
 
 This is only valid in Raw SIL.
+
+### unchecked_ownership
+
+```
+sil-instruction ::= 'unchecked_ownership' sil-operand (',' 'forwarding' ':' sil-value-ownership-kind)?
+
+%1 = unchecked_ownership %0 : $T
+%2 = unchecked_ownership %0 : $T, forwarding: @none
+```
+
+Produces a value `%1` which is the same value as the operand `%0` but
+"breaks" the ownership chain between the two. The operand is not an ownership
+use (it is a non-use, like a type-dependent operand), so the ownership verifier
+and OSSA utilities, like liveness computations, don't connect uses of the
+result with the operand. In particular, uses of the result are not required to
+be within the lifetime or borrow scope of the operand.
+
+The ownership of the result is the forwarding ownership kind of the
+instruction. By default it's the ownership kind of the operand. It can be set
+explicitly with the `forwarding:` attribute, e.g. `@none` to make the result
+a value without ownership, even if its type is not trivial.
+
+The instruction is only valid in OSSA.
+
+It's the responsibility of the code which creates `unchecked_ownership` to
+ensure that the program is still correct after the ownership model eliminator
+replaced the result with the operand. In particular, the result must only be
+used at places where the value is known to be alive at runtime, even if it is
+not alive in terms of OSSA (e.g. because it's still stored in memory).
+
+How `unchecked_ownership` can be used depends on the forwarding ownership:
+
+* With `@none` forwarding, the result is a value without ownership, which has
+  no lifetime or scope which OSSA utilities and optimizations have to respect.
+
+* With `@guaranteed` or `@owned` forwarding, the result has a lifetime or
+  borrow scope which is not connected with the operand. OSSA optimizations
+  cannot handle this correctly. Therefore, it's only used in raw SIL, in cases
+  where the ownership cannot be resolved until a mandatory pass runs. For
+  example, SILGen produces the result of a borrow accessor inside a local borrow
+  scope and uses `unchecked_ownership` to return it outside that scope. A
+  mandatory pass then removes the `unchecked_ownership` and introduces a
+  `return_borrow`.
 
 ### copy_addr
 
@@ -1387,7 +1461,7 @@ arg.1 = a
 ### index_addr
 
 ```
-sil-instruction ::= 'index_addr' ('[' 'stack_protection' ']')? sil-operand ',' sil-operand
+sil-instruction ::= 'index_addr' ('[' 'stack_protection' ']')? ('[' 'projection' ']')? sil-operand ',' sil-operand
 
 %2 = index_addr %0 : $*T, %1 : $Builtin.Int<n>
 // %0 must be of an address type $*T
@@ -1407,6 +1481,16 @@ array.
 
 The `stack_protection` flag indicates that stack protection is done for
 the pointer origin.
+
+The `projection` flag indicates that this instruction projects an element
+address from an array base address, as opposed to being used for general
+pointer arithmetic. When this flag is set, the result address can only
+reach the single element at the given index — it is not possible to chain
+multiple `index_addr` instructions to reach other array elements from the
+result. Without this flag, the result may be used as the base of another
+`index_addr`, allowing arithmetic across element boundaries (e.g. an
+`index_addr` with index 1 followed by an `index_addr` with index 2 reaches
+the element at offset 3).
 
 ### tail_addr
 
@@ -1504,7 +1588,7 @@ operation. `%in_token` must be the result of `bind_memory` or
 ### begin_access
 
 ```
-sil-instruction ::= 'begin_access' '[' sil-access ']' '[' sil-enforcement ']' '[no_nested_conflict]'? '[builtin]'? sil-operand ':' sil-type
+sil-instruction ::= 'begin_access' '[' sil-access ']' '[' sil-enforcement ']' '[no_nested_conflict]'? '[builtin]'? '[unresolved]'? sil-operand ':' sil-type
 sil-access ::= init
 sil-access ::= read
 sil-access ::= modify
@@ -1535,10 +1619,15 @@ these instructions; they can only be applied to the result of a
 `begin_access` on them. For now, this rule will be conditional based on
 compiler settings and the SIL stage.
 
-An access is ended with a corresponding `end_access`. Accesses must be
-uniquely ended on every control flow path which leads to either a
-function exit or back to the `begin_access` instruction. The set of
-active accesses must be the same on every edge into a basic block.
+An access is ended with a corresponding `end_access`. Accesses must be uniquely
+ended on every control flow path which leads to either a function exit or back
+to the `begin_access` instruction. The set of active accesses must be the same
+on every edge into a basic block. However, in raw SIL, the instruction may carry
+the `[unresolved]` flag, indicating that the lifetime of the access and/or
+values dependent on the access has not yet been finalized, in which case the
+`end_access` instructions are either absent or not in their final positions.
+This is only possible in raw SIL emitted from SILGen prior to lifetime
+resolution.
 
 An `init` access takes uninitialized memory and initializes it. It must
 always use `static` enforcement.
@@ -2091,7 +2180,7 @@ Checks whether %0 is the address of a unique reference to a memory object.
 Returns 1 if the strong reference count is 1, and 0 if the strong reference
 count is greater than 1.
 
-A discussion of the semantics can be found in the [ARC Optimization](ARC-Optimization.md) document.
+A discussion of the semantics can be found in the [ARC Optimization](ARCOptimization.md) document.
 
 ### begin_cow_mutation
 
@@ -2456,6 +2545,28 @@ Performs Objective-C method dispatch using `objc_msgSend()`.
 
 Objective-C method calls are never candidates for de-virtualization.
 
+### com_method
+
+```
+sil-instruction ::= 'com_method' sil-operand ',' sil-decl-ref ',' sil-type
+
+%method = com_method %self : $@opened(1, any P) Self, #P.method,
+    $@convention(com_method) (@guaranteed @opened(1, any P) Self) -> ()
+```
+
+Looks up an instance requirement in a COM interface's vtable. The receiver is
+an archetype constrained to the declaring interface or an interface that
+inherits from it; it may be a value or an address. Extension helpers do not
+occupy interface vtable slots and cannot be referenced by this instruction.
+
+The result is a context-free function with the `com_method` convention. A
+lookup does not consume its receiver. The receiver remains the final SIL
+argument when applying the resulting function.
+
+The lookup carries type-dependent operands for opened archetypes in both its
+receiver type and its result type. A generic callee type can omit the receiver's
+opened archetype, so the result type alone does not determine these dependencies.
+
 ### super_method
 
 ```
@@ -2586,7 +2697,7 @@ with these generic substitutions applied.
 ### begin_apply
 
 ```
-sil-instruction ::= 'begin_apply' '[nothrow]'? sil-value
+sil-instruction ::= 'begin_apply' '[unresolved]'? '[nothrow]'? sil-value
                       sil-apply-substitution-list?
                       '(' (sil-value (',' sil-value)*)? ')'
                       ':' sil-type
@@ -2648,8 +2759,13 @@ begin_apply %0() : $@yield_once () -> (@yields Float, Int)
 Normal results of a coroutine are produced by the corresponding
 `end_apply` instruction.
 
-A `begin_apply` must be uniquely either ended or aborted before exiting
-the function or looping to an earlier portion of the function.
+A `begin_apply` must be uniquely either ended or aborted before exiting the
+function or looping to an earlier portion of the function. However, in raw SIL,
+the instruction may carry the `[unresolved]` flag, indicating that the lifetime
+of the yielded result(s) and/or values dependent on the result(s) has not yet
+been finalized, in which case the `end_apply` and `abort_apply` instructions are
+either absent or not in their final positions. This is only possible in raw SIL
+emitted from SILGen prior to lifetime resolution.
 
 When throwing coroutines are supported, there will need to be a
 `try_begin_apply` instruction.
@@ -2777,7 +2893,7 @@ will be an `@isolated(any)` function type.
 
 **Ownership Semantics of Closure Context during Invocation**: By
 default, an escaping `partial_apply` (`partial_apply` without
-`[on_stack]]` creates a closure whose invocation takes ownership of the
+`[on_stack]`) creates a closure whose invocation takes ownership of the
 context, meaning that a call implicitly releases the closure.
 
 If the `partial_apply` is marked with the flag `[callee_guaranteed]`,
@@ -2801,6 +2917,15 @@ signature). Instead:
     by other instruction independently of the `partial_apply`. The
     lifetime of the stack context of a `partial_apply [on_stack]` must
     be terminated with a `dealloc_stack`.
+
+    The context of a `partial_apply [on_stack] [called_at_most_once]`
+    owns the values that the closure consumes. This includes the values
+    that are passed directly and the noncopyable address-only values that
+    are passed as `@in` arguments. The `partial_apply` consumes such an 
+    `@in` argument, which leaves its memory uninitialized, and the caller
+    has nothing left to destroy. Like any other on-stack context, it
+    borrows the values that the closure doesn't consume, whether or not
+    they are Copyable.
 2.  If the `partial_apply` has an escaping function type (not
     `[on_stack]`) then the closure context will be heap allocated with a
     retain count of 1. Any closed over parameters (except for `@inout`
@@ -2946,6 +3071,12 @@ sil-instruction ::= 'existential_metatype' sil-type ',' sil-operand
 
 Obtains the metatype of the concrete value referenced by the existential
 container referenced by `%0`.
+
+For a COM existential, the result type must be `Any.Type`. The operation
+queries `ISwiftObject` for native class metadata, falling back to the static
+COM existential metadata when no valid Swift identity is available. It borrows
+its operand but may execute foreign code, retain, and release references; it
+must not be treated as a read-only metadata projection.
 
 ### objc_protocol
 
@@ -3236,7 +3367,7 @@ This instruction is _not_ available in OSSA.
 ### destroy_value
 
 ```
-sil-instruction ::= 'destroy_value' '[dead_end]'? '[poison]'? sil-operand
+sil-instruction ::= 'destroy_value' '[dead_end]'? sil-operand
 
 destroy_value %0 : $A
 ```
@@ -3579,8 +3710,11 @@ b_dest(%b : $String):
 
 An address-only enum can be tested by branching on it using the
 [switch_enum_addr](#switch_enum_addr) terminator. Its value can then be
-taken by destructively projecting the enum value with
-[unchecked_take_enum_data_addr](#unchecked_take_enum_data_addr):
+taken by projecting the enum value with
+[unchecked_take_enum_data_addr](#unchecked_take_enum_data_addr),
+[unchecked_borrow_enum_data_addr](#unchecked_borrow_enum_data_addr),
+[unchecked_inplace_enum_data_addr](#unchecked_inplace_enum_data_addr),
+:
 
 ```
 enum Foo<T> { case A(T), B(String) }
@@ -3718,12 +3852,53 @@ value referenced by the result address valid. In these cases, the enum
 memory cannot be reinitialized as an enum until the payload has also
 been invalidated.
 
+### unchecked_borrow_enum_data_addr
+
+```
+sil-instruction ::= 'unchecked_borrow_enum_data_addr' sil-operand ',' sil-decl-ref 'in' sil-operand
+
+%2 = unchecked_borrow_enum_data_addr %0 : $*U, #U.DataCase!enumelt in %1
+// $U must be an enum type
+// #U.DataCase must be a case of enum $U with data
+// %1 must be the address of an uninitialized memory location of type $*U
+// %2 will be of address type $*T for the data type of case U.DataCase
+```
+
+Borrows the address of the payload for the given enum `case` in-place in
+memory. It is undefined behavior if the referenced enum does not contain
+a value of the given `case`.
+
+A valid enum value must exist at the `%0` address when the instruction executes.
+The representation of the value may be bitwise-copied into the scratch space
+parameter `%1` if necessary. `%1` must be uninitialized prior to the instruction's
+execution, and neither `%0` or `%1` may be modified or deallocated while the result
+of the instruction is in use. The result address also must not be written through
+or deallocated. The memory at `%0` is not modified by the instruction.
+
+### unchecked_inplace_enum_data_addr
+
+```
+sil-instruction ::= 'unchecked_inplace_enum_data_addr' sil-operand ',' sil-decl-ref
+
+%1 = unchecked_inplace_enum_data_addr %0 : $*U, #U.DataCase!enumelt
+// $U must be an enum type with a nondestructive projection operation
+// #U.DataCase must be a case of enum $U with data
+// %1 will be of address type $*T for the data type of case U.DataCase
+```
+
 If an enum has no more than one payload case, or if the declaration is
 ever address-only, then `unchecked_take_enum_data_addr` is
 guaranteed to be nondestructive, and the payload address can be accessed
-without invalidating the enum in these cases. The payload can be
-invalidated to invalidate the enum (assuming the enum does not have a
-`deinit` at the type level).
+without invalidating the enum in these cases. `unchecked_inplace_enum_data_addr`
+represents an in-place projection that does not require modifying or bitwise-copying
+the representation.
+
+It is undefined behavior if the referenced enum does not contain
+a value of the given `case`. Since this is a simple projection, ownership is
+forwarded through the instruction, so if the user has ownership of the original
+value stored at `%0`, it may consume the payload through `%1` and thereby
+invalidate the enum (assuming the enum does not have an active `deinit` that
+must be executed).
 
 ### select_enum
 
@@ -4039,6 +4214,22 @@ pointer can be used with any operation on archetypes, such as
 [witness_method](#witness_method). When the operand is of metatype type,
 the result will be the metatype of the opened archetype.
 
+### open_com_existential
+
+```
+sil-instruction ::= 'open_com_existential' sil-operand 'to' sil-type
+
+%1 = open_com_existential %0 : $any P to $@opened(1, any P) Self
+```
+
+Opens a COM existential value as a fresh archetype with the same interface
+constraints. Both operand and result are object values. The result preserves
+the existential's interface-pointer representation and forwards ownership of
+the operand. It is a nontrivial, loadable value, not a Swift class reference.
+
+The instruction defines the opened archetype for subsequent instructions in
+the function. Cloning an opening creates a fresh archetype and remaps its uses.
+
 ### init_existential_metatype
 
 ```
@@ -4185,9 +4376,10 @@ These instructions are collectively called the *pack indexing
 instructions*. Each of them produces a single value of type
 `Builtin.PackIndex`. Instructions that consume pack indices generally
 provide a projected element type which is required to be structurally
-well-typed for the given pack index and the actual pack type they index
-into. This rule depends on the exact pack indexing instruction used and
-is described in a section above.
+well-typed for the given pack index and the actual pack type they
+index into. This rule depends on the exact pack indexing instruction
+used and is described in [Structural type matching for pack
+indices](SIL.md#structural-type-matching-for-pack-indices).
 
 All pack indexing instructions carry an **indexed pack type**, which is
 a formal type that must be a pack type. Pack indexing instructions can
@@ -4270,7 +4462,7 @@ pack type. The value of the instruction has type `Builtin.Word`.
 ### open_pack_element
 
 ```
-sil-instruction ::= 'open_pack_element' sil-value 'of' generic-parameter-list+ 'at' sil-apply-substitution-list ',' 'shape' sil-type ',' 'uuid' string-literal
+sil-instruction ::= 'open_pack_element' sil-value 'of' generic-parameter-list+ 'at' sil-apply-substitution-list ',' 'shape' sil-type ',' 'id' integer
 ```
 
 Binds one or more opened pack element archetypes in the local type
@@ -4284,12 +4476,11 @@ The `shape` type operand is resolved in the context of the
 generalization signature. It must name a pack parameter. Archetypes will
 be bound for all pack parameters with the same shape as this parameter.
 
-The `uuid` operand must be an RFC 4122 UUID string, which is composed of
-32 hex digits separated by hyphens in the pattern `8-4-4-4-12`. There
-must not be any other `open_pack_element` instruction with this UUID in
-the SIL function. Opened pack element archetypes are identified by this
-UUID and are different from any other opened pack element archetypes in
-the function, even if the operands otherwise match exactly.
+The `id` operand must be an unsigned integer. There must not be any other
+`open_pack_element` instruction with this ID in the SIL module. Opened
+pack element archetypes are identified by this ID and are different from
+any other opened pack element archetypes anywhere else, even if the
+operands otherwise match exactly.
 
 The value operand is the pack index and must be the result of a pack
 indexing instruction.
@@ -4422,10 +4613,36 @@ address type.
 
 The `strict` flag indicates whether the returned address adheres to
 strict aliasing. If true, then the type of each memory access dependent
-on this address must be consistent with the memory's bound type. A
-memory access from an address that is not strict cannot have its address
-substituted with a strict address, even if other nearby memory accesses
-at the same location are strict.
+on this address must be consistent with the memory's bound type.
+`UnsafeRawPointer` access omits the `strict` flag so that the same location may
+be accessed as different types, such as:
+```
+public func f(i: inout Int) -> UInt {
+  withUnsafeMutableBytes(of: &i) {
+    $0.storeBytes(of: 3, as: Int.self)
+    return $0.load(as: UInt.self) // returns '3'
+  }
+}
+```
+A `pointer_to_address` without `strict` may be substituted with a
+strictly aliased address of the same type:
+```
+%1 = pointer_to_address %0 : $Builtin.RawPointer to [strict] $*T
+%2 = address_to_pointer %1 : $*T to $Builtin.RawPointer
+%3 = pointer_to_address %2 : $Builtin.RawPointer to $*T
+use(%3)
+```
+can be optimized as:
+```
+%1 = pointer_to_address %0 : $Builtin.RawPointer to [strict] $*T
+use(%1)
+```
+This optimization cannot introduce undefined behavior because it only applies to
+addresses that have the same type as a strictly aliased address. Newly strict
+uses of the address will continue to potentially alias with other non-strict
+addresses. If this optimization applies to more than one address, then those
+addresses will continue to alias even under strict rules because they have the
+same type.
 
 The `invariant` flag is set if loading from the returned address always
 produces the same value.
@@ -4433,6 +4650,37 @@ produces the same value.
 The `alignment` integer value specifies the byte alignment of the
 address. `alignment=0` is the default, indicating the natural alignment
 of `T`.
+
+### value_to_address
+
+```
+sil-instruction ::= 'value_to_address' sil-operand
+
+%1 = value_to_address %0 : $T
+// %0 must be an object of address-only type $T, or a guaranteed indirect
+// function argument of loadable type $T
+// %1 will be of type $*T
+```
+
+Produces the address of the storage of an opaque value.
+
+With opaque values, an address-only value is an SSA object. It has no
+address in SIL until AddressLowering assigns it storage. Some operations
+need the address of a particular value, such as a lifetime dependence on
+the address of an addressable argument or variable.
+
+This instruction does not allocate. Its result is the address of the
+operand's own storage, which is an [alloc_stack](#alloc_stack) or an indirect
+function argument that AddressLowering assigned, or a projection of one.
+AddressLowering guarantees that `value_to_address` of the same operand
+always resolves to the same address, and asserts that the storage is one of
+those.
+
+The operand may have any ownership. The result is an interior pointer into
+the operand: every use of the address must be within the lifetime of the
+operand. The operand's root must be a variable, not a temporary.
+
+Only valid in opaque values mode, before AddressLowering.
 
 ### unchecked_ref_cast
 
@@ -4549,6 +4797,9 @@ copy.
 The resulting value must meet the usual ownership requirements; for
 example, a trivial type must have '.none' ownership.
 
+NOTE: A guaranteed result value is assumed to be a non-dependent guaranteed
+value like a function argument.
+
 ### ref_to_raw_pointer
 
 ```
@@ -4568,7 +4819,7 @@ does not have ownership semantics. It is undefined behavior to cast a
 ### raw_pointer_to_ref
 
 ```
-sil-instruction ::= 'raw_pointer_to_ref' sil-operand 'to' sil-type
+sil-instruction ::= 'raw_pointer_to_ref' '[immortal]'? sil-operand 'to' sil-type
 
 %1 = raw_pointer_to_ref %0 : $Builtin.RawPointer to $C
 // $C must be a class type, or Builtin.NativeObject, or AnyObject
@@ -4582,6 +4833,14 @@ ownership semantics for the object on its own). It is undefined behavior
 to cast a `RawPointer` to a type unrelated to the dynamic type of the
 heap object. It is also undefined behavior to cast a `RawPointer` from
 an address to any heap object type.
+
+The `immortal` flag means that the resulting object is immortal, i.e. it is
+never deallocated and therefore doesn't need to be retained or released. In
+OSSA the result of an `immortal` `raw_pointer_to_ref` has `none` ownership,
+whereas the result of a non-`immortal` `raw_pointer_to_ref` is `owned` - the
+instruction "creates" a new reference which must be consumed exactly once.
+Accordingly, lowering out of OSSA inserts a
+[strong_retain](#strong_retain) after a non-`immortal` `raw_pointer_to_ref`.
 
 ### ref_to_unowned
 
@@ -4621,7 +4880,8 @@ TODO
 
 ```
 sil-instruction ::= 'convert_function' sil-operand 'to'
-                    ('[' 'without_actually_escaping' ']')?
+                    ('[' 'without_actually_escaping' ']' |
+                     '[' 'without_actually_deiniting' ']')?
                     sil-type
 
 %1 = convert_function %0 : $T -> U to $T' -> U'
@@ -4661,6 +4921,15 @@ type is escaping. (This only happens as a result of
 resulting function type must be escaping, but the operand's function
 type may or may not be @noescape. Note that a non-escaping closure may
 have unboxed captured even though its SIL function type is "escaping".
+
+With the `without_actually_deiniting` attribute, the `convert_function`
+converts an exactly-once function into an at-most-once function. Without
+the attribute, a conversion cannot drop the guarantee that a function is
+called. This kind of conversion can only happen as a result of
+`withoutActuallyDeiniting()`.  The conversion is memory safe, because
+destroying the context of an exactly-once function terminates the program. The
+operand must be an exactly-once function, and the result must be an
+at-most-once function.
 
 ### convert_escape_to_noescape
 
@@ -4865,6 +5134,27 @@ TODO
 
 TODO
 
+### cast_implicitactor_to_opaqueisolation
+
+```
+sil-instruction ::= 'cast_implicitactor_to_opaqueisolation' sil-operand
+
+%1 = cast_implicitactor_to_opaqueisolation %0 : $Builtin.ImplicitActor
+// %0 must have guaranteed ownership
+// %1 must have guaranteed ownership
+// %1 will have type $Optional<any Actor>
+```
+
+Convert a `$Builtin.ImplicitActor` to a `$Optional<any Actor>` masking out any
+bits that we have stolen from the witness table pointer.
+
+At IRGen time, we lower this to the relevant masking operations, allowing us to
+avoid exposing these low level details to the SIL optimizer. On platforms where
+we support TBI, IRGen uses a mask that is the bottom 2 bits of the top nibble of
+the pointer. On 64 bit platforms this is bit 60,61. If the platform does not
+support TBI, then IRGen uses the bottom two tagged pointer bits of the pointer
+(bits 0,1).
+
 ## Checked Conversions
 
 Some user-level cast operations can fail and thus require runtime
@@ -4892,25 +5182,31 @@ sil-instruction ::= 'unconditional_checked_cast'
 ```
 
 Performs a checked scalar conversion, causing a runtime failure if the
-conversion fails. Casts that require changing representation or
-ownership are unsupported.
+conversion fails. For reference values, the cast consumes an owned operand and
+produces an owned result. It may forward a guaranteed operand only when the
+conversion preserves reference counts. In particular, COM casts can return a
+different interface or native object and must acquire ownership of the result.
 
 ### unconditional_checked_cast_addr
 
 ```
 sil-instruction ::= 'unconditional_checked_cast_addr'
                     sil-prohibit-isolated-conformances?
+                    '[copy]'?
                     sil-type 'in' sil-operand 'to'
                     sil-type 'in' sil-operand
 
-unconditional_checked_cast_addr $A in %0 : $*@thick A to $B in %1 : $*@thick B
-// $A and $B must be both addresses
-// %1 will be of type $*B
-// $A is destroyed during the conversion. There is no implicit copy.
+unconditional_checked_cast_addr A in %0 : $*A to B in %1 : $*B
+// %0 and %1 must both be addresses.
+// Without [copy], %0 is consumed during the conversion.
+// With [copy], %0 remains initialized and is not consumed.
 ```
 
-Performs a checked indirect conversion, causing a runtime failure if the
-conversion fails.
+Performs a checked indirect conversion, initializing the destination on success
+and causing a runtime failure if the conversion fails. The destination must be
+uninitialized. By default, the source value is consumed. `[copy]` preserves
+it and produces an independently owned destination value. Both forms
+terminate execution on failure rather than continuing along a failure edge.
 
 ## Runtime Failures
 
@@ -4972,6 +5268,21 @@ does not apply in the `raw` SIL stage.
 `return` does not retain or release its operand or any other values.
 
 A function must not contain more than one `return` instruction.
+
+### return_borrow
+
+```
+sil-terminator ::= 'return_borrow' sil-operand 'from_scopes' '(' (sil-operand (',' sil-operand)*)? ')'
+
+return_borrow %0 : $T from_scopes (%1, %2 ...)
+// %0 must be a @guaranteed value
+// %1, %2, ... must be borrow introducers for %0, like `load_borrow`,
+//   ordered from inner to outer
+// $T must be the return type of the current function
+```
+
+return_borrow instruction is valid only for functions @guaranteed results.
+It is used to a return a @guaranteed value that maybe produced within borrow scopes local to the function.
 
 ### throw
 
@@ -5076,25 +5387,16 @@ destination basic block.
 ### cond_br
 
 ```
-sil-terminator ::= 'cond_br' sil-operand ','
-                     sil-identifier '(' (sil-operand (',' sil-operand)*)? ')' ','
-                     sil-identifier '(' (sil-operand (',' sil-operand)*)? ')'
+sil-terminator ::= 'cond_br' sil-operand ',' sil-identifier ',' sil-identifier
 
-cond_br %0 : $Builtin.Int1, true_label (%a : $A, %b : $B, ...), 
-                               false_label (%x : $X, %y : $Y, ...)
+cond_br %0 : $Builtin.Int1, true_label, false_label
 // %0 must be of $Builtin.Int1 type
 // `true_label` and `false_label` must refer to block labels within the
 //   current function and must not be identical
-// %a, %b, etc. must be of the types of `true_label`'s arguments
-// %x, %y, etc. must be of the types of `false_label`'s arguments
 ```
 
 Conditionally branches to `true_label` if `%0` is equal to `1` or to
-`false_label` if `%0` is equal to `0`, binding the corresponding set of
-values to the arguments of the chosen destination block.
-
-In OSSA, `cond_br` must not have any arguments because in OSSA critical control
-flow edges are not allowed.
+`false_label` if `%0` is equal to `0`.
 
 ### switch_value
 
@@ -5298,22 +5600,44 @@ sil-terminator ::= 'checked_cast_addr_br'
                     sil-prohibit-isolated-conformances?
                     sil-cast-consumption-kind
                     sil-type 'in' sil-operand 'to'
-                    sil-stype 'in' sil-operand ','
+                    sil-stype ('in' sil-operand)? ','
                     sil-identifier ',' sil-identifier
 sil-cast-consumption-kind ::= 'take_always'
 sil-cast-consumption-kind ::= 'take_on_success'
 sil-cast-consumption-kind ::= 'copy_on_success'
+sil-cast-consumption-kind ::= 'test_only'
 
 checked_cast_addr_br take_always $A in %0 : $*@thick A to $B in %2 : $*@thick B, bb1, bb2
 // $A and $B must be both address types
 // bb1 must take a single argument of type $*B
 // bb2 must take no arguments
+
+checked_cast_addr_br test_only $A in %0 : $*@thick A to $B, bb1, bb2
+// A 'test_only' cast has no destination operand
 ```
 
 Performs a checked indirect conversion from `$A` to `$B`. If the
 conversion succeeds, control is transferred to `bb1`, and the result of
 the cast is left in the destination. If the conversion fails, control is
 transferred to `bb2`.
+
+The consumption kind describes what happens to the source operand:
+`take_always` consumes it whether or not the cast succeeds, `take_on_success`
+consumes it only on success, and `copy_on_success` leaves it in place and copies
+into the destination on success.
+
+`test_only` is different in kind: it reports only whether the conversion would
+have succeeded, and produces **no destination value at all**. The source is
+neither taken nor copied, and the instruction carries no destination operand, so
+it names only the target type. `CheckedCastAddrBranchInst::getDest()` returns an
+invalid `SILValue` for it, and `hasDest()` says so up front; code that reads the
+destination of a cast must check.
+
+`test_only` exists because some values cannot answer a cast question any other
+way. Producing the result of the cast would copy a payload whose type forbids
+copying, and taking it would destroy the very value being asked about — so
+neither `copy_on_success` nor `take_on_success` can implement `is` or
+`case is T` on a non-`Copyable` existential.
 
 ### try_apply
 
@@ -5566,6 +5890,61 @@ consumed at most once. If the marker is `no_consume_or_assign`, then the
 move checker will validate that the result of this instruction is never
 consumed or assigned over.
 
+### diagnose
+
+```
+sil-instruction ::= 'diagnose' '[' sil-diagnose-kind ']' sil-operand
+
+sil-diagnose-kind ::= 'unpermitted_copy'
+                  ::= 'let_reinit'
+                  ::= 'missing_super_init'
+
+diagnose [unpermitted_copy] %1 : $T
+diagnose [let_reinit] %2 : $*T
+diagnose [missing_super_init] %3 : $*C
+```
+
+Marks its operand as needing a diagnostic of the given kind, to be emitted
+by a later diagnostic pass. This separates the pass that detects a
+violation of the language rules from the pass that explains it to the user,
+which may require more expensive analysis. Valid only in Raw SIL. The
+diagnostic pass that emits the diagnostic must remove the instruction.
+
+`diagnose` is an instantaneous use of its operand: it does not consume
+the operand, and has no effect on the program's semantics. It is
+considered to have side effects so that it is not deleted before the
+diagnostic is emitted.
+
+If the kind is `unpermitted_copy`, then the operand is a copied value, or
+the address copied from, where the copy was required to make the SIL
+valid but is not permitted by the language rules, such as a copy of a
+noncopyable value.
+
+If the kind is `let_reinit`, then the operand is the address of immutable
+storage, and the `diagnose` precedes an initialization of that storage
+which may happen after it was already initialized.
+
+If the kind is `missing_super_init`, then the operand is the address of
+`self` in a derived class initializer, and the `diagnose` precedes uses
+that may need the superclass part of `self` before `super.init`
+initializes it.
+
+### end_formal_scope
+
+```
+sil-instruction ::= 'end_formal_scope' sil-operand
+
+end_formal_scope %0 : $T
+```
+
+`end_formal_scope` is a marker that corresponds to the end of the formal
+scope of a local variable as written in source code. This does not necessarily
+indicate the end of the bound value's lifetime, since it could be consumed prior
+to the end of the variable binding, or it could be moved somewhere else, but
+the marker serves to provide barriers for the diagnostic passes that establish
+value lifetimes so that, for instance, dependent values do not extend a variable
+value outside of its original scope.
+
 ## No Implicit Copy and No Escape Value Instructions
 
 ### copyable_to_moveonlywrapper
@@ -5653,6 +6032,113 @@ sil-instruction ::= 'has_symbol' sil-decl-ref
 Returns true if each of the underlying symbol addresses associated with
 the given declaration are non-null. This can be used to determine
 whether a weakly-imported declaration is available at runtime.
+
+## `Builtin.Borrow` support
+
+The `Builtin.Borrow` type is the primitive building block for forming first-
+class borrowed accesses to other values. Some Swift values never have
+a fixed memory address, but address-only values are always fixed in memory, and
+some loadable types have dependencies that take the address of an in-memory
+representation. As such, `Builtin.Borrow<T>` may have one of two
+representations, depending on the properties of `T`:
+
+- `Builtin.Borrow<T>` may contain a bitwise copy of the representation of
+  the referenced `T`.
+- `Builtin.Borrow<T>` may contain the address of the referenced `T` in memory.
+
+The layout of `Builtin.Borrow<T>` for any specific concrete type `T` is always
+the same, so when the layout of `T` is fully known, `Builtin.Borrow<T>` is
+always loadable even if that `T` is not. On the other hand, for a `T` with
+unknown layout, `Builtin.Borrow<T>` will also have unknown layout and be
+treated as address-only. This leaves three cases for SIL to represent:
+
+- Both `T` and `Builtin.Borrow<T>` are loadable. Values of `Builtin.Borrow<T>`
+  are created by `make_borrow`, and the referenced value is dereferenced with
+  `dereference_borrow`.
+- `T` is address-only, or has address-dependent references, but
+  `Builtin.Borrow<T>` is loadable. Values of `Builtin.Borrow<T>` are created
+  by `make_addr_borrow`, and the address of the referenced value is retrieved
+  with `dereference_addr_borrow`.
+- `T` and `Builtin.Borrow<T>` are both address-only. Memory locations of type
+  `Builtin.Borrow<T>` are initialized using `init_borrow_addr`, and the address
+  of the referenced value is retrieved with `dereference_borrow_addr`.
+
+### make_borrow
+
+```none
+sil-instruction ::= 'make_borrow' sil-value
+
+%borrow: $Builtin.Borrow<T> = make_borrow %target: $T
+```
+
+Returns a `Builtin.Borrow` value referencing the given value.
+
+The result `%borrow` has a lifetime dependency on borrowing `%target`.
+
+### dereference_borrow
+
+```none
+sil-instruction ::= 'dereference_borrow' sil-value
+
+%target: $T = dereference_borrow %borrow: $Builtin.Borrow<T>
+```
+
+Returns the value referenced by a `Builtin.Borrow`. The result `%target` is
+a borrow of the original value, scoped by the lifetime of `%borrow`.
+
+### make_addr_borrow
+
+```none
+sil-instruction ::= 'make_addr_borrow' sil-value
+
+%borrow: $Builtin.Borrow<T> = make_addr_borrow %target: $*T
+```
+
+Returns a `Builtin.Borrow` value referencing the value at the given memory
+location.
+
+The result `%borrow` has a lifetime dependency on the borrow stored
+at the memory location `%target`.
+
+### dereference_borrow_addr
+
+```none
+sil-instruction ::= 'dereference_borrow_addr' sil-value
+
+%target: $*T = dereference_borrow_addr %borrow: $*Builtin.Borrow<T>
+```
+
+Returns the address of the value referenced by a `Builtin.Borrow`.
+
+It takes the borrow operand indirectly by address, by contrast
+with `dereference_addr_borrow` below, which projects an address
+from a borrow value.
+
+### init_borrow_addr
+
+```none
+sil-instruction ::= 'init_borrow_addr' sil-value 'with' sil-value
+
+init_borrow_addr %borrow : $*Builtin.Borrow<T> with $target : $*T
+```
+
+Initializes a `Builtin.Borrow` in memory to reference a target value in
+memory.
+
+The value stored to `%borrow` has a lifetime dependency on the borrow stored
+at the memory location `%target`.
+
+### dereference_addr_borrow
+
+```none
+sil-instruction ::= 'dereference_addr_borrow' sil-value
+
+%target: $*T = dereference_addr_borrow %borrow: $Builtin.Borrow<T>
+```
+
+Returns the address of the value referenced by a `Builtin.Borrow`, projecting
+it from the borrow value directly rather than from a borrow in memory.
+
 
 ## Miscellaneous instructions
 

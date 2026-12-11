@@ -9,6 +9,10 @@ class D : C {}
 struct S {
   @_hasStorage var guts: SGuts
 }
+struct Box {
+  @_hasStorage var guts: SGuts
+  @_hasStorage var ptr: Builtin.RawPointer
+}
 class SGuts {}
 
 sil @getD : $() -> (@owned D)
@@ -19,17 +23,17 @@ struct Unmanaged<Instance> where Instance : AnyObject {
   unowned(unsafe) var _value: @sil_unmanaged Instance
 }
 
-// CHECK-LABEL: begin {{.*}} on copy_and_move_argument: canonicalize_borrow_scope
+// CHECK-LABEL: begin {{.*}} on copy_and_move_argument: ossa_canonicalize_guaranteed
 // CHECK-LABEL: sil [ossa] @copy_and_move_argument : {{.*}} {
 // CHECK:       {{bb[0-9]+}}([[INSTANCE:%[^,]+]] :
 // CHECK:         [[UNMANAGED:%[^,]+]] = ref_to_unmanaged [[INSTANCE]]
 // CHECK:         [[RETVAL:%[^,]+]] = struct $Unmanaged<Instance> ([[UNMANAGED]] : $@sil_unmanaged Instance) 
 // CHECK:         return [[RETVAL]]
 // CHECK-LABEL: } // end sil function 'copy_and_move_argument'
-// CHECK-LABEL: end {{.*}} on copy_and_move_argument: canonicalize_borrow_scope
+// CHECK-LABEL: end {{.*}} on copy_and_move_argument: ossa_canonicalize_guaranteed
 sil [ossa] @copy_and_move_argument : $@convention(thin) <Instance where Instance : AnyObject> (@guaranteed Instance) -> Unmanaged<Instance> {
 bb0(%instance : @guaranteed $Instance):
-  specify_test "canonicalize_borrow_scope @argument"
+  specify_test "ossa_canonicalize_guaranteed @argument"
   %copy_1 = copy_value %instance : $Instance
   %copy_2 = copy_value %copy_1 : $Instance
   %move = move_value %copy_2 : $Instance
@@ -44,17 +48,17 @@ bb0(%instance : @guaranteed $Instance):
   return %retval : $Unmanaged<Instance>
 }
 
-// CHECK-LABEL: begin {{.*}} on copy_and_move_lexical_argument: canonicalize_borrow_scope
+// CHECK-LABEL: begin {{.*}} on copy_and_move_lexical_argument: ossa_canonicalize_guaranteed
 // CHECK-LABEL: sil [ossa] @copy_and_move_lexical_argument : {{.*}} {
 // CHECK:       {{bb[0-9]+}}([[INSTANCE:%[^,]+]] :
 // CHECK:         [[UNMANAGED:%[^,]+]] = ref_to_unmanaged [[INSTANCE]]
 // CHECK:         [[RETVAL:%[^,]+]] = struct $Unmanaged<Instance> ([[UNMANAGED]] : $@sil_unmanaged Instance) 
 // CHECK:         return [[RETVAL]]
 // CHECK-LABEL: } // end sil function 'copy_and_move_lexical_argument'
-// CHECK-LABEL: end {{.*}} on copy_and_move_lexical_argument: canonicalize_borrow_scope
+// CHECK-LABEL: end {{.*}} on copy_and_move_lexical_argument: ossa_canonicalize_guaranteed
 sil [ossa] @copy_and_move_lexical_argument : $@convention(thin) <Instance where Instance : AnyObject> (@guaranteed Instance) -> Unmanaged<Instance> {
 bb0(%instance : @guaranteed $Instance):
-  specify_test "canonicalize_borrow_scope @argument"
+  specify_test "ossa_canonicalize_guaranteed @argument"
   %copy_1 = copy_value %instance : $Instance
   %copy_2 = copy_value %copy_1 : $Instance
   %move = move_value [lexical] %copy_2 : $Instance
@@ -69,7 +73,7 @@ bb0(%instance : @guaranteed $Instance):
   return %retval : $Unmanaged<Instance>
 }
 
-// CHECK-LABEL: begin running test {{.*}} on dont_rewrite_inner_forwarding_user: canonicalize_borrow_scope
+// CHECK-LABEL: begin running test {{.*}} on dont_rewrite_inner_forwarding_user: ossa_canonicalize_guaranteed
 // CHECK-LABEL: sil [ossa] @dont_rewrite_inner_forwarding_user : {{.*}} {
 // CHECK:         [[GET_C:%[^,]+]] = function_ref @getD
 // CHECK:         [[TAKE_C:%[^,]+]] = function_ref @takeC
@@ -84,12 +88,12 @@ bb0(%instance : @guaranteed $Instance):
 // CHECK:         destroy_value [[C]]
 // CHECK:         return [[OUTER_UPCAST]]
 // CHECK-LABEL: } // end sil function 'dont_rewrite_inner_forwarding_user'
-// CHECK-LABEL: end running test {{.*}} on dont_rewrite_inner_forwarding_user: canonicalize_borrow_scope
+// CHECK-LABEL: end running test {{.*}} on dont_rewrite_inner_forwarding_user: ossa_canonicalize_guaranteed
 sil [ossa] @dont_rewrite_inner_forwarding_user : $@convention(thin) () -> (@owned C) {
     %getD = function_ref @getD : $@convention(thin) () -> (@owned D)
     %takeC = function_ref @takeC : $@convention(thin) (@owned C) -> ()
     %d = apply %getD() : $@convention(thin) () -> (@owned D)
-    specify_test "canonicalize_borrow_scope @instruction"
+    specify_test "ossa_canonicalize_guaranteed @instruction"
     %b = begin_borrow %d : $D
     %c2 = copy_value %b : $D
     %u2 = upcast %c2 : $D to $C
@@ -101,7 +105,7 @@ sil [ossa] @dont_rewrite_inner_forwarding_user : $@convention(thin) () -> (@owne
     return %u2 : $C
 }
 
-// CHECK-LABEL: begin running test {{.*}} on dont_hoist_inner_destructure: canonicalize_borrow_scope
+// CHECK-LABEL: begin running test {{.*}} on dont_hoist_inner_destructure: ossa_canonicalize_guaranteed
 // CHECK-LABEL: sil [ossa] @dont_hoist_inner_destructure : {{.*}} {
 // CHECK:       {{bb[0-9]+}}([[S:%[^,]+]] :
 // CHECK:         [[OUTER_COPY:%[^,]+]] = copy_value [[S]]
@@ -123,10 +127,10 @@ sil [ossa] @dont_rewrite_inner_forwarding_user : $@convention(thin) () -> (@owne
 // CHECK:         br [[EXIT]]                                          
 // CHECK:       [[EXIT]]:                                              
 // CHECK-LABEL: } // end sil function 'dont_hoist_inner_destructure'
-// CHECK-LABEL: end running test {{.*}} on dont_hoist_inner_destructure: canonicalize_borrow_scope
+// CHECK-LABEL: end running test {{.*}} on dont_hoist_inner_destructure: ossa_canonicalize_guaranteed
 sil [ossa] @dont_hoist_inner_destructure : $@convention(thin) (@owned S) -> () {
 entry(%s : @owned $S):
-  specify_test "canonicalize_borrow_scope @instruction"
+  specify_test "ossa_canonicalize_guaranteed @instruction"
   %s_borrow = begin_borrow %s : $S
   %s_copy = copy_value %s_borrow : $S
   cond_br undef, left, right
@@ -146,6 +150,86 @@ right:
   br exit
 
 exit:
+  %retval = tuple ()
+  return %retval : $()
+}
+
+// MARK: Interior Pointer Address Uses
+//
+// The base of a 'mark_dependence [nonescaping]' with an address result has
+// AnyInteriorPointer ownership. When that base is an intermediate copy, the use
+// is rewritten like any other, but the address uses that the interior pointer
+// places on its base decide *what* it is rewritten to. Here they are all within
+// the borrow scope, so the in-scope def works and the copy is removed.
+//
+// CHECK-LABEL: begin {{.*}} on interior_pointer_base_in_scope: ossa_canonicalize_guaranteed
+// CHECK-LABEL: sil [ossa] @interior_pointer_base_in_scope : {{.*}} {
+// CHECK:       {{bb[0-9]+}}([[BOX:%[^,]+]] :
+// CHECK:         [[OUTER_COPY:%[^,]+]] = copy_value [[BOX]]
+// CHECK:         [[BORROW:%[^,]+]] = begin_borrow [[BOX]]
+// CHECK:         [[PTR:%[^,]+]] = struct_extract [[BORROW]] : $Box, #Box.ptr
+// CHECK:         [[ADR:%[^,]+]] = pointer_to_address [[PTR]] : $Builtin.RawPointer to [strict] $*SGuts
+//                No inner copy: the base is the in-scope def.
+// CHECK-NOT:     copy_value
+// CHECK:         [[MD:%[^,]+]] = mark_dependence [nonescaping] [[ADR]] : $*SGuts on [[BORROW]]
+// CHECK:         apply undef([[MD]])
+// CHECK:         end_borrow [[BORROW]]
+// CHECK:         apply undef([[OUTER_COPY]])
+// CHECK-LABEL: } // end sil function 'interior_pointer_base_in_scope'
+// CHECK-LABEL: end {{.*}} on interior_pointer_base_in_scope: ossa_canonicalize_guaranteed
+sil [ossa] @interior_pointer_base_in_scope : $@convention(thin) (@owned Box) -> () {
+bb0(%box : @owned $Box):
+  specify_test "ossa_canonicalize_guaranteed @instruction"
+  %borrow = begin_borrow %box : $Box
+  %copy = copy_value %borrow : $Box
+  %ptr = struct_extract %borrow : $Box, #Box.ptr
+  %adr = pointer_to_address %ptr : $Builtin.RawPointer to [strict] $*SGuts
+  %md = mark_dependence [nonescaping] %adr : $*SGuts on %copy : $Box
+  apply undef(%md) : $@convention(thin) (@in_guaranteed SGuts) -> ()
+  destroy_value %copy : $Box
+  // An outer use, so that the RewriteOuterBorrowUses path is taken.
+  %outer = copy_value %borrow : $Box
+  end_borrow %borrow : $Box
+  apply undef(%outer) : $@convention(thin) (@owned Box) -> ()
+  destroy_value %box : $Box
+  %retval = tuple ()
+  return %retval : $()
+}
+
+// Same shape, but the dependent address is used after the end_borrow. Narrowing
+// the base to the begin_borrow would put that use outside the base's lifetime,
+// so the interior pointer counts as an outer use and takes the outer copy
+// instead, whose lifetime is extended to cover the address use.
+//
+// CHECK-LABEL: begin {{.*}} on interior_pointer_base_outer_use: ossa_canonicalize_guaranteed
+// CHECK-LABEL: sil [ossa] @interior_pointer_base_outer_use : {{.*}} {
+// CHECK:       {{bb[0-9]+}}([[BOX:%[^,]+]] :
+// CHECK:         [[OUTER_COPY:%[^,]+]] = copy_value [[BOX]]
+// CHECK:         [[BORROW:%[^,]+]] = begin_borrow [[BOX]]
+// CHECK:         [[PTR:%[^,]+]] = struct_extract [[BORROW]] : $Box, #Box.ptr
+// CHECK:         [[ADR:%[^,]+]] = pointer_to_address [[PTR]] : $Builtin.RawPointer to [strict] $*SGuts
+//                The base is the outer copy, not [[BORROW]].
+// CHECK:         [[MD:%[^,]+]] = mark_dependence [nonescaping] [[ADR]] : $*SGuts on [[OUTER_COPY]]
+// CHECK:         end_borrow [[BORROW]]
+// CHECK:         apply undef([[MD]])
+// CHECK:         apply undef([[OUTER_COPY]])
+// CHECK-LABEL: } // end sil function 'interior_pointer_base_outer_use'
+// CHECK-LABEL: end {{.*}} on interior_pointer_base_outer_use: ossa_canonicalize_guaranteed
+sil [ossa] @interior_pointer_base_outer_use : $@convention(thin) (@owned Box) -> () {
+bb0(%box : @owned $Box):
+  specify_test "ossa_canonicalize_guaranteed @instruction"
+  %borrow = begin_borrow %box : $Box
+  %copy = copy_value %borrow : $Box
+  %ptr = struct_extract %borrow : $Box, #Box.ptr
+  %adr = pointer_to_address %ptr : $Builtin.RawPointer to [strict] $*SGuts
+  %md = mark_dependence [nonescaping] %adr : $*SGuts on %copy : $Box
+  // An outer use, so that the RewriteOuterBorrowUses path is taken.
+  %outer = copy_value %borrow : $Box
+  end_borrow %borrow : $Box
+  apply undef(%md) : $@convention(thin) (@in_guaranteed SGuts) -> ()
+  destroy_value %copy : $Box
+  apply undef(%outer) : $@convention(thin) (@owned Box) -> ()
+  destroy_value %box : $Box
   %retval = tuple ()
   return %retval : $()
 }

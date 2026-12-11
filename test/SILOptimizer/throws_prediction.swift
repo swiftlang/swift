@@ -16,7 +16,10 @@
 // RUN:   -sil-verify-all -module-name=test -emit-sil \
 // RUN:       | %FileCheck --check-prefix CHECK-DISABLED %s
 
-// UNSUPPORTED: CPU=armv7k || CPU=arm64_32
+// UNSUPPORTED: CPU=armv7k, CPU=arm64_32, CPU=armv7
+
+// CHECK-IR labels for throws-prediction differ on wasm32 (inlining/layout)
+// XFAIL: OS=wasip1
 
 // CHECK-DISABLED-NOT: normal_count
 

@@ -57,7 +57,8 @@ SILType SILBuilder::getPartialApplyResultType(
     TypeExpansionContext context, SILType origTy, unsigned argCount,
     SILModule &M, SubstitutionMap subs, ParameterConvention calleeConvention,
     SILFunctionTypeIsolation resultIsolation,
-    PartialApplyInst::OnStackKind onStack) {
+    PartialApplyInst::OnStackKind onStack,
+    std::optional<ExecutionSemantics> executionSemantics) {
   CanSILFunctionType FTI = origTy.castTo<SILFunctionType>();
   if (!subs.empty())
     FTI = FTI->substGenericArgs(M, subs, context);
@@ -72,9 +73,15 @@ SILType SILBuilder::getPartialApplyResultType(
           .intoBuilder()
           .withRepresentation(SILFunctionType::Representation::Thick)
           .withIsolation(resultIsolation)
-          .withIsPseudogeneric(false);
+          .withIsPseudogeneric(false)
+          .withLifetimeDependencies(LifetimeDependenceInfo::partialApply(
+              context.getContext()->getASTContext(),
+              FTI->getLifetimeDependencies(), FTI->getNumParameters(),
+              argCount));
   if (onStack)
     extInfoBuilder = extInfoBuilder.withNoEscape();
+  if (executionSemantics)
+    extInfoBuilder = extInfoBuilder.withExecutionSemantics(executionSemantics);
   auto extInfo = extInfoBuilder.build();
 
   // If the original method has an @unowned_inner_pointer return, the partial
@@ -170,7 +177,7 @@ SILBuilder::createUncheckedReinterpretCast(SILLocation Loc, SILValue Op,
     if (auto OpFnTy = Op->getType().getAs<SILFunctionType>()) {
       if (auto DestFnTy = Ty.getAs<SILFunctionType>()) {
         if (OpFnTy->getRepresentation() == DestFnTy->getRepresentation()) {
-          return createConvertFunction(Loc, Op, Ty, /*withoutActuallyEscaping*/ false);
+          return createConvertFunction(Loc, Op, Ty);
         }
       }
     }
@@ -204,7 +211,7 @@ SILBuilder::createUncheckedForwardingCast(SILLocation Loc, SILValue Op,
     if (auto OpFnTy = Op->getType().getAs<SILFunctionType>()) {
       if (auto DestFnTy = Ty.getAs<SILFunctionType>()) {
         if (OpFnTy->getRepresentation() == DestFnTy->getRepresentation()) {
-          return createConvertFunction(Loc, Op, Ty, /*withoutActuallyEscaping*/ false);
+          return createConvertFunction(Loc, Op, Ty);
         }
       }
     }
@@ -271,7 +278,7 @@ SILBuilder::substituteAnonymousArgs(llvm::SmallString<4> Name,
   if (!Var || !Var->ArgNo || !Var->Name.empty())
     return Var;
 
-  auto *VD = Loc.getAsASTNode<VarDecl>();
+  auto *VD = Var->Loc ? Var->getDecl() : Loc.getAsASTNode<VarDecl>();
   if (VD && !VD->getName().empty())
     return Var;
 
@@ -554,7 +561,7 @@ void SILBuilder::emitDestructureValueOperation(
 
   // If we do not have a tuple or a struct, add to our results list and return.
   SILType type = v->getType();
-  if (!(type.is<TupleType>() || type.getStructOrBoundGenericStruct())) {
+  if (!(type.is<TupleType>() || type.getStructDecl())) {
     results.emplace_back(v);
     return;
   }
@@ -584,7 +591,7 @@ void SILBuilder::emitDestructureAddressOperation(
 
   // If we do not have a tuple or a struct, add to our results list.
   SILType type = v->getType();
-  if (!(type.is<TupleType>() || type.getStructOrBoundGenericStruct())) {
+  if (!(type.is<TupleType>() || type.getStructDecl())) {
     results.emplace_back(v);
     return;
   }
@@ -604,7 +611,7 @@ void SILBuilder::emitDestructureAddressOperation(
 
   // If we do not have a tuple or a struct, add to our results list.
   SILType type = v->getType();
-  if (!(type.is<TupleType>() || type.getStructOrBoundGenericStruct())) {
+  if (!(type.is<TupleType>() || type.getStructDecl())) {
     return;
   }
 
@@ -636,41 +643,56 @@ void SILBuilder::emitDestructureValueOperation(
 
 DebugValueInst *SILBuilder::createDebugValue(SILLocation Loc, SILValue src,
                                              SILDebugVariable Var,
-                                             PoisonRefs_t poisonRefs,
                                              UsesMoveableValueDebugInfo_t moved,
-                                             bool trace, bool overrideLoc) {
-  if (shouldDropVariable(Var, Loc))
-    return nullptr;
-
-  llvm::SmallString<4> Name;
-
-  SILDebugLocation DebugLoc;
-  if (overrideLoc) {
-    // Debug location overrides cannot apply to debug value instructions.
-    DebugLocOverrideRAII LocOverride{*this, std::nullopt};
-    DebugLoc = getSILDebugLocation(Loc, true);
-  } else {
-    DebugLoc = getSILDebugLocation(Loc, true);
-  }
-
-  return insert(DebugValueInst::create(DebugLoc, src, getModule(),
-                                       *substituteAnonymousArgs(Name, Var, Loc),
-                                       poisonRefs, moved, trace));
+                                             bool trace) {
+  return createDebugValue(Loc, ArrayRef<SILValue> { src }, Var, moved, trace);
 }
 
-DebugValueInst *SILBuilder::createDebugValueAddr(
-    SILLocation Loc, SILValue src, SILDebugVariable Var,
-    UsesMoveableValueDebugInfo_t moved, bool trace) {
+DebugValueInst *SILBuilder::createDebugValue(SILLocation Loc,
+                                             ArrayRef<SILValue> operands,
+                                             SILDebugVariable Var,
+                                             UsesMoveableValueDebugInfo_t moved,
+                                             bool trace) {
   if (shouldDropVariable(Var, Loc))
     return nullptr;
 
   llvm::SmallString<4> Name;
+  // Don't apply location overrides on variables.
+  if (!Var.Loc)
+    Var.Loc = Loc.strippedForDebugVariable();
+  return insert(DebugValueInst::create(getSILDebugLocation(Loc, true), operands,
+                                       getModule(),
+                                       *substituteAnonymousArgs(Name, Var, Loc),
+                                       moved, trace));
+}
 
-  // Debug location overrides cannot apply to debug addr instructions.
-  DebugLocOverrideRAII LocOverride{*this, std::nullopt};
-  return insert(DebugValueInst::createAddr(
-      getSILDebugLocation(Loc, true), src, getModule(),
-      *substituteAnonymousArgs(Name, Var, Loc), moved, trace));
+DebugValueInst *
+SILBuilder::createKilledDebugValue(SILLocation Loc, SILDebugVariable Var,
+                                   UsesMoveableValueDebugInfo_t wasMoved) {
+  SILFunction &F = getFunction();
+  SILType type = Var.getFragmentType(F);
+  ASSERT(type && "The fragments must match the variable type");
+
+  DebugValueInst *debugValue =
+      createDebugValue(Loc, SILUndef::get(F, type), Var, wasMoved);
+  if (!debugValue)
+    return nullptr;
+  // Kill the operand, replacing the operand with an undef whose type category
+  // (address or object) matches the vartype, and stripping the op_deref if
+  // the type is an object.
+  debugValue->killOperand(0, type);
+  return debugValue;
+}
+
+DebugValueInst *SILBuilder::createVoidVariableDebugValue(
+    SILLocation Loc, SILDebugVariable Var,
+    UsesMoveableValueDebugInfo_t wasMoved, bool trace) {
+  SILType voidTy = SILType::getEmptyTupleType(getASTContext());
+  Var.Type = voidTy;
+  Var.DIExpr.clear();
+
+  return createDebugValue(Loc, SILUndef::get(&getFunction(), voidTy), Var,
+                          wasMoved, trace);
 }
 
 void SILBuilder::emitScopedBorrowOperation(SILLocation loc, SILValue original,

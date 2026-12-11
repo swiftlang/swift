@@ -1192,15 +1192,11 @@ bb0:
   return %12 : $(Builtin.Int1, Builtin.Int32, Builtin.Int64)
 }
 
-// CHECK-LABEL: sil @constant_fold_indexing_inst_of_0 : $@convention(thin) (Builtin.RawPointer) -> (Builtin.Int8, Builtin.Int8) {
-// CHECK: bb0
-// CHECK-NEXT: pointer_to_address
-// CHECK-NEXT: pointer_to_address
-// CHECK-NEXT: load
-// CHECK-NEXT: load
-// CHECK-NEXT: tuple
-// CHECK-NEXT: return
-sil @constant_fold_indexing_inst_of_0 : $@convention(thin) (Builtin.RawPointer) -> (Builtin.Int8, Builtin.Int8) {
+// CHECK-LABEL: sil @dont_constant_fold_indexing_inst_of_0 : $@convention(thin) (Builtin.RawPointer) -> (Builtin.Int8, Builtin.Int8) {
+// CHECK:         index_addr
+// CHECK:         index_raw_pointer
+// CHECK:       } // end sil function 'dont_constant_fold_indexing_inst_of_0'
+sil @dont_constant_fold_indexing_inst_of_0 : $@convention(thin) (Builtin.RawPointer) -> (Builtin.Int8, Builtin.Int8) {
 bb0(%0 : $Builtin.RawPointer):
   %1 = integer_literal $Builtin.Word, 0
   %2 = pointer_to_address %0 : $Builtin.RawPointer to [strict] $*Builtin.Int8
@@ -1247,11 +1243,12 @@ class AnObject {}
 // CHECK:  alloc_stack $AnObject
 // CHECK: [[ONE:%[0-9]+]] = integer_literal $Builtin.Int1, -1
 // CHECK: cond_fail [[ONE]] : $Builtin.Int1, "failed cast"
-// CHECK:  unreachable
+// CHECK:  unconditional_checked_cast
+// CHECK:  } // end sil function 'replace_unconditional_check_cast_failure'
 
 sil @replace_unconditional_check_cast_failure : $@convention(thin) (Builtin.Int1, @guaranteed AnObject) -> (@out Value) {
 bb0(%2 : $*Value, %0 : $Builtin.Int1, %1 : $AnObject):
-  cond_br %0, bb1, bb2
+  cond_br %0, bb3, bb2
 
 bb1:
   %3 = tuple()
@@ -1265,6 +1262,9 @@ bb2:
   %32 = alloc_stack $AnObject
   dealloc_stack %32: $*AnObject
   dealloc_stack %31 : $*AnObject
+  br bb1
+
+bb3:
   br bb1
 }
 
@@ -1524,7 +1524,7 @@ bb0:
 
 // String.init(_builtinStringLiteral:utf8CodeUnitCount:isASCII:)
 // The semantics attribute is used by the constant folder.
-sil [serialized] [always_inline] [readonly] [_semantics "string.makeUTF8"] @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCIISSBp_BwBi1_tcfC : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, @thin String.Type) -> @owned String
+sil [serialized] [heuristic_always_inline] [readonly] [_semantics "string.makeUTF8"] @$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCIISSBp_BwBi1_tcfC : $@convention(method) (Builtin.RawPointer, Builtin.Word, Builtin.Int1, @thin String.Type) -> @owned String
 
 // CHECK-LABEL: sil @string_ptr_to_int_round_trip : $@convention(thin) () -> Builtin.RawPointer {
 // CHECK-NOT: builtin

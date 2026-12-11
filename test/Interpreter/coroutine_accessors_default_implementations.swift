@@ -45,7 +45,12 @@
 // REQUIRES: executable_test
 
 // This test verifies the backwards compatibility of binaries built against old
-// SDKs running on newer OSes (where CoroutineAccessors has been enabled).
+// SDKs running on newer OSes (where CoroutineAccessors has been enabled).  That
+// scenario only arises on platforms with a stable ABI: class B's old-ABI
+// accessors (referenced directly by the pre-built Executable.o, since `B.i`
+// and `B[_:]` are `@_borrowed` on a non-final open class) are only emitted at
+// all when there's a prebuilt binary to stay compatible with.
+// REQUIRES: swift_stable_abi
 // UNSUPPORTED: use_os_stdlib
 // UNSUPPORTED: back_deployment_runtime
 
@@ -171,12 +176,12 @@ open class B2 {
 struct I : P {
   var _iImpl : Int
   var i : Int {
-    read {
+    yielding borrow {
       print(#function, "before yield", _iImpl)
       yield _iImpl
       print(#function, "after yield", _iImpl)
     }
-    modify {
+    yielding mutate {
       print(#function, "before yield", _iImpl)
       yield &_iImpl
       print(#function, "after yield", _iImpl)
@@ -184,12 +189,12 @@ struct I : P {
   }
   var _sImpl: [Int]
   subscript(i : Int) -> Int {
-    read {
+    yielding borrow {
       print(#function, "before yield", _sImpl[i])
       yield _sImpl[i]
       print(#function, "after yield", _sImpl[i])
     }
-    modify {
+    yielding mutate {
       print(#function, "before yield", _sImpl[i])
       yield &_sImpl[i]
       print(#function, "after yield", _sImpl[i])
@@ -204,18 +209,18 @@ struct I : P {
 open class B {
   public init() {}
   open var i: Int {
-    read {
+    yielding borrow {
       fatalError()
     }
-    modify {
+    yielding mutate {
       fatalError()
     }
   }
   open subscript(i : Int) -> Int {
-    read {
+    yielding borrow {
       fatalError()
     }
-    modify {
+    yielding mutate {
       fatalError()
     }
   }
@@ -230,7 +235,7 @@ open class B2 {
     set {
       fatalError()
     }
-    modify {
+    yielding mutate {
       fatalError()
     }
   }
@@ -241,7 +246,7 @@ open class B2 {
     set {
       fatalError()
     }
-    modify {
+    yielding mutate {
       fatalError()
     }
   }

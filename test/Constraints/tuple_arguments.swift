@@ -1,4 +1,7 @@
-// RUN: %target-typecheck-verify-swift -swift-version 5
+// RUN: %target-typecheck-verify-swift -solver-enable-diagnose-valid-salvage
+
+// Note that -solver-enable-diagnose-valid-salvage is on by default for tests,
+// but we force it on here in case it gets disabled for some reason.
 
 // See test/Compatibility/tuple_arguments_4.swift for some
 // Swift 4-specific tests.
@@ -1728,7 +1731,7 @@ do {
 do {
   func f(_: Int...) {}
   let _ = [(1, 2, 3)].map(f) // expected-error {{no exact matches in call to instance method 'map'}}
-  // expected-note@-1 {{found candidate with type '(((Int, Int, Int)) -> _) -> Array<_>'}}
+  // expected-note@-1 {{found candidate with type '(((Int, Int, Int)) -> T) -> [T]'}}
 }
 
 // rdar://problem/48443263 - cannot convert value of type '() -> Void' to expected argument type '(_) -> Void'
@@ -1756,6 +1759,7 @@ func rdar48443263() {
 
 func autoclosureSplat() {
   func takeFn<T>(_: (T) -> ()) {}
+  // expected-note@-1 {{required by local function 'takeFn' where 'T' = '() -> Int'}}
 
   takeFn { (fn: @autoclosure () -> Int) in }
   // This type checks because we find a solution T:= @escaping () -> Int and
@@ -1764,6 +1768,8 @@ func autoclosureSplat() {
   takeFn { (fn: @autoclosure () -> Int, x: Int) in }
   // expected-error@-1 {{contextual closure type '(() -> Int) -> ()' expects 1 argument, but 2 were used in closure body}}
   // expected-error@-2 {{converting non-escaping value to 'T' may allow it to escape}}
+  // expected-error@-3 {{type '() -> Int' cannot conform to 'Escapable'}}
+  // expected-note@-4 {{a function type can be marked '@escaping' to conform to 'Escapable'}}
 
   takeFn { (fn: @autoclosure @escaping () -> Int) in }
   // FIXME: It looks like matchFunctionTypes() does not check @autoclosure at all.
@@ -1788,6 +1794,9 @@ func noescapeSplat() {
   do {
     let t = takesFn { (fn: () -> Int, x: Int) in }
     // expected-error@-1 {{converting non-escaping value to 'T' may allow it to escape}}
+    // expected-error@-2 {{type '() -> Int' cannot conform to 'Escapable'}}
+    // expected-note@-3 {{a function type can be marked '@escaping' to conform to 'Escapable'}}
+    // expected-note@-4 {{requirement from conditional conformance of '(() -> Int, Int)' to 'Escapable'}}
     takesEscaping(t.0)
   }
 }
@@ -1802,8 +1811,25 @@ func variadicSplat() {
   }
 }
 
-func tuple_splat_with_a_label() {
+func tupleSplatWithLabel() {
   func test(vals: Int, _: String, _: Float) {} // expected-note 2 {{'test(vals:_:_:)' declared here}}
   test(vals: (23, "hello", 3.14)) // expected-error {{local function 'test' expects 3 separate arguments; remove extra parentheses to change tuple into separate arguments}}
   test((vals: 23, "hello", 3.14)) // expected-error {{local function 'test' expects 3 separate arguments; remove extra parentheses to change tuple into separate arguments}}
+}
+
+// This used to fail with "failed to produce diagnostic" due to a bug
+// where disjunction pruning would compare splatted arguments in the
+// wrong direction.
+class Base {}
+class Derived: Base {}
+
+// FIXME: Can't overload local functions so these must be top-level
+func splatOverloadVariance(_: ((Derived, Derived)) -> ()) {}
+func splatOverloadVariance(_: Int) {}
+
+func tupleSplatWithVariance() {
+  splatOverloadVariance { (x: Base, y: Base) in }
+
+  let multi: (Base, Base) -> () = { x, y in }
+  splatOverloadVariance(multi)
 }

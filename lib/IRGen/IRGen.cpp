@@ -19,7 +19,9 @@
 #include "IRGenModule.h"
 #include "swift/ABI/MetadataValues.h"
 #include "swift/ABI/ObjectFile.h"
+#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsIRGen.h"
+#include "swift/AST/FileSystem.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/IRGenRequests.h"
 #include "swift/AST/LinkLibrary.h"
@@ -31,16 +33,15 @@
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/MD5Stream.h"
 #include "swift/Basic/Platform.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Basic/Version.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangModule.h"
+#include "swift/Frontend/CompileJobCacheKey.h"
 #include "swift/IRGen/IRGenPublic.h"
 #include "swift/IRGen/IRGenSILPasses.h"
 #include "swift/IRGen/TBDGen.h"
 #include "swift/LLVMPasses/Passes.h"
-#include "swift/LLVMPasses/PassesFwd.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILRemarkStreamer.h"
 #include "swift/SILOptimizer/PassManager/PassManager.h"
@@ -48,16 +49,18 @@
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/Subsystems.h"
 #include "clang/Basic/TargetInfo.h"
+#include "clang/Driver/CommonArgs.h"
 #include "clang/Frontend/CompilerInstance.h"
-#include "llvm/ADT/ScopeExit.h"
-#include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/InlineCost.h"
+#include "llvm/Analysis/ObjCARCUtil.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -69,15 +72,16 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
 #include "llvm/Passes/StandardInstrumentations.h"
+#include "llvm/Plugins/PassPlugin.h"
+#include "llvm/ProfileData/InstrProfReader.h"
+#include "llvm/Remarks/RemarkStreamer.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/FormattedStream.h"
+#include "llvm/Support/IOSandbox.h"
 #include "llvm/Support/Mutex.h"
-#include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/VirtualOutputConfig.h"
 #include "llvm/Target/TargetMachine.h"
@@ -85,7 +89,6 @@
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/IPO/ThinLTOBitcodeWriter.h"
-#include "llvm/Transforms/Instrumentation.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 #include "llvm/Transforms/Instrumentation/InstrProfiling.h"
 #include "llvm/Transforms/Instrumentation/SanitizerCoverage.h"
@@ -93,11 +96,11 @@
 #include "llvm/Transforms/ObjCARC.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Scalar/DCE.h"
+#include "llvm/Transforms/Utils/AssignGUID.h"
+#include "llvm/Transforms/Utils/Instrumentation.h"
 
-#include "llvm/CodeGen/MachineOptimizationRemarkEmitter.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/LLVMRemarkStreamer.h"
-#include "llvm/Support/ToolOutputFile.h"
 
 #include <thread>
 
@@ -123,18 +126,32 @@ static cl::opt<bool> AlignModuleToPageSize(
     "align-module-to-page-size", cl::Hidden,
     cl::desc("Align the text section of all LLVM modules to the page size"));
 
+static cl::opt<std::string> SaveIRGen(
+    "save-irgen", cl::Hidden,
+    cl::desc("Save LLVM-IR to a file before LLVM optimizations"));
+
+static cl::opt<std::string> SaveIR(
+    "save-ir", cl::Hidden,
+    cl::desc("Save LLVM-IR to a file after LLVM optimizations"));
+
 std::tuple<llvm::TargetOptions, std::string, std::vector<std::string>,
            std::string>
-swift::getIRTargetOptions(const IRGenOptions &Opts, ASTContext &Ctx) {
+swift::getIRTargetOptions(const IRGenOptions &Opts, ASTContext &Ctx,
+                          std::shared_ptr<llvm::cas::ObjectStore> CAS) {
   // Things that maybe we should collect from the command line:
   //   - relocation model
   //   - code model
   // FIXME: We should do this entirely through Clang, for consistency.
   TargetOptions TargetOpts;
 
+  // Linker support for this is not widespread enough.
+  TargetOpts.SupportIndirectSymViaGOTPCRel_AArch64_ELF = false;
+
   // Explicitly request debugger tuning for LLDB which is the default
   // on Darwin platforms but not on others.
   TargetOpts.DebuggerTuning = llvm::DebuggerKind::LLDB;
+
+  TargetOpts.EmitCallSiteInfo = Opts.DebugCallsiteInfo;
   TargetOpts.FunctionSections = Opts.FunctionSections;
 
   // Set option to UseCASBackend if CAS was enabled on the command line.
@@ -142,6 +159,9 @@ swift::getIRTargetOptions(const IRGenOptions &Opts, ASTContext &Ctx) {
 
   // Set option to select the CASBackendMode.
   TargetOpts.MCOptions.CASObjMode = Opts.CASObjMode;
+
+  // Set CAS and CASID callbacks.
+  TargetOpts.MCOptions.CAS = std::move(CAS);
 
   auto *Clang = static_cast<ClangImporter *>(Ctx.getClangModuleLoader());
 
@@ -153,10 +173,20 @@ swift::getIRTargetOptions(const IRGenOptions &Opts, ASTContext &Ctx) {
   // command-line flags.
   TargetOpts.EmulatedTLS = Clang->getCodeGenOpts().EmulatedTLS;
 
+  TargetOpts.MCOptions.AsmVerbose = Opts.VerboseAsm;
+
+  // Follow Clang's policy so that Swift and C objects linked together agree on
+  // whether cross-section DWARF references are relocated.
+  TargetOpts.MCOptions.MachORelocatableDwarf =
+      clang::driver::tools::useMachORelocatableDwarf(Ctx.LangOpts.Target,
+                                                     Opts.DWARFVersion);
+
+#if LLVM_VERSION_MAJOR < 24
   // WebAssembly doesn't support atomics yet, see
   // https://github.com/apple/swift/issues/54533 for more details.
   if (Clang->getTargetInfo().getTriple().isOSBinFormatWasm())
     TargetOpts.ThreadModel = llvm::ThreadModel::Single;
+#endif
 
   if (Opts.EnableGlobalISel) {
     TargetOpts.EnableGlobalISel = true;
@@ -176,6 +206,11 @@ swift::getIRTargetOptions(const IRGenOptions &Opts, ASTContext &Ctx) {
   }
 
   clang::TargetOptions &ClangOpts = Clang->getTargetInfo().getTargetOpts();
+
+  // Add +mte target feature when memtag-stack sanitizer is enabled
+  if (Opts.Sanitizers & SanitizerKind::MemTagStack)
+    ClangOpts.Features.push_back("+mte");
+
   return std::make_tuple(TargetOpts, ClangOpts.CPU, ClangOpts.Features, ClangOpts.Triple);
 }
 
@@ -192,6 +227,13 @@ void setModuleFlags(IRGenModule &IGM) {
       IGM.getOptions().WitnessMethodElimination) {
     Module->addModuleFlag(llvm::Module::Error, "Virtual Function Elim", 1);
   }
+
+#if LLVM_VERSION_MAJOR >= 24
+  // WebAssembly doesn't support atomics yet, see
+  // https://github.com/apple/swift/issues/54533 for more details.
+  if (IGM.Triple.isOSBinFormatWasm())
+    Module->setThreadModel(llvm::ThreadModel::Single);
+#endif
 }
 
 static void align(llvm::Module *Module) {
@@ -211,20 +253,100 @@ static void align(llvm::Module *Module) {
     }
 }
 
+static std::unique_ptr<llvm::IndexedInstrProfReader>
+getProfileReader(const Twine &ProfileName, llvm::vfs::FileSystem &FS,
+                 DiagnosticEngine &Diags) {
+  auto ReaderOrErr = llvm::IndexedInstrProfReader::create(ProfileName, FS);
+  if (auto E = ReaderOrErr.takeError()) {
+    llvm::handleAllErrors(std::move(E), [&](const llvm::ErrorInfoBase &EI) {
+      Diags.diagnose(SourceLoc(), diag::ir_profile_read_failed,
+                     ProfileName.str(), EI.message());
+    });
+    return nullptr;
+  }
+  return std::move(*ReaderOrErr);
+}
+
+static std::optional<PGOOptions> buildIRUseOptions(const IRGenOptions &Opts,
+                                                   llvm::vfs::FileSystem &FS,
+                                                   DiagnosticEngine &Diags) {
+  if (Opts.UseIRProfile.empty())
+    return std::nullopt;
+
+  std::unique_ptr<llvm::IndexedInstrProfReader> Reader =
+      getProfileReader(Opts.UseIRProfile.c_str(), FS, Diags);
+  if (!Reader)
+    return std::nullopt;
+
+  // Currently memprof profiles are only added at the IR level. Mark the
+  // profile type as IR in that case as well and the subsequent matching
+  // needs to detect which is available (might be one or both).
+  const bool IsIR = Reader->isIRLevelProfile() || Reader->hasMemoryProfile();
+  if (!IsIR) {
+    Diags.diagnose(SourceLoc(), diag::ir_profile_invalid,
+                   Opts.UseIRProfile.c_str());
+    return std::nullopt;
+  }
+
+  const bool IsCS = Reader->hasCSIRLevelProfile();
+  return PGOOptions(
+      /*ProfileFile=*/Opts.UseIRProfile,
+      /*CSProfileGenFile=*/"",
+      /*ProfileRemappingFile=*/"",
+      /*MemoryProfile=*/"",
+      /*Action=*/PGOOptions::IRUse,
+      /*CSPGOAction=*/IsCS ? PGOOptions::CSIRUse : PGOOptions::NoCSAction,
+      /*ColdType=*/PGOOptions::ColdFuncOpt::Default,
+      /*DebugInfoForProfiling=*/Opts.DebugInfoForProfiling);
+}
+
 static void populatePGOOptions(std::optional<PGOOptions> &Out,
-                               const IRGenOptions &Opts) {
+                               const IRGenOptions &Opts,
+                               llvm::vfs::FileSystem &FS,
+                               DiagnosticEngine &Diags) {
   if (!Opts.UseSampleProfile.empty()) {
     Out = PGOOptions(
       /*ProfileFile=*/ Opts.UseSampleProfile,
       /*CSProfileGenFile=*/ "",
       /*ProfileRemappingFile=*/ "",
       /*MemoryProfile=*/ "",
-      /*FS=*/ llvm::vfs::getRealFileSystem(), // TODO: is this fine?
       /*Action=*/ PGOOptions::SampleUse,
       /*CSPGOAction=*/ PGOOptions::NoCSAction,
       /*ColdType=*/ PGOOptions::ColdFuncOpt::Default,
       /*DebugInfoForProfiling=*/ Opts.DebugInfoForProfiling
     );
+    return;
+  }
+
+  if (Opts.EnableCSIRProfileGen) {
+    const bool hasUse = !Opts.UseIRProfile.empty();
+    Out = PGOOptions(
+        /*ProfileFile=*/Opts.UseIRProfile,
+        /*CSProfileGenFile=*/Opts.InstrProfileOutput,
+        /*ProfileRemappingFile=*/"",
+        /*MemoryProfile=*/"",
+        /*Action=*/hasUse ? PGOOptions::IRUse : PGOOptions::NoAction,
+        /*CSPGOAction=*/PGOOptions::CSIRInstr,
+        /*ColdType=*/PGOOptions::ColdFuncOpt::Default,
+        /*DebugInfoForProfiling=*/Opts.DebugInfoForProfiling);
+    return;
+  }
+
+  if (Opts.EnableIRProfileGen) {
+    Out = PGOOptions(
+        /*ProfileFile=*/Opts.InstrProfileOutput,
+        /*CSProfileGenFile=*/"",
+        /*ProfileRemappingFile=*/"",
+        /*MemoryProfile=*/"",
+        /*Action=*/PGOOptions::IRInstr,
+        /*CSPGOAction=*/PGOOptions::NoCSAction,
+        /*ColdType=*/PGOOptions::ColdFuncOpt::Default,
+        /*DebugInfoForProfiling=*/Opts.DebugInfoForProfiling);
+    return;
+  }
+
+  if (auto IRUseOptions = buildIRUseOptions(Opts, FS, Diags)) {
+    Out = *IRUseOptions;
     return;
   }
 
@@ -234,7 +356,6 @@ static void populatePGOOptions(std::optional<PGOOptions> &Out,
         /*CSProfileGenFile=*/ "",
         /*ProfileRemappingFile=*/ "",
         /*MemoryProfile=*/ "",
-        /*FS=*/ nullptr,
         /*Action=*/ PGOOptions::NoAction,
         /*CSPGOAction=*/ PGOOptions::NoCSAction,
         /*ColdType=*/ PGOOptions::ColdFuncOpt::Default,
@@ -256,14 +377,14 @@ void diagnoseSync(
   Diags.diagnose(Loc, ID, std::move(Args)...);
 }
 
-void swift::performLLVMOptimizations(const IRGenOptions &Opts,
-                                     DiagnosticEngine &Diags,
-                                     llvm::sys::Mutex *DiagMutex,
-                                     llvm::Module *Module,
-                                     llvm::TargetMachine *TargetMachine,
-                                     llvm::raw_pwrite_stream *out) {
+void swift::performLLVMOptimizations(
+    const IRGenOptions &Opts, DiagnosticEngine &Diags,
+    llvm::sys::Mutex *DiagMutex, llvm::Module *Module,
+    llvm::TargetMachine *TargetMachine,
+    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS,
+    llvm::raw_pwrite_stream *out) {
   std::optional<PGOOptions> PGOOpt;
-  populatePGOOptions(PGOOpt, Opts);
+  populatePGOOptions(PGOOpt, Opts, *FS, Diags);
 
   PipelineTuningOptions PTO;
 
@@ -283,7 +404,25 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
     PTO.MergeFunctions = !Opts.DisableLLVMMergeFunctions;
     // Splitting trades code size to enhance memory locality, avoid in -Osize.
     DoHotColdSplit = Opts.EnableHotColdSplit && !Opts.optimizeForSize();
-    level = llvm::OptimizationLevel::Os;
+    // LLVM is removing the Os pipeline and will instead rely
+    // on O2 with the appropriate function attributes
+    level = llvm::OptimizationLevel::O2;
+
+    // Swift always used the Os pipeline for optimized builds; a few of its
+    // tunings are keyed off the pipeline size level rather than the function
+    // optsize/minsize attribute, so reproduce them on O2 to preserve behavior.
+    // (Loop unrolling/vectorization and the per-caller inline clamps are
+    // attribute-driven and identical on Os and O2, so need no adjustment.)
+
+    // Os used the size-tuned inline threshold; O2 uses the larger speed default.
+    PTO.InlinerThreshold = llvm::InlineConstants::OptSizeThreshold;
+
+    // Os disabled IPSCCP function specialization. There is no PTO knob, so
+    // neutralize it through its cost option.
+    auto &RegisteredOpts = llvm::cl::getRegisteredOptions();
+    if (auto *MaxClones = static_cast<llvm::cl::opt<unsigned> *>(
+            RegisteredOpts.lookup("funcspec-max-clones")))
+      *MaxClones = 0;
   } else {
     level = llvm::OptimizationLevel::O0;
   }
@@ -302,11 +441,11 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
                               Opts.VerifyEach, PrintPassOpts);
   SI.registerCallbacks(PIC, &MAM);
 
-  PassBuilder PB(TargetMachine, PTO, PGOOpt, &PIC);
+  PassBuilder PB(Module->getContext(), TargetMachine, PTO, PGOOpt, &PIC, FS);
 
   // Attempt to load pass plugins and register their callbacks with PB.
   for (const auto &PluginFile : Opts.LLVMPassPlugins) {
-    Expected<PassPlugin> PassPlugin = PassPlugin::Load(PluginFile);
+    Expected<PassPlugin> PassPlugin = PassPlugin::load(PluginFile);
     if (PassPlugin) {
       PassPlugin->registerPassBuilderCallbacks(PB);
     } else {
@@ -342,7 +481,8 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
             FPM.addPass(SwiftARCOptPass());
         });
     PB.registerOptimizerLastEPCallback([&](ModulePassManager &MPM,
-                                          OptimizationLevel Level) {
+                                           OptimizationLevel Level,
+                                           llvm::ThinOrFullLTOPhase) {
       if (Level != OptimizationLevel::O0)
         MPM.addPass(createModuleToFunctionPassAdaptor(SwiftARCContractPass()));
       if (Level == OptimizationLevel::O0)
@@ -357,7 +497,8 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
 
   if (Opts.Sanitizers & SanitizerKind::Address) {
     PB.registerOptimizerLastEPCallback([&](ModulePassManager &MPM,
-                                           OptimizationLevel Level) {
+                                           OptimizationLevel Level,
+                                           llvm::ThinOrFullLTOPhase) {
       AddressSanitizerOptions ASOpts;
       ASOpts.CompileKernel = false;
       ASOpts.Recover = bool(Opts.SanitizersWithRecoveryInstrumentation &
@@ -376,33 +517,36 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
   }
 
   if (Opts.Sanitizers & SanitizerKind::Thread) {
-    PB.registerOptimizerLastEPCallback(
-        [&](ModulePassManager &MPM, OptimizationLevel Level) {
-          MPM.addPass(ModuleThreadSanitizerPass());
-          MPM.addPass(createModuleToFunctionPassAdaptor(ThreadSanitizerPass()));
-        });
+    PB.registerOptimizerLastEPCallback([&](ModulePassManager &MPM,
+                                           OptimizationLevel Level,
+                                           llvm::ThinOrFullLTOPhase) {
+      MPM.addPass(ModuleThreadSanitizerPass());
+      MPM.addPass(createModuleToFunctionPassAdaptor(ThreadSanitizerPass()));
+    });
   }
 
   if (Opts.SanitizeCoverage.CoverageType !=
       llvm::SanitizerCoverageOptions::SCK_None) {
     PB.registerOptimizerLastEPCallback([&](ModulePassManager &MPM,
-                                           OptimizationLevel Level) {
+                                           OptimizationLevel Level,
+                                           llvm::ThinOrFullLTOPhase) {
       std::vector<std::string> allowlistFiles;
       std::vector<std::string> ignorelistFiles;
-      MPM.addPass(SanitizerCoveragePass(Opts.SanitizeCoverage,
+      MPM.addPass(SanitizerCoveragePass(Opts.SanitizeCoverage, /*VFS=*/FS,
                                         allowlistFiles, ignorelistFiles));
     });
   }
 
   if (RunSwiftSpecificLLVMOptzns && !Opts.DisableLLVMMergeFunctions) {
-    PB.registerOptimizerLastEPCallback(
-        [&](ModulePassManager &MPM, OptimizationLevel Level) {
-          if (Level != OptimizationLevel::O0) {
-            const PointerAuthSchema &schema = Opts.PointerAuth.FunctionPointers;
-            unsigned key = (schema.isEnabled() ? schema.getKey() : 0);
-            MPM.addPass(SwiftMergeFunctionsPass(schema.isEnabled(), key));
-          }
-        });
+    PB.registerOptimizerLastEPCallback([&](ModulePassManager &MPM,
+                                           OptimizationLevel Level,
+                                           llvm::ThinOrFullLTOPhase) {
+      if (Level != OptimizationLevel::O0) {
+        const PointerAuthSchema &schema = Opts.PointerAuth.FunctionPointers;
+        unsigned key = (schema.isEnabled() ? schema.getKey() : 0);
+        MPM.addPass(SwiftMergeFunctionsPass(schema.isEnabled(), key));
+      }
+    });
   }
 
   if (Opts.GenerateProfile) {
@@ -424,7 +568,13 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
   bool isThinLTO = Opts.LLVMLTOKind  == IRGenLLVMLTOKind::Thin;
   bool isFullLTO = Opts.LLVMLTOKind  == IRGenLLVMLTOKind::Full;
   if (!Opts.shouldOptimize() || Opts.DisableLLVMOptzns) {
-    MPM = PB.buildO0DefaultPipeline(level, isFullLTO || isThinLTO);
+    auto phase = llvm::ThinOrFullLTOPhase::None;
+    if (isFullLTO) {
+      phase = llvm::ThinOrFullLTOPhase::FullLTOPreLink;
+    } else if (isThinLTO) {
+      phase = llvm::ThinOrFullLTOPhase::ThinLTOPreLink;
+    }
+    MPM = PB.buildO0DefaultPipeline(level, phase);
   } else if (isThinLTO) {
     MPM = PB.buildThinLTOPreLinkDefaultPipeline(level);
   } else if (isFullLTO) {
@@ -437,8 +587,25 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
   // rely on any other LLVM ARC transformations, but we do need ARC
   // contraction to add the objc_retainAutoreleasedReturnValue
   // assembly markers and remove clang.arc.used.
-  if (Opts.shouldOptimize() && !DisableObjCARCContract &&
-      !Opts.DisableLLVMOptzns)
+  //
+  // Even at -Onone, we still need to run ObjCARCContract for code Clang
+  // generated at -O1 or above (e.g. for imported inline functions with
+  // -Xcc -O2): to remove clang.arc.use / clang.arc.noop.use, and to insert
+  // the assembly markers Clang leaves to it (recorded in a module flag that
+  // Swift itself sets only when optimizing). Run it only if any of these
+  // actually appear.
+  //
+  // Under LTO, leave it to the link-time code generator, as Clang does:
+  // running it before the link creates objc_claimAutoreleasedReturnValue
+  // bundles that the link-time inliner mishandles.
+  if (!DisableObjCARCContract && !isThinLTO && !isFullLTO &&
+      (Opts.shouldOptimize()
+           ? !Opts.DisableLLVMOptzns
+           : (Intrinsic::getDeclarationIfExists(
+                  Module, Intrinsic::objc_clang_arc_use) ||
+              Intrinsic::getDeclarationIfExists(
+                  Module, Intrinsic::objc_clang_arc_noop_use) ||
+              Module->getModuleFlag(objcarc::getRVMarkerModuleFlagStr()))))
     MPM.addPass(createModuleToFunctionPassAdaptor(ObjCARCContractPass()));
 
   if (Opts.Verify) {
@@ -469,7 +636,8 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
     break;
   case IRGenOutputKind::LLVMAssemblyAfterOptimization:
     MPM.addPass(PrintModulePass(*out, "", /*ShouldPreserveUseListOrder=*/false,
-                                /*EmitSummaryIndex=*/false));
+                                /*EmitSummaryIndex=*/false,
+                                /*ShouldRenumberMetadata=*/true));
     break;
   case IRGenOutputKind::LLVMBitcode: {
     // Emit a module summary by default for Regular LTO except ld64-based ones
@@ -478,6 +646,10 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
         TargetMachine->getTargetTriple().getVendor() != llvm::Triple::Apple;
 
     if (Opts.LLVMLTOKind == IRGenLLVMLTOKind::Thin) {
+      // ThinLTOBitcodeWriterPass requests ModuleSummaryIndexAnalysis, which
+      // requires a GUID to be assigned to every GlobalValue. The LTO prelink
+      // pipelines do that via AssignGUIDPass, but the O0 pipeline does not.
+      MPM.addPass(AssignGUIDPass());
       MPM.addPass(ThinLTOBitcodeWriterPass(*out, nullptr));
     } else {
       if (EmitRegularLTOSummary) {
@@ -487,6 +659,11 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
         // lto summary.)
         Module->addModuleFlag(llvm::Module::Error, "EnableSplitLTOUnit",
                               uint32_t(1));
+
+        // BitcodeWriterPass with EmitSummaryIndex requests
+        // ModuleSummaryIndexAnalysis, which requires a GUID to be assigned to
+        // every GlobalValue; the per-module/O0 pipelines do not do that.
+        MPM.addPass(AssignGUIDPass());
       }
       MPM.addPass(BitcodeWriterPass(
           *out, /*ShouldPreserveUseListOrder*/ false, EmitRegularLTOSummary));
@@ -496,6 +673,16 @@ void swift::performLLVMOptimizations(const IRGenOptions &Opts,
   }
 
   MPM.run(*Module, MAM);
+
+  if (!SaveIR.empty()) {
+    std::error_code error;
+    llvm::raw_fd_ostream irFile(SaveIR, error);
+    if (irFile.has_error() || error)
+      ABORT("cannot open LLVM-IR output file");
+
+    Module->renumberMetadataForAssembly();
+    Module->print(irFile, nullptr);
+  }
 
   if (AlignModuleToPageSize) {
     align(Module);
@@ -531,7 +718,12 @@ static bool needsRecompile(StringRef OutputFilename, ArrayRef<uint8_t> HashData,
   if (OutputFilename.empty())
     return true;
 
-  auto BinaryOwner = object::createBinary(OutputFilename);
+  // The existing output file is not an input of the compilation, so it is not
+  // in the virtual file system.
+  auto BinaryOwner = [&] {
+    auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+    return object::createBinary(OutputFilename);
+  }();
   if (!BinaryOwner) {
     consumeError(BinaryOwner.takeError());
     return true;
@@ -610,6 +802,15 @@ namespace {
     SwiftDiagnosticHandler(const IRGenOptions &Opts) : IRGenOpts(Opts) {}
 
     bool handleDiagnostics(const llvm::DiagnosticInfo &DI) override {
+      // By default all backend diagnostics are swallowed here. When
+      // -print-llvm-backend-diagnostics is set, let LLVM's default handler
+      // print error-severity diagnostics (e.g. an unsupported relocation
+      // reported by MC object emission) so the underlying message is visible;
+      // performLLVM separately turns a recorded backend error into a frontend
+      // failure.
+      if (IRGenOpts.PrintLLVMBackendDiagnostics &&
+          DI.getSeverity() == llvm::DS_Error)
+        return false;
       return true;
     }
 
@@ -637,15 +838,28 @@ namespace {
 
 /// Run the LLVM passes. In multi-threaded compilation this will be done for
 /// multiple LLVM modules in parallel.
-bool swift::performLLVM(const IRGenOptions &Opts,
-                        DiagnosticEngine &Diags,
+bool swift::performLLVM(const IRGenOptions &Opts, DiagnosticEngine &Diags,
                         llvm::sys::Mutex *DiagMutex,
-                        llvm::GlobalVariable *HashGlobal,
-                        llvm::Module *Module,
+                        llvm::GlobalVariable *HashGlobal, llvm::Module *Module,
                         llvm::TargetMachine *TargetMachine,
+                        llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS,
                         StringRef OutputFilename,
                         llvm::vfs::OutputBackend &Backend,
                         UnifiedStatsReporter *Stats) {
+
+  // Whenever we leave this function, finalize the main remark streamer (if the
+  // context owns one). Finalization flushes the remark string table to the end
+  // of the remarks file and deregisters the streamer from the context. It must
+  // happen before the streamer (owned by the context) is destroyed, both to
+  // produce a valid remarks file and to satisfy the RemarkStreamer destructor's
+  // assertion that its serializer was released. Using a scope guard ensures
+  // this covers every early return (e.g. incremental codegen skipping the
+  // object file), not just the successful codegen path.
+  auto &Ctxt = Module->getContext();
+  SWIFT_DEFER {
+    if (Ctxt.getMainRemarkStreamer())
+      llvm::finalizeLLVMOptimizationRemarks(Ctxt);
+  };
 
   if (Opts.UseIncrementalLLVMCodeGen && HashGlobal) {
     // Check if we can skip the llvm part of the compilation if we have an
@@ -696,6 +910,7 @@ bool swift::performLLVM(const IRGenOptions &Opts,
     }
 
     if (Opts.OutputKind == IRGenOutputKind::LLVMAssemblyBeforeOptimization) {
+      Module->renumberMetadataForAssembly();
       Module->print(*OutputFile, nullptr);
       return false;
     }
@@ -703,33 +918,21 @@ bool swift::performLLVM(const IRGenOptions &Opts,
     assert(Opts.OutputKind == IRGenOutputKind::Module && "no output specified");
   }
 
-  std::string OptRemarksRecordFile;
-  if (Opts.AnnotateCondFailMessage && !OutputFilename.empty()) {
-    OptRemarksRecordFile = std::string(OutputFilename);
-    OptRemarksRecordFile.append(".opt.yaml");
+  if (!SaveIRGen.empty()) {
+    std::error_code error;
+    llvm::raw_fd_ostream irgenFile(SaveIRGen, error);
+    if (irgenFile.has_error() || error)
+      ABORT("cannot open LLVM-IR output file");
+
+    Module->renumberMetadataForAssembly();
+    Module->print(irgenFile, nullptr);
   }
 
-  auto &Ctxt = Module->getContext();
   std::unique_ptr<llvm::DiagnosticHandler> OldDiagnosticHandler =
           Ctxt.getDiagnosticHandler();
   Ctxt.setDiagnosticHandler(std::make_unique<SwiftDiagnosticHandler>(Opts));
 
-  llvm::Expected<std::unique_ptr<llvm::ToolOutputFile>> OptRecordFileOrErr =
-    setupLLVMOptimizationRemarks(Ctxt, OptRemarksRecordFile.c_str(), "annotation-remarks", "yaml",
-                                 false/*RemarksWithHotness*/,
-                                 0/*RemarksHotnessThreshold*/);
-
-  if (Error E = OptRecordFileOrErr.takeError()) {
-    diagnoseSync(Diags, DiagMutex, SourceLoc(), diag::error_opening_output,
-                 StringRef(OptRemarksRecordFile.c_str()),
-                 toString(std::move(E)));
-    return true;
-  }
-
-  std::unique_ptr<llvm::ToolOutputFile> OptRecordFile =
-    std::move(*OptRecordFileOrErr);
-
-  performLLVMOptimizations(Opts, Diags, DiagMutex, Module, TargetMachine,
+  performLLVMOptimizations(Opts, Diags, DiagMutex, Module, TargetMachine, FS,
                            OutputFile ? &OutputFile->getOS() : nullptr);
 
   if (Stats) {
@@ -759,10 +962,20 @@ bool swift::performLLVM(const IRGenOptions &Opts,
   }
 
   auto res = compileAndWriteLLVM(Module, TargetMachine, Opts, Stats, Diags,
-                             *OutputFile, DiagMutex,
-                             CASIDFile ? CASIDFile.get() : nullptr);
-  if (OptRecordFile)
-    OptRecordFile->keep();
+                                 *OutputFile, DiagMutex,
+                                 CASIDFile ? CASIDFile.get() : nullptr);
+
+  // The LLVM backend reports MC/codegen errors (e.g. an unsupported relocation)
+  // through the LLVMContext diagnostic handler, which records them but does not
+  // by itself fail this function. Without this check IRGen would keep the
+  // empty/partial object file and return success, turning a real compiler error
+  // into a confusing downstream link failure ("file is empty in '...'.o").
+  if (const auto *DiagHandler = Ctxt.getDiagHandlerPtr();
+      DiagHandler && DiagHandler->HasErrors) {
+    diagnoseSync(Diags, DiagMutex, SourceLoc(),
+                 diag::error_generating_object_file, OutputFilename);
+    res = true;
+  }
 
   Ctxt.setDiagnosticHandler(std::move(OldDiagnosticHandler));
 
@@ -872,6 +1085,9 @@ static void setPointerAuthOptions(PointerAuthOptions &opts,
     PointerAuthSchema(codeKey, /*address*/ false, Discrimination::Decl);
   opts.HeapDestructors =
     PointerAuthSchema(codeKey, /*address*/ true, Discrimination::Decl);
+  opts.EmbeddedHeapObjectMetadata =
+    PointerAuthSchema(dataKey, /*address*/ true, Discrimination::Constant,
+                      SpecialPointerAuthDiscriminators::ObjCISA);
 
   // Partial-apply captures are not ABI and can use a more aggressive key.
   opts.PartialApplyCapture =
@@ -960,6 +1176,15 @@ static void setPointerAuthOptions(PointerAuthOptions &opts,
       PointerAuthSchema(dataKey, /*address*/ true, Discrimination::Constant,
                         SpecialPointerAuthDiscriminators::TaskResumeContext);
 
+  opts.CancellationNotificationWithReasonFunction = PointerAuthSchema(
+      codeKey, /*address*/ true, Discrimination::Constant,
+      SpecialPointerAuthDiscriminators::
+          CancellationNotificationWithReasonFunction);
+
+  opts.EscalationNotificationFunction = PointerAuthSchema(
+      codeKey, /*address*/ true, Discrimination::Constant,
+      SpecialPointerAuthDiscriminators::EscalationNotificationFunction);
+
   opts.AsyncContextExtendedFrameEntry = PointerAuthSchema(
       dataKey, /*address*/ true, Discrimination::Constant,
       SpecialPointerAuthDiscriminators::SwiftAsyncContextExtendedFrameEntry);
@@ -1010,10 +1235,27 @@ static void setPointerAuthOptions(PointerAuthOptions &opts,
 
   opts.CoroPartialApplyCapture =
       PointerAuthSchema(nonABIDataKey, /*address*/ true, Discrimination::Decl);
+
+  opts.CoroAllocationFunction = PointerAuthSchema(
+      codeKey, /*address*/ true, Discrimination::Constant,
+      SpecialPointerAuthDiscriminators::CoroAllocationFunction);
+
+  opts.CoroDeallocationFunction = PointerAuthSchema(
+      codeKey, /*address*/ true, Discrimination::Constant,
+      SpecialPointerAuthDiscriminators::CoroDeallocationFunction);
+
+  opts.CoroFrameAllocationFunction = PointerAuthSchema(
+      codeKey, /*address*/ true, Discrimination::Constant,
+      SpecialPointerAuthDiscriminators::CoroFrameAllocationFunction);
+
+  opts.CoroFrameDeallocationFunction = PointerAuthSchema(
+      codeKey, /*address*/ true, Discrimination::Constant,
+      SpecialPointerAuthDiscriminators::CoroFrameDeallocationFunction);
 }
 
 std::unique_ptr<llvm::TargetMachine>
-swift::createTargetMachine(const IRGenOptions &Opts, ASTContext &Ctx) {
+swift::createTargetMachine(const IRGenOptions &Opts, ASTContext &Ctx,
+                           std::shared_ptr<llvm::cas::ObjectStore> CAS) {
   CodeGenOptLevel OptLevel = Opts.shouldOptimize()
                                    ? CodeGenOptLevel::Default // -Os
                                    : CodeGenOptLevel::None;
@@ -1023,8 +1265,8 @@ swift::createTargetMachine(const IRGenOptions &Opts, ASTContext &Ctx) {
   std::string CPU;
   std::string EffectiveClangTriple;
   std::vector<std::string> targetFeaturesArray;
-  std::tie(TargetOpts, CPU, targetFeaturesArray, EffectiveClangTriple)
-    = getIRTargetOptions(Opts, Ctx);
+  std::tie(TargetOpts, CPU, targetFeaturesArray, EffectiveClangTriple) =
+      getIRTargetOptions(Opts, Ctx, std::move(CAS));
   const llvm::Triple &EffectiveTriple = llvm::Triple(EffectiveClangTriple);
   std::string targetFeatures;
   if (!targetFeaturesArray.empty()) {
@@ -1049,8 +1291,7 @@ swift::createTargetMachine(const IRGenOptions &Opts, ASTContext &Ctx) {
   }
 
   std::string Error;
-  const Target *Target =
-      TargetRegistry::lookupTarget(EffectiveTriple.str(), Error);
+  const Target *Target = TargetRegistry::lookupTarget(EffectiveTriple, Error);
   if (!Target) {
     Ctx.Diags.diagnose(SourceLoc(), diag::no_llvm_target, EffectiveTriple.str(),
                        Error);
@@ -1065,9 +1306,20 @@ swift::createTargetMachine(const IRGenOptions &Opts, ASTContext &Ctx) {
   if (EffectiveTriple.isArch64Bit() && EffectiveTriple.isWindowsCygwinEnvironment())
     cmodel = CodeModel::Large;
 
+  // Use the relocation model that Clang resolved for this target. This keeps
+  // Swift's code generation consistent with any C/C++ code Clang emits into the
+  // module, and lets `-Xcc` PIC flags (e.g. -fno-pic) affect Swift's model too.
+  // If there is no Clang importer, fall back to Swift's default: PIC
+  // everywhere except Windows, which is implicitly position-independent.
+  Reloc::Model relocModel =
+      EffectiveTriple.isOSWindows() ? Reloc::Static : Reloc::PIC_;
+  if (auto *clangImporter =
+          static_cast<ClangImporter *>(Ctx.getClangModuleLoader()))
+    relocModel = clangImporter->getCodeGenOpts().RelocationModel;
+
   // Create a target machine.
   llvm::TargetMachine *TargetMachine = Target->createTargetMachine(
-      EffectiveTriple.str(), CPU, targetFeatures, TargetOpts, Reloc::PIC_,
+      EffectiveTriple, CPU, targetFeatures, TargetOpts, relocModel,
       cmodel, OptLevel);
   if (!TargetMachine) {
     Ctx.Diags.diagnose(SourceLoc(), diag::no_llvm_target,
@@ -1077,12 +1329,12 @@ swift::createTargetMachine(const IRGenOptions &Opts, ASTContext &Ctx) {
   return std::unique_ptr<llvm::TargetMachine>(TargetMachine);
 }
 
-IRGenerator::IRGenerator(const IRGenOptions &options, SILModule &module)
-  : Opts(options), SIL(module), QueueIndex(0) {
-}
+IRGenerator::IRGenerator(const IRGenOptions &options, SILModule &module,
+                         std::shared_ptr<llvm::cas::ObjectStore> CAS)
+    : Opts(options), SIL(module), CAS(std::move(CAS)), QueueIndex(0) {}
 
 std::unique_ptr<llvm::TargetMachine> IRGenerator::createTargetMachine() {
-  return ::createTargetMachine(Opts, SIL.getASTContext());
+  return ::createTargetMachine(Opts, SIL.getASTContext(), CAS);
 }
 
 // With -embed-bitcode, save a copy of the llvm IR as data in the
@@ -1096,8 +1348,7 @@ static void embedBitcode(llvm::Module *M, const IRGenOptions &Opts)
   // Save llvm.compiler.used and remove it.
   SmallVector<llvm::Constant*, 2> UsedArray;
   SmallVector<llvm::GlobalValue*, 4> UsedGlobals;
-  auto *UsedElementType =
-    llvm::Type::getInt8Ty(M->getContext())->getPointerTo(0);
+  auto *UsedElementType = llvm::PointerType::getUnqual(M->getContext());
   llvm::GlobalVariable *Used =
     collectUsedGlobalVariables(*M, UsedGlobals, true);
   for (auto *GV : UsedGlobals) {
@@ -1166,11 +1417,11 @@ static void embedBitcode(llvm::Module *M, const IRGenOptions &Opts)
   NewUsed->setSection("llvm.metadata");
 }
 
-static void initLLVMModule(const IRGenModule &IGM, SILModule &SIL) {
+static void initLLVMModule(IRGenModule &IGM, SILModule &SIL, std::optional<unsigned> idx = {}) {
   auto *Module = IGM.getModule();
   assert(Module && "Expected llvm:Module for IR generation!");
-  
-  Module->setTargetTriple(IGM.Triple.str());
+
+  Module->setTargetTriple(IGM.Triple);
 
   if (IGM.Context.LangOpts.SDKVersion) {
     if (Module->getSDKVersion().empty())
@@ -1208,8 +1459,65 @@ static void initLLVMModule(const IRGenModule &IGM, SILModule &SIL) {
                                                              "standard-library"),
                                          llvm::ConstantAsMetadata::get(Value)}));
 
-  if (auto *streamer = SIL.getSILRemarkStreamer()) {
-    streamer->intoLLVMContext(Module->getContext());
+  if (auto *SILstreamer = SIL.getSILRemarkStreamer()) {
+    if (!SILstreamer->isInLLVMContext()) {
+      // Install RemarkStreamer into LLVM. This is required even if no LLVM
+      // remarks are enabled, because the AsmPrinter serializes meta information
+      // about the remarks into the object file.
+      SILstreamer->intoLLVMContext(Context);
+      auto &RS = *IGM.getLLVMContext().getMainRemarkStreamer();
+      if (IGM.getOptions().AnnotateCondFailMessage) {
+        Context.setLLVMRemarkStreamer(
+           std::make_unique<llvm::LLVMRemarkStreamer>(RS));
+      } else {
+        // Don't filter for now.
+        Context.setLLVMRemarkStreamer(
+            std::make_unique<llvm::LLVMRemarkStreamer>(RS));
+      }
+    } else {
+      assert(idx && "Not generating multiple output files?");
+
+      // Construct llvmremarkstreamer objects for LLVM remarks originating in
+      // the LLVM backend and install it in the remaining LLVMModule(s).
+      // Without a record for this file (fewer record paths than files), its
+      // LLVM remarks are not recorded.
+      auto &SILOpts = SIL.getOptions();
+      auto *stream = SILstreamer->getAuxStream(*idx - 1);
+      if (!stream)
+        return;
+
+      const auto &filename = SILOpts.AuxOptRecordFiles[*idx - 1];
+      auto &diagEngine = SIL.getASTContext().Diags;
+      const auto format = SILOpts.OptRecordFormat;
+      llvm::Expected<std::unique_ptr<llvm::remarks::RemarkSerializer>>
+          remarkSerializerOrErr =
+              llvm::remarks::createRemarkSerializer(format, *stream);
+      if (llvm::Error err = remarkSerializerOrErr.takeError()) {
+        diagEngine.diagnose(SourceLoc(), diag::error_creating_remark_serializer,
+                            toString(std::move(err)));
+        return;
+      }
+
+      auto sectionFilename = SILRemarkStreamer::getRemarksSectionFilename(
+          filename, SIL.getASTContext());
+      auto auxRS = std::make_unique<llvm::remarks::RemarkStreamer>(
+          std::move(*remarkSerializerOrErr),
+          sectionFilename ? std::optional<StringRef>(*sectionFilename)
+                          : std::nullopt);
+      const auto passes = SILOpts.OptRecordPasses;
+      if (!passes.empty()) {
+        if (llvm::Error err = auxRS->setFilter(passes)) {
+          diagEngine.diagnose(SourceLoc(), diag::error_creating_remark_serializer,
+                          toString(std::move(err)));
+          return ;
+        }
+      }
+
+      Context.setMainRemarkStreamer(std::move(auxRS));
+      Context.setLLVMRemarkStreamer(
+        std::make_unique<llvm::LLVMRemarkStreamer>(
+          *Context.getMainRemarkStreamer()));
+    }
   }
 }
 
@@ -1227,7 +1535,7 @@ swift::irgen::createIRGenModule(SILModule *SILMod, StringRef OutputFilename,
   // Create the IR emitter.
   IRGenModule *IGM = new IRGenModule(
       *irgen, std::move(targetMachine), nullptr, "", OutputFilename,
-      MainInputFilenameForDebugInfo, PrivateDiscriminator);
+      MainInputFilenameForDebugInfo, PrivateDiscriminator, "");
 
   initLLVMModule(*IGM, *SILMod);
 
@@ -1314,6 +1622,10 @@ GeneratedModule IRGenRequest::evaluate(Evaluator &evaluator,
   // If we've been provided a SILModule, use it. Otherwise request the lowered
   // SIL for the file or module.
   auto SILMod = std::unique_ptr<SILModule>(desc.SILMod);
+  SWIFT_DEFER {
+    if (SILMod && Ctx.Stats)
+      Ctx.Stats->retainUntilFlushed(std::move(SILMod));
+  };
   if (!SILMod) {
     auto loweringDesc = ASTLoweringDescriptor{desc.Ctx, desc.Conv, desc.SILOpts,
                                               nullptr, std::nullopt};
@@ -1326,17 +1638,30 @@ GeneratedModule IRGenRequest::evaluate(Evaluator &evaluator,
 
   auto filesToEmit = desc.getFilesToEmit();
   auto *primaryFile =
-      dyn_cast_or_null<SourceFile>(desc.Ctx.dyn_cast<FileUnit *>());
+      dyn_cast_or_null<SourceFile>(dyn_cast<FileUnit *>(desc.Ctx));
 
-  IRGenerator irgen(Opts, *SILMod);
+  IRGenerator irgen(Opts, *SILMod, desc.CAS);
 
   auto targetMachine = irgen.createTargetMachine();
   if (!targetMachine) return GeneratedModule::null();
 
+  std::string cacheKeyForJob;
+  if (desc.cacheKeyForJob) {
+    auto moduleKey =
+        createCompileJobCacheKeyForOutput(*desc.CAS, *desc.cacheKeyForJob, 0);
+    if (!moduleKey) {
+      Ctx.Diags.diagnose(SourceLoc(), diag::error_cas,
+                         "IRGenModule compute cache key",
+                         toString(moduleKey.takeError()));
+      return GeneratedModule::null();
+    }
+    cacheKeyForJob = desc.CAS->getID(*moduleKey).toString();
+  }
+
   // Create the IR emitter.
   IRGenModule IGM(irgen, std::move(targetMachine), primaryFile, desc.ModuleName,
                   PSPs.OutputFilename, PSPs.MainInputFilenameForDebugInfo,
-                  desc.PrivateDiscriminator);
+                  desc.PrivateDiscriminator, cacheKeyForJob);
 
   initLLVMModule(IGM, *SILMod);
 
@@ -1409,14 +1734,16 @@ GeneratedModule IRGenRequest::evaluate(Evaluator &evaluator,
   // Bail out if there are any errors.
   if (Ctx.hadError()) return GeneratedModule::null();
 
-  // Free the memory occupied by the SILModule.
-  // Execute this task in parallel to the embedding of bitcode.
-  auto SILModuleRelease = [&SILMod]() {
-    SILMod.reset(nullptr);
-  };
-  auto Thread = std::thread(SILModuleRelease);
+  // Free the memory occupied by the SILModule, unless the stats
+  // reporter needs it. Execute this task in parallel to embedding the bitcode.
+  std::thread Thread;
+  if (!Ctx.Stats)
+    Thread = std::thread([&SILMod]() { SILMod.reset(nullptr); });
   // Wait for the thread to terminate.
-  SWIFT_DEFER { Thread.join(); };
+  SWIFT_DEFER {
+    if (Thread.joinable())
+      Thread.join();
+  };
 
   embedBitcode(IGM.getModule(), Opts);
 
@@ -1454,6 +1781,7 @@ struct LLVMCodeGenThreads {
         embedBitcode(IGM->getModule(), parent.irgen->Opts);
         performLLVM(parent.irgen->Opts, IGM->Context.Diags, diagMutex,
                     IGM->ModuleHash, IGM->getModule(), IGM->TargetMachine.get(),
+                    IGM->Context.SourceMgr.getFileSystem(),
                     IGM->OutputFilename, IGM->Context.getOutputBackend(),
                     IGM->Context.Stats);
         if (IGM->Context.Diags.hadAnyError())
@@ -1535,8 +1863,13 @@ static void performParallelIRGeneration(IRGenDescriptor desc) {
   auto outputFilenames = desc.parallelOutputFilenames;
   auto SILMod = std::unique_ptr<SILModule>(desc.SILMod);
   auto *M = desc.getParentModule();
+  SWIFT_DEFER {
+    auto *Stats = M->getASTContext().Stats;
+    if (SILMod && Stats)
+      Stats->retainUntilFlushed(std::move(SILMod));
+  };
 
-  IRGenerator irgen(Opts, *SILMod);
+  IRGenerator irgen(Opts, *SILMod, desc.CAS);
 
   // Enter a cleanup to delete all the IGMs and their associated LLVMContexts
   // that have been associated with the IRGenerator.
@@ -1555,8 +1888,22 @@ static void performParallelIRGeneration(IRGenDescriptor desc) {
   bool IGMcreated = false;
 
   auto &Ctx = M->getASTContext();
+  std::string cacheKeyForJob;
+  if (desc.cacheKeyForJob) {
+    auto moduleKey =
+        createCompileJobCacheKeyForOutput(*desc.CAS, *desc.cacheKeyForJob, 0);
+    if (!moduleKey) {
+      Ctx.Diags.diagnose(SourceLoc(), diag::error_cas,
+                         "IRGenModule compute cache key",
+                         toString(moduleKey.takeError()));
+      return;
+    }
+    cacheKeyForJob = desc.CAS->getID(*moduleKey).toString();
+  }
+
   // Create an IRGenModule for each source file.
   bool DidRunSILCodeGenPreparePasses = false;
+  unsigned idx = 0;
   for (auto *File : M->getFiles()) {
     auto nextSF = dyn_cast<SourceFile>(File);
     if (!nextSF)
@@ -1573,11 +1920,23 @@ static void performParallelIRGeneration(IRGenDescriptor desc) {
     if (!targetMachine) continue;
 
     // Create the IR emitter.
-    IRGenModule *IGM = new IRGenModule(
-        irgen, std::move(targetMachine), nextSF, desc.ModuleName, *OutputIter++,
-        nextSF->getFilename(), nextSF->getPrivateDiscriminator().str());
+    auto outputName = *OutputIter++;
+    if (desc.casBackend) {
+      targetMachine->Options.MCOptions.ResultCallBack =
+          [=](const llvm::cas::CASID &id) -> llvm::Error {
+        if (auto Err = desc.casBackend->storeMCCASObjectID(outputName, id))
+          return Err;
 
-    initLLVMModule(*IGM, *SILMod);
+        return llvm::Error::success();
+      };
+    }
+
+    IRGenModule *IGM = new IRGenModule(
+        irgen, std::move(targetMachine), nextSF, desc.ModuleName, outputName,
+        nextSF->getFilename(), nextSF->getPrivateDiscriminator().str(),
+        cacheKeyForJob);
+
+    initLLVMModule(*IGM, *SILMod, idx++);
     if (!DidRunSILCodeGenPreparePasses) {
       // Run SIL level IRGen preparation passes on the module the first time
       // around.
@@ -1587,9 +1946,7 @@ static void performParallelIRGeneration(IRGenDescriptor desc) {
 
     (void)layoutStringsEnabled(*IGM, /*diagnose*/ true);
 
-    // Only need to do this once.
-    if (!IGMcreated)
-      IGM->addLinkLibraries();
+    IGM->addLinkLibraries();
     IGMcreated = true;
   }
 
@@ -1717,6 +2074,35 @@ static void performParallelIRGeneration(IRGenDescriptor desc) {
     }
   }
 
+  // Write IR outputs if requested
+  // In WMO mode, IR generation creates separate modules per source file
+  auto irOutputFilenames = desc.parallelIROutputFilenames;
+
+  if (!irOutputFilenames.empty()) {
+    auto IRIter = irOutputFilenames.begin();
+
+    for (auto *File : M->getFiles()) {
+      auto nextSF = dyn_cast<SourceFile>(File);
+      if (!nextSF)
+        continue;
+
+      // Write IR output for this source file through the output backend, so
+      // it is captured like the other outputs (for example by compilation
+      // caching).
+      if (IRIter != irOutputFilenames.end()) {
+        auto irOutputPath = *IRIter++;
+        if (!irOutputPath.empty()) {
+          CurrentIGMPtr IGM = irgen.getGenModule(nextSF);
+          withOutputPath(Ctx.Diags, Ctx.getOutputBackend(), irOutputPath,
+                         [&](raw_ostream &out) -> bool {
+                           IGM->getModule()->print(out, nullptr);
+                           return false;
+                         });
+        }
+      }
+    }
+  }
+
   // Bail out if there are any errors.
   if (Ctx.hadError()) return;
 
@@ -1729,17 +2115,17 @@ static void performParallelIRGeneration(IRGenDescriptor desc) {
   LLVMCodeGenThreads codeGenThreads(&irgen, &DiagMutex, Opts.NumThreads - 1);
   codeGenThreads.startThreads();
 
-  // Free the memory occupied by the SILModule.
-  // Execute this task in parallel to the LLVM compilation.
-  auto SILModuleRelease = [&SILMod]() {
-    SILMod.reset(nullptr);
-  };
-  auto releaseModuleThread = std::thread(SILModuleRelease);
+  // Free the memory occupied by the SILModule, unless the stats reporter
+  // needs it. Execute this task in parallel to the LLVM compilation.
+  std::thread releaseModuleThread;
+  if (!Ctx.Stats)
+    releaseModuleThread = std::thread([&SILMod]() { SILMod.reset(nullptr); });
 
   codeGenThreads.runMainThread();
 
   // Wait for all threads.
-  releaseModuleThread.join();
+  if (releaseModuleThread.joinable())
+    releaseModuleThread.join();
   codeGenThreads.join();
 }
 
@@ -1747,15 +2133,20 @@ GeneratedModule swift::performIRGeneration(
     swift::ModuleDecl *M, const IRGenOptions &Opts,
     const TBDGenOptions &TBDOpts, std::unique_ptr<SILModule> SILMod,
     StringRef ModuleName, const PrimarySpecificPaths &PSPs,
+    std::shared_ptr<llvm::cas::ObjectStore> CAS,
     ArrayRef<std::string> parallelOutputFilenames,
-    llvm::GlobalVariable **outModuleHash) {
+    ArrayRef<std::string> parallelIROutputFilenames,
+    llvm::GlobalVariable **outModuleHash,
+    cas::SwiftCASOutputBackend *casBackend,
+    std::optional<llvm::cas::ObjectRef> cacheKeyForJob) {
   // Get a pointer to the SILModule to avoid a potential use-after-move.
   const auto *SILModPtr = SILMod.get();
   const auto &SILOpts = SILModPtr->getOptions();
   auto desc = IRGenDescriptor::forWholeModule(
       M, Opts, TBDOpts, SILOpts, SILModPtr->Types, std::move(SILMod),
-      ModuleName, PSPs, /*symsToEmit*/ std::nullopt, parallelOutputFilenames,
-      outModuleHash);
+      ModuleName, PSPs, std::move(CAS), /*symsToEmit*/ std::nullopt,
+      parallelOutputFilenames, parallelIROutputFilenames, outModuleHash,
+      casBackend, cacheKeyForJob);
 
   if (Opts.shouldPerformIRGenerationInParallel() &&
       !parallelOutputFilenames.empty() &&
@@ -1768,20 +2159,21 @@ GeneratedModule swift::performIRGeneration(
   return evaluateOrFatal(M->getASTContext().evaluator, IRGenRequest{desc});
 }
 
-GeneratedModule swift::
-performIRGeneration(FileUnit *file, const IRGenOptions &Opts,
-                    const TBDGenOptions &TBDOpts,
-                    std::unique_ptr<SILModule> SILMod,
-                    StringRef ModuleName, const PrimarySpecificPaths &PSPs,
-                    StringRef PrivateDiscriminator,
-                    llvm::GlobalVariable **outModuleHash) {
+GeneratedModule swift::performIRGeneration(
+    FileUnit *file, const IRGenOptions &Opts, const TBDGenOptions &TBDOpts,
+    std::unique_ptr<SILModule> SILMod, StringRef ModuleName,
+    const PrimarySpecificPaths &PSPs,
+    std::shared_ptr<llvm::cas::ObjectStore> CAS, StringRef PrivateDiscriminator,
+    llvm::GlobalVariable **outModuleHash,
+    cas::SwiftCASOutputBackend *casBackend,
+    std::optional<llvm::cas::ObjectRef> cacheKeyForJob) {
   // Get a pointer to the SILModule to avoid a potential use-after-move.
   const auto *SILModPtr = SILMod.get();
   const auto &SILOpts = SILModPtr->getOptions();
   auto desc = IRGenDescriptor::forFile(
       file, Opts, TBDOpts, SILOpts, SILModPtr->Types, std::move(SILMod),
-      ModuleName, PSPs, PrivateDiscriminator,
-      /*symsToEmit*/ std::nullopt, outModuleHash);
+      ModuleName, PSPs, std::move(CAS), PrivateDiscriminator,
+      /*symsToEmit*/ std::nullopt, outModuleHash, casBackend, cacheKeyForJob);
   return evaluateOrFatal(file->getASTContext().evaluator, IRGenRequest{desc});
 }
 
@@ -1802,15 +2194,19 @@ void swift::createSwiftModuleObjectFile(SILModule &SILMod, StringRef Buffer,
   if (!targetMachine) return;
 
   IRGenModule IGM(irgen, std::move(targetMachine), nullptr,
-                  OutputPath, OutputPath, "", "");
+                  OutputPath, OutputPath, "", "", "");
   initLLVMModule(IGM, SILMod);
   auto *Ty = llvm::ArrayType::get(IGM.Int8Ty, Buffer.size());
   auto *Data =
       llvm::ConstantDataArray::getString(IGM.getLLVMContext(),
                                          Buffer, /*AddNull=*/false);
   auto &M = *IGM.getModule();
+  // Use PrivateLinkage here. The ".swift_ast" section is specially recognized
+  // by LLVM’s object emission and classified as a "metadata" section. On
+  // WebAssembly, metadata symbols must not appear in the object file symbol
+  // table, so using PrivateLinkage avoids exposing the symbol.
   auto *ASTSym = new llvm::GlobalVariable(M, Ty, /*constant*/ true,
-                                          llvm::GlobalVariable::InternalLinkage,
+                                          llvm::GlobalValue::PrivateLinkage,
                                           Data, "__Swift_AST");
 
   std::string Section;
@@ -1844,14 +2240,14 @@ void swift::createSwiftModuleObjectFile(SILModule &SILMod, StringRef Buffer,
   ASTSym->setAlignment(llvm::MaybeAlign(serialization::SWIFTMODULE_ALIGNMENT));
   IGM.finalize();
   ::performLLVM(Opts, Ctx.Diags, nullptr, nullptr, IGM.getModule(),
-                IGM.TargetMachine.get(),
+                IGM.TargetMachine.get(), Ctx.SourceMgr.getFileSystem(),
                 OutputPath, Ctx.getOutputBackend(), Ctx.Stats);
 }
 
 bool swift::performLLVM(const IRGenOptions &Opts, ASTContext &Ctx,
                         llvm::Module *Module, StringRef OutputFilename) {
   // Build TargetMachine.
-  auto TargetMachine = createTargetMachine(Opts, Ctx);
+  auto TargetMachine = createTargetMachine(Opts, Ctx, /*CAS=*/nullptr);
   if (!TargetMachine)
     return true;
 
@@ -1861,8 +2257,8 @@ bool swift::performLLVM(const IRGenOptions &Opts, ASTContext &Ctx,
 
   embedBitcode(Module, Opts);
   if (::performLLVM(Opts, Ctx.Diags, nullptr, nullptr, Module,
-                    TargetMachine.get(), OutputFilename, Ctx.getOutputBackend(),
-                    Ctx.Stats))
+                    TargetMachine.get(), Ctx.SourceMgr.getFileSystem(),
+                    OutputFilename, Ctx.getOutputBackend(), Ctx.Stats))
     return true;
   return false;
 }
@@ -1888,7 +2284,8 @@ GeneratedModule OptimizedIRRequest::evaluate(Evaluator &evaluator,
     return irMod;
 
   performLLVMOptimizations(desc.Opts, ctx.Diags, nullptr, irMod.getModule(),
-                           irMod.getTargetMachine(), desc.out);
+                           irMod.getTargetMachine(),
+                           ctx.SourceMgr.getFileSystem(), desc.out);
   return irMod;
 }
 

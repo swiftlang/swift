@@ -103,11 +103,12 @@
 
 #include "GenEnum.h"
 
+#include "swift/ABI/Enum.h"
 #include "swift/AST/Types.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
+#include "swift/AST/DiagnosticsIRGen.h"
 #include "swift/AST/Expr.h"
-#include "swift/AST/IRGenOptions.h"
 #include "swift/AST/LazyResolver.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/IRGen/Linking.h"
@@ -135,7 +136,6 @@
 #include "ScalarTypeInfo.h"
 #include "StructLayout.h"
 #include "SwitchBuilder.h"
-#include "ClassTypeInfo.h"
 #include "NativeConventionSchema.h"
 
 using namespace swift;
@@ -231,7 +231,7 @@ const {
 
   // Empty payload addresses can be left undefined.
   if (payloadI == ElementsWithPayload.end()) {
-    auto payloadTy = elt->getParentEnum()->mapTypeIntoContext(
+    auto payloadTy = elt->getParentEnum()->mapTypeIntoEnvironment(
       elt->getPayloadInterfaceType());
     return IGF.getTypeInfoForUnlowered(payloadTy)
       .getUndefAddress();
@@ -254,7 +254,7 @@ const {
 
   // Empty payload addresses can be left undefined.
   if (payloadI == ElementsWithPayload.end()) {
-    auto payloadTy = Case->getParentEnum()->mapTypeIntoContext(
+    auto payloadTy = Case->getParentEnum()->mapTypeIntoEnvironment(
       Case->getPayloadInterfaceType());
     return IGF.getTypeInfoForUnlowered(payloadTy)
       .getUndefAddress();
@@ -330,7 +330,7 @@ EnumImplStrategy::emitOutlinedGetEnumTag(IRGenFunction &IGF, SILType T,
                                                      manglingBits.second);
 
     const TypeInfo &ti = IGF.getTypeInfo(T);
-    auto ptrTy = ti.getStorageType()->getPointerTo();
+    auto *ptrTy = IGF.IGM.PtrTy;
     llvm::SmallVector<llvm::Type *, 4> paramTys;
     paramTys.push_back(ptrTy);
 
@@ -736,8 +736,8 @@ namespace {
 
       // Pre swift-5.1 runtimes were missing the initialization of the
       // the extraInhabitantCount field. Do it here instead.
-      auto payloadRef = IGF.Builder.CreateBitOrPointerCast(
-          payloadLayout, IGF.IGM.TypeLayoutTy->getPointerTo());
+      auto payloadRef =
+          IGF.Builder.CreateBitOrPointerCast(payloadLayout, IGM.PtrTy);
       auto payloadExtraInhabitantCount =
           IGF.Builder.CreateLoad(IGF.Builder.CreateStructGEP(
               Address(payloadRef, IGF.IGM.TypeLayoutTy, Alignment(1)), 3,
@@ -774,8 +774,8 @@ namespace {
       // Pre swift-5.1 runtimes were missing the initialization of the
       // the extraInhabitantCount field. Do it here instead.
       auto payloadLayout = emitTypeLayoutRef(IGF, payloadTy, collector);
-      auto payloadRef = IGF.Builder.CreateBitOrPointerCast(
-          payloadLayout, IGF.IGM.TypeLayoutTy->getPointerTo());
+      auto payloadRef =
+          IGF.Builder.CreateBitOrPointerCast(payloadLayout, IGM.PtrTy);
       auto payloadExtraInhabitantCount =
           IGF.Builder.CreateLoad(IGF.Builder.CreateStructGEP(
               Address(payloadRef, IGF.IGM.TypeLayoutTy, Alignment(1)), 3,
@@ -799,7 +799,7 @@ namespace {
     const override {
       if (!getSingleton()) {
         // Any empty value is a valid value.
-        return llvm::ConstantInt::getSigned(IGF.IGM.Int32Ty, -1);
+        return llvm::ConstantInt::getAllOnesValue(IGM.Int32Ty);
       }
 
       return getFixedSingleton()->getExtraInhabitantIndex(IGF,
@@ -935,8 +935,16 @@ namespace {
     /// Map the given element to the appropriate value in the
     /// discriminator type.
     llvm::ConstantInt *getDiscriminatorIdxConst(EnumElementDecl *target) const {
-      int64_t index = getDiscriminatorIndex(target);
-      return llvm::ConstantInt::get(getDiscriminatorType(), index);
+      auto index = getDiscriminatorIndex(target);
+      auto *intType = getDiscriminatorType();
+
+      // Construct an all-ones value for a null index.
+      if (!index) {
+        return cast<llvm::ConstantInt>(
+            llvm::ConstantInt::getAllOnesValue(intType));
+      }
+
+      return llvm::ConstantInt::get(intType, index.value());
     }
     
 
@@ -1205,9 +1213,10 @@ namespace {
 
 
     // TODO: Support this function also for other enum implementation strategies.
-    int64_t getDiscriminatorIndex(EnumElementDecl *elt) const override {
+    std::optional<uint64_t>
+    getDiscriminatorIndex(EnumElementDecl *elt) const override {
       // The elements are assigned discriminators in declaration order.
-      return getTagIndex(elt);
+      return uint64_t(getTagIndex(elt));
     }
 
     // TODO: Support this function also for other enum implementation strategies.
@@ -1266,8 +1275,8 @@ namespace {
       auto valid
         = IGF.Builder.CreateICmpSLT(val,
                                     llvm::ConstantInt::get(IGF.IGM.Int32Ty, 0));
-      val = IGF.Builder.CreateSelect(valid,
-                        llvm::ConstantInt::getSigned(IGF.IGM.Int32Ty, -1), val);
+      val = IGF.Builder.CreateSelect(
+          valid, llvm::ConstantInt::getAllOnesValue(IGM.Int32Ty), val);
 
       return val;
     }
@@ -1313,13 +1322,14 @@ namespace {
     : public NoPayloadEnumImplStrategyBase
   {
   protected:
-    int64_t getDiscriminatorIndex(EnumElementDecl *target) const override {
+    std::optional<uint64_t>
+    getDiscriminatorIndex(EnumElementDecl *target) const override {
       // The elements are assigned discriminators ABI-compatible with their
-      // raw values from C. An invalid raw value is assigned the error index -1.
+      // raw values from C. If the raw value is invalid, return nil.
       auto intExpr =
           dyn_cast_or_null<IntegerLiteralExpr>(target->getRawValueExpr());
       if (!intExpr) {
-        return -1;
+        return std::nullopt;
       }
       auto intType = getDiscriminatorType();
 
@@ -1438,6 +1448,16 @@ namespace {
     return Size(tagBytes).getValueInBits();
   }
   
+  /// The number of extra tag bytes an enum laid out with fixed layout
+  /// optimizations uses for the given number of extra tag bits. The storage
+  /// for the extra tag is an integer type from getIntegerTypeForTag, so 17 to
+  /// 24 bits take 4 bytes rather than 3, as they do in the runtime's layout.
+  static unsigned getExtraTagByteCountForBits(unsigned tagBits) {
+    if (tagBits == 0)
+      return 0;
+    return Size::forBits(getIntegerBitSizeForTag(tagBits)).getValue();
+  }
+
   static std::pair<Size, llvm::IntegerType *>
   getIntegerTypeForTag(IRGenModule &IGM, unsigned tagBits) {
     auto typeBits = getIntegerBitSizeForTag(tagBits);
@@ -1451,6 +1471,7 @@ namespace {
     EnumPayloadSchema PayloadSchema;
     unsigned PayloadElementCount;
     llvm::IntegerType *ExtraTagTy = nullptr;
+    bool AllowFixedLayoutOptimizations;
 
     // The number of payload bits.
     unsigned PayloadBitCount = 0;
@@ -1460,15 +1481,23 @@ namespace {
     // The number of possible values for the extra tag bits that are used.
     // Log2(NumExtraTagValues - 1) + 1 <= ExtraTagBitCount
     unsigned NumExtraTagValues = ~0u;
+    // The number of bytes after the payload that hold the extra tag bits.
+    unsigned ExtraTagByteCount = 0;
     
+    std::optional<unsigned> getFixedExtraTagByteCount() const override {
+      if (TIK < Fixed)
+        return std::nullopt;
+      return ExtraTagByteCount;
+    }
+
     APInt getExtraTagBitConstant(uint64_t value) const {
-      auto bitSize = getIntegerBitSizeForTag(ExtraTagBitCount);
-      return APInt(bitSize, value);
+      ASSERT(ExtraTagTy && "no extra tag type");
+      return APInt(ExtraTagTy->getBitWidth(), value);
     }
 
     void setTaggedEnumBody(IRGenModule &IGM,
                            llvm::StructType *bodyStruct,
-                           unsigned payloadBits, unsigned extraTagBits) {
+                           unsigned payloadBits, unsigned extraTagByteCount) {
       // Represent the payload area as a byte array in the LLVM storage type,
       // so that we have full control of its alignment and load/store size.
       // Integer types in LLVM tend to have unexpected alignments or store
@@ -1485,10 +1514,10 @@ namespace {
         body.push_back(payloadArrayTy);
       }
 
-      if (extraTagBits > 0) {
+      if (extraTagByteCount > 0) {
         Size extraTagSize;
         std::tie(extraTagSize, ExtraTagTy)
-          = getIntegerTypeForTag(IGM, extraTagBits);
+          = getIntegerTypeForTag(IGM, extraTagByteCount * 8U);
         
         auto extraTagArrayTy = llvm::ArrayType::get(IGM.Int8Ty,
                                                     extraTagSize.getValue());
@@ -1503,6 +1532,7 @@ namespace {
     PayloadEnumImplStrategyBase(IRGenModule &IGM,
                                 TypeInfoKind tik,
                                 IsFixedSize_t alwaysFixedSize,
+                                bool allowFixedLayoutOptimizations,
                                 IsTriviallyDestroyable_t triviallyDestroyable,
                                 IsCopyable_t copyable,
                                 IsBitwiseTakable_t bitwiseTakable,
@@ -1516,7 +1546,9 @@ namespace {
                          std::move(WithPayload),
                          std::move(WithNoPayload)),
                          PayloadSchema(schema),
-                         PayloadElementCount(0)
+                         PayloadElementCount(0),
+                         AllowFixedLayoutOptimizations(
+                             allowFixedLayoutOptimizations)
     {
       assert(ElementsWithPayload.size() >= 1);
       if (PayloadSchema) {
@@ -1779,6 +1811,13 @@ namespace {
   class SinglePayloadEnumImplStrategy final
     : public PayloadEnumImplStrategyBase
   {
+    // The number of extra tag bytes, if fixed layout optimizations made it
+    // different from the runtime's count for the same payload and number of
+    // empty cases. See getEnumTagBytesForTagCount in swift/ABI/Enum.h. The
+    // payload's single-payload enum tag witnesses use the runtime's count, so
+    // the enum's tag operations cannot go through them.
+    std::optional<unsigned> NonRuntimeExtraTagByteCount;
+
     // The payload size is readily available from the payload metadata; no
     // need to cache it in the enum metadata.
     bool needsPayloadSizeInMetadata() const override {
@@ -1823,11 +1862,6 @@ namespace {
     }
     const LoadableTypeInfo &getLoadablePayloadTypeInfo() const {
       return cast<LoadableTypeInfo>(*ElementsWithPayload[0].ti);
-    }
-
-    llvm::Value *emitPayloadMetadataForLayout(IRGenFunction &IGF,
-                                     SILType T) const {
-      return IGF.emitTypeMetadataRefForLayout(getPayloadType(IGF.IGM, T));
     }
 
     /// More efficient value semantics implementations for certain enum layouts.
@@ -1959,11 +1993,147 @@ namespace {
       return func;
     }
 
-    static EnumPayloadSchema getPreferredPayloadSchema(Element payloadElement) {
+    /// Whether a single-payload enum with the given payload and no-payload
+    /// case count represents its empty case as the all-zero pointer (nullptr).
+    ///
+    /// This is the governing rule for the `.none == null` representation: the
+    /// enum is loadable, the payload is a single bare retainable pointer, there
+    /// is exactly one no-payload case, and the payload has extra inhabitants
+    /// (so the empty case is extra-inhabitant #0, i.e. the zero pointer). It is
+    /// shared between the payload-schema choice and the NullableRefcounted
+    /// copy/destroy decision so the two predicates cannot drift.
+    static bool isNullableRefcountedPayload(IRGenModule &IGM,
+                                            const TypeInfo &payloadTI,
+                                            TypeInfoKind tik,
+                                            unsigned numNoPayloadCases,
+                                            ReferenceCounting *refcounting) {
+      return tik >= TypeInfoKind::Loadable
+          && payloadTI.isSingleRetainablePointer(ResilienceExpansion::Maximal,
+                                                 refcounting)
+          && numNoPayloadCases == 1
+          // FIXME: All single-retainable-pointer types should eventually have
+          // extra inhabitants.
+          && cast<FixedTypeInfo>(payloadTI)
+               .getFixedExtraInhabitantCount(IGM) > 0;
+    }
+
+    /// Whether a loadable single-payload enum can carry its payload with some
+    /// of its words typed as pointers (`ptr`) rather than as opaque integer
+    /// words. On success `types` receives the payload's element types.
+    ///
+    /// This holds when the payload contains a pointer and stores the enum's
+    /// tag in that pointer's extra inhabitants:
+    ///   * the payload has at least as many extra inhabitants as the enum has
+    ///     no-payload cases, so every empty case is one of the payload's low,
+    ///     invalid-pointer extra inhabitants and no separate tag storage is
+    ///     needed (the enum keeps the payload's own layout); and
+    ///   * the payload's explosion contains at least one pointer word (a bare
+    ///     reference, or a raw/unsafe pointer such as `UnsafeMutablePointer`)
+    ///     whose extra inhabitants the tag rides in.
+    /// Only genuine (valid) pointer values are ever loaded or dereferenced, so
+    /// carrying the empty cases' sentinel bit patterns in a `ptr` is safe.
+    ///
+    /// The payload is chunked into pointer-sized words exactly as the generic
+    /// integer schema would (so the element offsets, sizes, and the overall
+    /// layout are unchanged), but every word that holds a single pointer is
+    /// typed `ptr` instead of an integer. Because a pointer is pointer-aligned
+    /// and pointer-sized it always fills one whole word, so any padding around
+    /// it stays inside the neighbouring integer words -- this handles payloads
+    /// whose reference is not word-adjacent (e.g. `{ Int32, Class }`) without
+    /// having to model inter-field padding.
+    ///
+    /// The pointers are located by walking the payload's loadable explosion
+    /// schema and reconstructing each element's offset by natural alignment.
+    /// (The in-memory storage type can't be used: a `.none == null` optional is
+    /// lowered to `ptr` in its explosion but keeps an opaque `[N x i8]` storage
+    /// type, so a nested optional's pointer would be missed.) A final check
+    /// that the reconstruction reproduces the payload's real size guards
+    /// against any layout whose fields are not naturally aligned.
+    ///
+    /// This is a strict superset of `isNullableRefcountedPayload`, which is the
+    /// special case of a single `.none == null` empty case over a single bare
+    /// retainable pointer (and additionally permits the NullableRefcounted
+    /// copy/destroy shortcut). The broader set here -- multiple empty cases,
+    /// nested optionals, and multi-word payloads such as a class-bound
+    /// existential -- relies on the normal tag-checking copy/destroy.
+    static bool
+    tryGetConcretePayloadTypes(IRGenModule &IGM, const TypeInfo &payloadTI,
+                               TypeInfoKind tik, unsigned numNoPayloadCases,
+                               SmallVectorImpl<llvm::Type *> &types) {
+      if (tik < TypeInfoKind::Loadable)
+        return false;
+      auto *fixedTI = dyn_cast<FixedTypeInfo>(&payloadTI);
+      if (!fixedTI)
+        return false;
+      // The tag must fit in the payload's extra inhabitants, so the enum adds
+      // no separate tag storage and keeps the payload's own layout.
+      if (fixedTI->getFixedExtraInhabitantCount(IGM) < numNoPayloadCases)
+        return false;
+
+      auto &DL = IGM.DataLayout;
+      uint64_t ptrBytes = IGM.getPointerSize().getValue();
+      unsigned ptrBits = IGM.getPointerSize().getValueInBits();
+      uint64_t payloadBytes = fixedTI->getFixedSize().getValue();
+      uint64_t numWords = payloadBytes / ptrBytes;
+
+      ExplosionSchema schema;
+      payloadTI.getSchema(schema);
+
+      // Walk the explosion, reconstructing each element's offset by natural
+      // alignment, and build the word-chunked schema directly: each pointer
+      // emits its own `ptr` word, and the whole words before it are filled with
+      // integers.
+      uint64_t offset = 0;   // running byte offset in the payload
+      uint64_t nextWord = 0; // number of whole words already appended
+      bool hasPointer = false;
+      for (auto &elt : schema) {
+        if (!elt.isScalar())
+          return false;
+        auto *ty = elt.getScalarType();
+        offset = llvm::alignTo(offset, DL.getABITypeAlign(ty).value());
+        if (ty->isPointerTy()) {
+          uint64_t word = offset / ptrBytes; // pointer-aligned, fills one word
+          for (; nextWord < word; ++nextWord)
+            types.push_back(IGM.SizeTy);
+          types.push_back(ty);
+          ++nextWord;
+          hasPointer = true;
+        }
+        offset += DL.getTypeAllocSize(ty);
+      }
+
+      // Bail unless the naturally-aligned reconstruction reproduces the
+      // payload's real size and actually found a pointer.
+      if (offset != payloadBytes || !hasPointer) {
+        types.clear();
+        return false;
+      }
+
+      // Fill the trailing whole words and the sub-word tail with integers.
+      for (; nextWord < numWords; ++nextWord)
+        types.push_back(IGM.SizeTy);
+      if (unsigned tailBits = (payloadBytes * 8) % ptrBits)
+        types.push_back(llvm::IntegerType::get(IGM.getLLVMContext(), tailBits));
+      return true;
+    }
+
+    static EnumPayloadSchema
+    getPreferredPayloadSchema(IRGenModule &IGM, Element payloadElement,
+                              TypeInfoKind tik, unsigned numNoPayloadCases) {
       // TODO: If the payload type info provides a preferred explosion schema,
       // use it. For now, just use a generic word-chunked schema.
-      if (auto fixedTI = dyn_cast<FixedTypeInfo>(payloadElement.ti))
+      if (auto fixedTI = dyn_cast<FixedTypeInfo>(payloadElement.ti)) {
+        // When the payload holds a managed reference and stores the enum's tag
+        // in that reference's extra inhabitants, represent the payload with its
+        // concrete element types so pointers lower to `ptr` in LLVM IR (with
+        // the empty cases occupying low invalid-pointer values), rather than
+        // opaque integer words.
+        SmallVector<llvm::Type *, 2> concreteTypes;
+        if (tryGetConcretePayloadTypes(IGM, *fixedTI, tik, numNoPayloadCases,
+                                       concreteTypes))
+          return EnumPayloadSchema::withExplicitTypes(concreteTypes);
         return EnumPayloadSchema(fixedTI->getFixedSize().getValueInBits());
+      }
       return EnumPayloadSchema();
     }
 
@@ -1971,6 +2141,7 @@ namespace {
     SinglePayloadEnumImplStrategy(IRGenModule &IGM,
                                   TypeInfoKind tik,
                                   IsFixedSize_t alwaysFixedSize,
+                                  bool allowFixedLayoutOptimizations,
                                   IsTriviallyDestroyable_t triviallyDestroyable,
                                   IsCopyable_t copyable,
                                   IsBitwiseTakable_t bitwiseTakable,
@@ -1978,11 +2149,13 @@ namespace {
                                   std::vector<Element> &&WithPayload,
                                   std::vector<Element> &&WithNoPayload)
       : PayloadEnumImplStrategyBase(IGM, tik, alwaysFixedSize,
+                                    allowFixedLayoutOptimizations,
                                     triviallyDestroyable, copyable,
                                     bitwiseTakable, NumElements,
                                     std::move(WithPayload),
                                     std::move(WithNoPayload),
-                                getPreferredPayloadSchema(WithPayload.front())),
+                                getPreferredPayloadSchema(IGM, WithPayload.front(),
+                                                          tik, WithNoPayload.size())),
                                     CopyDestroyKind(Normal),
                                     Refcounting(ReferenceCounting::Native)
     {
@@ -1998,14 +2171,9 @@ namespace {
       // If the payload is a single refcounted pointer and we have a single
       // empty case, then the layout will be a nullable pointer, and we can
       // pass enum values directly into swift_retain/swift_release as-is.
-      } else if (tik >= TypeInfoKind::Loadable
-          && payloadTI.isSingleRetainablePointer(ResilienceExpansion::Maximal,
-                                                 &Refcounting)
-          && ElementsWithNoPayload.size() == 1
-          // FIXME: All single-retainable-pointer types should eventually have
-          // extra inhabitants.
-          && cast<FixedTypeInfo>(payloadTI)
-            .getFixedExtraInhabitantCount(IGM) > 0) {
+      } else if (isNullableRefcountedPayload(IGM, payloadTI, tik,
+                                             ElementsWithNoPayload.size(),
+                                             &Refcounting)) {
         CopyDestroyKind = NullableRefcounted;
       // If the payload's value witnesses can accept the extra inhabitants we
       // use, then we can forward to them instead of checking for empty tags.
@@ -2019,6 +2187,7 @@ namespace {
         assert(
           (!payloadTI.isSingleRetainablePointer(ResilienceExpansion::Maximal,
                                                 &refCounting)
+           || refCounting == ReferenceCounting::Custom
            || payloadTI.canValueWitnessExtraInhabitantsUpTo(IGM, 0))
           && "single-refcounted thing should be able to value-witness "
              "extra inhabitant zero");
@@ -2048,6 +2217,9 @@ namespace {
     /// This returns a tag index in the range [0..NumElements-1].
     llvm::Value *emitGetEnumTag(IRGenFunction &IGF, SILType T, Address enumAddr,
                                 bool maskExtraTagBits = false) const override {
+      if (NonRuntimeExtraTagByteCount)
+        return emitFixedGetEnumTag(IGF, T, enumAddr, maskExtraTagBits);
+
       auto numEmptyCases =
           llvm::ConstantInt::get(IGF.IGM.Int32Ty, ElementsWithNoPayload.size());
 
@@ -2071,11 +2243,32 @@ namespace {
       auto PayloadT = getPayloadType(IGF.IGM, T);
 
       auto &fixedTI = getFixedPayloadTypeInfo();
-      auto addr = IGF.Builder.CreateBitCast(
-          enumAddr.getAddress(), fixedTI.getStorageType()->getPointerTo());
-      return fixedTI.getEnumTagSinglePayload(IGF, numEmptyCases,
-                                             fixedTI.getAddressForPointer(addr),
-                                             PayloadT, /*isOutlined*/ false);
+      auto addr = IGF.Builder.CreateBitCast(enumAddr.getAddress(), IGM.PtrTy);
+      return getFixedTypeEnumTagSinglePayload(
+          IGF, fixedTI, numEmptyCases, fixedTI.getAddressForPointer(addr),
+          PayloadT, /*isOutlined*/ false, NonRuntimeExtraTagByteCount);
+    }
+
+    /// Store the tag of a fixed-layout enum without going through the
+    /// payload's single-payload enum tag witnesses, as emitFixedGetEnumTag
+    /// reads it.
+    void emitFixedStoreTag(IRGenFunction &IGF, SILType T, Address enumAddr,
+                           llvm::Value *tag) const {
+      assert(TIK >= Fixed);
+      auto numEmptyCases =
+          llvm::ConstantInt::get(IGF.IGM.Int32Ty, ElementsWithNoPayload.size());
+
+      auto PayloadT = getPayloadType(IGF.IGM, T);
+
+      auto &fixedTI = getFixedPayloadTypeInfo();
+      auto addr = IGF.Builder.CreateBitCast(enumAddr.getAddress(), IGM.PtrTy);
+      storeFixedTypeEnumTagSinglePayload(
+          IGF, fixedTI, tag, numEmptyCases, fixedTI.getAddressForPointer(addr),
+          PayloadT, /*isOutlined*/ false, NonRuntimeExtraTagByteCount);
+    }
+
+    bool hasNonRuntimeExtraTagByteCount() const override {
+      return NonRuntimeExtraTagByteCount.has_value();
     }
 
     /// The payload for a single-payload enum is always placed in front and
@@ -2208,11 +2401,25 @@ namespace {
       unsigned extraInhabitantCount = getFixedExtraInhabitantCount(IGF.IGM);
       if (!tagBits ||
           ElementsWithNoPayload.size() != extraInhabitantCount + 1) {
-        payloadResult = payload.emitCompare(
-            IGF,
-            extraInhabitantCount == 0 ? APInt::getAllOnes(PayloadBitCount)
-                                      : ti.getFixedExtraInhabitantMask(IGF.IGM),
-            payloadTag);
+        // When the no-payload case is represented using an extra inhabitant of
+        // the payload, only the bits that actually carry the extra-inhabitant
+        // discriminator are significant; the remaining payload bits may hold
+        // arbitrary garbage (e.g. a value produced by the runtime value
+        // witness, which only sets the spare bits). Mask the comparison to the
+        // payload's extra-inhabitant mask in that case. The all-ones
+        // (whole-value) mask is only correct when the payload has no extra
+        // inhabitants of its own -- it must not be selected merely because
+        // *this* enum has exhausted its own residual extra inhabitants (which
+        // can happen for deeply nested optionals), since the no-payload case is
+        // still extra-inhabitant encoded.
+        unsigned payloadExtraInhabitantCount =
+            ti.getFixedExtraInhabitantCount(IGF.IGM);
+        payloadResult =
+            payload.emitCompare(IGF,
+                                payloadExtraInhabitantCount == 0
+                                    ? APInt::getAllOnes(PayloadBitCount)
+                                    : ti.getFixedExtraInhabitantMask(IGF.IGM),
+                                payloadTag);
       }
 
       // If any tag bits are present, they must match.
@@ -2677,8 +2884,8 @@ namespace {
         if (Refcounting == ReferenceCounting::Custom) {
           Explosion e;
           e.add(ptr);
-          getPayloadTypeInfo().as<ClassTypeInfo>().strongCustomRetain(
-              IGF, e, /*needsNullCheck*/ true);
+          getPayloadTypeInfo().strongCustomRetain(IGF, e,
+                                                  /*needsNullCheck*/ true);
           return;
         }
 
@@ -2714,8 +2921,8 @@ namespace {
         if (Refcounting == ReferenceCounting::Custom) {
           Explosion e;
           e.add(ptr);
-          getPayloadTypeInfo().as<ClassTypeInfo>().strongCustomRelease(
-              IGF, e, /*needsNullCheck*/ true);
+          getPayloadTypeInfo().strongCustomRelease(IGF, e,
+                                                   /*needsNullCheck*/ true);
           return;
         }
 
@@ -2951,7 +3158,7 @@ namespace {
       case NullableRefcounted: {
         // Bitcast to swift.refcounted*, and hand to swift_release.
         llvm::Value *val = src.claimNext();
-        llvm::Value *ptr = IGF.Builder.CreateIntToPtr(val,
+        llvm::Value *ptr = IGF.Builder.CreateBitOrPointerCast(val,
                                                 getRefcountedPtrType(IGM));
         fixLifetimeOfRefcountedPayload(IGF, ptr);
         return;
@@ -3383,6 +3590,11 @@ namespace {
     /// [0..NumElements-1].
     void emitStoreTag(IRGenFunction &IGF, SILType T, Address enumAddr,
                       llvm::Value *tag) const override {
+      if (NonRuntimeExtraTagByteCount) {
+        emitFixedStoreTag(IGF, T, enumAddr, tag);
+        return;
+      }
+
       auto PayloadT = getPayloadType(IGM, T);
       llvm::Value *opaqueAddr
         = IGF.Builder.CreateBitCast(enumAddr.getAddress(),
@@ -3492,9 +3704,8 @@ namespace {
          llvm::ConstantInt::get(IGM.Int32Ty, ElementsWithNoPayload.size()));
       auto valid = IGF.Builder.CreateICmpSLT(index,
                                    llvm::ConstantInt::get(IGM.Int32Ty, 0));
-      index = IGF.Builder.CreateSelect(valid,
-                              llvm::ConstantInt::getSigned(IGM.Int32Ty, -1),
-                              index);
+      index = IGF.Builder.CreateSelect(
+          valid, llvm::ConstantInt::getAllOnesValue(IGM.Int32Ty), index);
       return index;
     }
 
@@ -3753,7 +3964,6 @@ namespace {
 
     CopyDestroyStrategy CopyDestroyKind;
     ReferenceCounting Refcounting;
-    bool AllowFixedLayoutOptimizations;
 
     SILType loweredType;
     mutable llvm::Function *copyEnumFunction = nullptr;
@@ -3879,13 +4089,13 @@ namespace {
                                  std::vector<Element> &&WithPayload,
                                  std::vector<Element> &&WithNoPayload)
       : PayloadEnumImplStrategyBase(IGM, tik, alwaysFixedSize,
+                                    allowFixedLayoutOptimizations,
                                     triviallyDestroyable, copyable,
                                     bitwiseTakable, NumElements,
                                     std::move(WithPayload),
                                     std::move(WithNoPayload),
                                     getPayloadSchema(WithPayload)),
-        CopyDestroyKind(Normal),
-        AllowFixedLayoutOptimizations(allowFixedLayoutOptimizations)
+        CopyDestroyKind(Normal)
     {
       assert(ElementsWithPayload.size() > 1);
 
@@ -3896,8 +4106,11 @@ namespace {
       for (auto &elt : ElementsWithPayload) {
         // refcounting is only set in the else branches
         ReferenceCounting refcounting;
+        // Foreign reference types each have their own retain/release
+        // functions, so there is no shared entry point to call.
         if (!elt.ti->isSingleRetainablePointer(ResilienceExpansion::Maximal,
-                                               &refcounting)) {
+                                               &refcounting) ||
+            refcounting == ReferenceCounting::Custom) {
           allSingleRefcount = false;
         } else if (haveRefcounting) {
           // Only support a single style of reference counting for now.
@@ -5242,16 +5455,14 @@ namespace {
 
     void collectMetadataForOutlining(OutliningMetadataCollector &collector,
                                      SILType T) const override {
-      if (CopyDestroyKind != Normal) {
-        return;
-      }
-
-      for (auto &payloadCasePair : ElementsWithPayload) {
-        SILType payloadT = T.getEnumElementType(
-            payloadCasePair.decl, collector.IGF.getSILModule(),
-            collector.IGF.IGM.getMaximalTypeExpansionContext());
-        auto &payloadTI = *payloadCasePair.ti;
-        payloadTI.collectMetadataForOutlining(collector, payloadT);
+      if (CopyDestroyKind == Normal) {
+        for (auto &payloadCasePair : ElementsWithPayload) {
+          SILType payloadT = T.getEnumElementType(
+              payloadCasePair.decl, collector.IGF.getSILModule(),
+              collector.IGF.IGM.getMaximalTypeExpansionContext());
+          auto &payloadTI = *payloadCasePair.ti;
+          payloadTI.collectMetadataForOutlining(collector, payloadT);
+        }
       }
       collector.collectTypeMetadata(T);
     }
@@ -5739,8 +5950,9 @@ namespace {
                                tag);
       auto isExtraInhabitant = IGF.Builder.CreateICmpULT(index,
                               llvm::ConstantInt::get(IGF.IGM.Int32Ty, xiCount));
-      return IGF.Builder.CreateSelect(isExtraInhabitant,
-                            index, llvm::ConstantInt::get(IGM.Int32Ty, -1));
+      return IGF.Builder.CreateSelect(
+          isExtraInhabitant, index,
+          llvm::ConstantInt::getAllOnesValue(IGM.Int32Ty));
     }
 
     void storeExtraInhabitant(IRGenFunction &IGF,
@@ -6396,7 +6608,7 @@ EnumImplStrategy::get(TypeConverter &TC, SILType type, EnumDecl *theEnum) {
   unsigned numElements = 0;
   TypeInfoKind tik = Loadable;
   IsFixedSize_t alwaysFixedSize = IsFixedSize;
-  auto triviallyDestroyable = theEnum->getValueTypeDestructor()
+  auto triviallyDestroyable = theEnum->hasValueTypeDestructor()
     ? IsNotTriviallyDestroyable : IsTriviallyDestroyable;
   auto copyable = !theEnum->canBeCopyable()
     ? IsNotCopyable : IsCopyable;
@@ -6435,6 +6647,7 @@ EnumImplStrategy::get(TypeConverter &TC, SILType type, EnumDecl *theEnum) {
   // fixed-size from this resilience scope.
   ResilienceExpansion layoutScope =
       TC.IGM.getResilienceExpansionForLayout(theEnum);
+  // TODO: [availability] Only enumerate the elements available during lowering.
   for (auto elt : theEnum->getAllElements()) {
     ++numElements;
 
@@ -6468,7 +6681,7 @@ EnumImplStrategy::get(TypeConverter &TC, SILType type, EnumDecl *theEnum) {
     // parameters, then we additionally need to constrain any layout
     // optimizations we perform to things that are reproducible by the runtime.
     Type origPayloadType = elt->getPayloadInterfaceType();
-    origPayloadType = theEnum->mapTypeIntoContext(origPayloadType);
+    origPayloadType = theEnum->mapTypeIntoEnvironment(origPayloadType);
 
     auto origArgLoweredTy = TC.IGM.getLoweredType(origPayloadType);
     auto *origArgTI = &TC.getCompleteTypeInfo(origArgLoweredTy.getASTType());
@@ -6537,8 +6750,9 @@ EnumImplStrategy::get(TypeConverter &TC, SILType type, EnumDecl *theEnum) {
         std::move(elementsWithPayload), std::move(elementsWithNoPayload)));
   }
 
-  // Enums imported from Clang or marked with @objc use C-compatible layout.
-  if (theEnum->hasClangNode() || theEnum->isObjC()) {
+  // Enums imported from Clang or marked with @objc or @c use a
+  // C-compatible layout.
+  if (theEnum->hasClangNode() || theEnum->isCCompatibleEnum()) {
     assert(elementsWithPayload.empty() && "C enum with payload?!");
     assert(alwaysFixedSize == IsFixedSize && "C enum with resilient payload?!");
     return std::unique_ptr<EnumImplStrategy>(
@@ -6567,6 +6781,7 @@ EnumImplStrategy::get(TypeConverter &TC, SILType type, EnumDecl *theEnum) {
   if (elementsWithPayload.size() == 1)
     return std::unique_ptr<EnumImplStrategy>(
            new SinglePayloadEnumImplStrategy(TC.IGM, tik, alwaysFixedSize,
+                                             allowFixedLayoutOptimizations,
                                              triviallyDestroyable, copyable,
                                              bitwiseTakable, numElements,
                                              std::move(elementsWithPayload),
@@ -6585,6 +6800,14 @@ namespace {
   template<typename BaseTypeInfo>
   class EnumTypeInfoBase : public BaseTypeInfo {
   public:
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override = 0;
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &IGM) const override = 0;
+
     EnumImplStrategy &Strategy;
 
     template<typename...AA>
@@ -6725,6 +6948,18 @@ namespace {
       : FixedEnumTypeInfoBase(strategy, T, S, std::move(SB), A,
                               isTriviallyDestroyable, isBT, copyable,
                               alwaysFixedSize, isABIAccessible) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
   };
 
   /// TypeInfo for loadable enum types.
@@ -6741,6 +6976,18 @@ namespace {
       : FixedEnumTypeInfoBase(strategy, T, S, std::move(SB), A,
                               isTriviallyDestroyable, copyable,
                               alwaysFixedSize, isABIAccessible) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
 
     void addToAggLowering(IRGenModule &IGM, SwiftAggLowering &lowering,
                           Size offset) const override {
@@ -6813,6 +7060,18 @@ namespace {
                          IsCopyable_t copy,
                          IsABIAccessible_t abiAccessible)
       : EnumTypeInfoBase(strategy, irTy, align, pod, bt, copy, abiAccessible) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
   };
 
   /// TypeInfo for dynamically-sized enum types.
@@ -6825,6 +7084,18 @@ namespace {
                           IsCopyable_t copyable,
                           IsABIAccessible_t abiAccessible)
       : EnumTypeInfoBase(strategy, irTy, copyable, abiAccessible) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
   };
 
   class BitwiseCopyableEnumTypeInfo
@@ -6833,12 +7104,24 @@ namespace {
     BitwiseCopyableEnumTypeInfo(EnumImplStrategy &strategy, llvm::Type *irTy,
                                 IsABIAccessible_t abiAccessible)
         : EnumTypeInfoBase(strategy, irTy, abiAccessible) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
   };
 } // end anonymous namespace
 
 const EnumImplStrategy &
 irgen::getEnumImplStrategy(IRGenModule &IGM, SILType ty) {
-  assert(ty.getEnumOrBoundGenericEnum() && "not an enum");
+  assert(ty.getEnumDecl() && "not an enum");
   auto *ti = &IGM.getTypeInfo(ty);
   if (auto *loadableTI = dyn_cast<LoadableTypeInfo>(ti))
     return loadableTI->as<LoadableEnumTypeInfo>().Strategy;
@@ -6983,11 +7266,11 @@ CCompatibleEnumImplStrategy::completeEnumTypeLayout(TypeConverter &TC,
                                                     llvm::StructType *enumTy){
   // The type should have come from Clang or be @objc,
   // and should have a raw type.
-  assert((theEnum->hasClangNode() || theEnum->isObjC())
+  assert((theEnum->hasClangNode() || theEnum->isCCompatibleEnum())
          && "c-compatible enum didn't come from clang!");
   assert(theEnum->hasRawType()
          && "c-compatible enum doesn't have raw type!");
-  assert(!theEnum->getDeclaredTypeInContext()->is<BoundGenericType>()
+  assert(!theEnum->isGenericContext()
          && "c-compatible enum is generic!");
 
   // The raw type should be a C integer type, which should have a single
@@ -7044,32 +7327,60 @@ TypeInfo *SinglePayloadEnumImplStrategy::completeFixedLayout(
   NumExtraInhabitantTagValues = std::min(numTags, fixedExtraInhabitants);
 
   unsigned tagsWithoutInhabitants = numTags - NumExtraInhabitantTagValues;
+  unsigned extraTagByteCount;
+  std::optional<unsigned> nonRuntimeExtraTagByteCount;
   if (tagsWithoutInhabitants == 0) {
     ExtraTagBitCount = 0;
     NumExtraTagValues = 0;
+    extraTagByteCount = 0;
   // If the payload size is greater than 32 bits, the calculation would
   // overflow, but one tag bit should suffice. if you have more than 2^32
   // enum discriminators you have other problems.
   } else if (payloadTI.getFixedSize().getValue() >= 4) {
     ExtraTagBitCount = 1;
     NumExtraTagValues = 2;
+    extraTagByteCount = 1;
   } else {
     unsigned tagsPerTagBitValue =
       1 << payloadTI.getFixedSize().getValueInBits();
     NumExtraTagValues
       = (tagsWithoutInhabitants+(tagsPerTagBitValue-1))/tagsPerTagBitValue+1;
     ExtraTagBitCount = llvm::Log2_32(NumExtraTagValues-1) + 1;
+    // Match the runtime's tag byte count when the enum's metadata is
+    // initialized dynamically. See getEnumTagBytesForTagCount in
+    // swift/ABI/Enum.h.
+    unsigned runtimeExtraTagByteCount =
+      getEnumTagBytesForTagCount(NumExtraTagValues);
+    extraTagByteCount = AllowFixedLayoutOptimizations
+      ? getExtraTagByteCountForBits(ExtraTagBitCount)
+      : runtimeExtraTagByteCount;
+    if (extraTagByteCount != runtimeExtraTagByteCount)
+      nonRuntimeExtraTagByteCount = extraTagByteCount;
   }
 
+  // A spare bit mask is an APInt, whose width in bits must fit in 32 bits.
+  // Reject an enum whose mask would not fit, and lay it out dynamically so
+  // that IRGen can continue far enough to finish diagnosing.
+  if (!llvm::isUInt<32>(Size(payloadTI.getFixedSize().getValue() +
+                             extraTagByteCount)
+                            .getValueInBits())) {
+    TC.IGM.Context.Diags.diagnose(theEnum->getLoc(),
+                                  diag::spare_bits_type_too_large, true,
+                                  Type.getASTType());
+    TIK = Opaque;
+    return completeDynamicLayout(TC, Type, theEnum, enumTy);
+  }
+  NonRuntimeExtraTagByteCount = nonRuntimeExtraTagByteCount;
+
   // Create the body type.
+  ExtraTagByteCount = extraTagByteCount;
   setTaggedEnumBody(TC.IGM, enumTy,
                     payloadTI.getFixedSize().getValueInBits(),
-                    ExtraTagBitCount);
+                    extraTagByteCount);
 
   // The enum has the alignment of the payload. The size includes the added
   // tag bits.
   auto sizeWithTag = payloadTI.getFixedSize().getValue();
-  unsigned extraTagByteCount = (ExtraTagBitCount+7U)/8U;
   sizeWithTag += extraTagByteCount;
 
   // FIXME: We don't have enough semantic understanding of extra inhabitant
@@ -7087,10 +7398,8 @@ TypeInfo *SinglePayloadEnumImplStrategy::completeFixedLayout(
   auto alignment = payloadTI.getFixedAlignment();
   applyLayoutAttributes(TC.IGM, theEnum, /*fixed*/true, alignment);
 
-  auto deinit = theEnum->getValueTypeDestructor()
+  auto deinit = theEnum->hasValueTypeDestructor()
     ? IsNotTriviallyDestroyable : IsTriviallyDestroyable;
-  auto copyable = !theEnum->canBeCopyable()
-    ? IsNotCopyable : IsCopyable;
 
   auto isABIAccessible = isTypeABIAccessibleIfFixedSize(TC.IGM,
                                                         Type.getASTType());
@@ -7098,7 +7407,9 @@ TypeInfo *SinglePayloadEnumImplStrategy::completeFixedLayout(
       enumTy, Size(sizeWithTag), spareBits.build(), alignment,
       deinit & payloadTI.isTriviallyDestroyable(ResilienceExpansion::Maximal),
       payloadTI.getBitwiseTakable(ResilienceExpansion::Maximal),
-      copyable, isABIAccessible);
+      // Computed from the declaration and the payload, not the declaration
+      // alone: Optional<NC> is not Copyable.
+      Copyable, isABIAccessible);
 
   if (TIK >= Loadable && CopyDestroyKind == Normal) {
     computePayloadTypesAndTagType(TC.IGM, *TI, PayloadTypesAndTagType);
@@ -7126,15 +7437,13 @@ TypeInfo *SinglePayloadEnumImplStrategy::completeDynamicLayout(
   
   auto enumAccessible = IsABIAccessible_t(TC.IGM.isTypeABIAccessible(Type));
 
-  auto deinit = theEnum->getValueTypeDestructor()
+  auto deinit = theEnum->hasValueTypeDestructor()
     ? IsNotTriviallyDestroyable : IsTriviallyDestroyable;
-  auto copyable = !theEnum->canBeCopyable()
-    ? IsNotCopyable : IsCopyable;
   return registerEnumTypeInfo(new NonFixedEnumTypeInfo(*this, enumTy,
          alignment,
          deinit & payloadTI.isTriviallyDestroyable(ResilienceExpansion::Maximal),
          payloadTI.getBitwiseTakable(ResilienceExpansion::Maximal),
-         copyable,
+         Copyable,
          enumAccessible));
 }
 
@@ -7164,9 +7473,7 @@ MultiPayloadEnumImplStrategy::completeFixedLayout(TypeConverter &TC,
   // of the largest payload.
   CommonSpareBits = {};
   Alignment worstAlignment(1);
-  auto isCopyable = !theEnum->canBeCopyable()
-    ? IsNotCopyable : IsCopyable;
-  auto isTriviallyDestroyable = theEnum->getValueTypeDestructor()
+  auto isTriviallyDestroyable = theEnum->hasValueTypeDestructor()
     ? IsNotTriviallyDestroyable : IsTriviallyDestroyable;
   IsBitwiseTakable_t isBT = IsBitwiseTakableAndBorrowable;
   PayloadSize = 0;
@@ -7234,16 +7541,40 @@ MultiPayloadEnumImplStrategy::completeFixedLayout(TypeConverter &TC,
   NumExtraTagValues =
       (commonSpareBitCount < 32) ? numTags >> commonSpareBitCount : 0;
 
+  // Match the runtime's tag byte count when the enum's metadata is initialized
+  // dynamically. See getEnumTagBytesForTagCount in swift/ABI/Enum.h.
+  unsigned extraTagByteCount;
+  if (!AllowFixedLayoutOptimizations) {
+    ASSERT(commonSpareBitCount == 0 &&
+           "cannot use spare bits without fixed layout optimizations");
+    extraTagByteCount = getEnumTagBytesForTagCount(numTags);
+  } else {
+    extraTagByteCount = getExtraTagByteCountForBits(ExtraTagBitCount);
+  }
+
+  // A spare bit mask is an APInt, whose width in bits must fit in 32 bits.
+  // Reject an enum whose mask would not fit, and lay it out dynamically so
+  // that IRGen can continue far enough to finish diagnosing.
+  if (!llvm::isUInt<32>(Size(PayloadSize + extraTagByteCount).getValueInBits())) {
+    TC.IGM.Context.Diags.diagnose(theEnum->getLoc(),
+                                  diag::spare_bits_type_too_large, true,
+                                  Type.getASTType());
+    TIK = Opaque;
+    AllowFixedLayoutOptimizations = false;
+    CommonSpareBits = {};
+    return completeDynamicLayout(TC, Type, theEnum, enumTy);
+  }
+
   // Create the type. We need enough bits to store the largest payload plus
   // extra tag bits we need.
+  ExtraTagByteCount = extraTagByteCount;
   setTaggedEnumBody(TC.IGM, enumTy,
                     CommonSpareBits.size(),
-                    ExtraTagBitCount);
+                    extraTagByteCount);
 
   // The enum has the worst alignment of its payloads. The size includes the
   // added tag bits.
   auto sizeWithTag = (CommonSpareBits.size() + 7U)/8U;
-  unsigned extraTagByteCount = (ExtraTagBitCount+7U)/8U;
   sizeWithTag += extraTagByteCount;
 
   SpareBitVector spareBits;
@@ -7309,7 +7640,8 @@ MultiPayloadEnumImplStrategy::completeFixedLayout(TypeConverter &TC,
                                                         Type.getASTType());
   getFixedEnumTypeInfo(enumTy, Size(sizeWithTag), std::move(spareBits),
                        worstAlignment, isTriviallyDestroyable, isBT,
-                       isCopyable, isABIAccessible);
+                       // Computed from the declaration and every payload.
+                       Copyable, isABIAccessible);
 
   if (TIK >= Loadable &&
       (CopyDestroyKind == Normal || CopyDestroyKind == BitwiseTakable)) {
@@ -7334,7 +7666,7 @@ TypeInfo *MultiPayloadEnumImplStrategy::completeDynamicLayout(
   // during initializeMetadata. We can at least glean the best available
   // static information from the payloads.
   Alignment alignment(1);
-  auto td = theEnum->getValueTypeDestructor()
+  auto td = theEnum->hasValueTypeDestructor()
     ? IsNotTriviallyDestroyable : IsTriviallyDestroyable;
   auto bt = IsBitwiseTakableAndBorrowable;
   for (auto &element : ElementsWithPayload) {
@@ -7470,10 +7802,15 @@ const TypeInfo *TypeConverter::convertEnumType(TypeBase *key, CanType type,
 }
 
 void IRGenModule::emitEnumDecl(EnumDecl *theEnum) {
-  if (!IRGen.hasLazyMetadata(theEnum) &&
-      !theEnum->getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
+  bool isEmbedded = theEnum->getASTContext().LangOpts.hasFeature(Feature::Embedded);
+  // In embedded mode, generic types are handled via specialization, not
+  // eagerly emitted here.
+  bool shouldEmit = !IRGen.hasLazyMetadata(theEnum) &&
+                    !(isEmbedded && theEnum->isGenericContext());
+  if (shouldEmit) {
     emitEnumMetadata(*this, theEnum);
-    emitFieldDescriptor(theEnum);
+    if (!isEmbedded)
+      emitFieldDescriptor(theEnum);
   }
 
   emitNestedTypeDecls(theEnum->getMembers());
@@ -7555,9 +7892,8 @@ llvm::Constant *IRGenModule::getOrCreateOutlinedDestructiveProjectDataForLoad(
                                                          manglingBits.second,
                                                          caseIdx);
 
-  auto ptrTy = ti.getStorageType()->getPointerTo();
   llvm::SmallVector<llvm::Type *, 4> paramTys;
-  paramTys.push_back(ptrTy);
+  paramTys.push_back(PtrTy);
 
   return getOrCreateHelperFunction(funcName, PtrTy, paramTys,
       [&](IRGenFunction &IGF) {
@@ -7630,9 +7966,8 @@ llvm::Constant *IRGenModule::getOrCreateOutlinedEnumTagStoreFunction(
                                                              manglingBits.second,
                                                              caseIdx);
 
-  auto ptrTy = ti.getStorageType()->getPointerTo();
   llvm::SmallVector<llvm::Type *, 4> paramTys;
-  paramTys.push_back(ptrTy);
+  paramTys.push_back(PtrTy);
 
   return getOrCreateHelperFunction(funcName, VoidTy, paramTys,
       [&](IRGenFunction &IGF) {

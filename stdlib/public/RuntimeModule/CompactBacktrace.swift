@@ -16,6 +16,7 @@
 
 import Swift
 
+@available(BacktracingDT 6.2, *)
 enum CompactBacktraceFormat {
   /// Tells us what size of machine words were used when generating the
   /// backtrace.
@@ -93,6 +94,8 @@ enum CompactBacktraceFormat {
     case rep(external: Bool, count: Int)
   }
 
+  // The maximum repeat count
+  static let maxRepeatCount = 1_048_576
 
   /// Accumulates bytes until the end of a Compact Backtrace Format
   /// sequence is detected.
@@ -381,7 +384,17 @@ enum CompactBacktraceFormat {
                 finished()
                 return .truncated
               }
-              repeatCount = word - 1
+
+              let iterations = word - 1
+
+              guard iterations > 1 
+                    && iterations <= CompactBacktraceFormat.maxRepeatCount
+              else {
+                finished()
+                return .truncated
+              }
+
+              repeatCount = iterations
             }
             result = lastFrame!
         }
@@ -577,7 +590,7 @@ enum CompactBacktraceFormat {
             // Grab a rich frame and encode it
             guard let frame = iterator.next() else {
               state = .done
-              return nil
+              return Instruction.end.rawValue
             }
 
             if let lastFrame, lastFrame == frame {
@@ -589,6 +602,10 @@ enum CompactBacktraceFormat {
                   break
                 } else {
                   count += 1
+
+                  if count == maxRepeatCount {
+                    break
+                  }
                 }
               }
 
@@ -617,6 +634,7 @@ enum CompactBacktraceFormat {
   }
 }
 
+@available(BacktracingDT 6.2, *)
 extension CompactBacktraceFormat.Instruction: Comparable {
   public static func < (lhs: Self, rhs: Self) -> Bool {
     return lhs.rawValue < rhs.rawValue
@@ -626,6 +644,7 @@ extension CompactBacktraceFormat.Instruction: Comparable {
   }
 }
 
+@available(BacktracingDT 6.2, *)
 extension CompactBacktraceFormat.Instruction {
   func decoded() -> CompactBacktraceFormat.DecodedInstruction? {
     switch self {

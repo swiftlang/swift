@@ -42,6 +42,9 @@ struct RequirementError {
     /// it's an outer generic parameter, e.g.,
     ///   protocol P { func f() where Self: ~Copyable }
     InvalidInverseOuterSubject,
+    /// A `~Deinitable` on a subject that doesn't also suppress Copyable,
+    /// which implies Deinitable, e.g. T: ~Deinitable.
+    DeinitableInverseRequiresNoncopyable,
     /// An invalid shape requirement, e.g. T.shape == Int.shape
     InvalidShapeRequirement,
     /// A pair of conflicting requirements, T == Int, T == String
@@ -53,12 +56,15 @@ struct RequirementError {
     RecursiveRequirement,
     /// A not-yet-supported same-element requirement, e.g. each T == Int.
     UnsupportedSameElement,
+    /// A not-yet-supported same-type requirement involving packs and concrete
+    /// types, e.g. (repeat each T) == (Int, repeat each U).
+    UnsupportedPackSameType,
     /// An unexpected value type used in a value generic,
     /// e.g. 'let N: String'.
     InvalidValueGenericType,
-    /// A value generic type was used to conform to a protocol,
-    /// e.g. 'where N: P' where N == 'let N: Int' and P is some protocol.
-    InvalidValueGenericConformance,
+    /// A generic value parameter was used as the subject of a subtype
+    /// constraint, e.g. `N: X` in `struct S<let N: Int> where N: X`.
+    InvalidValueGenericConstraint,
     /// A value generic type was used to same-type to an unrelated type,
     /// e.g. 'where N == Int' where N == 'let N: Int'.
     InvalidValueGenericSameType,
@@ -106,7 +112,8 @@ public:
   InverseRequirement getInverse() const {
     ASSERT(kind == Kind::InvalidInverseOuterSubject ||
            kind == Kind::InvalidInverseSubject ||
-           kind == Kind::ConflictingInverseRequirement);
+           kind == Kind::ConflictingInverseRequirement ||
+           kind == Kind::DeinitableInverseRequiresNoncopyable);
     return inverse;
   }
 
@@ -129,6 +136,11 @@ public:
   static
   RequirementError forInvalidInverseOuterSubject(InverseRequirement inv) {
     return {Kind::InvalidInverseOuterSubject, inv, inv.loc};
+  }
+
+  static RequirementError
+  forDeinitableInverseRequiresNoncopyable(InverseRequirement inv) {
+    return {Kind::DeinitableInverseRequiresNoncopyable, inv, inv.loc};
   }
 
   static RequirementError forConflictingInverseRequirement(
@@ -162,6 +174,10 @@ public:
     return {Kind::UnsupportedSameElement, req, loc};
   }
 
+  static RequirementError forPackSameType(Requirement req, SourceLoc loc) {
+    return {Kind::UnsupportedPackSameType, req, loc};
+  }
+
   static RequirementError forInvalidValueGenericType(Type subjectType,
                                                      Type constraint,
                                                      SourceLoc loc) {
@@ -169,9 +185,12 @@ public:
     return {Kind::InvalidValueGenericType, requirement, loc};
   }
 
-  static RequirementError forInvalidValueGenericConformance(Requirement req,
-                                                            SourceLoc loc) {
-    return {Kind::InvalidValueGenericConformance, req, loc};
+  static RequirementError forInvalidValueGenericConstraint(Type subjectType,
+                                                           Type constraint,
+                                                           SourceLoc loc) {
+    Requirement requirement(RequirementKind::Conformance, subjectType,
+                            constraint);
+    return {Kind::InvalidValueGenericConstraint, requirement, loc};
   }
 
   static RequirementError forInvalidValueGenericSameType(Type subjectType,

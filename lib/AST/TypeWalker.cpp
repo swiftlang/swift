@@ -17,7 +17,7 @@
 #include "swift/AST/TypeWalker.h"
 #include "swift/AST/TypeVisitor.h"
 #include "swift/AST/GenericEnvironment.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/AST/Types.h"
 
 using namespace swift;
 
@@ -35,10 +35,13 @@ class Traversal : public TypeVisitor<Traversal, bool>
   TypeWalker &Walker;
 
   bool visitErrorType(ErrorType *ty) { return false; }
-  bool visitUnresolvedType(UnresolvedType *ty) { return false; }
   bool visitPlaceholderType(PlaceholderType *ty) { return false; }
+  bool visitHoleType(HoleType *ty) { return false; }
   bool visitBuiltinType(BuiltinType *ty) { return false; }
   bool visitIntegerType(IntegerType *ty) { return false; }
+  bool visitHiddenType(HiddenType *ty) { return false; }
+  bool visitJoinType(JoinType *ty) { return false; }
+  bool visitMeetType(MeetType *ty) { return false; }
   bool visitTypeAliasType(TypeAliasType *ty) {
     if (auto parent = ty->getParent())
       if (doIt(parent)) return true;
@@ -95,7 +98,13 @@ class Traversal : public TypeVisitor<Traversal, bool>
 
   bool visitNominalType(NominalType *ty) {
     if (auto parent = ty->getParent())
-      return doIt(parent);
+      if (doIt(parent))
+        return true;
+
+    for (auto arg : ty->getGenericArgs())
+      if (doIt(arg))
+        return true;
+
     return false;
   }
 
@@ -121,6 +130,11 @@ class Traversal : public TypeVisitor<Traversal, bool>
 
     if (Type thrownError = ty->getThrownError()) {
       if (doIt(thrownError))
+        return true;
+    }
+
+    for (auto dependentType : ty->getTypeDependencies()) {
+      if (doIt(dependentType.getPointer()))
         return true;
     }
 
@@ -231,18 +245,6 @@ class Traversal : public TypeVisitor<Traversal, bool>
     return false;
   }
 
-  bool visitBoundGenericType(BoundGenericType *ty) {
-    if (auto parent = ty->getParent())
-      if (doIt(parent))
-        return true;
-
-    for (auto arg : ty->getGenericArgs())
-      if (doIt(arg))
-        return true;
-
-    return false;
-  }
-
   bool visitPrimaryArchetypeType(PrimaryArchetypeType *ty) {
     return false;
   }
@@ -302,17 +304,16 @@ class Traversal : public TypeVisitor<Traversal, bool>
     }
     return false;
   }
-  
-  bool visitBuiltinFixedArrayType(BuiltinFixedArrayType *ty) {
-    if (ty->getSize() && doIt(ty->getSize()))  {
-      return true;
-    }
-    if (ty->getElementType() && doIt(ty->getElementType())) {
-      return true;
+
+  bool visitBuiltinGenericType(BuiltinGenericType *ty) {
+    for (auto replacement : ty->getSubstitutions().getReplacementTypes()) {
+      if (replacement && doIt(replacement)) {
+        return true;
+      }
     }
     return false;
   }
-
+  
 public:
   explicit Traversal(TypeWalker &walker) : Walker(walker) {}
 

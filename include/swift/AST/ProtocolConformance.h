@@ -20,8 +20,8 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/ProtocolConformanceOptions.h"
 #include "swift/AST/Type.h"
-#include "swift/AST/Types.h"
 #include "swift/AST/TypeAlignments.h"
+#include "swift/AST/Types.h"
 #include "swift/AST/Witness.h"
 #include "swift/Basic/Compiler.h"
 #include "swift/Basic/Debug.h"
@@ -29,6 +29,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/FoldingSet.h"
+#include <optional>
 #include <utility>
 
 namespace swift {
@@ -104,6 +105,17 @@ enum class BuiltinConformanceKind {
   Last_Kind = Missing
 };
 
+/// Requirements of COM identity protocols that have compiler-provided
+/// witnesses.
+enum class COMIdentityRequirementKind {
+  InterfaceID,
+  ActivationID,
+};
+
+/// Classify a compiler-managed COM identity requirement.
+std::optional<COMIdentityRequirementKind>
+classifyCOMIdentityRequirement(ValueDecl *requirement);
+
 enum : unsigned {
   NumProtocolConformanceStateBits =
       countBitsUsed(static_cast<unsigned>(ProtocolConformanceState::Last_State))
@@ -174,7 +186,6 @@ protected:
       /// Whether there is an explicit global actor specified for this
       /// conformance.
       HasExplicitGlobalActor : 1,
-      : NumPadBits,
 
       /// Options.
       Options : bitmax(NumProtocolConformanceOptions, 8),
@@ -195,9 +206,12 @@ protected:
     );
 
     SWIFT_INLINE_BITFIELD(BuiltinProtocolConformance, RootProtocolConformance,
-                          bitmax(NumBuiltinConformanceKindBits, 8),
+                          bitmax(NumBuiltinConformanceKindBits, 8) + 16,
       /// The kind of the builtin conformance
-      Kind: bitmax(NumBuiltinConformanceKindBits, 8)
+      Kind : bitmax(NumBuiltinConformanceKindBits, 8),
+
+      /// The number of tail-allocated conditional requirements
+      NumConditionalRequirements : 16
     );
   } Bits;
   // clang-format on
@@ -444,6 +458,13 @@ public:
   /// conformance's declaration is in a different module from both the
   /// conforming type and the protocol.
   bool isRetroactive() const;
+
+  /// Given Q = getProtocol(), does this conformance represent a
+  /// default conformance of Q for any type that conforms to protocol P, where
+  /// P is the extended nominal type of getDeclContext(). In other words,
+  /// P was reparented by the reparentable protocol Q, such that all of Q's
+  /// requirements can be witnessed within an extension of P.
+  bool isReparented() const;
 
   /// Print a parseable and human-readable description of the identifying
   /// information of the protocol conformance.
@@ -713,6 +734,11 @@ public:
     return getOptions().contains(ProtocolConformanceFlags::Unchecked);
   }
 
+  /// Whether this is a @reparented conformance.
+  bool isReparented() const {
+    return getOptions().contains(ProtocolConformanceFlags::Reparented);
+  }
+
   /// Mark the conformance as unchecked (equivalent to the @unchecked
   /// conformance attribute).
   void setUnchecked() {
@@ -798,6 +824,35 @@ public:
   /// modules, but in a manner that ensures that all copies are equivalent.
   bool isSynthesizedNonUnique() const;
 
+  /// Compute the code generation model that is required for this conformance.
+  ///
+  /// This function applies the limitations of the compilation model to
+  /// determine if there's a code generation model that *must* be used for the
+  /// given conformances. For example, generic conformances must be
+  /// `@export(implementation)` in Embedded Swift, because it does not support
+  /// unspecialized generics.
+  std::optional<CodeGenerationModel>
+  getRequiredCodeGenerationModel() const;
+
+  /// Retrieve the code generation model explicitly requested for this
+  /// conformance, inherited from the @export attribute on the declaring
+  /// nominal type or extension. Returns nullopt if the declaring context
+  /// does not specify an explicit code generation model.
+  std::optional<CodeGenerationModel>
+  getExplicitCodeGenerationModel() const;
+
+  /// Compute the code generation model for the conformance, combining the
+  /// explicitly-specified information from attributes with defaults
+  /// based on Embedded Swift or feature flags.
+  CodeGenerationModel
+  getEffectiveCodeGenerationModel() const;
+
+  /// Whether this conformance is declared in a generic context with at least
+  /// one generic parameter that is not fixed to a concrete type. A
+  /// conformance such as 'extension Array: P where Element == UInt8' is in a
+  /// generic context but is not effectively generic.
+  bool isEffectivelyGeneric() const;
+
   /// Whether this conformance represents the conformance of one protocol's
   /// conforming types to another protocol.
   ///
@@ -811,6 +866,11 @@ public:
   /// Whether clients from outside the module can rely on the value witnesses
   /// being consistent across versions of the framework.
   bool isResilient() const;
+
+  /// Whether the conforming type and the protocol were originally defined in
+  /// the same module, honoring @_originallyDefinedIn: a type moved into the
+  /// protocol's module is still considered cross-module.
+  bool isOriginallyInSameModuleAsProtocol() const;
 
   /// Retrieve the type witness and type decl (if one exists)
   /// for the given associated type.
@@ -1065,7 +1125,7 @@ public:
 
   /// Get any requirements that must be satisfied for this conformance to apply.
   ArrayRef<Requirement> getConditionalRequirements() const {
-    return *getConditionalRequirementsIfAvailable();
+    return getConditionalRequirementsIfAvailable().value();
   }
 
   /// Get the protocol being conformed to.
@@ -1189,7 +1249,7 @@ public:
   /// Get the declaration context that contains the conforming extension or
   /// nominal type declaration.
   DeclContext *getDeclContext() const {
-    auto bgc = getType()->getClassOrBoundGenericClass();
+    auto bgc = getType()->getClassDecl();
 
     // In some cases, we may not have a BGC handy, in which case we should
     // delegate to the inherited conformance for the decl context.
@@ -1252,13 +1312,22 @@ public:
 
 /// A builtin conformance appears when a non-nominal type has a
 /// conformance that is synthesized by the implementation.
-class BuiltinProtocolConformance final : public RootProtocolConformance {
+class BuiltinProtocolConformance final
+  : public RootProtocolConformance,
+    private llvm::TrailingObjects<BuiltinProtocolConformance, Requirement> {
   friend ASTContext;
+  friend TrailingObjects;
 
   ProtocolDecl *protocol;
 
+  static BuiltinProtocolConformance *get(
+      Type conformingType, ProtocolDecl *protocol,
+      BuiltinConformanceKind kind,
+      ArrayRef<Requirement> condReqs);
+
   BuiltinProtocolConformance(Type conformingType, ProtocolDecl *protocol,
-                             BuiltinConformanceKind kind);
+                             BuiltinConformanceKind kind,
+                             ArrayRef<Requirement> condReqs);
 
 public:
   /// Get the protocol being conformed to.
@@ -1288,6 +1357,7 @@ public:
     case BuiltinConformanceKind::Missing:
       return true;
     }
+    llvm_unreachable("covered switch");
   }
 
   SourceLoc getLoc() const {
@@ -1297,12 +1367,13 @@ public:
   /// Get any requirements that must be satisfied for this conformance to apply.
   std::optional<ArrayRef<Requirement>>
   getConditionalRequirementsIfAvailable() const {
-    return ArrayRef<Requirement>();
+    return getConditionalRequirements();
   }
 
   /// Get any requirements that must be satisfied for this conformance to apply.
   ArrayRef<Requirement> getConditionalRequirements() const {
-    return {};
+    return getTrailingObjects(
+        static_cast<size_t>(Bits.BuiltinProtocolConformance.NumConditionalRequirements));
   }
 
   /// Get the declaration context that contains the nominal type declaration.

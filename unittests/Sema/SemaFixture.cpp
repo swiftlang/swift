@@ -14,15 +14,14 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/Import.h"
 #include "swift/AST/Module.h"
-#include "swift/AST/ParseRequests.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/LLVMInitialize.h"
 #include "swift/ClangImporter/ClangImporter.h"
+#include "swift/Sema/TypeVariableType.h"
 #include "swift/Serialization/SerializedModuleLoader.h"
 #include "swift/Subsystems.h"
-#include "llvm/ADT/DenseMap.h"
 
 using namespace swift;
 using namespace swift::unittest;
@@ -121,11 +120,11 @@ ProtocolType *SemaTest::createProtocol(llvm::StringRef protocolName,
                    /*trailingWhere=*/nullptr);
   PD->setImplicit();
 
-  return ProtocolType::get(PD, parent, Context);
+  return ProtocolType::get(PD, parent);
 }
 
-BindingSet SemaTest::inferBindings(ConstraintSystem &cs,
-                                   TypeVariableType *typeVar) {
+const BindingSet &SemaTest::inferBindings(ConstraintSystem &cs,
+                                          TypeVariableType *typeVar) {
   for (auto *typeVar : cs.getTypeVariables()) {
     auto &node = cs.getConstraintGraph()[typeVar];
     node.resetBindingSet();
@@ -140,8 +139,20 @@ BindingSet SemaTest::inferBindings(ConstraintSystem &cs,
       continue;
 
     auto &bindings = node.getBindingSet();
+
+    // FIXME: This is also called in inferTransitiveUnresolvedMemberRefBindings(),
+    // why do we need to call it here too?
     bindings.inferTransitiveProtocolRequirements();
-    bindings.finalize(/*transitive=*/true);
+
+    bindings.inferTransitiveKeyPathBindings();
+    (void) bindings.finalizeKeyPathBindings();
+
+    bindings.inferTransitiveUnresolvedMemberRefBindings();
+    bindings.finalizeUnresolvedMemberChainResult();
+
+    bindings.inferTransitiveSupertypeBindings();
+
+    bindings.determineLiteralCoverage();
   }
 
   auto &node = cs.getConstraintGraph()[typeVar];

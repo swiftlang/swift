@@ -88,6 +88,9 @@ struct __attribute__((swift_attr("import_owned"))) AddressOnlyIntWrapper {
   int operator()(int x, int y) {
     return value + x * y;
   }
+  int operator()(const AddressOnlyIntWrapper &other) const {
+    return value + other.value;
+  }
 
   AddressOnlyIntWrapper operator-(AddressOnlyIntWrapper rhs) const {
     return AddressOnlyIntWrapper(value - rhs.value);
@@ -156,6 +159,20 @@ public:
     }
   };
 };
+
+#if __cplusplus >= 202302L
+struct NullarySubscript {
+  int operator[]() const { return 42; }
+  int &operator[]() { return field; }
+  int field;
+};
+
+struct BinarySubscript {
+  int operator[](int x, int y) const { return x + y; }
+  int &operator[](int, int) { return field; }
+  int field;
+};
+#endif
 
 struct __attribute__((swift_attr("import_owned"))) ReadOnlyIntArray {
 private:
@@ -417,6 +434,24 @@ public:
   int operator*() const { return value; }
 };
 
+class AllStar {
+private:
+  long L = 111;
+
+public:
+  // The unary variant (i.e., dereference) should be accessible
+  // via the synthesized .pointee member
+  long &operator*() { return L; }
+
+  // The binary variant (i.e., multiply) should be accessible
+  // via the synthesized static func *(lhs, rhs) operator
+  AllStar operator*(const AllStar &rhs) const {
+    AllStar a;
+    a.L = this->L * rhs.L;
+    return a;
+  }
+};
+
 struct AmbiguousOperatorStar {
 private:
   int value = 567;
@@ -493,6 +528,16 @@ public:
 
 class HasStaticOperatorCallDerived : public HasStaticOperatorCallBase {};
 
+struct HasOperatorCallConstRefParam {
+  int operator()(const AddressOnlyIntWrapper &other) const {
+    return value + other.value;
+  }
+  int value = 1;
+};
+
+struct DerivedFromHasOperatorCallConstRefParam
+    : HasOperatorCallConstRefParam {};
+
 class HasStaticOperatorCallWithConstOperator {
 public:
   inline int operator()(int x, int y) const { return x + y; }
@@ -522,7 +567,7 @@ struct ClassWithOperatorStarAvailable {
   int value;
 
 public:
-  int &operator*() { return value; }
+  const int &operator*() const { return value; }
 };
 
 struct DerivedClassWithOperatorStarAvailable : ClassWithOperatorStarAvailable {
@@ -532,7 +577,8 @@ struct ClassWithOperatorStarUnavailable {
   int value;
 
 public:
-  int &operator*() __attribute__((availability(swift, unavailable))) {
+  const int &operator*() const
+      __attribute__((availability(swift, unavailable))) {
     return value;
   }
 };
@@ -564,6 +610,23 @@ public:
 struct ClassWithOperatorEqualsParamUnnamed {
   bool operator==(const ClassWithOperatorEqualsParamUnnamed &) const {
     return false;
+  }
+};
+
+struct ClassWithTemplatedOperatorStar {
+  template <typename T> T operator*() const { return "bogus"; }
+};
+
+struct ClassWithDefaultTemplatedOperatorStar {
+  template <typename T = int> T operator*() const { return 42; }
+};
+
+struct HasOperatorReturningAuto {
+  auto operator*() const {
+    struct Inner {
+      int x = 123;
+    };
+    return Inner();
   }
 };
 

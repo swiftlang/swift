@@ -24,25 +24,13 @@
 #include "swift/AST/DeclExportabilityVisitor.h"
 #include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/DiagnosticsSema.h"
+#include "swift/AST/Expr.h"
+#include "swift/AST/Pattern.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Parse/Lexer.h"
 
 using namespace swift;
-
-/// Returns true if there is any availability attribute on the declaration
-/// that is active.
-// FIXME: [availability] De-duplicate this with TypeCheckAvailability.cpp.
-static bool hasActiveAvailableAttribute(const Decl *decl, ASTContext &ctx) {
-  decl = decl->getAbstractSyntaxDeclForAttributes();
-
-  for (auto attr : decl->getSemanticAvailableAttrs()) {
-    if (attr.isActive(ctx))
-      return true;
-  }
-
-  return false;
-}
 
 static bool computeContainedByDeploymentTarget(AvailabilityScope *scope,
                                                ASTContext &ctx) {
@@ -140,7 +128,7 @@ class AvailabilityScopeBuilder : private ASTWalker {
   }
 
   const char *stackTraceAction() const {
-    return "building availabilty scope for";
+    return "building availability scope for";
   }
 
   friend class swift::ExpandChildAvailabilityScopesRequest;
@@ -238,6 +226,8 @@ private:
         case AvailabilityScope::Reason::GuardStmtFallthrough:
         case AvailabilityScope::Reason::GuardStmtElseBranch:
         case AvailabilityScope::Reason::WhileStmtBody:
+        case AvailabilityScope::Reason::SwitchStmt:
+        case AvailabilityScope::Reason::SwitchStmtCaseBody:
           // Nothing to check here.
           break;
         }
@@ -341,6 +331,14 @@ private:
     if (isa<ExtensionDecl>(decl))
       return true;
 
+    // Declarations in local contexts may have availability attributes that are
+    // synthesized from the availability scopes that contain them (see
+    // SynthesizeLocalAvailableAttrsRequest). Expanding lazily ensures that
+    // building out the scopes for the enclosing function body does not query
+    // the availability of these declarations, which would be circular.
+    if (SynthesizeLocalAvailableAttrsRequest::appliesTo(decl))
+      return true;
+
     return false;
   }
 
@@ -397,7 +395,7 @@ private:
       return nullptr;
 
     // Declarations with explicit availability attributes always get a scope.
-    if (hasActiveAvailableAttribute(decl, Context)) {
+    if (decl->hasAnyActiveAvailableAttr()) {
       return AvailabilityScope::createForDecl(
           Context, decl, getCurrentScope(),
           getEffectiveAvailabilityForDeclSignature(decl),
@@ -423,16 +421,20 @@ private:
   getEffectiveAvailabilityForDeclSignature(const Decl *decl) {
     auto effectiveIntroduction = AvailabilityRange::alwaysAvailable();
 
-    // Availability attributes are found abstract syntax decls.
+    // Availability attributes are found on abstract syntax decls.
     decl = decl->getAbstractSyntaxDeclForAttributes();
 
     // As a special case, extension decls are treated as effectively as
     // available as the nominal type they extend, up to the deployment target.
     // This rule is a convenience for library authors who have written
-    // extensions without specifying availabilty on the extension itself.
+    // extensions without specifying platform availability on the extension
+    // itself.
     if (auto *extension = dyn_cast<ExtensionDecl>(decl)) {
       auto extendedType = extension->getExtendedType();
-      if (extendedType && !hasActiveAvailableAttribute(decl, Context)) {
+      if (extendedType && !decl->hasAnyMatchingActiveAvailableAttr(
+                              [](SemanticAvailableAttr attr) -> bool {
+                                return attr.getDomain().isPlatform();
+                              })) {
         effectiveIntroduction.intersectWith(
             swift::AvailabilityInference::inferForType(extendedType));
 
@@ -471,9 +473,15 @@ private:
     // As a convenience, explicitly unavailable decls are constrained to the
     // deployment target. There's not much benefit to checking these decls at a
     // lower availability version floor since they can't be invoked by clients.
-    if (getCurrentScope()->getAvailabilityContext().isUnavailable() ||
-        decl->isUnavailable())
+    auto context = getCurrentScope()->getAvailabilityContext();
+    if (context.isUnavailable())
       return true;
+
+    // Check whether the decl is unavailable relative to the current context.
+    if (auto restriction = context.restrictionForDecl(decl)) {
+      if (restriction->isUnavailable())
+        return true;
+    }
 
     // To remain compatible with a lot of existing SPIs that are declared
     // without availability attributes, constrain them to the deployment target
@@ -481,7 +489,7 @@ private:
     if (decl->isSPI())
       return true;
 
-    return !isExported(decl);
+    return isExported(decl) != ExportedLevel::Exported;
   }
 
   /// Returns the source range which should be refined by declaration. This
@@ -594,8 +602,7 @@ private:
   }
 
   void buildContextsForBodyOfDecl(Decl *decl) {
-    // Are we already constrained by the deployment target and the declaration
-    // doesn't explicitly allow unsafe constructs in its definition, adding
+    // If we are already constrained by the deployment target then adding
     // new contexts won't change availability.
     if (isCurrentScopeContainedByDeploymentTarget())
       return;
@@ -609,8 +616,10 @@ private:
       // Apply deployment-target availability if appropriate for this body.
       if (!isCurrentScopeContainedByDeploymentTarget() &&
           bodyIsDeploymentTarget(decl)) {
-        availability.constrainWithPlatformRange(
-            AvailabilityRange::forDeploymentTarget(Context), Context);
+        // Also constrain availability with the decl itself to handle the case
+        // where the decl becomes obsolete at the deployment target.
+        availability.constrainWithDeclAndPlatformRange(
+            decl, AvailabilityRange::forDeploymentTarget(Context));
       }
 
       nodesAndScopes.push_back(
@@ -669,6 +678,11 @@ private:
     if (auto *whileStmt = dyn_cast<WhileStmt>(stmt)) {
       buildWhileStmtRefinementContext(whileStmt);
       return Action::SkipNode(stmt);
+    }
+
+    if (auto *switchStmt = dyn_cast<SwitchStmt>(stmt)) {
+      if (buildSwitchStmtRefinementContext(switchStmt))
+        return Action::SkipNode(stmt);
     }
 
     return Action::Continue(stmt);
@@ -773,6 +787,156 @@ private:
     }
   }
 
+  /// Returns the availability of \p enclosing constrained by the availability
+  /// of every enum element that a value must match in order to match
+  /// \p pattern. Every node of a pattern must match for the pattern as a whole
+  /// to match, so this looks through optional patterns (including the
+  /// implicit one synthesized when `.a` is matched against an `Optional`
+  /// value), `is` patterns, enum element payloads, and tuple elements. The
+  /// pattern is expected to have already been type-checked; if it contains an
+  /// unresolved enum element, returns `std::nullopt`.
+  static std::optional<AvailabilityContext>
+  getAvailabilityForMatchedPattern(const Pattern *pattern,
+                                   const AvailabilityContext &enclosing) {
+    if (!pattern)
+      return std::nullopt;
+
+    auto availability = enclosing;
+    bool isResolved = true;
+    pattern->forEachNode([&](const Pattern *node) {
+      auto *eep = dyn_cast<EnumElementPattern>(node);
+      if (!eep)
+        return;
+
+      if (auto *element = eep->getElementDecl())
+        availability.constrainWithDecl(element);
+      else
+        isResolved = false;
+    });
+
+    if (!isResolved)
+      return std::nullopt;
+    return availability;
+  }
+
+  /// Builds the children of a switch statement's placeholder availability
+  /// scope. Called during lazy expansion via
+  /// `ExpandChildAvailabilityScopesRequest`. By this point the case label
+  /// items have been type-checked, so we can extract the matched enum
+  /// elements and decide which case bodies need refinement scopes.
+  void expandSwitchStmtRefinementContext(SwitchStmt *switchStmt) {
+    // Note: the subject expression has already been walked in the outer
+    // scope when the placeholder was created, so it isn't walked again here.
+
+    // In a single pass over the cases, compute the set of cases that can be
+    // entered via fallthrough from another case.
+    llvm::DenseSet<CaseStmt *> casesWithFallthroughPredecessor;
+    for (auto *caseStmt : switchStmt->getCases()) {
+      if (!caseStmt->hasFallthroughDest())
+        continue;
+      if (auto *dest = caseStmt->getFallthroughDest().getPtrOrNull())
+        casesWithFallthroughPredecessor.insert(dest);
+    }
+
+    auto enclosingAvailability = getCurrentScope()->getAvailabilityContext();
+    for (auto *caseStmt : switchStmt->getCases()) {
+      // If a fallthrough statement could enter this case body from another
+      // case, matching this case's patterns isn't a precondition for
+      // executing the body. Avoid introducing a refined availability scope
+      // and walk the body directly in the placeholder scope.
+      if (casesWithFallthroughPredecessor.count(caseStmt)) {
+        walkCaseStmtChildren(caseStmt);
+        continue;
+      }
+
+      // Otherwise, compute the case body's effective availability as what's
+      // *common* to the matched enum elements: matching any one of the case
+      // label items is sufficient to enter the body, so we only refine when
+      // every item produces the same availability context.
+      std::optional<AvailabilityContext> bodyAvailability;
+      for (auto &item : caseStmt->getCaseLabelItems()) {
+        auto itemAvailability = getAvailabilityForMatchedPattern(
+            item.getPattern(), enclosingAvailability);
+        if (!itemAvailability) {
+          bodyAvailability = std::nullopt;
+          break;
+        }
+
+        if (!bodyAvailability) {
+          bodyAvailability = itemAvailability;
+        } else if (*bodyAvailability != *itemAvailability) {
+          bodyAvailability = std::nullopt;
+          break;
+        }
+      }
+
+      // Only introduce a new scope when the matched-element availability
+      // actually refines what's already in scope.
+      if (bodyAvailability && *bodyAvailability != enclosingAvailability) {
+        auto *caseBodyScope = AvailabilityScope::createForSwitchStmtCaseBody(
+            Context, caseStmt, getCurrentDeclContext(), getCurrentScope(),
+            *bodyAvailability);
+        // Walk the case label items in the outer scope: the patterns and
+        // `where` guards execute before entering the case body.
+        for (auto &item : caseStmt->getMutableCaseLabelItems()) {
+          if (auto *p = item.getPattern())
+            p->walk(*this);
+          if (auto *g = item.getGuardExpr())
+            g->walk(*this);
+        }
+        AvailabilityScopeBuilder(caseBodyScope, Context)
+            .build(caseStmt->getBody());
+        continue;
+      }
+
+      walkCaseStmtChildren(caseStmt);
+    }
+  }
+
+  /// Walks the patterns, where guards, and body of \p caseStmt in the current
+  /// scope.
+  void walkCaseStmtChildren(CaseStmt *caseStmt) {
+    for (auto &item : caseStmt->getMutableCaseLabelItems()) {
+      if (auto *p = item.getPattern())
+        p->walk(*this);
+      if (auto *g = item.getGuardExpr())
+        g->walk(*this);
+    }
+    if (auto *body = caseStmt->getBody())
+      body->walk(*this);
+  }
+
+  /// During the initial scope build, defers all switch-statement scope
+  /// construction by creating a placeholder availability scope that is
+  /// expanded lazily. This is necessary because the case label items haven't
+  /// been type-checked yet when the function body's availability scope is
+  /// built, so we can't yet tell which case bodies need refinement.
+  ///
+  /// Returns true if a placeholder has been created and the caller should
+  /// skip walking the switch's children.
+  bool buildSwitchStmtRefinementContext(SwitchStmt *switchStmt) {
+    // If parse recovery left us without a valid brace range, skip this
+    // statement and let the walker handle its (incomplete) children.
+    if (switchStmt->getLBraceLoc().isInvalid() ||
+        switchStmt->getRBraceLoc().isInvalid())
+      return false;
+
+    // Walk the subject expression in the *outer* scope. The placeholder's
+    // source range only covers the case bodies (between the braces), so the
+    // subject is excluded — that excludes any nested availability scopes
+    // induced by the subject from being added as out-of-range children of
+    // the placeholder.
+    if (auto *subject = switchStmt->getSubjectExpr())
+      subject->walk(*this);
+
+    auto *currentScope = getCurrentScope();
+    auto *placeholderScope = AvailabilityScope::createForSwitchStmt(
+        Context, switchStmt, getCurrentDeclContext(), currentScope,
+        currentScope->getAvailabilityContext());
+    placeholderScope->setNeedsExpansion(true);
+    return true;
+  }
+
   /// Builds the availability scopes for the GuardStmt and pushes
   /// the fallthrough scope onto the scope stack so that subsequent
   /// AST elements in the same scope are analyzed in the context of the
@@ -822,6 +986,49 @@ private:
         getCurrentScope(), fallthroughAvailability);
 
     pushContext(fallthroughScope, parentBrace);
+  }
+
+  AvailabilityQuery buildAvailabilityQuery(
+      const SemanticAvailabilitySpec spec,
+      const std::optional<SemanticAvailabilitySpec> &variantSpec) {
+    auto domain = spec.getDomain();
+
+    // Variant availability specfications are only supported for platform
+    // domains when compiling with a -target-variant.
+    if (!Context.LangOpts.TargetVariant)
+      ASSERT(!variantSpec);
+
+    auto runtimeRangeForSpec =
+        [](const std::optional<SemanticAvailabilitySpec> &spec)
+        -> std::optional<AvailabilityRange> {
+      if (!spec || spec->isWildcard() || !spec->getDomain().isVersioned())
+        return std::nullopt;
+
+      return AvailabilityRange(spec->getRuntimeVersion());
+    };
+
+    auto primaryRange = runtimeRangeForSpec(spec);
+    auto variantRange = runtimeRangeForSpec(variantSpec);
+
+    if (domain.isUniversal()) {
+      DEBUG_ASSERT(spec.isWildcard());
+
+      // If all of the specs that matched are '*', then the query trivially
+      // evaluates to "true" at compile time.
+      if (!variantRange)
+        return AvailabilityQuery::constant(domain, true);
+
+      // Otherwise, generate a dynamic query for the variant spec. For example,
+      // when compiling zippered for macOS, this should generate a query that
+      // just checks the iOS version at runtime:
+      //
+      //    if #available(iOS 18, *) { ... }
+      //
+      return AvailabilityQuery::dynamic(variantSpec->getDomain(), primaryRange,
+                                        variantRange);
+    }
+
+    return AvailabilityQuery::forDomain(domain, primaryRange, variantRange);
   }
 
   /// Build the availability scopes for a StmtCondition and return a pair of
@@ -931,6 +1138,7 @@ private:
 
     // Tracks if we're refining for availability or unavailability.
     std::optional<bool> isUnavailability = std::nullopt;
+    bool hasAnyNonAvailabilityCondition = false;
 
     for (StmtConditionElement element : cond) {
       auto *currentScope = getCurrentScope();
@@ -938,10 +1146,7 @@ private:
 
       // If the element is not a condition, walk it in the current scope.
       if (element.getKind() != StmtConditionElement::CK_Availability) {
-        // Assume any condition element that is not a #available() can
-        // potentially be false, so conservatively make the false flow's
-        // refinement undefined since there is nothing we can prove about it.
-        falseFlowBuilder.setUndefined();
+        hasAnyNonAvailabilityCondition = true;
         element.walk(*this);
         continue;
       }
@@ -977,28 +1182,24 @@ private:
         // diagnostic and just use the current scope.
         Context.Diags.diagnose(
             query->getLoc(), diag::availability_query_required_for_platform,
-            platformString(targetPlatform(Context.LangOpts)));
+            Context.getTargetAvailabilityDomain().getNameForAttributePrinting());
         falseFlowBuilder.setUndefined();
         continue;
       }
-
-      auto runtimeQueryRange = runtimeQueryRangeForSpec(*spec);
-      query->setAvailableRange(runtimeQueryRange.getRawVersionRange());
 
       // When compiling zippered for macCatalyst, we need to collect both
       // a macOS version (the target version) and an iOS/macCatalyst version
       // (the target-variant). These versions will both be passed to a runtime
       // entrypoint that will check either the macOS version or the iOS
       // version depending on the kind of process this code is loaded into.
-      if (Context.LangOpts.TargetVariant) {
-        auto variantSpec =
-            bestActiveSpecForQuery(query, /*ForTargetVariant*/ true);
-        if (variantSpec) {
-          auto variantQueryRange = runtimeQueryRangeForSpec(*variantSpec);
-          query->setVariantAvailableRange(
-              variantQueryRange.getRawVersionRange());
-        }
-      }
+      std::optional<SemanticAvailabilitySpec> variantSpec =
+          (Context.LangOpts.TargetVariant)
+              ? bestActiveSpecForQuery(query, /*ForTargetVariant*/ true)
+              : std::nullopt;
+
+      query->setAvailabilityQuery(
+          buildAvailabilityQuery(*spec, variantSpec)
+              .asUnavailable(query->isUnavailability()));
 
       // Wildcards are expected to be "useless". There may be other specs in
       // this query that are useful when compiling for other platforms.
@@ -1015,42 +1216,10 @@ private:
         newContext.constrainWithAvailabilityRange(*trueRange, domain, Context);
 
       // Check whether the new context refines availability. If it doesn't, the
-      // query is useless and should potentially be diagnosed.
-      if (currentContext.isContainedIn(newContext)) {
-        // If the explicitly-specified (via #availability) version range for the
-        // current scope is completely contained in the range for the spec, then
-        // a version query can never be false, so the spec is useless.
-        // If so, report this.
-        // FIXME: [availability] Diagnose non-platform queries as useless too.
-        auto explicitRange = currentScope->getExplicitAvailabilityRange();
-        if (domain.isPlatform() && explicitRange && trueRange &&
-            explicitRange->isContainedIn(*trueRange)) {
-          // Platform unavailability queries never refine availability so don't
-          // diangose them.
-          if (isUnavailability.value())
-            continue;
-
-          DiagnosticEngine &diags = Context.Diags;
-          if (currentScope->getReason() != AvailabilityScope::Reason::Root) {
-            PlatformKind bestPlatform = targetPlatform(Context.LangOpts);
-
-            // If possible, try to report the diagnostic in terms for the
-            // platform the user uttered in the '#available()'. For a platform
-            // that inherits availability from another platform it may be
-            // different from the platform specified in the target triple.
-            if (domain.getPlatformKind() != PlatformKind::none)
-              bestPlatform = domain.getPlatformKind();
-            diags.diagnose(query->getLoc(),
-                           diag::availability_query_useless_enclosing_scope,
-                           platformString(bestPlatform));
-            diags.diagnose(
-                currentScope->getIntroductionLoc(),
-                diag::availability_query_useless_enclosing_scope_here);
-          }
-        }
-
+      // query is useless. Diagnosing that is the responsibility of
+      // diagnoseAvailabilityCondition() in MiscDiagnostics.
+      if (currentContext.isContainedIn(newContext))
         continue;
-      }
 
       // If the #available() is not useless then there is a potential false
       // flow and we need to potentially expand the range covered by the false
@@ -1061,49 +1230,59 @@ private:
       auto *scope = AvailabilityScope::createForConditionFollowingQuery(
           Context, query, lastElement, getCurrentDeclContext(), currentScope,
           newContext);
+      query->setIntroducedAvailabilityScope(scope);
 
       pushContext(scope, ParentTy());
       ++nestedCount;
     }
 
+    // Determine the availability context for the branch where the availability
+    // conditions hold. If there are any scopes on the stack, it will be the
+    // availability context for the scope at the top. Otherwise, no distinct
+    // context is introduced by the availability conditions.
+    std::optional<AvailabilityContext> trueRefinement = std::nullopt;
+    if (nestedCount > 0)
+      trueRefinement = getCurrentScope()->getAvailabilityContext();
+
+    // Pop the stack.
+    while (nestedCount-- > 0)
+      ContextStack.pop_back();
+
+    DEBUG_ASSERT(getCurrentScope() == startingScope);
+
+    // Determine availability for the branch where the availability conditions
+    // do not hold.
     auto startingContext = startingScope->getAvailabilityContext();
     auto falseFlowContext = falseFlowBuilder.constrainContext(startingContext);
 
-    // The version range for the false branch should never have any versions
-    // that weren't possible when the condition started evaluating.
+    // The availability context for the false flow should either be the same
+    // as the starting context or it should refine it. If not, there's a logic
+    // error.
     DEBUG_ASSERT(falseFlowContext.isContainedIn(startingContext));
 
     // If the starting availability context is not completely contained in the
     // false flow context then it must be the case that false flow context
-    // is strictly smaller than the starting context (because the false flow
-    // context *is* contained in the starting context), so we should introduce a
-    // new availability scope for the false flow.
+    // is strictly contained in the starting context. Introduce a new
+    // availability scope for the false flow in that case.
     std::optional<AvailabilityContext> falseRefinement = std::nullopt;
-    if (!startingScope->getAvailabilityContext().isContainedIn(
-            falseFlowContext)) {
+    if (!startingContext.isContainedIn(falseFlowContext))
       falseRefinement = falseFlowContext;
-    }
 
-    auto makeResult =
-        [isUnavailability](std::optional<AvailabilityContext> trueRefinement,
-                           std::optional<AvailabilityContext> falseRefinement) {
-          if (isUnavailability.has_value() && *isUnavailability) {
-            // If this is an unavailability check, invert the result.
-            return std::make_pair(falseRefinement, trueRefinement);
-          }
-          return std::make_pair(trueRefinement, falseRefinement);
-        };
+    // For #unavailable, the then/else semantics are inverted: the then branch
+    // executes when the availability condition is NOT met, and the else
+    // executes it IS met. So swap the refinements.
+    auto thenRefinement = trueRefinement;
+    auto elseRefinement = falseRefinement;
+    if (isUnavailability && *isUnavailability)
+      std::swap(thenRefinement, elseRefinement);
 
-    if (nestedCount == 0)
-      return makeResult(std::nullopt, falseRefinement);
+    // If there were any non-availability conditions in the if statement then
+    // the else branch cannot be refined at all because it can be reached
+    // regardless of any availability condition.
+    if (hasAnyNonAvailabilityCondition)
+      elseRefinement = std::nullopt;
 
-    AvailabilityScope *nestedScope = getCurrentScope();
-    while (nestedCount-- > 0)
-      ContextStack.pop_back();
-
-    assert(getCurrentScope() == startingScope);
-
-    return makeResult(nestedScope->getAvailabilityContext(), falseRefinement);
+    return {thenRefinement, elseRefinement};
   }
 
   /// Return the best active spec for the target platform or nullptr if no
@@ -1135,13 +1314,13 @@ private:
       // properly. For example, on the OSXApplicationExtension platform
       // we want to chose the OS X spec unless there is an explicit
       // OSXApplicationExtension spec.
-      auto platform = domain.getPlatformKind();
+      auto platform = *domain.getPlatformKind();
       if (isPlatformActive(platform, Context.LangOpts, forTargetVariant,
                            /* ForRuntimeQuery */ true)) {
 
         if (!bestSpec ||
             inheritsAvailabilityFromPlatform(
-                platform, bestSpec->getDomain().getPlatformKind())) {
+                platform, *bestSpec->getDomain().getPlatformKind())) {
           bestSpec = spec;
         }
       }
@@ -1162,24 +1341,6 @@ private:
     } else {
       return std::nullopt;
     }
-  }
-
-  /// Return the availability context for the given spec.
-  AvailabilityRange runtimeQueryRangeForSpec(SemanticAvailabilitySpec spec) {
-    if (spec.isWildcard())
-      return AvailabilityRange::alwaysAvailable();
-
-    auto domain = spec.getDomain();
-    if (domain.isVersioned())
-      return AvailabilityRange(spec.getRuntimeVersion());
-
-    // If it's not a versioned domain, we must be querying whether a domain is
-    // present or absent.
-    if (domain.isCustom() && domain.getCustomDomain()->getKind() ==
-                                 CustomAvailabilityDomain::Kind::Disabled)
-      return AvailabilityRange::neverAvailable();
-
-    return AvailabilityRange::alwaysAvailable();
   }
 
   /// For the given spec, returns a pair of availability ranges. The first range
@@ -1233,6 +1394,7 @@ AvailabilityScope *AvailabilityScope::getOrBuildForSourceFile(SourceFile &SF) {
   case SourceFileKind::Library:
   case SourceFileKind::Main:
   case SourceFileKind::Interface:
+  case SourceFileKind::SyntheticMacro:
     break;
   }
   ASTContext &ctx = SF.getASTContext();
@@ -1253,11 +1415,11 @@ AvailabilityScope *AvailabilityScope::getOrBuildForSourceFile(SourceFile &SF) {
   // with StartElem.
   AvailabilityScopeBuilder builder(rootScope, ctx);
   for (auto item : SF.getTopLevelItems()) {
-    if (auto decl = item.dyn_cast<Decl *>())
+    if (auto decl = dyn_cast<Decl *>(item))
       builder.build(decl);
-    else if (auto expr = item.dyn_cast<Expr *>())
+    else if (auto expr = dyn_cast<Expr *>(item))
       builder.build(expr);
-    else if (auto stmt = item.dyn_cast<Stmt *>())
+    else if (auto stmt = dyn_cast<Stmt *>(item))
       builder.build(stmt);
   }
 
@@ -1272,6 +1434,13 @@ evaluator::SideEffect ExpandChildAvailabilityScopesRequest::evaluate(
     AvailabilityScopeBuilder builder(parentScope, ctx);
     builder.prepareDeclForLazyExpansion(decl);
     builder.build(decl);
+  } else if (parentScope->getReason() ==
+             AvailabilityScope::Reason::SwitchStmt) {
+    auto *switchStmt = parentScope->getIntroductionNode().getAsSwitchStmt();
+    auto *dc = parentScope->getIntroductionNode().getDeclContext();
+    ASTContext &ctx = dc->getASTContext();
+    AvailabilityScopeBuilder builder(parentScope, ctx);
+    builder.expandSwitchStmtRefinementContext(switchStmt);
   }
   return evaluator::SideEffect();
 }

@@ -316,6 +316,11 @@ Added: _$sScf13checkIsolatedyyFTj
 // method descriptor for Swift.SerialExecutor.checkIsolated() -> ()
 Added: _$sScf13checkIsolatedyyFTq
 
+// Added Hashable conformance to UnownedTaskExecutor
+Added: _$ss19UnownedTaskExecutorV9hashValueSivg
+Added: _$ss19UnownedTaskExecutorV9hashValueSivpMV
+Added: _$ss19UnownedTaskExecutorVSHsMc
+
 // #isolated adoption in multiple APIs
 // withTaskCancellationHandler gains #isolated
 Added: _$ss27withTaskCancellationHandler9operation8onCancel9isolationxxyYaKXE_yyYbXEScA_pSgYitYaKlF
@@ -391,8 +396,6 @@ Added: _swift_task_getCurrentTaskName
 
 // startSynchronously, immediate, addImmediateTask{UnlessCancelled}
 Added: _swift_task_immediate
-Added: _$sScTss5Error_pRs_rlE18startSynchronously4name8priority_ScTyxsAA_pGSSSg_ScPSgxyYaKcntFZ
-Added: _$sScTss5NeverORs_rlE18startSynchronously4name8priority_ScTyxABGSSSg_ScPSgxyYaKcntFZ
 
 // isIsolatingCurrentContext
 Added: _swift_task_invokeSwiftIsIsolatingCurrentContext
@@ -402,9 +405,198 @@ Added: _$sScfsE25isIsolatingCurrentContextSbSgyF
 Added: _$sScf25isIsolatingCurrentContextSbSgyFTj
 Added: _$sScf25isIsolatingCurrentContextSbSgyFTq
 
+// Cancellation shields
+Added: _swift_task_cancellationShieldPush
+Added: _swift_task_cancellationShieldPop
+Added: _swift_task_hasActiveCancellationShield
+Added: _$sSct27hasActiveCancellationShieldSbvpMV
+Added: _$sScTss5NeverORszABRs_rlE27hasActiveCancellationShieldSbvpZMV
+Added: _swift_task_isCancelledWithFlags
+
+// UnsafeCurrentTask's _task became usable from inline
+Added: _$sSct5_taskBovg
+Added: _$sSct5_taskBovpMV
+
+// Swift.UnsafeCurrentTask.init(Builtin.NativeObject) -> Swift.UnsafeCurrentTask
+Added: _$sSctySctBocfC
+
+// Swift.withUnsafeCurrentTaskNonsending<A>(body: nonisolated(nonsending) (Swift.UnsafeCurrentTask?) async throws -> A) async throws -> A
+Added: _$ss31withUnsafeCurrentTaskNonsending4bodyxxSctSgYaKYCXE_tYaKlF
+Added: _$ss31withUnsafeCurrentTaskNonsending4bodyxxSctSgYaKYCXE_tYaKlFTu
+
 // CoroutineAccessors
 Added: _swift_task_dealloc_through
 
 // Clock systemEpochs
 Added: _$ss15ContinuousClockV11systemEpochAB7InstantVvpMV
 Added: _$ss15SuspendingClockV11systemEpochAB7InstantVvpMV
+
+// Getting task names off a task handle (task.name)
+Added: _swift_task_getTaskName
+Added: _$sScT4nameSSSgvg
+Added: _$sScT4nameSSSgvpMV
+Added: _$sSct4nameSSSgvg
+Added: _$sSct4nameSSSgvpMV
+
+// Continuation (noncopyable, ~Copyable Success)
+Added: _$ss12ContinuationVMa
+Added: _$ss12ContinuationVMn
+Added: _$ss12ContinuationVsRi_zrlE7contextBcvg
+Added: _$ss12ContinuationVsRi_zrlEfD
+Added: _$ss12ContinuationVsRi_zrlEyAByxq_GBccfC
+
+// _AsyncTask: opaque pointer wrapper for AsyncTask*. Single decl for each
+// runtime fn parameter (replaces the previous Builtin.NativeObject /
+// UnsafeRawPointer? Raw-overload pairs which collided at the SIL level).
+Added: _$ss10_AsyncTaskV9_rawValueBpvg
+Added: _$ss10_AsyncTaskV9_rawValueBpvpMV
+Added: _$ss10_AsyncTaskVMa
+Added: _$ss10_AsyncTaskVMn
+Added: _$ss10_AsyncTaskVN
+Added: _$ss10_AsyncTaskVyABBocfC
+Added: _$ss10_AsyncTaskVyABBpcfC
+
+// UnsafeCurrentTask now stores the task as a non-owning `_AsyncTask`
+// (raw pointer wrapper) under the new `_rawTask` field.
+Added: _$sSct8_rawTasks06_AsyncB0Vvg
+Added: _$sSct8_rawTasks06_AsyncB0VvpMV
+
+/// Expose async task name offset in debug header.
+Added: __swift_concurrency_debug_asyncTaskNameOffset
+
+// Task Registry debug symbols
+Added: __swift_concurrency_debug_task_getId
+Added: __swift_concurrency_debug_task_getShardHead
+Added: __swift_concurrency_debug_task_getTaskNext
+Added: __swift_concurrency_debug_task_registryCount
+Added: __swift_concurrency_debug_task_registryWalk
+Added: __swift_concurrency_task_registry
+Added: __swift_concurrency_task_registry_enabled
+Added: __swift_concurrency_task_registry_shard_size
+
+// withDeadline / TaskCancellationScope: structured-concurrency deadlines,
+// scoped cancellation (SPI), and CancellationError.Reason plumbing.
+Added: _$ss12withDeadline_9tolerance5clock9operationx7Instants5ClockPQy0__8DurationAGQy0_Sgq0_xyYaq_YKYCXEtYaq_YKs5ErrorR_s12IdentifiableR0_sAFR0_Ri_zr1_lF
+Added: _$ss12withDeadline_9tolerance5clock9operationx7Instants5ClockPQy0__8DurationAGQy0_Sgq0_xyYaq_YKYCXEtYaq_YKs5ErrorR_s12IdentifiableR0_sAFR0_Ri_zr1_lFTu
+Added: _$ss13SystemClockIDO10continuousyA2BmFWC
+Added: _$ss13SystemClockIDO10suspendingyA2BmFWC
+Added: _$ss13SystemClockIDO8rawValueABSgs5UInt8V_tcfC
+Added: _$ss13SystemClockIDO8rawValues5UInt8Vvg
+Added: _$ss13SystemClockIDO8rawValues5UInt8VvpMV
+Added: _$ss13SystemClockIDOMa
+Added: _$ss13SystemClockIDOMn
+Added: _$ss13SystemClockIDON
+Added: _$ss13SystemClockIDOSHsMc
+Added: _$ss13SystemClockIDOSQsMc
+Added: _$ss13SystemClockIDOSYsMc
+Added: _$ss15ContinuousClockV2ids06SystemB2IDOvg
+Added: _$ss15ContinuousClockV2ids06SystemB2IDOvpMV
+Added: _$ss15ContinuousClockVs12IdentifiablesMc
+Added: _$ss15SuspendingClockV2ids06SystemB2IDOvg
+Added: _$ss15SuspendingClockV2ids06SystemB2IDOvpMV
+Added: _$ss15SuspendingClockVs12IdentifiablesMc
+Added: _$ss20_findNearestDeadline5clock7Instants5ClockPQzSgx_ts12IdentifiableRzsADRzlF
+Added: _$ss21TaskCancellationScopeV6recordABSV_tcfC
+Added: _$ss21TaskCancellationScopeV7_recordSVvg
+Added: _$ss21TaskCancellationScopeVMa
+Added: _$ss21TaskCancellationScopeVMn
+Added: _$ss21TaskCancellationScopeVN
+Added: _$sScE11descriptionSSvg
+Added: _$sScE11descriptionSSvpMV
+Added: _$sScE17_reasonRawStorages5UInt8VvM
+Added: _$sScE17_reasonRawStorages5UInt8Vvg
+Added: _$sScE17_reasonRawStorages5UInt8VvpMV
+Added: _$sScE17_reasonRawStorages5UInt8Vvs
+Added: _$sScE6ReasonO11descriptionSSvg
+Added: _$sScE6ReasonO11descriptionSSvpMV
+Added: _$sScE6ReasonO11unspecifiedyA2BmFWC
+Added: _$sScE6ReasonO15deadlineExpiredyA2BmFWC
+Added: _$sScE6ReasonO16debugDescriptionSSvg
+Added: _$sScE6ReasonO16debugDescriptionSSvpMV
+Added: _$sScE6ReasonO2eeoiySbAB_ABtFZ
+Added: _$sScE6ReasonO4hash4intoys6HasherVz_tF
+Added: _$sScE6ReasonO8allCasesSayABGvgZ
+Added: _$sScE6ReasonO8allCasesSayABGvpZMV
+Added: _$sScE6ReasonO9_rawValues5UInt8VvpMV
+Added: _$sScE6ReasonO9hashValueSivg
+Added: _$sScE6ReasonO9hashValueSivpMV
+Added: _$sScE6ReasonOMa
+Added: _$sScE6ReasonOMn
+Added: _$sScE6ReasonON
+Added: _$sScE6ReasonOSHsMc
+Added: _$sScE6ReasonOSQsMc
+Added: _$sScE6ReasonOs12CaseIterablesMc
+Added: _$sScE6ReasonOs23CustomStringConvertiblesMc
+Added: _$sScE6ReasonOs28CustomDebugStringConvertiblesMc
+Added: _$sScE6reasonS2cE6ReasonO_tcfC
+Added: _$sScE6reasonScE6ReasonOvg
+Added: _$sScE6reasonScE6ReasonOvpMV
+Added: _$sScEs23CustomStringConvertiblesMc
+Added: _$sSct18cancellationReasonScE0B0OSgvpMV
+Added: _$sScTss5NeverORszABRs_rlE14activeDeadline3for7Instants5ClockPQyd__Sgqd___ts12IdentifiableRd__sAFRd__lFZ
+Added: _$sScTss5NeverORszABRs_rlE17hasActiveDeadlineSbvpZMV
+Added: _$sScTss5NeverORszABRs_rlE18cancellationReasonScE0C0OSgvpZMV
+Added: _swift_task_cancelCancellationScope
+Added: _swift_task_cancellationScopeIsCancelled
+Added: _swift_task_cancelWithFlags
+Added: _swift_task_findNearestDeadlineForClock
+Added: _swift_task_getIsCancelledWithReason
+Added: _swift_task_getIsCancelledWithReasonWithFlags
+Added: __swift_task_hasActiveDeadline
+Added: _swift_task_popCancellationScope
+Added: _swift_task_popDeadline
+Added: _swift_task_pushCancellationScope
+Added: _swift_task_pushDeadline
+Added: _swift_taskGroup_cancelAllWithFlags
+
+// Reason-aware withTaskCancellationHandler(operation:onCancel:) overload.
+Added: _swift_task_addCancellationHandlerWithReason
+
+// ExecutorJob._context getter, used by the
+// @export(implementation) unsafeCurrentTask accessor (SE-0469)
+Added: _$ss11ExecutorJobV8_contextBjvg
+
+// property descriptor for Swift.UnownedJob.unsafeCurrentTask : Swift.UnsafeCurrentTask?
+Added: _$sScJ17unsafeCurrentTaskSctSgvpMV
+
+// Task.id / UnsafeCurrentTask.id / Task.currentID
+Added: _swift_task_getCurrentTaskId
+Added: _$sScT2ids6TaskIDVvpMV
+Added: _$sSct2ids6TaskIDVvpMV
+Added: _$sScTss5NeverORszABRs_rlE9currentIDs04TaskC0VSgvpZMV
+
+// TaskID struct (Sendable, Hashable)
+Added: _$ss6TaskIDVMa
+Added: _$ss6TaskIDVMn
+Added: _$ss6TaskIDVN
+Added: _$ss6TaskIDVSHsMc
+Added: _$ss6TaskIDVSQsMc
+Added: _$ss6TaskIDV2eeoiySbAB_ABtFZ
+Added: _$ss6TaskIDV4hash4intoys6HasherVz_tF
+Added: _$ss6TaskIDV8rawValues6UInt64VvpMV
+Added: _$ss6TaskIDV9hashValueSivg
+Added: _$ss6TaskIDV9hashValueSivpMV
+Added: _$ss6TaskIDV9_rawValues6UInt64Vvg
+Added: _$ss6TaskIDV9_rawValues6UInt64VvM
+Added: _$ss6TaskIDV9_rawValues6UInt64VvpMV
+Added: _$ss6TaskIDV9_rawValues6UInt64Vvs
+
+// The resume function of a synchronous operation task, for tools
+Added: __swift_concurrency_debug_synchronous_operation_adapter
+
+// Split continuations: the ContinuationWaiter wait half (the resume half reuses
+// the existing Continuation) and the split continuation runtime entry points
+// it is built on.
+Added: _$ss18ContinuationWaiterVMa
+Added: _$ss18ContinuationWaiterVMn
+Added: _$ss18ContinuationWaiterVsRi_zrlE7contextAByxq_GBc_tcfC
+Added: _$ss18ContinuationWaiterVsRi_zrlE7contextBcvg
+Added: _$ss18ContinuationWaiterVsRi_zrlEfD
+Added: _swift_continuation_initSplit
+Added: _swift_continuation_awaitSplit
+Added: _swift_continuation_resumeOnExecutors
+
+// CheckedContinuation.resumeSynchronously: the checked resume-once logic
+// shared by its inlinable overloads.
+Added: _$sScC20_resumeSynchronously8throwing__yq_n_BeBetF
+Added: _$sScC20_resumeSynchronously9returning__yxn_BeBetF

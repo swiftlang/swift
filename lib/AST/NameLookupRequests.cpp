@@ -19,9 +19,7 @@
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/PotentialMacroExpansions.h"
 #include "swift/AST/ProtocolConformance.h"
-#include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/Subsystems.h"
 
@@ -58,7 +56,7 @@ void SuperclassDeclRequest::diagnoseCycle(DiagnosticEngine &diags) const {
 
 void SuperclassDeclRequest::noteCycleStep(DiagnosticEngine &diags) const {
   auto decl = std::get<0>(getStorage());
-  diags.diagnose(decl, diag::decl_declared_here_with_kind, decl);
+  diags.diagnose(decl, diag::through_decl_declared_here_with_kind, decl);
 }
 
 std::optional<ClassDecl *> SuperclassDeclRequest::getCachedResult() const {
@@ -205,22 +203,15 @@ HasMissingDesignatedInitializersRequest::evaluate(Evaluator &evaluator,
 
 std::optional<NominalTypeDecl *>
 ExtendedNominalRequest::getCachedResult() const {
-  // Note: if we fail to compute any nominal declaration, it's considered
-  // a cache miss. This allows us to recompute the extended nominal types
-  // during extension binding.
-  // This recomputation is also what allows you to extend types defined inside
-  // other extensions, regardless of source file order. See \c bindExtensions(),
-  // which uses a worklist algorithm that attempts to bind everything until
-  // fixed point.
   auto ext = std::get<0>(getStorage());
-  if (!ext->hasBeenBound() || !ext->getExtendedNominal())
+  if (!ext->hasBeenBound())
     return std::nullopt;
-  return ext->getExtendedNominal();
+  return ext->ExtendedNominal.getPointer();
 }
 
 void ExtendedNominalRequest::cacheResult(NominalTypeDecl *value) const {
   auto ext = std::get<0>(getStorage());
-  ext->setExtendedNominal(value);
+  const_cast<ExtensionDecl *>(ext)->setExtendedNominal(value);
 }
 
 void ExtendedNominalRequest::writeDependencySink(
@@ -271,17 +262,25 @@ GenericParamListRequest::getCachedResult() const {
   case GenericParamsState::Parsed:
     return std::nullopt;
   }
+  llvm_unreachable("covered switch");
 }
 
 void GenericParamListRequest::cacheResult(GenericParamList *params) const {
   using GenericParamsState = GenericContext::GenericParamsState;
   auto *context = std::get<0>(getStorage());
+
+  // If we hit a cycle we may already have the value cached, make sure it's
+  // the same.
+  if (context->GenericParamsAndState.getInt() != GenericParamsState::Parsed) {
+    ASSERT(context->GenericParamsAndState.getPointer() == params);
+    return;
+  }
+
   if (params)
     params->setDeclContext(context);
 
-  assert(context->GenericParamsAndState.getInt() == GenericParamsState::Parsed);
   bool hadParsedGenericParams =
-  context->GenericParamsAndState.getPointer() != nullptr;
+      context->GenericParamsAndState.getPointer() != nullptr;
   auto newState = hadParsedGenericParams
       ? GenericParamsState::ParsedAndTypeChecked
       : GenericParamsState::TypeChecked;
@@ -434,10 +433,10 @@ void ModuleQualifiedLookupRequest::writeDependencySink(
 }
 
 //----------------------------------------------------------------------------//
-// LookupConformanceInModuleRequest computation.
+// LookupConformanceRequest computation.
 //----------------------------------------------------------------------------//
 
-void LookupConformanceInModuleRequest::writeDependencySink(
+void LookupConformanceRequest::writeDependencySink(
     evaluator::DependencyCollector &reqTracker,
     ProtocolConformanceRef lookupResult) const {
   if (lookupResult.isInvalid() || !lookupResult.isConcrete())
@@ -495,23 +494,6 @@ void SPIGroupsRequest::cacheResult(llvm::ArrayRef<Identifier> result) const {
 // clang importer).
 
 //----------------------------------------------------------------------------//
-// ClangDirectLookupRequest computation.
-//----------------------------------------------------------------------------//
-
-void swift::simple_display(llvm::raw_ostream &out,
-                           const ClangDirectLookupDescriptor &desc) {
-  out << "Looking up ";
-  simple_display(out, desc.name);
-  out << " in ";
-  simple_display(out, desc.decl);
-}
-
-SourceLoc
-swift::extractNearestSourceLoc(const ClangDirectLookupDescriptor &desc) {
-  return extractNearestSourceLoc(desc.decl);
-}
-
-//----------------------------------------------------------------------------//
 // CXXNamespaceMemberLookup computation.
 //----------------------------------------------------------------------------//
 
@@ -546,23 +528,6 @@ void swift::simple_display(llvm::raw_ostream &out,
 SourceLoc
 swift::extractNearestSourceLoc(const ClangRecordMemberLookupDescriptor &desc) {
   return extractNearestSourceLoc(desc.recordDecl);
-}
-
-//----------------------------------------------------------------------------//
-// CustomRefCountingOperation computation.
-//----------------------------------------------------------------------------//
-
-void swift::simple_display(llvm::raw_ostream &out,
-                           CustomRefCountingOperationDescriptor desc) {
-  out << "Finding custom (foreign reference) reference counting operation '"
-      << (desc.kind == CustomRefCountingOperationKind::retain ? "retain"
-                                                              : "release")
-      << "' for '" << desc.decl->getNameStr() << "'.\n";
-}
-
-SourceLoc
-swift::extractNearestSourceLoc(CustomRefCountingOperationDescriptor desc) {
-  return SourceLoc();
 }
 
 //----------------------------------------------------------------------------//
@@ -623,12 +588,12 @@ static DirectLookupDescriptor contextualizeOptions(
 static NLOptions
 contextualizeOptions(const DeclContext *dc, SourceLoc loc,
                      NLOptions options) {
-  if (!(options & NL_ExcludeMacroExpansions)
+  if (!options.contains(NLFlags::ExcludeMacroExpansions)
       && namelookup::isInMacroArgument(dc->getParentSourceFile(), loc))
-    options |= NL_ExcludeMacroExpansions;
-  if (!(options & NL_ABIProviding)
+    options |= NLFlags::ExcludeMacroExpansions;
+  if (!options.contains(NLFlags::ABIProviding)
       && namelookup::isInABIAttr(dc->getParentSourceFile(), loc))
-    options |= NL_ABIProviding;
+    options |= NLFlags::ABIProviding;
 
   return options;
 }
@@ -638,12 +603,12 @@ UnqualifiedLookupRequest::UnqualifiedLookupRequest(
 ) : SimpleRequest(contextualizeOptions(descriptor)) { }
 
 LookupInModuleRequest::LookupInModuleRequest(
-      const DeclContext *moduleOrFile, DeclName name, NLKind lookupKind,
-      namelookup::ResolutionKind resolutionKind,
+      const DeclContext *moduleOrFile, DeclName name, bool hasModuleSelector,
+      NLKind lookupKind, namelookup::ResolutionKind resolutionKind,
       const DeclContext *moduleScopeContext,
       SourceLoc loc, NLOptions options
- ) : SimpleRequest(moduleOrFile, name, lookupKind, resolutionKind,
-                   moduleScopeContext,
+ ) : SimpleRequest(moduleOrFile, name, hasModuleSelector, lookupKind,
+                   resolutionKind, moduleScopeContext,
                    contextualizeOptions(moduleOrFile, loc, options)) { }
 
 ModuleQualifiedLookupRequest::ModuleQualifiedLookupRequest(

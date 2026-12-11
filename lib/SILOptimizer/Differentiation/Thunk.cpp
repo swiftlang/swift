@@ -17,13 +17,13 @@
 #define DEBUG_TYPE "differentiation"
 
 #include "swift/SILOptimizer/Differentiation/Thunk.h"
+
+#include "swift/SILOptimizer/Differentiation/ADContext.h"
 #include "swift/SILOptimizer/Differentiation/Common.h"
+#include "swift/SILOptimizer/Differentiation/TangentBuilder.h"
 
 #include "swift/AST/AnyFunctionRef.h"
-#include "swift/AST/Requirement.h"
 #include "swift/AST/SubstitutionMap.h"
-#include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "swift/SILOptimizer/Utils/DifferentiationMangler.h"
 
@@ -36,6 +36,22 @@ namespace autodiff {
 // These helpers are copied/adapted from SILGen. They should be refactored and
 // moved to a shared location.
 //===----------------------------------------------------------------------===//
+
+/// Gives a newly created \p thunk the SIL stage of the function \p from that it
+/// is derived from, and puts it in lowered-address form.
+///
+/// The thunk bodies below are always emitted in lowered-address form: they take
+/// and return tangents indirectly and use stack buffers. That holds whatever
+/// the form of \p from is. With opaque values, \p from can still be in
+/// opaque-value form, as Differentiation can run before AddressLowering. The
+/// thunk must not inherit that form: it would then be read as holding opaque
+/// values. Marking it lowered also makes AddressLowering skip it. Where \p from
+/// is already lowered this changes nothing.
+static void inheritDerivedFromInLoweredForm(SILFunction *thunk,
+                                            const SILFunction *from) {
+  thunk->inheritDerivedFrom(from);
+  thunk->setHasLoweredAddresses(true);
+}
 
 CanSILFunctionType buildThunkType(SILFunction *fn,
                                   CanSILFunctionType &sourceType,
@@ -99,6 +115,31 @@ static void forwardFunctionArgumentsConvertingOwnership(
       valuesToCleanup.push_back(arg);
       continue;
     }
+    // Handle metatype conversion
+    if (auto fromMeta = toParam.getInterfaceType()->getAs<MetatypeType>()) {
+      auto toMeta = fromParam.getInterfaceType()->castTo<MetatypeType>();
+      auto wasRepr = fromMeta->getRepresentation();
+      auto willBeRepr = toMeta->getRepresentation();
+      auto expectedType =
+          SILType::getPrimitiveObjectType(toMeta->getCanonicalType());
+      if ((wasRepr == MetatypeRepresentation::Thick &&
+           willBeRepr == MetatypeRepresentation::Thin) ||
+          (wasRepr == MetatypeRepresentation::Thin &&
+           willBeRepr == MetatypeRepresentation::Thick)) {
+        // If we have a thin-to-thick abstraction change, cook up new a metatype
+        // value out of nothing -- thin metatypes carry no runtime state.
+        auto newMeta = builder.createMetatype(loc, expectedType);
+        forwardedArgs.push_back(newMeta);
+        continue;
+      } else if (fromMeta != toMeta) {
+        // Otherwise, we have a metatype subtype conversion of thick metatypes.
+        assert(wasRepr == willBeRepr && "Unhandled metatype conversion");
+        auto up = builder.createUpcast(loc, arg, expectedType);
+        forwardedArgs.push_back(up);
+        continue;
+      }
+    }
+
     // Otherwise, simply forward the argument.
     forwardedArgs.push_back(arg);
   }
@@ -121,8 +162,8 @@ SILFunction *getOrCreateReabstractionThunk(SILOptFunctionBuilder &fb,
   auto thunkDeclType =
       thunkType->getWithExtInfo(thunkType->getExtInfo().withNoEscape(false));
 
-  auto fromInterfaceType = fromType->mapTypeOutOfContext()->getCanonicalType();
-  auto toInterfaceType = toType->mapTypeOutOfContext()->getCanonicalType();
+  auto fromInterfaceType = fromType->mapTypeOutOfEnvironment()->getCanonicalType();
+  auto toInterfaceType = toType->mapTypeOutOfEnvironment()->getCanonicalType();
 
   Mangle::ASTMangler mangler(module.getASTContext());
   std::string name = mangler.mangleReabstractionThunkHelper(
@@ -130,19 +171,22 @@ SILFunction *getOrCreateReabstractionThunk(SILOptFunctionBuilder &fb,
       module.getSwiftModule());
 
   auto *thunk = fb.getOrCreateSharedFunction(
-      loc, name, thunkDeclType, IsBare, IsTransparent, IsSerialized,
-      ProfileCounter(), IsReabstractionThunk, IsNotDynamic, IsNotDistributed,
-      IsNotRuntimeAccessible);
+      loc, name, thunkDeclType, ActorIsolation::forUnspecified(), IsBare,
+      IsTransparent, IsSerialized, ProfileCounter(), IsReabstractionThunk,
+      IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
   if (!thunk->empty())
     return thunk;
+
+  inheritDerivedFromInLoweredForm(thunk, caller);
 
   thunk->setGenericEnvironment(genericEnv);
   auto *entry = thunk->createBasicBlock();
   SILBuilder builder(entry);
   createEntryArguments(thunk);
 
-  SILFunctionConventions fromConv(fromType, module);
-  SILFunctionConventions toConv(toType, module);
+  SILAddressConventions silConv = SILAddressConventions::forFunction(*thunk);
+  SILFunctionConventions fromConv(fromType, silConv);
+  SILFunctionConventions toConv(toType, silConv);
   assert(toConv.useLoweredAddresses());
 
   // Forward thunk arguments, handling ownership convention mismatches.
@@ -207,7 +251,7 @@ SILFunction *getOrCreateReabstractionThunk(SILOptFunctionBuilder &fb,
       auto paramTy = fromConv.getSILType(fromType->getParameters()[paramIdx],
                                          builder.getTypeExpansionContext());
       if (!paramTy.hasArchetype())
-        paramTy = thunk->mapTypeIntoContext(paramTy);
+        paramTy = thunk->mapTypeIntoEnvironment(paramTy);
       assert(paramTy.isAddress());
       auto toArg = *toArgIter++;
       auto *buf = createAllocStack(toArg->getType());
@@ -347,17 +391,14 @@ SILValue reabstractCoroutine(
   
   if (fromType != unsubstFromType)
     fn = builder.createConvertFunction(
-        loc, fn, SILType::getPrimitiveObjectType(unsubstFromType),
-        /*withoutActuallyEscaping*/ false);
+        loc, fn, SILType::getPrimitiveObjectType(unsubstFromType));
 
-  fn = builder.createConvertFunction(loc, fn,
-                                     SILType::getPrimitiveObjectType(unsubstToType),
-                                     /*withoutActuallyEscaping*/ false);
-  
+  fn = builder.createConvertFunction(
+      loc, fn, SILType::getPrimitiveObjectType(unsubstToType));
+
   if (toType != unsubstToType)
     fn = builder.createConvertFunction(loc, fn,
-                                       SILType::getPrimitiveObjectType(toType),
-                                       /*withoutActuallyEscaping*/ false);
+                                       SILType::getPrimitiveObjectType(toType));
 
   return fn;
 }
@@ -378,8 +419,7 @@ SILValue reabstractFunction(
 
   if (fromType != unsubstFromType)
     fn = builder.createConvertFunction(
-        loc, fn, SILType::getPrimitiveObjectType(unsubstFromType),
-        /*withoutActuallyEscaping*/ false);
+        loc, fn, SILType::getPrimitiveObjectType(unsubstFromType));
 
   fn = builder.createPartialApply(
       loc, thunkRef, remapSubstitutions(thunk->getForwardingSubstitutionMap()),
@@ -387,8 +427,7 @@ SILValue reabstractFunction(
 
   if (toType != unsubstToType)
     fn = builder.createConvertFunction(loc, fn,
-                                       SILType::getPrimitiveObjectType(toType),
-                                       /*withoutActuallyEscaping*/ false);
+                                       SILType::getPrimitiveObjectType(toType));
 
   return fn;
 }
@@ -417,22 +456,21 @@ getOrCreateSubsetParametersThunkForLinearMap(
 
   Mangle::DifferentiationMangler mangler(parentThunk->getASTContext());
   auto fromInterfaceType =
-      linearMapType->mapTypeOutOfContext()->getCanonicalType();
+      linearMapType->mapTypeOutOfEnvironment()->getCanonicalType();
 
   auto thunkName = mangler.mangleLinearMapSubsetParametersThunk(
-      fromInterfaceType, kind.getLinearMapKind(),
-      actualConfig.parameterIndices, actualConfig.resultIndices,
-      desiredConfig.parameterIndices);
+      fromInterfaceType, kind.getLinearMapKind(), actualConfig, desiredConfig);
 
   auto loc = parentThunk->getLocation();
   auto *thunk = fb.getOrCreateSharedFunction(
-      loc, thunkName, thunkType, IsBare, IsTransparent, IsSerialized,
-      ProfileCounter(), IsThunk, IsNotDynamic, IsNotDistributed,
-      IsNotRuntimeAccessible);
+      loc, thunkName, thunkType, ActorIsolation::forUnspecified(), IsBare,
+      IsTransparent, IsSerialized, ProfileCounter(), IsThunk, IsNotDynamic,
+      IsNotDistributed, IsNotRuntimeAccessible);
 
   if (!thunk->empty())
     return {thunk, interfaceSubs};
 
+  inheritDerivedFromInLoweredForm(thunk, parentThunk);
   thunk->setGenericEnvironment(genericEnv);
   auto *entry = thunk->createBasicBlock();
   TangentBuilder builder(entry, adContext);
@@ -572,7 +610,7 @@ getOrCreateSubsetParametersThunkForLinearMap(
   //   - Zeros (when parameter is not in desired indices).
   // - All actual arguments.
   case AutoDiffDerivativeFunctionKind::VJP: {
-    // Collect pullback arguments.
+    // Deal with indirect results first.
     unsigned pullbackResultIndex = 0;
     for (unsigned i : actualConfig.parameterIndices->getIndices()) {
       auto origParamInfo = origFnType->getParameters()[i];
@@ -599,17 +637,19 @@ getOrCreateSubsetParametersThunkForLinearMap(
       localAllocations.push_back(indirectResult);
       arguments.push_back(indirectResult);
     }
+
     // Forward all actual non-indirect-result arguments.
     auto thunkArgs = thunk->getArgumentsWithoutIndirectResults();
     // Slice out the function to be called
     thunkArgs = thunkArgs.slice(0, thunkArgs.size() - 1);
     unsigned thunkArg = 0;
-    for (unsigned idx : *actualConfig.resultIndices) {
+    for (auto [thunkedArg, idx] :
+         llvm::enumerate(*actualConfig.resultIndices)) {
       // Forward result argument in case we do not need to thunk it away
       if (desiredConfig.resultIndices->contains(idx))
         arguments.push_back(thunkArgs[thunkArg++]);
       else // otherwise, zero it out
-        buildZeroArgument(linearMapType->getParameters()[arguments.size()]);
+        buildZeroArgument(linearMapType->getParameters()[thunkedArg]);
     }
     break;
   }
@@ -621,22 +661,33 @@ getOrCreateSubsetParametersThunkForLinearMap(
 
   // If differential thunk, deallocate local allocations and directly return
   // `apply` result (if it is desired).
+  // TODO: Unify with VJP code below
   if (kind == AutoDiffDerivativeFunctionKind::JVP) {
     SmallVector<SILValue, 8> differentialDirectResults;
     extractAllElements(ai, builder, differentialDirectResults);
     SmallVector<SILValue, 8> allResults;
     collectAllActualResultsInTypeOrder(ai, differentialDirectResults, allResults);
-    unsigned numResults = thunk->getConventions().getNumDirectSILResults() +
-     thunk->getConventions().getNumDirectSILResults();
     SmallVector<SILValue, 8> results;
-    for (unsigned idx : *actualConfig.resultIndices) {
-      if (idx >= numResults)
-        break;
 
-      auto result = allResults[idx];
-      if (desiredConfig.isWrtResult(idx))
-        results.push_back(result);
-      else {
+    unsigned firstSemanticParamResultIdx = origFnType->getNumResults();
+    for (unsigned resultIndex : *actualConfig.resultIndices) {
+      SILValue result;
+      if (resultIndex >= firstSemanticParamResultIdx) {
+        auto semanticResultArgIdx = resultIndex - firstSemanticParamResultIdx;
+        result =
+          *std::next(ai->getAutoDiffSemanticResultArguments().begin(),
+                     semanticResultArgIdx);
+      } else
+        result = allResults[resultIndex];
+
+      // If result is desired:
+      // - Do nothing if result is indirect.
+      //   (It was already forwarded to the `apply` instruction).
+      // - Push it to `results` if result is direct.
+      if (desiredConfig.isWrtResult(resultIndex)) {
+        if (result->getType().isObject())
+          results.push_back(result);
+      } else { // Otherwise, cleanup the unused results.
         if (result->getType().isAddress())
           builder.emitDestroyAddrAndFold(loc, result);
         else
@@ -658,7 +709,8 @@ getOrCreateSubsetParametersThunkForLinearMap(
   collectAllActualResultsInTypeOrder(ai, pullbackDirectResults, allResults);
   // Collect pullback semantic result arguments in type order.
   unsigned semanticResultArgIdx = 0;
-  SILFunctionConventions origConv(origFnType, thunk->getModule());
+  SILFunctionConventions origConv(
+      origFnType, SILAddressConventions::forFunction(*thunk));
   for (auto paramIdx : actualConfig.parameterIndices->getIndices()) {
     auto paramInfo = origConv.getParameters()[paramIdx];
     if (!paramInfo.isAutoDiffSemanticResult())
@@ -725,7 +777,7 @@ getOrCreateSubsetParametersThunkForDerivativeFunction(
   auto *caller = derivativeFn->getFunction();
   if (targetType->hasArchetype()) {
     auto substTargetType =
-        caller->mapTypeIntoContext(targetType->mapTypeOutOfContext())
+        caller->mapTypeIntoEnvironment(targetType->mapTypeOutOfEnvironment())
             ->getCanonicalType();
     targetType = SILType::getPrimitiveObjectType(substTargetType)
                      .castTo<SILFunctionType>();
@@ -759,19 +811,19 @@ getOrCreateSubsetParametersThunkForDerivativeFunction(
   assert(!origName.empty() && "Original function name could not be resolved");
   Mangle::DifferentiationMangler mangler(adContext.getASTContext());
   auto thunkName = mangler.mangleDerivativeFunctionSubsetParametersThunk(
-      origName, targetType->mapTypeOutOfContext()->getCanonicalType(),
-      kind, actualConfig.parameterIndices, actualConfig.resultIndices,
-      desiredConfig.parameterIndices);
+      origName, targetType->mapTypeOutOfEnvironment()->getCanonicalType(), kind,
+      actualConfig, desiredConfig);
 
   auto loc = origFnOperand.getLoc();
   auto *thunk = fb.getOrCreateSharedFunction(
-      loc, thunkName, thunkType, IsBare, IsTransparent,
-      caller->getSerializedKind(), ProfileCounter(), IsThunk, IsNotDynamic,
-      IsNotDistributed, IsNotRuntimeAccessible);
+      loc, thunkName, thunkType, ActorIsolation::forUnspecified(), IsBare,
+      IsTransparent, caller->getSerializedKind(), ProfileCounter(), IsThunk,
+      IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible);
 
   if (!thunk->empty())
     return {thunk, interfaceSubs};
 
+  inheritDerivedFromInLoweredForm(thunk, caller);
   thunk->setGenericEnvironment(genericEnv);
   auto *entry = thunk->createBasicBlock();
   SILBuilder builder(entry);
@@ -795,7 +847,7 @@ getOrCreateSubsetParametersThunkForDerivativeFunction(
     assocRef = builder.createWitnessMethod(
         loc, assocMethodInst->getLookupType(),
         assocMethodInst->getConformance(), assocMethodInst->getMember(),
-        thunk->mapTypeIntoContext(assocMethodInst->getType()));
+        thunk->mapTypeIntoEnvironment(assocMethodInst->getType()));
   } else if (auto *assocMethodInst =
                  peerThroughFunctionConversions<ClassMethodInst>(
                      derivativeFn)) {
@@ -806,7 +858,7 @@ getOrCreateSubsetParametersThunkForDerivativeFunction(
 #endif
     assocRef = builder.createClassMethod(
         loc, classOperand, assocMethodInst->getMember(),
-        thunk->mapTypeIntoContext(assocMethodInst->getType()));
+        thunk->mapTypeIntoEnvironment(assocMethodInst->getType()));
   } else if (auto *diffWitFn = peerThroughFunctionConversions<
                  DifferentiabilityWitnessFunctionInst>(derivativeFn)) {
     assocRef = builder.createDifferentiabilityWitnessFunction(
@@ -852,8 +904,7 @@ getOrCreateSubsetParametersThunkForDerivativeFunction(
   if (linearMapType != unsubstLinearMapType) {
     thunkedLinearMap = builder.createConvertFunction(
         loc, thunkedLinearMap,
-        SILType::getPrimitiveObjectType(unsubstLinearMapType),
-        /*withoutActuallyEscaping*/ false);
+        SILType::getPrimitiveObjectType(unsubstLinearMapType));
   }
   thunkedLinearMap = builder.createPartialApply(
       loc, linearMapThunkFRI, linearMapSubs, {thunkedLinearMap},
@@ -861,8 +912,7 @@ getOrCreateSubsetParametersThunkForDerivativeFunction(
   if (linearMapTargetType != unsubstLinearMapTargetType) {
     thunkedLinearMap = builder.createConvertFunction(
         loc, thunkedLinearMap,
-        SILType::getPrimitiveObjectType(linearMapTargetType),
-        /*withoutActuallyEscaping*/ false);
+        SILType::getPrimitiveObjectType(linearMapTargetType));
   }
   assert(origFnType->getNumAutoDiffSemanticResults() > 0);
   if (origFnType->getNumResults() > 0 &&

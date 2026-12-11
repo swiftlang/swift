@@ -105,16 +105,6 @@ public:
                                     Type dependentType,
                                     ProtocolDecl *proto) const;
 };
-
-/// Functor class suitable for use as a \c LookupConformanceFn that provides
-/// only abstract conformances for generic types. Asserts that the replacement
-/// type is an opaque generic type.
-class MakeAbstractConformanceForGenericType {
-public:
-  ProtocolConformanceRef operator()(InFlightSubstitution &IFS,
-                                    Type dependentType,
-                                    ProtocolDecl *proto) const;
-};
   
 /// Flags that can be passed when substituting into a type.
 enum class SubstFlags {
@@ -164,6 +154,7 @@ inline SubstOptions operator|(SubstFlags lhs, SubstFlags rhs) {
 /// bridged.
 enum class ForeignLanguage : uint8_t {
   C,
+  Cxx,
   ObjectiveC,
 };
 
@@ -367,33 +358,6 @@ public:
   getStringAsComponent(const PrintOptions &PO = PrintOptions(),
                        NonRecursivePrintOptions OPO = std::nullopt) const;
 
-  /// Computes the join between two types.
-  ///
-  /// The join of two types is the most specific type that is a supertype of
-  /// both \c type1 and \c type2, e.g., the least upper bound in the type
-  /// lattice. For example, given a simple class hierarchy as follows:
-  ///
-  /// \code
-  /// class A { }
-  /// class B : A { }
-  /// class C : A { }
-  /// class D { }
-  /// \endcode
-  ///
-  /// The join of B and C is A, the join of A and B is A.
-  ///
-  /// The Any type is considered the common supertype by default when no
-  /// closer common supertype exists.
-  ///
-  /// In unsupported cases where we cannot yet compute an accurate join,
-  /// we return None.
-  ///
-  /// \returns the join of the two types, if there is a concrete type
-  /// that can express the join, or Any if the only join would be a
-  /// more-general existential type, or None if we cannot yet compute a
-  /// correct join but one better than Any may exist.
-  static std::optional<Type> join(Type first, Type second);
-
   friend llvm::hash_code hash_value(Type T) {
     return llvm::hash_value(T.getPointer());
   }
@@ -418,6 +382,7 @@ class CanType : public Type {
   static bool isConstraintTypeImpl(CanType type);
   static bool isExistentialTypeImpl(CanType type);
   static bool isAnyExistentialTypeImpl(CanType type);
+  static bool isCOMExistentialTypeImpl(CanType type);
   static bool isObjCExistentialTypeImpl(CanType type);
   static bool isTypeErasedGenericClassTypeImpl(CanType type);
   static CanType getOptionalObjectTypeImpl(CanType type);
@@ -466,12 +431,10 @@ public:
   ///   - class types, generic or not
   ///   - archetypes with class or class protocol bounds
   ///   - existentials with class or class protocol bounds
+  ///   - COM interface existentials
   /// But not:
   ///   - function types
-  bool allowsOwnership(const GenericSignatureImpl *sig) const {
-    return isReferenceTypeImpl(*this, sig,
-                               /*functions count*/ false);
-  }
+  bool allowsOwnership(const GenericSignatureImpl *sig) const;
 
   /// Are values of this type essentially just class references,
   /// possibly with some extra metadata?
@@ -509,6 +472,10 @@ public:
   /// Break an existential down into a set of constraints.
   ExistentialLayout getExistentialLayout();
 
+  /// Is this an existential type represented by a single COM interface?
+  /// Does not look through optional types or existential metatypes.
+  bool isCOMExistentialType() const { return isCOMExistentialTypeImpl(*this); }
+
   /// Is this an ObjC-compatible existential type?
   bool isObjCExistentialType() const {
     return isObjCExistentialTypeImpl(*this);
@@ -519,10 +486,10 @@ public:
     return isTypeErasedGenericClassTypeImpl(*this);
   }
 
-  ClassDecl *getClassOrBoundGenericClass() const; // in Types.h
-  StructDecl *getStructOrBoundGenericStruct() const; // in Types.h
-  EnumDecl *getEnumOrBoundGenericEnum() const; // in Types.h
-  NominalTypeDecl *getNominalOrBoundGenericNominal() const; // in Types.h
+  ClassDecl *getClassDecl() const; // in Types.h
+  StructDecl *getStructDecl() const; // in Types.h
+  EnumDecl *getEnumDecl() const; // in Types.h
+  NominalTypeDecl *getNominalDecl() const; // in Types.h
   CanType getNominalParent() const; // in Types.h
   NominalTypeDecl *getAnyNominal() const;
   GenericTypeDecl *getAnyGeneric() const;
@@ -605,17 +572,6 @@ template <> struct CanTypeWrapperTraits<TYPE> {                     \
 BEGIN_CAN_TYPE_WRAPPER(TYPE, BASE)                                  \
 END_CAN_TYPE_WRAPPER(TYPE, BASE)
 
-// Disallow direct uses of isa/cast/dyn_cast on Type to eliminate a
-// certain class of bugs.
-template <class X> inline bool
-isa(const Type&) = delete; // Use TypeBase::is instead.
-template <class X> inline typename llvm::cast_retty<X, Type>::ret_type
-cast(const Type&) = delete; // Use TypeBase::castTo instead.
-template <class X> inline typename llvm::cast_retty<X, Type>::ret_type
-dyn_cast(const Type&) = delete; // Use TypeBase::getAs instead.
-template <class X> inline typename llvm::cast_retty<X, Type>::ret_type
-dyn_cast_or_null(const Type&) = delete;
-
 // Permit direct uses of isa/cast/dyn_cast on CanType and preserve
 // canonicality.
 template <class X> inline bool isa(CanType type) {
@@ -666,24 +622,8 @@ namespace llvm {
     return OS;
   }
 
-  // A Type casts like a TypeBase*.
-  template<> struct simplify_type<const ::swift::Type> {
-    typedef ::swift::TypeBase *SimpleType;
-    static SimpleType getSimplifiedValue(const ::swift::Type &Val) {
-      return Val.getPointer();
-    }
-  };
-  template<> struct simplify_type< ::swift::Type>
-    : public simplify_type<const ::swift::Type> {};
-  
   // Type hashes just like pointers.
   template<> struct DenseMapInfo<swift::Type> {
-    static swift::Type getEmptyKey() {
-      return llvm::DenseMapInfo<swift::TypeBase*>::getEmptyKey();
-    }
-    static swift::Type getTombstoneKey() {
-      return llvm::DenseMapInfo<swift::TypeBase*>::getTombstoneKey();
-    }
     static unsigned getHashValue(swift::Type Val) {
       return DenseMapInfo<swift::TypeBase*>::getHashValue(Val.getPointer());
     }
@@ -693,14 +633,6 @@ namespace llvm {
   };
   template<> struct DenseMapInfo<swift::CanType>
     : public DenseMapInfo<swift::Type> {
-    static swift::CanType getEmptyKey() {
-      return swift::CanType(llvm::DenseMapInfo<swift::
-                              TypeBase*>::getEmptyKey());
-    }
-    static swift::CanType getTombstoneKey() {
-      return swift::CanType(llvm::DenseMapInfo<swift::
-                              TypeBase*>::getTombstoneKey());
-    }
   };
 
   // A Type is "pointer like".
@@ -725,5 +657,38 @@ namespace llvm {
     }
   };
 } // end namespace llvm
+
+/// Disallow uses of `isa`/`cast`/`dyn_cast` directly on `Type` to eliminate a
+/// certain class of bugs.
+namespace llvm {
+
+template <class To>
+struct CastInfo<To, const swift::Type> {
+  // FIXME: Without this 'false' indirection, clang from 5.9 toolchain
+  // triggers the static assert directly on the template. Try removing once
+  // Linux CI is updated to 6.0.
+  static constexpr bool False() { return false; }
+  static_assert(
+      False(), "don't use isa/cast/dyn_cast directly on a 'Type' value; "
+               "instead, use 'isa/cast/dyn_cast<X>(type.getPointer())' to "
+               "cast the exact type, or use 'type->is/getAs/castTo<X>()' "
+               "to cast the desugared type, which is usually the right choice");
+};
+template <class To>
+struct CastInfo<To, swift::Type> : public CastInfo<To, const swift::Type> {};
+
+/// These specializations exist to avoid unhelpful instantiation errors in
+/// addition to the above static assertion.
+template <>
+struct simplify_type<const swift::Type> {
+  typedef ::swift::TypeBase *SimpleType;
+  static SimpleType getSimplifiedValue(const swift::Type &Val) {
+    return Val.getPointer();
+  }
+};
+template <>
+struct simplify_type<swift::Type> : public simplify_type<const swift::Type> {};
+
+} // namespace llvm
 
 #endif

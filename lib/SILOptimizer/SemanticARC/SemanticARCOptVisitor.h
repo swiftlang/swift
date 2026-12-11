@@ -14,17 +14,12 @@
 #define SWIFT_SILOPTIMIZER_SEMANTICARC_SEMANTICARCOPTVISITOR_H
 
 #include "Context.h"
-#include "OwnershipLiveRange.h"
-#include "SemanticARCOpts.h"
 
 #include "swift/Basic/BlotSetVector.h"
-#include "swift/Basic/FrozenMultiMap.h"
-#include "swift/Basic/MultiMapCache.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/SILVisitor.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
-#include "swift/SILOptimizer/Utils/ValueLifetime.h"
 
 namespace swift {
 namespace semanticarc {
@@ -142,10 +137,13 @@ struct LLVM_LIBRARY_VISIBILITY SemanticARCOptVisitor
   }
 
   bool visitCopyValueInst(CopyValueInst *cvi);
-  bool visitBeginBorrowInst(BeginBorrowInst *bbi);
   bool visitMoveValueInst(MoveValueInst *mvi);
   bool
   visitUncheckedOwnershipConversionInst(UncheckedOwnershipConversionInst *uoci);
+
+  bool visitUncheckedOwnershipInst(UncheckedOwnershipInst *uoi) {
+    return false;
+  }
 
   static bool shouldVisitInst(SILInstruction *i) {
     switch (i->getKind()) {
@@ -175,6 +173,7 @@ struct LLVM_LIBRARY_VISIBILITY SemanticARCOptVisitor
   FORWARDING_INST(UncheckedValueCast)
   FORWARDING_INST(ThinToThickFunction)
   FORWARDING_INST(OpenExistentialRef)
+  FORWARDING_INST(OpenCOMExistential)
   FORWARDING_INST(Upcast)
   FORWARDING_INST(UncheckedRefCast)
   FORWARDING_INST(ConvertFunction)
@@ -197,6 +196,7 @@ struct LLVM_LIBRARY_VISIBILITY SemanticARCOptVisitor
   FORWARDING_INST(DifferentiableFunctionExtract)
   FORWARDING_INST(LinearFunctionExtract)
   FORWARDING_INST(FunctionExtractIsolation)
+  FORWARDING_INST(ImplicitActorToOpaqueIsolationCast)
 #undef FORWARDING_INST
 
   bool processWorklist();
@@ -204,7 +204,6 @@ struct LLVM_LIBRARY_VISIBILITY SemanticARCOptVisitor
   bool optimizeWithoutFixedPoint();
 
   bool performGuaranteedCopyValueOptimization(CopyValueInst *cvi);
-  bool eliminateDeadLiveRangeCopyValue(CopyValueInst *cvi);
   bool tryJoiningCopyValueLiveRangeWithOperand(CopyValueInst *cvi);
   bool tryPerformOwnedCopyValueOptimization(CopyValueInst *cvi);
 };

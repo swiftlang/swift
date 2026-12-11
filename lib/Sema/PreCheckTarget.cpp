@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -11,7 +11,8 @@
 //===----------------------------------------------------------------------===//
 //
 // Pre-checking resolves unqualified name references, type expressions and
-// operators.
+// operators. Target in this context refers to `SyntacticElementTarget`, which
+// is a unit of type-checking.
 //
 //===----------------------------------------------------------------------===//
 
@@ -25,6 +26,7 @@
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/LookupKinds.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/ParameterList.h"
@@ -307,8 +309,13 @@ static bool findNonMembers(ArrayRef<LookupResultEntry> lookupResults,
     }
 
     ValueDecl *D = Result.getValueDecl();
-    if (!isValid(D))
+    if (!isValid(D)) {
+      // If this is a non-local variable (e.g top-level global), continue
+      // looking for a viable candidate.
+      if (!D->getDeclContext()->isLocalContext())
+        continue;
       return false;
+    }
 
     if (matchesDeclRefKind(D, refKind))
       ResultValues.push_back(D);
@@ -391,30 +398,69 @@ static bool isMemberChainTail(Expr *expr, Expr *parent, MemberChainKind kind) {
   return !parent || getMemberChainSubExpr(parent, kind) != expr;
 }
 
-static bool isValidForwardReference(ValueDecl *D, DeclContext *DC,
-                                    ValueDecl **localDeclAfterUse) {
-  *localDeclAfterUse = nullptr;
+/// If `VD` is a script mode global var, checks whether a reference to it should
+/// be considered a use-before-declaration.
+static bool isGlobalScriptVarForwardRef(VarDecl *VD, DeclContext *useDC,
+                                        SourceLoc useLoc) {
+  // Use must be at the top-level.
+  if (!isa<TopLevelCodeDecl>(useDC))
+    return false;
 
-  // References to variables injected by lldb are always valid.
-  if (isa<VarDecl>(D) && cast<VarDecl>(D)->isDebuggerVar())
+  if (!useLoc || !VD->isTopLevelGlobal() || !VD->hasStorage())
+    return false;
+
+  SourceLoc varLoc = VD->getLoc(/*serialized*/ false);
+  if (!varLoc)
+    return false;
+
+  // The reference must be in the same SourceFile.
+  if (useDC->getOutermostParentSourceFile() !=
+      VD->getDeclContext()->getOutermostParentSourceFile()) {
+    return false;
+  }
+
+  // A valid reference must appear after the variable's location. If we have
+  // a PatternBindingDecl, then move the location to the end of the entry to
+  // catch e.g `let x: Int = x`.
+  if (auto *PBD = VD->getParentPatternBinding()) {
+    auto idx = PBD->getPatternEntryIndexForVarDecl(VD);
+    if (auto range = PBD->getEntrySourceRange(idx))
+      varLoc = range.End;
+  }
+  auto &SM = VD->getASTContext().SourceMgr;
+  return SM.isAtOrBefore(useLoc, varLoc);
+}
+
+static bool isValidForwardReference(ValueDecl *D, DeclContext *DC,
+                                    SourceLoc useLoc,
+                                    VarDecl *&localDeclAfterUse) {
+  // Only non-debugger VarDecls require declaration before use.
+  auto *VD = dyn_cast<VarDecl>(D);
+  if (!VD || VD->isDebuggerVar())
     return true;
 
-  // If we find something in the current context, it must be a forward
-  // reference, because otherwise if it was in scope, it would have
-  // been returned by the call to ASTScope::lookupLocalDecls() above.
-  if (D->getDeclContext()->isLocalContext()) {
-    do {
-      if (D->getDeclContext() == DC) {
-        *localDeclAfterUse = D;
-        return false;
-      }
+  // Check to see if we have a forward reference to a global script-mode var.
+  if (isGlobalScriptVarForwardRef(VD, DC, useLoc)) {
+    localDeclAfterUse = VD;
+    return false;
+  }
 
-      // If we're inside of a 'defer' context, walk up to the parent
-      // and check again. We don't want 'defer' bodies to forward
-      // reference bindings in the immediate outer scope.
-    } while (isa<FuncDecl>(DC) &&
-             cast<FuncDecl>(DC)->isDeferBody() &&
-             (DC = DC->getParent()));
+  // Non-local are otherwise always valid.
+  auto *varDC = VD->getDeclContext();
+  if (!varDC->isLocalContext())
+    return true;
+
+  while (true) {
+    if (varDC == DC) {
+      localDeclAfterUse = VD;
+      return false;
+    }
+    if (isa<AbstractClosureExpr>(DC) ||
+        (isa<FuncDecl>(DC) && cast<FuncDecl>(DC)->isDeferBody())) {
+      DC = DC->getParent();
+      continue;
+    }
+    break;
   }
   return true;
 }
@@ -518,11 +564,12 @@ diagnoseUnqualifiedInit(UnresolvedDeclRefExpr *initExpr, DeclContext *dc,
                         initExpr->getNameLoc(), /*implicit=*/true);
 }
 
-/// Bind an UnresolvedDeclRefExpr by performing name lookup and
-/// returning the resultant expression. Context is the DeclContext used
-/// for the lookup.
-Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
-                                      DeclContext *DC) {
+/// Bind an UnresolvedDeclRefExpr by performing name lookup using the given
+/// options and returning the resultant expression. `DC` is the DeclContext
+/// used for the lookup. If the lookup doesn't find any results, returns
+/// `nullptr`.
+static Expr *resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE, DeclContext *DC,
+                                NLOptions lookupOptions) {
   auto &Context = DC->getASTContext();
   DeclNameRef Name = UDRE->getName();
   SourceLoc Loc = UDRE->getLoc();
@@ -558,16 +605,8 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
       }
     }
 
-    DeclName lookupName(context, Name.getBaseName(), lookupLabels);
-    LookupName = DeclNameRef(lookupName);
+    LookupName = Name.withArgumentLabels(context, lookupLabels);
   }
-
-  // Perform standard value name lookup.
-  NameLookupOptions lookupOptions = defaultUnqualifiedLookupOptions;
-  // TODO: Include all of the possible members to give a solver a
-  //       chance to diagnose name shadowing which requires explicit
-  //       name/module qualifier to access top-level name.
-  lookupOptions |= NameLookupFlags::IncludeOuterResults;
 
   LookupResult Lookup;
 
@@ -576,8 +615,7 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
 
   // First, look for a local binding in scope.
   if (Loc.isValid() && !Name.isOperator()) {
-    ASTScope::lookupLocalDecls(DC->getParentSourceFile(),
-                               LookupName.getFullName(), Loc,
+    ASTScope::lookupLocalDecls(DC->getParentSourceFile(), LookupName, Loc,
                                /*stopAfterInnermostBraceStmt=*/false,
                                ResultValues);
     for (auto *localDecl : ResultValues) {
@@ -593,13 +631,12 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
 
     Lookup = TypeChecker::lookupUnqualified(DC, LookupName, Loc, lookupOptions);
 
-    ValueDecl *localDeclAfterUse = nullptr;
-    AllDeclRefs =
-        findNonMembers(Lookup.innerResults(), UDRE->getRefKind(),
-                       /*breakOnMember=*/true, ResultValues,
-                       [&](ValueDecl *D) {
-                         return isValidForwardReference(D, DC, &localDeclAfterUse);
-                       });
+    VarDecl *localDeclAfterUse = nullptr;
+    AllDeclRefs = findNonMembers(
+        Lookup.innerResults(), UDRE->getRefKind(),
+        /*breakOnMember=*/true, ResultValues, [&](ValueDecl *D) {
+          return isValidForwardReference(D, DC, Loc, localDeclAfterUse);
+        });
 
     // If local declaration after use is found, check outer results for
     // better matching candidates.
@@ -607,7 +644,10 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
       auto innerDecl = localDeclAfterUse;
       while (localDeclAfterUse) {
         if (Lookup.outerResults().empty()) {
-          Context.Diags.diagnose(Loc, diag::use_local_before_declaration, Name);
+          auto diag = localDeclAfterUse->isTopLevelGlobal()
+                          ? diag::use_global_before_declaration
+                          : diag::use_local_before_declaration;
+          Context.Diags.diagnose(Loc, diag, Name);
           Context.Diags.diagnose(innerDecl, diag::decl_declared_here,
                                  localDeclAfterUse);
           return errorResult();
@@ -616,30 +656,32 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
         Lookup.shiftDownResults();
         ResultValues.clear();
         localDeclAfterUse = nullptr;
-        AllDeclRefs =
-            findNonMembers(Lookup.innerResults(), UDRE->getRefKind(),
-                           /*breakOnMember=*/true, ResultValues,
-                           [&](ValueDecl *D) {
-                             return isValidForwardReference(D, DC, &localDeclAfterUse);
-                           });
+        AllDeclRefs = findNonMembers(
+            Lookup.innerResults(), UDRE->getRefKind(),
+            /*breakOnMember=*/true, ResultValues, [&](ValueDecl *D) {
+              return isValidForwardReference(D, DC, Loc, localDeclAfterUse);
+            });
       }
     }
   }
 
   if (!Lookup) {
-    // If we failed lookup of an operator, check to see if this is a range
-    // operator misspelling. Otherwise try to diagnose a juxtaposition
-    // e.g. (x*-4) that needs whitespace.
-    if (diagnoseRangeOperatorMisspell(Context.Diags, UDRE) ||
-        diagnoseIncDecOperator(Context.Diags, UDRE) ||
-        diagnoseOperatorJuxtaposition(UDRE, DC) ||
-        diagnoseNonexistentPowerOperator(Context.Diags, UDRE, DC)) {
-      return errorResult();
+    // Is there an incorrect module selector?
+    if (Name.hasModuleSelector()) {
+      auto anyModuleName = DeclNameRef(LookupName.getFullName());
+      ModuleSelectorCorrection correction(
+        TypeChecker::lookupUnqualified(DC, anyModuleName, Loc, lookupOptions));
+
+      if (correction.diagnose(Context, UDRE->getNameLoc(), LookupName)) {
+        // FIXME: Can we recover by assuming the first/best result is correct?
+        return errorResult();
+      }
     }
 
-    // Try ignoring access control.
-    NameLookupOptions relookupOptions = lookupOptions;
-    relookupOptions |= NameLookupFlags::IgnoreAccessControl;
+    // For the purpose of diagnosing inaccessible results, try the lookup again
+    // but ignore access control.
+    NLOptions relookupOptions = lookupOptions;
+    relookupOptions |= NLFlags::IgnoreAccessControl;
     auto inaccessibleResults =
         TypeChecker::lookupUnqualified(DC, LookupName, Loc, relookupOptions);
     if (inaccessibleResults) {
@@ -647,8 +689,16 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
       const ValueDecl *first = inaccessibleResults.front().getValueDecl();
       auto accessLevel =
           first->getFormalAccessScope().accessLevelForDiagnostics();
-      Context.Diags.diagnose(Loc, diag::candidate_inaccessible, first,
-                             accessLevel);
+      if (accessLevel == AccessLevel::Internal
+            && first->getAttrs().hasAttribute<CArrayProjectionAttr>()) {
+        // This is a modern C array projection with no matching legacy
+        // projection.
+        Context.Diags.diagnose(Loc, diag::candidate_inaccessible_c_array,
+                               first);
+      } else {
+        Context.Diags.diagnose(Loc, diag::candidate_inaccessible, first,
+                               accessLevel);
+      }
 
       // FIXME: If any of the candidates (usually just one) are in the same
       // module we could offer a fix-it.
@@ -662,135 +712,21 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
       return errorResult();
     }
 
-    // Try ignoring missing imports.
-    relookupOptions |= NameLookupFlags::IgnoreMissingImports;
-    auto nonImportedResults =
-        TypeChecker::lookupUnqualified(DC, LookupName, Loc, relookupOptions);
-    if (nonImportedResults) {
-      const ValueDecl *first = nonImportedResults.front().getValueDecl();
-      maybeDiagnoseMissingImportForMember(first, DC, Loc);
-
-      // Don't try to recover here; we'll get more access-related diagnostics
-      // downstream if the type of the inaccessible decl is also inaccessible.
-      return errorResult();
-    }
-
-    // TODO: Name will be a compound name if it was written explicitly as
-    // one, but we should also try to propagate labels into this.
-    DeclNameLoc nameLoc = UDRE->getNameLoc();
-
-    Identifier simpleName = Name.getBaseIdentifier();
-    const char *buffer = simpleName.get();
-    llvm::SmallString<64> expectedIdentifier;
-    bool isConfused = false;
-    uint32_t codepoint;
-    uint32_t firstConfusableCodepoint = 0;
-    int totalCodepoints = 0;
-    int offset = 0;
-    while ((codepoint = validateUTF8CharacterAndAdvance(buffer,
-                                                        buffer +
-                                                        strlen(buffer)))
-           != ~0U) {
-      int length = (buffer - simpleName.get()) - offset;
-      if (auto expectedCodepoint =
-          confusable::tryConvertConfusableCharacterToASCII(codepoint)) {
-        if (firstConfusableCodepoint == 0) {
-          firstConfusableCodepoint = codepoint;
-        }
-        isConfused = true;
-        expectedIdentifier += expectedCodepoint;
-      } else {
-        expectedIdentifier += (char)codepoint;
-      }
-
-      totalCodepoints++;
-
-      offset += length;
-    }
-
-    auto emitBasicError = [&] {
-      
-      if (Name.isSimpleName(Context.Id_self)) {
-        // `self` gets diagnosed with a different error when it can't be found.
-        Context.Diags
-            .diagnose(Loc, diag::cannot_find_self_in_scope)
-            .highlight(UDRE->getSourceRange());
-      } else {
-        Context.Diags
-            .diagnose(Loc, diag::cannot_find_in_scope, Name,
-                      Name.isOperator())
-            .highlight(UDRE->getSourceRange());
-      }
-
-      if (!Context.LangOpts.DisableExperimentalClangImporterDiagnostics) {
-        Context.getClangModuleLoader()->diagnoseTopLevelValue(
-            Name.getFullName());
-      }
-    };
-
-    if (!isConfused) {
-      if (Name.isSimpleName(Context.Id_Self)) {
-        if (DeclContext *typeContext = DC->getInnermostTypeContext()){
-          Type SelfType = typeContext->getSelfInterfaceType();
-
-          if (typeContext->getSelfClassDecl() &&
-              !typeContext->getSelfClassDecl()->isForeignReferenceType())
-            SelfType = DynamicSelfType::get(SelfType, Context);
-          return new (Context)
-              TypeExpr(new (Context) SelfTypeRepr(SelfType, Loc));
-        }
-      }
-
-      TypoCorrectionResults corrections(Name, nameLoc);
-
-      // FIXME: Don't perform typo correction inside macro arguments, because it
-      // will invoke synthesizing declarations in this scope, which will attempt to
-      // expand this macro which leads to circular reference errors.
-      if (!namelookup::isInMacroArgument(DC->getParentSourceFile(), UDRE->getLoc())) {
-        TypeChecker::performTypoCorrection(DC, UDRE->getRefKind(), Type(),
-                                           lookupOptions, corrections);
-      }
-
-      if (auto typo = corrections.claimUniqueCorrection()) {
-        auto diag = Context.Diags.diagnose(
-            Loc, diag::cannot_find_in_scope_corrected, Name,
-            Name.isOperator(), typo->CorrectedName.getBaseIdentifier().str());
-        diag.highlight(UDRE->getSourceRange());
-        typo->addFixits(diag);
-      } else {
-        emitBasicError();
-      }
-
-      corrections.noteAllCandidates();
-    } else {
-      emitBasicError();
-
-      if (totalCodepoints == 1) {
-        auto charNames = confusable::getConfusableAndBaseCodepointNames(
-            firstConfusableCodepoint);
-        Context.Diags
-            .diagnose(Loc, diag::single_confusable_character,
-                      UDRE->getName().isOperator(), simpleName.str(),
-                      charNames.first, expectedIdentifier, charNames.second)
-            .fixItReplace(Loc, expectedIdentifier);
-      } else {
-        Context.Diags
-            .diagnose(Loc, diag::confusable_character,
-                      UDRE->getName().isOperator(), simpleName.str(),
-                      expectedIdentifier)
-            .fixItReplace(Loc, expectedIdentifier);
-      }
-    }
-
-    // TODO: consider recovering from here.  We may want some way to suppress
-    // downstream diagnostics, though.
-
-    return errorResult();
+    // No results were found.
+    return nullptr;
   }
 
   // FIXME: Need to refactor the way we build an AST node from a lookup result!
 
   auto buildTypeExpr = [&](TypeDecl *D) -> Expr * {
+    auto *LookupDC = Lookup[0].getDeclContext();
+
+    // If the type decl is a member that wasn't imported, diagnose it now when
+    // MemberImportVisibility is enabled.
+    if (!UDRE->isImplicit() && LookupDC)
+      maybeDiagnoseMissingImportForMember(D, LookupDC,
+                                          UDRE->getNameLoc().getStartLoc());
+
     // FIXME: This is odd.
     if (isa<ModuleDecl>(D)) {
       return new (Context) DeclRefExpr(
@@ -798,7 +734,6 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
           /*Implicit=*/false, AccessSemantics::Ordinary, D->getInterfaceType());
     }
 
-    auto *LookupDC = Lookup[0].getDeclContext();
     bool makeTypeValue = false;
 
     if (isa<GenericTypeParamDecl>(D) &&
@@ -813,7 +748,7 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
           // synthesized code, in that case, don't map the type into context,
           // but return as is -- the synthesis should ensure the type is
           // correct.
-          LookupDC ? LookupDC->mapTypeIntoContext(D->getInterfaceType())
+          LookupDC ? LookupDC->mapTypeIntoEnvironment(D->getInterfaceType())
                    : D->getInterfaceType());
     } else {
       if (makeTypeValue) {
@@ -890,8 +825,16 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
           DC, UDRE->getNameLoc().getBaseNameLoc(), ResultValues);
     }
 
-    return buildRefExpr(ResultValues, DC, UDRE->getNameLoc(),
-                        UDRE->isImplicit(), UDRE->getFunctionRefInfo());
+    // If there is a single result and it's a member that wasn't imported,
+    // diagnose it now when MemberImportVisibility is enabled.
+    if (ResultValues.size() == 1) {
+      maybeDiagnoseMissingImportForMember(ResultValues.front(), DC,
+                                          UDRE->getNameLoc().getStartLoc());
+    }
+
+    return TypeChecker::buildRefExpr(ResultValues, DC, UDRE->getNameLoc(),
+                                     UDRE->isImplicit(),
+                                     UDRE->getFunctionRefInfo());
   }
 
   ResultValues.clear();
@@ -926,11 +869,11 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
       BaseExpr = TypeExpr::createImplicitForDecl(
           UDRE->getNameLoc(), selfParam,
           /*DC*/ nullptr,
-          DC->mapTypeIntoContext(selfParam->getInterfaceType()));
+          DC->mapTypeIntoEnvironment(selfParam->getInterfaceType()));
     } else if (auto NTD = dyn_cast<NominalTypeDecl>(Base)) {
       BaseExpr = TypeExpr::createImplicitForDecl(
           UDRE->getNameLoc(), NTD, BaseDC,
-          DC->mapTypeIntoContext(NTD->getInterfaceType()));
+          DC->mapTypeIntoEnvironment(NTD->getInterfaceType()));
     } else {
       BaseExpr = new (Context) DeclRefExpr(Base, UDRE->getNameLoc(),
                                            /*Implicit=*/true);
@@ -978,6 +921,179 @@ Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
     auto *Decl = Result.getValueDecl();
     Context.Diags.diagnose(Decl, diag::decl_declared_here, Decl);
   }
+  return errorResult();
+}
+
+Expr *TypeChecker::resolveDeclRefExpr(UnresolvedDeclRefExpr *UDRE,
+                                      DeclContext *DC) {
+  auto &Context = DC->getASTContext();
+
+  // Perform standard value name lookup.
+  NLOptions lookupOptions = defaultUnqualifiedLookupOptions;
+  // TODO: Include all of the possible members to give a solver a
+  //       chance to diagnose name shadowing which requires explicit
+  //       name/module qualifier to access top-level name.
+  lookupOptions |= NLFlags::IncludeOuterResults;
+
+  Expr *result = ::resolveDeclRefExpr(UDRE, DC, lookupOptions);
+  if (!result && Context.LangOpts.hasFeature(Feature::MemberImportVisibility,
+                                             /*allowMigration=*/true)) {
+    // If we didn't find a result, try again but this time relax
+    // MemberImportVisibility restrictions. Note that diagnosing the missing
+    // import is already handled by resolveDeclRefExpr().
+    lookupOptions |= NLFlags::IgnoreMissingImports;
+    result = ::resolveDeclRefExpr(UDRE, DC, lookupOptions);
+  }
+
+  if (result)
+    return result;
+
+  // We didn't find any results. Look for common mistakes to diagnose.
+  DeclNameRef Name = UDRE->getName();
+  SourceLoc Loc = UDRE->getLoc();
+  if (Loc.isInvalid())
+    DC = DC->getModuleScopeContext();
+
+  auto errorResult = [&]() -> Expr * {
+    return new (Context) ErrorExpr(UDRE->getSourceRange());
+  };
+
+  // If we failed lookup of an operator, check to see if this is a range
+  // operator misspelling. Otherwise try to diagnose a juxtaposition
+  // e.g. (x*-4) that needs whitespace.
+  if (diagnoseRangeOperatorMisspell(Context.Diags, UDRE) ||
+      diagnoseIncDecOperator(Context.Diags, UDRE) ||
+      diagnoseOperatorJuxtaposition(UDRE, DC) ||
+      diagnoseNonexistentPowerOperator(Context.Diags, UDRE, DC)) {
+    return errorResult();
+  }
+
+  // TODO: Name will be a compound name if it was written explicitly as
+  // one, but we should also try to propagate labels into this.
+  DeclNameLoc nameLoc = UDRE->getNameLoc();
+
+  Identifier simpleName = Name.getBaseIdentifier();
+  const char *buffer = simpleName.get();
+  llvm::SmallString<64> expectedIdentifier;
+  bool isConfused = false;
+  uint32_t codepoint;
+  uint32_t firstConfusableCodepoint = 0;
+  int totalCodepoints = 0;
+  int offset = 0;
+  while ((codepoint = validateUTF8CharacterAndAdvance(
+              buffer, buffer + strlen(buffer))) != ~0U) {
+    int length = (buffer - simpleName.get()) - offset;
+    if (auto expectedCodepoint =
+            confusable::tryConvertConfusableCharacterToASCII(codepoint)) {
+      if (firstConfusableCodepoint == 0) {
+        firstConfusableCodepoint = codepoint;
+      }
+      isConfused = true;
+      expectedIdentifier += expectedCodepoint;
+    } else {
+      expectedIdentifier += (char)codepoint;
+    }
+
+    totalCodepoints++;
+
+    offset += length;
+  }
+
+  // Check for anonymous closure arguments (e.g. $0, $1) used outside
+  // closures.
+  if (Name.isSimpleName()) {
+    auto tok = Lexer::getTokenAtLocation(Context.SourceMgr, UDRE->getLoc());
+    StringRef nameStr = Name.getBaseIdentifier().str();
+    if (nameStr.starts_with("$") && !tok.isEscapedIdentifier()) {
+      StringRef numStr = nameStr.substr(1);
+      unsigned ArgNo;
+      if (!numStr.getAsInteger(10, ArgNo)) {
+        auto *closure = dyn_cast_or_null<ClosureExpr>(DC);
+        if (!closure) {
+          Context.Diags.diagnose(Loc, diag::anon_closure_arg_not_in_closure)
+              .highlight(UDRE->getSourceRange());
+          return new (Context) ErrorExpr(Loc);
+        }
+      }
+    }
+  }
+
+  auto emitBasicError = [&] {
+    if (Name.isSimpleName(Context.Id_self)) {
+      // `self` gets diagnosed with a different error when it can't be found.
+      Context.Diags.diagnose(Loc, diag::cannot_find_self_in_scope)
+          .highlight(UDRE->getSourceRange());
+    } else {
+      Context.Diags
+          .diagnose(Loc, diag::cannot_find_in_scope, Name, Name.isOperator())
+          .highlight(UDRE->getSourceRange());
+    }
+
+    if (!Context.LangOpts.DisableExperimentalClangImporterDiagnostics) {
+      Context.getClangModuleLoader()->diagnoseTopLevelValue(Name.getFullName());
+    }
+  };
+
+  if (!isConfused) {
+    if (Name.isSimpleName(Context.Id_Self)) {
+      if (DeclContext *typeContext = DC->getInnermostTypeContext()) {
+        Type SelfType = typeContext->getSelfInterfaceType();
+
+        if (typeContext->getSelfClassDecl() &&
+            !typeContext->getSelfClassDecl()->isForeignReferenceType())
+          SelfType = DynamicSelfType::get(SelfType, Context);
+        return new (Context)
+            TypeExpr(new (Context) SelfTypeRepr(SelfType, Loc));
+      }
+    }
+
+    TypoCorrectionResults corrections(Name, nameLoc);
+
+    // FIXME: Don't perform typo correction inside macro arguments, because it
+    // will invoke synthesizing declarations in this scope, which will attempt
+    // to expand this macro which leads to circular reference errors.
+    if (!namelookup::isInMacroArgument(DC->getParentSourceFile(),
+                                       UDRE->getLoc())) {
+      TypeChecker::performTypoCorrection(DC, UDRE->getRefKind(), Type(),
+                                         lookupOptions, corrections);
+    }
+
+    // Claim any notes as children to the error.
+    CompoundDiagnosticTransaction transaction(Context.Diags);
+
+    if (auto typo = corrections.claimUniqueCorrection()) {
+      auto diag = Context.Diags.diagnose(
+          Loc, diag::cannot_find_in_scope_corrected, Name, Name.isOperator(),
+          typo->CorrectedName.getBaseIdentifier().str());
+      diag.highlight(UDRE->getSourceRange());
+      typo->addFixits(diag);
+    } else {
+      emitBasicError();
+    }
+
+    corrections.noteAllCandidates();
+  } else {
+    emitBasicError();
+
+    if (totalCodepoints == 1) {
+      auto charNames = confusable::getConfusableAndBaseCodepointNames(
+          firstConfusableCodepoint);
+      Context.Diags
+          .diagnose(Loc, diag::single_confusable_character,
+                    UDRE->getName().isOperator(), simpleName.str(),
+                    charNames.first, expectedIdentifier, charNames.second)
+          .fixItReplace(Loc, expectedIdentifier);
+    } else {
+      Context.Diags
+          .diagnose(Loc, diag::confusable_character,
+                    UDRE->getName().isOperator(), simpleName.str(),
+                    expectedIdentifier)
+          .fixItReplace(Loc, expectedIdentifier);
+    }
+  }
+
+  // TODO: consider recovering from here.  We may want some way to suppress
+  // downstream diagnostics, though.
   return errorResult();
 }
 
@@ -1069,6 +1185,47 @@ void markDirectCallee(Expr *callee) {
   }
 }
 
+class TypeExprSimplifier final {
+  ASTContext &Ctx;
+  DeclContext *DC;
+  llvm::function_ref<bool(DiscardAssignmentExpr *)>
+      canSimplifyDiscardAssignmentExprCheck;
+  bool inGenericArgumentContext;
+
+  TypeExprSimplifier(DeclContext *dc,
+                     llvm::function_ref<bool(DiscardAssignmentExpr *)>
+                         canSimplifyDiscardAssignmentExpr,
+                     bool inGenericArgumentContext)
+      : Ctx(dc->getASTContext()), DC(dc),
+        canSimplifyDiscardAssignmentExprCheck(canSimplifyDiscardAssignmentExpr),
+        inGenericArgumentContext(inGenericArgumentContext) {}
+
+  ASTContext &getASTContext() const { return Ctx; }
+
+  /// Simplify expressions which are type sugar productions that got parsed
+  /// as expressions due to the parser not knowing which identifiers are
+  /// type names.
+  TypeExpr *simplifyTypeExpr(Expr *E);
+
+  /// Simplify unresolved dot expressions which are nested type productions.
+  TypeExpr *simplifyNestedTypeExpr(UnresolvedDotExpr *UDE);
+
+  /// Whether we can simplify the given discard assignment expr. Not possible
+  /// if it's been marked "valid" or if the current state of the AST disallows
+  /// such simplification (see \c canSimplifyPlaceholderTypes above).
+  bool canSimplifyDiscardAssignmentExpr(DiscardAssignmentExpr *DAE);
+
+public:
+  static TypeExpr *simplify(Expr *E, DeclContext *DC,
+                            llvm::function_ref<bool(DiscardAssignmentExpr *)>
+                                canSimplifyDiscardAssignmentExpr,
+                            bool inGenericArgumentContext = false) {
+    TypeExprSimplifier simplifier(DC, canSimplifyDiscardAssignmentExpr,
+                                  inGenericArgumentContext);
+    return simplifier.simplifyTypeExpr(E);
+  }
+};
+
 class PreCheckTarget final : public ASTWalker {
   ASTContext &Ctx;
   DeclContext *DC;
@@ -1091,16 +1248,6 @@ class PreCheckTarget final : public ASTWalker {
   /// we encounter SingleValueStmtExprs, and erase them as we walk up to a
   /// valid parent in the post walk.
   llvm::SetVector<SingleValueStmtExpr *> OutOfPlaceSingleValueStmtExprs;
-
-  /// Simplify expressions which are type sugar productions that got parsed
-  /// as expressions due to the parser not knowing which identifiers are
-  /// type names.
-  TypeExpr *simplifyTypeExpr(Expr *E);
-
-  /// Simplify unresolved dot expressions which are nested type productions.
-  TypeExpr *simplifyNestedTypeExpr(UnresolvedDotExpr *UDE);
-
-  TypeExpr *simplifyUnresolvedSpecializeExpr(UnresolvedSpecializeExpr *USE);
 
   /// Simplify a key path expression into a canonical form.
   void resolveKeyPathExpr(KeyPathExpr *KPE);
@@ -1130,11 +1277,6 @@ class PreCheckTarget final : public ASTWalker {
   /// which results in better diagnostics after type checking.
   bool possiblyInTypeContext(Expr *E);
 
-  /// Whether we can simplify the given discard assignment expr. Not possible
-  /// if it's been marked "valid" or if the current state of the AST disallows
-  /// such simplification (see \c canSimplifyPlaceholderTypes above).
-  bool canSimplifyDiscardAssignmentExpr(DiscardAssignmentExpr *DAE);
-
   /// In Swift < 5, diagnose and correct invalid multi-argument or
   /// argument-labeled interpolations. Returns \c true if the AST walk should
   /// continue, or \c false if it should be aborted.
@@ -1160,6 +1302,11 @@ class PreCheckTarget final : public ASTWalker {
 
   /// For the given statement, mark any valid SingleValueStmtExpr children.
   void markAnyValidSingleValueStmts(Stmt *S);
+
+  /// For the given single value expr that's a `for`-expression, run the
+  /// desugaring transformation. For all other kinds of single value statement
+  /// expressions do nothing.
+  void transformForExpression(SingleValueStmtExpr *E);
 
   PreCheckTarget(DeclContext *dc) : Ctx(dc->getASTContext()), DC(dc) {}
 
@@ -1252,7 +1399,8 @@ public:
         }
 
         if (isa<UnresolvedDotExpr>(parentExpr) ||
-            isa<MemberRefExpr>(parentExpr)) {
+            isa<MemberRefExpr>(parentExpr) ||
+            isa<ErrorExpr>(parentExpr)) {
           return true;
         } else if (auto *SE = dyn_cast<SubscriptExpr>(parentExpr)) {
           // 'super[]' is valid, but 'x[super]' is not.
@@ -1315,8 +1463,13 @@ public:
           lastInnerParenLoc = PE->getLParenLoc();
           parent = nextParent;
         }
+        
+        // A subscript only accepts `&` on an argument when its parameters may
+        // be declared `inout`.
+        bool inoutSubscriptArg = isa<SubscriptExpr>(parent);
 
-        if (isa<ApplyExpr>(parent) || isa<UnresolvedMemberExpr>(parent)) {
+        if (isa<ApplyExpr>(parent) || isa<UnresolvedMemberExpr>(parent) ||
+            isa<MacroExpansionExpr>(parent) || inoutSubscriptArg) {
           // If outermost paren is associated with a call or
           // a member reference, it might be valid to have `&`
           // before all of the parens.
@@ -1337,6 +1490,11 @@ public:
           return finish(false, nullptr);
         }
       }
+      if (auto *accessor = DC->getInnermostPropertyAccessorContext()) {
+        if (accessor->isMutateAccessor()) {
+          return finish(true, expr);
+        }
+      }
 
       diags.diagnose(expr->getStartLoc(), diag::extraneous_address_of);
       return finish(false, nullptr);
@@ -1350,8 +1508,10 @@ public:
     if (auto *assignment = dyn_cast<AssignExpr>(expr))
       markAcceptableDiscardExprs(assignment->getDest());
 
-    if (auto *SVE = dyn_cast<SingleValueStmtExpr>(expr))
+    if (auto *SVE = dyn_cast<SingleValueStmtExpr>(expr)) {
       checkSingleValueStmtExpr(SVE);
+      transformForExpression(SVE);
+    }
 
     return finish(true, expr);
   }
@@ -1363,12 +1523,6 @@ public:
 
     // Mark any valid SingleValueStmtExpr children.
     markAnyValidSingleValueStmts(expr);
-
-    // Type check the type parameters in an UnresolvedSpecializeExpr.
-    if (auto *us = dyn_cast<UnresolvedSpecializeExpr>(expr)) {
-      if (auto *typeExpr = simplifyUnresolvedSpecializeExpr(us))
-        return Action::Continue(typeExpr);
-    }
 
     // Check whether this is standalone `self` in init accessor, which
     // is invalid.
@@ -1460,9 +1614,15 @@ public:
           return Action::Continue(DAE);
     }
 
+    auto canSimplifyDiscardAssignmentExpr = [&](DiscardAssignmentExpr *DAE) {
+      return !CorrectDiscardAssignmentExprs.count(DAE) &&
+             possiblyInTypeContext(DAE);
+    };
+
     // If this is a sugared type that needs to be folded into a single
     // TypeExpr, do it.
-    if (auto *simplified = simplifyTypeExpr(expr))
+    if (auto *simplified = TypeExprSimplifier::simplify(
+            expr, DC, canSimplifyDiscardAssignmentExpr))
       return Action::Continue(simplified);
 
     // Diagnose a '_' that isn't on the immediate LHS of an assignment. We
@@ -1664,6 +1824,59 @@ void PreCheckTarget::checkSingleValueStmtExpr(SingleValueStmtExpr *SVE) {
   }
 }
 
+void PreCheckTarget::transformForExpression(SingleValueStmtExpr *SVE) {
+  if (SVE->getStmtKind() != SingleValueStmtExpr::Kind::For) {
+    return;
+  }
+
+  auto *declCtx = SVE->getDeclContext();
+  auto &astCtx = declCtx->getASTContext();
+
+  auto sveLoc = SVE->getLoc();
+
+  auto *varDecl = new (astCtx)
+      VarDecl(false, VarDecl::Introducer::Var, sveLoc,
+              astCtx.getIdentifier("$forExpressionResult"), declCtx);
+
+  auto namedPattern = NamedPattern::createImplicit(astCtx, varDecl);
+
+  auto *initFunc = new (astCtx) UnresolvedMemberExpr(
+      sveLoc, DeclNameLoc(), DeclNameRef(DeclBaseName::createConstructor()),
+      true);
+  auto *callExpr = CallExpr::createImplicitEmpty(astCtx, initFunc);
+  auto *initExpr =
+      new (astCtx) UnresolvedMemberChainResultExpr(callExpr, initFunc);
+
+  auto *bindingDecl = PatternBindingDecl::createImplicit(
+      astCtx, StaticSpellingKind::None, namedPattern, initExpr, declCtx);
+
+  SVE->setForExpressionPreamble({varDecl, bindingDecl});
+
+  // For-expressions always have a single branch.
+  SmallVector<Stmt *, 1> scratch;
+  for (auto *branch : SVE->getBranches(scratch)) {
+    auto *BS = dyn_cast<BraceStmt>(branch);
+    if (!BS)
+      continue;
+
+    auto &result = BS->getElements().back();
+    if (auto stmt = dyn_cast<Stmt *>(result)) {
+      if (auto *then = dyn_cast<ThenStmt>(stmt)) {
+        auto *declRefExpr =
+            new (astCtx) DeclRefExpr(varDecl, DeclNameLoc(), true);
+        auto *dotExpr = new (astCtx) UnresolvedDotExpr(
+            declRefExpr, SourceLoc(),
+            DeclNameRef(DeclBaseName(astCtx.Id_append)), DeclNameLoc(), true);
+        auto *argumentList = ArgumentList::createImplicit(
+            astCtx, {Argument::unlabeled(then->getResult())});
+        auto *callExpr =
+            CallExpr::createImplicit(astCtx, dotExpr, argumentList);
+        then->setResult(callExpr);
+      }
+    }
+  }
+}
+
 void PreCheckTarget::markAnyValidSingleValueStmts(Expr *E) {
   auto findAssignment = [&]() -> AssignExpr * {
     // Don't consider assignments if we have a parent expression (as otherwise
@@ -1725,7 +1938,7 @@ void PreCheckTarget::diagnoseOutOfPlaceSingleValueStmtExprs(
   }
 }
 
-TypeExpr *PreCheckTarget::simplifyNestedTypeExpr(UnresolvedDotExpr *UDE) {
+TypeExpr *TypeExprSimplifier::simplifyNestedTypeExpr(UnresolvedDotExpr *UDE) {
   if (!UDE->getName().isSimpleName() ||
       UDE->getName().isSpecial())
     return nullptr;
@@ -1818,18 +2031,20 @@ TypeExpr *PreCheckTarget::simplifyNestedTypeExpr(UnresolvedDotExpr *UDE) {
   // CSGen will diagnose cases that appear outside of pack expansion
   // expressions.
   options |= TypeResolutionFlags::AllowPackReferences;
-  const auto BaseTy = TypeResolution::resolveContextualType(
+  auto BaseTy = TypeResolution::resolveContextualType(
       InnerTypeRepr, DC, options,
-      [](auto unboundTy) {
-        // FIXME: Don't let unbound generic types escape type resolution.
-        // For now, just return the unbound generic type.
-        return unboundTy;
-      },
+      // FIXME: Don't let unbound generic types escape type resolution.
+      // For now, just return the unbound generic type.
+      TypeResolution::defaultUnboundTypeOpener,
       // FIXME: Don't let placeholder types escape type resolution.
       // For now, just return the placeholder type.
       PlaceholderType::get,
       // TypeExpr pack elements are opened in CSGen.
       /*packElementOpener*/ nullptr);
+
+  // Unwrap DynamicSelfType, because Self.Foo is the same as MyClass.Foo.
+  if (auto *SelfTy = BaseTy->getAs<DynamicSelfType>())
+    BaseTy = SelfTy->getSelfType();
 
   if (BaseTy->mayHaveMembers()) {
     // See if there is a member type with this name.
@@ -1842,22 +2057,6 @@ TypeExpr *PreCheckTarget::simplifyNestedTypeExpr(UnresolvedDotExpr *UDE) {
     if (Result.size() == 1) {
       return TypeExpr::createForMemberDecl(InnerTypeRepr, UDE->getNameLoc(),
                                            Result.front().Member);
-    }
-  }
-
-  return nullptr;
-}
-
-TypeExpr *PreCheckTarget::simplifyUnresolvedSpecializeExpr(
-    UnresolvedSpecializeExpr *us) {
-  // If this is a reference type a specialized type, form a TypeExpr.
-  // The base should be a TypeExpr that we already resolved.
-  if (auto *te = dyn_cast_or_null<TypeExpr>(us->getSubExpr())) {
-    if (auto *declRefTR =
-            dyn_cast_or_null<DeclRefTypeRepr>(te->getTypeRepr())) {
-      return TypeExpr::createForSpecializedDecl(
-          declRefTR, us->getUnresolvedParams(),
-          SourceRange(us->getLAngleLoc(), us->getRAngleLoc()), getASTContext());
     }
   }
 
@@ -1902,12 +2101,14 @@ bool PreCheckTarget::possiblyInTypeContext(Expr *E) {
 
 /// Only allow simplification of a DiscardAssignmentExpr if it hasn't already
 /// been explicitly marked as correct, and the current AST state allows it.
-bool PreCheckTarget::canSimplifyDiscardAssignmentExpr(
+bool TypeExprSimplifier::canSimplifyDiscardAssignmentExpr(
     DiscardAssignmentExpr *DAE) {
-  return !CorrectDiscardAssignmentExprs.count(DAE) &&
-         possiblyInTypeContext(DAE);
+  if (inGenericArgumentContext) {
+    ASSERT(canSimplifyDiscardAssignmentExprCheck(DAE));
+    return true;
+  }
+  return canSimplifyDiscardAssignmentExprCheck(DAE);
 }
-
 
 /// In Swift < 5, diagnose and correct invalid multi-argument or
 /// argument-labeled interpolations. Returns \c true if the AST walk should
@@ -1915,7 +2116,7 @@ bool PreCheckTarget::canSimplifyDiscardAssignmentExpr(
 bool PreCheckTarget::correctInterpolationIfStrange(
     InterpolatedStringLiteralExpr *ISLE) {
   // These expressions are valid in Swift 5+.
-  if (getASTContext().isSwiftVersionAtLeast(5))
+  if (getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
     return true;
 
   /// Diagnoses appendInterpolation(...) calls with multiple
@@ -1994,7 +2195,7 @@ bool PreCheckTarget::correctInterpolationIfStrange(
             Context.Diags
                 .diagnose(argLabelLoc,
                           diag::string_interpolation_label_changing)
-                .highlightChars(argLabelLoc, argLoc);
+                .highlight(SourceRange(argLabelLoc));
             Context.Diags
                 .diagnose(argLabelLoc,
                           diag::string_interpolation_remove_label,
@@ -2058,6 +2259,9 @@ VarDecl *PreCheckTarget::getImplicitSelfDeclForSuperContext(SourceLoc Loc) {
 
   if (auto *typeContext = DC->getInnermostTypeContext()) {
     auto *nominal = typeContext->getSelfNominalTypeDecl();
+    if (!nominal)
+      return nullptr;
+
     auto *classDecl = dyn_cast<ClassDecl>(nominal);
 
     if (!classDecl) {
@@ -2080,8 +2284,9 @@ VarDecl *PreCheckTarget::getImplicitSelfDeclForSuperContext(SourceLoc Loc) {
 
   // Do an actual lookup for 'self' in case it shows up in a capture list.
   auto *methodSelf = methodContext->getImplicitSelfDecl();
-  auto *lookupSelf = ASTScope::lookupSingleLocalDecl(DC->getParentSourceFile(),
-                                                     Ctx.Id_self, Loc);
+  auto *lookupSelf = ASTScope::lookupSingleLocalDecl(
+                                   DC->getParentSourceFile(),
+                                   DeclNameRef::createSelf(Ctx), Loc);
   if (lookupSelf && lookupSelf != methodSelf) {
     // FIXME: This is the wrong diagnostic for if someone manually declares a
     // variable named 'self' using backticks.
@@ -2120,7 +2325,7 @@ static bool isTildeOperator(Expr *expr) {
 /// Simplify expressions which are type sugar productions that got parsed
 /// as expressions due to the parser not knowing which identifiers are
 /// type names.
-TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
+TypeExpr *TypeExprSimplifier::simplifyTypeExpr(Expr *E) {
   // If it's already a type expression, return it.
   if (auto typeExpr = dyn_cast<TypeExpr>(E))
     return typeExpr;
@@ -2128,6 +2333,28 @@ TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
   // Fold member types.
   if (auto *UDE = dyn_cast<UnresolvedDotExpr>(E)) {
     return simplifyNestedTypeExpr(UDE);
+  }
+
+  // In a generic argument context, a value generic parameter reference
+  // (TypeValueExpr) can be treated as a type — its inner TypeRepr
+  // resolves to a GenericTypeParamType through normal type resolution.
+  if (auto *TVE = dyn_cast<TypeValueExpr>(E); TVE && inGenericArgumentContext) {
+    return new (Ctx) TypeExpr(TVE->getRepr());
+  }
+
+  // Fold unresolved specializations.
+  // The base is expected to already be a TypeExpr.
+  if (auto *USE = dyn_cast<UnresolvedSpecializeExpr>(E)) {
+    if (auto *te = dyn_cast<TypeExpr>(USE->getSubExpr())) {
+      if (auto *declRefTR =
+              dyn_cast_or_null<DeclRefTypeRepr>(te->getTypeRepr())) {
+        return TypeExpr::createForSpecializedDecl(
+            declRefTR, USE->getUnresolvedParams(),
+            SourceRange(USE->getLAngleLoc(), USE->getRAngleLoc()),
+            getASTContext());
+      }
+    }
+    return nullptr;
   }
 
   // Fold '_' into a placeholder type, if we're allowed.
@@ -2156,7 +2383,7 @@ TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
     assert(!TyExpr->isImplicit() && InnerTypeRepr &&
            "This doesn't work on implicit TypeExpr's, "
            "the TypeExpr should have been built correctly in the first place");
-    
+
     // The optional evaluation is passed through.
     if (isa<OptionalEvaluationExpr>(E))
       return TyExpr;
@@ -2186,7 +2413,7 @@ TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
   if (auto *PE = dyn_cast<ParenExpr>(E)) {
     auto *TyExpr = dyn_cast<TypeExpr>(PE->getSubExpr());
     if (!TyExpr) return nullptr;
-    
+
     TupleTypeReprElement InnerTypeRepr[] = { TyExpr->getTypeRepr() };
     assert(!TyExpr->isImplicit() && InnerTypeRepr[0].Type &&
            "SubscriptExpr doesn't work on implicit TypeExpr's, "
@@ -2196,12 +2423,14 @@ TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
                                               PE->getSourceRange());
     return new (Ctx) TypeExpr(NewTypeRepr);
   }
-  
+
   // Fold a tuple expr like (T1,T2) into a tuple type (T1,T2).
   if (auto *TE = dyn_cast<TupleExpr>(E)) {
-    // FIXME: Decide what to do about ().  It could be a type or an expr.
     if (TE->getNumElements() == 0)
-      return nullptr;
+      return inGenericArgumentContext
+                 ? new (Ctx) TypeExpr(
+                       TupleTypeRepr::createEmpty(Ctx, TE->getSourceRange()))
+                 : nullptr;
 
     SmallVector<TupleTypeReprElement, 4> Elts;
     unsigned EltNo = 0;
@@ -2230,7 +2459,7 @@ TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
         Ctx, Elts, TE->getSourceRange());
     return new (Ctx) TypeExpr(NewTypeRepr);
   }
-  
+
 
   // Fold [T] into an array type.
   if (auto *AE = dyn_cast<ArrayExpr>(E)) {
@@ -2253,7 +2482,7 @@ TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
       return nullptr;
 
     TypeRepr *keyTypeRepr, *valueTypeRepr;
-    
+
     if (auto EltTuple = dyn_cast<TupleExpr>(DE->getElement(0))) {
       auto *KeyTyExpr = dyn_cast<TypeExpr>(EltTuple->getElement(0));
       if (!KeyTyExpr)
@@ -2262,13 +2491,13 @@ TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
       auto *ValueTyExpr = dyn_cast<TypeExpr>(EltTuple->getElement(1));
       if (!ValueTyExpr)
         return nullptr;
-     
+
       keyTypeRepr = KeyTyExpr->getTypeRepr();
       valueTypeRepr = ValueTyExpr->getTypeRepr();
     } else {
       auto *TE = dyn_cast<TypeExpr>(DE->getElement(0));
       if (!TE) return nullptr;
-      
+
       auto *TRE = dyn_cast_or_null<TupleTypeRepr>(TE->getTypeRepr());
       while (TRE->isParenType()) {
         TRE = dyn_cast_or_null<TupleTypeRepr>(TRE->getElementType(0));
@@ -2345,14 +2574,17 @@ TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
       return nullptr;
     };
 
+    auto makeErrorTypeRepr = [&](Expr *E) -> ErrorTypeRepr * {
+      return ErrorTypeRepr::create(Ctx, E->getSourceRange(), E);
+    };
+
     TupleTypeRepr *ArgsTypeRepr = extractInputTypeRepr(AE->getArgsExpr());
     if (!ArgsTypeRepr) {
       Ctx.Diags.diagnose(AE->getArgsExpr()->getLoc(),
                          diag::expected_type_before_arrow);
-      auto ArgRange = AE->getArgsExpr()->getSourceRange();
-      auto ErrRepr = ErrorTypeRepr::create(Ctx, ArgRange);
+      auto ErrRepr = makeErrorTypeRepr(AE->getArgsExpr());
       ArgsTypeRepr =
-          TupleTypeRepr::create(Ctx, {ErrRepr}, ArgRange);
+          TupleTypeRepr::create(Ctx, {ErrRepr}, ErrRepr->getSourceRange());
     }
 
     TypeRepr *ThrownTypeRepr = nullptr;
@@ -2361,21 +2593,25 @@ TypeExpr *PreCheckTarget::simplifyTypeExpr(Expr *E) {
       assert(ThrownTypeRepr && "Parser ensures that this never fails");
     }
 
+    TupleTypeRepr *YieldsTypeRepr = nullptr;
+    if (auto yieldsTypeExpr = AE->getYieldsExpr()) {
+      YieldsTypeRepr = extractInputTypeRepr(yieldsTypeExpr);
+      assert(YieldsTypeRepr && "Parser ensures that this never fails");
+    }
+
     TypeRepr *ResultTypeRepr = extractTypeRepr(AE->getResultExpr());
     if (!ResultTypeRepr) {
       Ctx.Diags.diagnose(AE->getResultExpr()->getLoc(),
                          diag::expected_type_after_arrow);
-      ResultTypeRepr =
-          ErrorTypeRepr::create(Ctx, AE->getResultExpr()->getSourceRange());
+      ResultTypeRepr = makeErrorTypeRepr(AE->getResultExpr());
     }
 
-    auto NewTypeRepr = new (Ctx)
-        FunctionTypeRepr(nullptr, ArgsTypeRepr, AE->getAsyncLoc(),
-                         AE->getThrowsLoc(), ThrownTypeRepr, AE->getArrowLoc(),
-                         ResultTypeRepr);
+    auto NewTypeRepr = new (Ctx) FunctionTypeRepr(
+        nullptr, ArgsTypeRepr, AE->getAsyncLoc(), AE->getThrowsLoc(),
+        ThrownTypeRepr, YieldsTypeRepr, AE->getArrowLoc(), ResultTypeRepr);
     return new (Ctx) TypeExpr(NewTypeRepr);
   }
-  
+
   // Fold '~P' into a composition type.
   if (auto *unaryExpr = dyn_cast<PrefixUnaryExpr>(E)) {
     if (isTildeOperator(unaryExpr->getFn())) {
@@ -2543,7 +2779,9 @@ void PreCheckTarget::resolveKeyPathExpr(KeyPathExpr *KPE) {
           if (isa<ParenExpr>(expr) || isa<TupleExpr>(expr)) {
             DE.diagnose(expr->getLoc(),
                         diag::expr_string_interpolation_outside_string);
-          } else {
+          } else if (!isa<ErrorExpr>(expr)) {
+            // If we have an `ErrorExpr`, we've probably already emitted a
+            // diagnostic explaining it.
             DE.diagnose(expr->getLoc(),
                         diag::expr_swift_keypath_invalid_component);
           }
@@ -2597,7 +2835,7 @@ void PreCheckTarget::resolveKeyPathExpr(KeyPathExpr *KPE) {
 Expr *PreCheckTarget::simplifyTypeConstructionWithLiteralArg(Expr *E) {
   // If constructor call is expected to produce an optional let's not attempt
   // this optimization because literal initializers aren't failable.
-  if (!getASTContext().LangOpts.isSwiftVersionAtLeast(5)) {
+  if (!getASTContext().isLanguageModeAtLeast(LanguageMode::v5)) {
     if (!ExprStack.empty()) {
       auto *parent = ExprStack.back();
       if (isa<BindOptionalExpr>(parent) || isa<ForceValueExpr>(parent))
@@ -2631,11 +2869,9 @@ Expr *PreCheckTarget::simplifyTypeConstructionWithLiteralArg(Expr *E) {
   } else {
     const auto result = TypeResolution::resolveContextualType(
         typeExpr->getTypeRepr(), DC, TypeResolverContext::InExpression,
-        [](auto unboundTy) {
-          // FIXME: Don't let unbound generic types escape type resolution.
-          // For now, just return the unbound generic type.
-          return unboundTy;
-        },
+        // FIXME: Don't let unbound generic types escape type resolution.
+        // For now, just return the unbound generic type.
+        TypeResolution::defaultUnboundTypeOpener,
         // FIXME: Don't let placeholder types escape type resolution.
         // For now, just return the placeholder type.
         PlaceholderType::get,
@@ -2719,6 +2955,62 @@ Expr *PreCheckTarget::wrapMemberChainIfNeeded(Expr *E) {
       wrapped = new (Ctx) OptionalEvaluationExpr(wrapped);
   }
   return wrapped;
+}
+
+TypeExpr *TypeChecker::simplifyGenericArgumentTypeExpr(DeclContext *DC,
+                                                       Expr *E) {
+  /// An ASTWalker for simplifying type expressions inside generic argument
+  /// positions.
+  /// The inner expression of a GenericArgumentExprTypeRepr is not walked by
+  /// the outer PreCheckTarget (to avoid exposing it to CSGen/CSApply walkers),
+  /// so we use this walker to resolve names and fold type sugar.
+  class GenericArgumentSimplifierWalker : public ASTWalker {
+    DeclContext *DC;
+  public:
+    GenericArgumentSimplifierWalker(DeclContext *dc) : DC(dc) {}
+    MacroWalking getMacroWalkingBehavior() const override {
+      return MacroWalking::ArgumentsAndExpansion;
+    }
+    PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
+      // Fold sequence expressions (e.g. 'P1 & P2') into BinaryExprs so that the
+      // type-sugar folding in walkToExprPost can recognize them. This matches
+      // the main PreCheckExpression walker, without it a parenthesized
+      // composition that was parsed as a value expression (such as a generic
+      // argument '(P1 & P2, ...)') does not simplify to a type.
+      if (auto *seqExpr = dyn_cast<SequenceExpr>(expr)) {
+        auto *folded = TypeChecker::foldSequence(seqExpr, DC);
+        folded = folded->walk(*this);
+        if (!folded)
+          return Action::Stop();
+        return Action::SkipNode(folded);
+      }
+
+      // Resolve unqualified name references
+      if (auto *unresolved = dyn_cast<UnresolvedDeclRefExpr>(expr)) {
+        auto *resolved = TypeChecker::resolveDeclRefExpr(unresolved, DC);
+        if (!resolved)
+          return Action::Stop();
+        return Action::Continue(resolved);
+      }
+      return Action::Continue(expr);
+    }
+
+    PostWalkResult<Expr *> walkToExprPost(Expr *expr) override {
+      auto canSimplifyDiscardAssignmentExpr =
+          [](DiscardAssignmentExpr *DAE) { return true; };
+      if (auto *simplified = TypeExprSimplifier::simplify(
+              expr, DC, canSimplifyDiscardAssignmentExpr,
+              /*inGenericArgumentContext=*/true))
+        return Action::Continue(simplified);
+      return Action::Continue(expr);
+    }
+  };
+
+  GenericArgumentSimplifierWalker walker(DC);
+  auto *walked = E->walk(walker);
+  if (!walked)
+    return nullptr;
+  return dyn_cast<TypeExpr>(walked);
 }
 
 bool ConstraintSystem::preCheckTarget(SyntacticElementTarget &target) {

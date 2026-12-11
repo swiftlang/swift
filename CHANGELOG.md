@@ -3,7 +3,656 @@
 > [!NOTE]
 > This is in reverse chronological order, so newer entries are added to the top.
 
+## Swift (next)
+
+* [#94769]:
+
+  Unused values now always correctly evaluate their side-effects. Previously
+  the compiler could skip evaluating side-effects on an unused value if it
+  were mutable such as:
+
+  ```swift
+  var x: Int?
+  x!
+  ```
+
+  Previously `x!` would not have been evaluated here, now it crashes at runtime.
+  An equivalent `let` declaration was always evaluated. Explicitly discarding
+  with `_ = x!` was also always evaluated.
+
+## Swift 6.5
+
+* [SE-0558][]:
+  Introduced bulk update operations for `MutableSpan` and `MutableRawSpan`.
+  `updateAll(copying:)` and `updateSubrange(_:copying:)` copy from a `Span`
+  using bulk memory operations. Variants with the `moving:` label move elements
+  out of an `OutputSpan` without copying them, supporting noncopyable elements.
+
+  `updateElements(startingAt:copyingAll:)` overwrites elements of a span with
+  all elements from an `Iterable`. `updateElements(startingAt:copyingFrom:)`
+  copies elements from an `Iterable`'s `BorrowingIterator` instead.
+
+  ```swift
+  destination.updateAll(copying: source)
+
+  var index = 0
+  destination.updateElements(startingAt: &index, copyingAll: header)
+  destination.updateElements(startingAt: &index, copyingAll: payload)
+  ```
+
+* [SE-0564][]:
+  A new form of `withContinuation` that accepts an `async` body and passes two halves of a
+  continuation: the `Continuation` that resumes it, and a new
+  `ContinuationWaiter` that waits for it. Waiting on the waiter can install
+  cancellation and priority escalation handlers that are active only while the
+  task is suspended on the continuation, so they never run before the
+  continuation is registered:
+
+  ```swift
+  func read(into buffer: ReadBuffer) async throws -> Int {
+    try await withContinuation(of: Int.self) { continuation, waiter in
+      let id = eventLoop.register(.read(fd, buffer), continuation)
+      return try await waiter.wait(onCancel: { _ in eventLoop.cancel(id) })
+    }
+  }
+  ```
+
+  `Continuation`, `UnsafeContinuation` and `CheckedContinuation` also have new
+  `resumeSynchronously` methods. An executor can use them to offer its current
+  execution context to the resumed task. If the task resumes on that executor,
+  it runs inline instead of being enqueued:
+
+  ```swift
+  completion.continuation.resumeSynchronously(
+    returning: completion.bytesRead,
+    isolatedTo: self.asUnownedSerialExecutor()
+  )
+  ```
+
+* [SE-0462][], [SE-0564][]:
+  Swift 6.5 changes the behavior of task priority escalation handlers: a
+  handler is now called once with the task's current priority as soon as it is
+  installed, so an escalation that happens between reading
+  `Task.currentPriority` and installing the handler is no longer lost:
+
+  ```swift
+  let priority = Task.currentPriority
+  let job = queue.enqueue(request, priority: priority)
+  return try await withTaskPriorityEscalationHandler {
+    try await job.value
+  } onPriorityEscalated: { _, newPriority in
+    // Also called on install; only react to an actual escalation.
+    guard newPriority > priority else { return }
+    queue.escalate(job, to: newPriority)
+  }
+  ```
+
+* [#88082][]:
+
+  Forward references to top-level script variables with storage are now
+  diagnosed as errors, matching the behavior for local variables:
+
+  ```swift
+  print(x) // error: use of global variable 'x' before its declaration
+  let x = 0
+  ```
+
+  Previously this would have accessed uninitialized memory. Such variables must
+  now be declared before their use. This change only affects script mode
+  (e.g `main.swift`), it does not apply to regular global variables, which
+  continue to be initialized lazily.
+
+* [SE-0478][]:
+  Introduced file-level default declarations for `nonisolated`, `@MainActor`,
+  `@available`, and `@diagnose`. A `default` declaration applies to all
+  top-level declarations in the file:
+
+  ```swift
+  default @MainActor
+  default @available(macOS 15, *)
+
+  func foo() {}             // @MainActor, available in macOS 15 or newer
+
+  nonisolated func bar() {} // nonisolated overrides @MainActor
+
+  @available(macOS 26, *)
+  func baz() {}             // narrows the default availability
+  ```
+
+  File defaults are applied before attributes and modifiers written on
+  individual declarations, so file default isolation and warning behavior can
+  be overridden and narrower availability can be specified for each
+  declaration.
+
+  During the evolution process, this feature existed under the experimental
+  feature named `DefaultIsolationPerFile`, but its scope expanded to a limited
+  set of other attributes.
+
+* [SE-0551][]:
+  `Span` and `MutableSpan` have new initializers that form a single-element span over a value, borrowing it (or mutating it) in place: `Span(ofOne:)` and `MutableSpan(ofOne:)`.
+  Because they do not need to copy the value, they can support noncopyable types.
+  `RawSpan` and `MutableRawSpan` have matching initializers over the bytes of a single value: `RawSpan(bytesOf:)` and `MutableRawSpan(bytesOf:)`.
+
+  ```swift
+  let header = PacketHeader(...)
+  let c = checksum(Span(ofOne: header).bytes) // borrows `header` in place
+
+  var timestamp = UInt64.zero
+  var bytes = MutableRawSpan(bytesOf: &timestamp)
+  parser.read(into: bytes)                    // writes into `timestamp`
+  ```
+
+  These initializers are safe alternatives for `withUnsafePointer(to:)`,
+  `withUnsafeMutablePointer(to:)`, `withUnsafeBytes(of:)` and
+  `withUnsafeMutableBytes(of:)`.
+
+* [SE-0526][]:
+  Introduced task deadlines, available as `withDeadline(in:)`, which runs
+  an operation within a time limit, and cancels the operation's scope when
+  the deadline is exceeded. Nested deadlines compose and the "nearest"
+  deadline is the effective one:
+
+  ```swift
+  let result = try await withDeadline(in: .seconds(5)) {
+    try await fetchUserData()
+  }
+  ```
+
+* Actors are now allowed to conform to protocols annotated with global actor
+  attributes. To support this, actors will no longer infer invalid global actor
+  annotations from isolated property wrappers, or from protocols with inferred
+  MainActor isolation. This will change the isolation of static methods and
+  initializers of actors in those cases, leading to limited source breaks.
+
+  Inferred isolation of protocols under `-default-isolation MainActor`:
+
+  ```swift
+  @MainActor func mainActorFn() {}
+
+  protocol P {} // inferred @MainActor
+
+  actor A: P {
+    // conforming to P used to result in invalid `@MainActor actor A`, propagated to static methods
+    static func staticMethod() { mainActorFn() }
+    // ^ nonisolated after this change, cannot call mainActorFn without @MainActor annotation
+  }
+  ```
+
+  Inferred isolation from wrappers without `DisableOutwardActorInference`:
+
+  ```swift
+  @MainActor func mainActorFn() {}
+
+  @propertyWrapper public struct MainActorWrap<T: Sendable> {
+  	@MainActor public var wrappedValue: T
+  	public init(wrappedValue: T) { self.wrappedValue = wrappedValue }
+  }
+
+  actor A {
+    // wrapper used to result in invalid `@MainActor actor A`, propagated to static methods
+  	@MainActorWrap var x: Int = 0
+  	static func staticMethod() { mainActorFn() }
+    // ^ nonisolated after this change, cannot call mainActorFn without @MainActor annotation
+  }
+  ```
+
+* Embedded Swift now has complete support for key paths. Key paths that
+  are not entirely folded away at compile time will be emitted as
+  static immortal objects when there are no captures. For example:
+
+  ```swift
+  struct Point {
+    var x, y: Double
+  }
+
+  struct DataPoint {
+    var location: Point
+    var label: String
+  }
+
+  let kp: KeyPath = \DataPoint.location.y
+  ```
+
+  When there are captures, such as `\Array<Double>.[i]`, a key path
+  instance will still dynamically allocated, Such cases can be detected
+  by enabling the KeyPathAllocation diagnostic group.
+
+* [SE-0552][]: The `pi` property requirement of the `FloatingPoint` protocol 
+  was previously documented as being rounded towards zero. The documentation
+  has been changed to reflect that the value of `pi` should always be the
+  closest representable value, regardless of whether it is larger or smaller.
+
+  Accordingly, the value `Float.pi` has been changed from 0x1.921fb4p1
+  (3.141592502593994140625, the closest representable `Float` value smaller
+  than π) to 0x1.921fb6p1 (3.1415927410125732421875, the closest representable
+  `Float` value, which is slightly larger than π).
+
+## Swift 6.4
+
+* [SE-0522][]: Introduced the `@diagnose` declaration attribute for source-level
+  control over compiler warning behavior. `@diagnose(GroupID, as: error|warning|ignored)`
+  overrides diagnostic behavior for the specified warning group within the
+  lexical scope of the annotated declaration, relative to its enclosing scope.
+  An optional `reason:` parameter accepts a string literal for documentation.
+
+  ```swift
+  @diagnose(DeprecatedDeclaration, as: warning, reason: "Must maintain compatibility until end of release cycle")
+  func bridgeToLegacySystem() {
+    oldAPI() // warning: 'oldAPI()' is deprecated [#DeprecatedDeclaration]
+  }
+  ```
+
+  During the evolution process, this feature existed under the experimental
+  feature named `SourceWarningControl`.
+
+* The compiler API note `SwiftImportAs` now has support for always importing C structs as `OpaquePointer`. 
+  This can be used to unify the imported C pointer type in situations where the visibility of the struct might differ.
+  For example, the C `FILE` pointer in Android imports differently on API 23 compared to API 24 and above. We can unify that using the new API note:
+  
+  ```
+  ---
+  Name: _stdio
+  Tags:
+  - Name: __sFILE
+    SwiftImportAs: opaque_pointer
+  ```
+
+* When building modules using library evolution, Swift now uses module selectors in module interface files by default,
+  improving their robustness against name collisions and ambiguity. Compiler flags previously used to work around these
+  issues are disabled in this configuration and can now be removed. If necessary, you can disable this new behavior by
+  adding `-Xfrontend -disable-module-selectors-in-module-interface` to `OTHER_SWIFT_FLAGS`.
+
+* [SE-0493][]: `defer` statements now support `async` calls. The isolation of the body of the `defer` statement is always the same as the isolation of its enclosing scope.
+  
+  ```
+  func example() async {
+    let resource = getResource()
+    defer { await resource.cleanup() }
+    try resource.doSomething()
+  }
+  ```
+
+* [SE-0503][]:
+  Introduced the ability to define protocols with associated types that are `~Copyable` and/or 
+  `~Escapable`, which relaxes the requirement on types conforming to that protocol. In other words, types can 
+  now implement those associated-type requirements with types that may be noncopyable or nonescapable:
+
+  ```swift
+  protocol WritingInstrument {
+    associatedtype Eraser: ~Copyable
+  }
+  
+  struct Pencil: WritingInstrument {  
+    struct Eraser: ~Copyable {}
+  }
+   
+  struct Chalk: WritingInstrument {
+    struct Eraser {}
+  }
+  ```
+  
+  During the evolution process, a prototype version of this feature existed under the experimental feature
+  named `SuppressedAssociatedTypes`. That feature is now deprecated and is source-incompatible with the accepted
+  version detailed in SE-0503. If that experimental feature is in use, a warning will be emitted by the compiler with
+  information to help migrate.
+
+* [SE-0518][]:
+  Introduced `~Sendable` conformance syntax to explicitly suppress a conformance to `Sendable`,
+  which prevents automatic `Sendable` inference on types, and provides an alternative way
+  to mark types as non-`Sendable` without inheritance impact.
+
+  ```swift
+  // The `Base` type has been audited and determined to be non-`Sendable`, sub-classes
+  // can introduce non-`Sendable` mutable state or protect their state / make everything
+  // constant and thus may be marked as `Sendable`.
+  public class Base: ~Sendable {
+    // ...
+  }
+  ```
+
+* Throwing unstructured task initializers (`Task.init`, `Task.immediate`, `Task.detached`, etc) 
+  now use typed-throws and will warn if an operation is throwing and the result of the task is not
+  stored or ignored. This addresses a long standing issue where it was too easy to miss that an 
+  operation was throwing:
+
+  ```swift
+  Task { // Unstructured throwing task created by 'init(priority:operation:)' is unused [#NoUseUnstructuredThrowingTask]
+    try example()
+  }
+  Task { // no warning, as previously
+    example()
+  }
+  ```
+
+* Upcoming feature flag `ObjCAsyncBridgeImmediateTask` (enabled via
+  `-enable-upcoming-feature ObjCAsyncBridgeImmediateTask`) which opts into
+  using `Task.immediate` when bridging calls from Objective-C to Swift async functions.
+  `Task.immediate` has preferable scheduling guarantees as it does not incur an immediate hop
+  to the global executor, however this is a behavior change your application needs to verify
+  it can handle appropriately as it may violate previously invisible threading assumptions.
+
+* The checking for illegal forward references to local variables is now consistent regardless of
+  whether the reference appears in a closure. Previously the type-checker could incorrectly permit
+  forward references within a closure that it would reject outside of the closure, however this
+  is not something that can be supported in general in the type-checker. In most cases this should
+  have no impact since such invalid references would have already been rejected by later diagnostic
+  passes in the compiler. However there are a couple of cases that were previously legal that are
+  now illegal.
+
+  These include:
+
+  - `lazy` local variables with initializers that forward reference a local variable in a closure,
+    or local variables with attached macros that relocate the initializer into an accessor, e.g:
+
+    ```swift
+    func foo() {
+      lazy var x = { y } // error: use of local variable 'y' before its declaration
+      let y = 0
+    }
+    ```
+
+    ```swift
+    func foo() {
+      @LazyLikeMacro var x = { y } // error: use of local variable 'y' before its declaration
+      let y = 0
+    }
+    ```
+
+  - Forward references to local computed variables from a closure, e.g:
+
+    ```swift
+    func foo() {
+      var x = { y } // error: use of local variable 'y' before its declaration
+      var y: Int { 0 }
+    }
+    ```
+
+  Both cases were already invalid if there was no closure involved. These are now consistently
+  rejected.
+
+  This then allows for consistent shadowing behavior inside and outside of closures, allowing the
+  following previously illegal case to become legal:
+
+  ```swift
+  struct S {
+    var x: Int
+    func foo() {
+      // Already legal, both refer to `self.x`
+      let y = x
+      let x = x
+
+      let z = x // Refers to the local var.
+    }
+    func bar() {
+      // Both previously illegal, now both refer to `self.x`.
+      let y = { x }()
+      let x: Int = { x }()
+
+      let z = x // Still refers to the local var.
+    }
+  }
+  ```
+
+* To simplify writing cross-platform code for Apple platforms while adopting
+  new APIs, availability on macOS, iOS, tvOS, watchOS, and visionOS can now be
+  specified implicitly using `anyAppleOS` for operating system versions starting
+  with `26.0`:
+
+  ```swift
+  @available(anyAppleOS 26.0, *)
+  func functionAvailableOnVersion26() {
+    // ...
+  }
+
+  if #available(anyAppleOS 26.0, *) {
+    // Executes on macOS 26, iOS 26, watchOS 26, tvOS 26, and visionOS 26.
+    functionAvailableOnVersion26()
+  }
+  ```
+
+  If availability for a specific platform is specified simultaneously with
+  `anyAppleOS`, availability for the specific platform takes precedence when
+  building for that platform:
+
+  ```swift
+  if #available(anyAppleOS 26.0, macOS 26.4, *) {
+    // Executes on macOS 26.4 and version 26 of all other Apple OSes.
+  }
+  ```
+
+* [SE-0508][]:
+  Trailing closures syntax is now supported following array literals. This enables support for
+  calling `Array` and `Dictionary` trailing closure initializers using sugared type syntax:
+
+  ```swift
+  let value = [String] {
+    "a"
+  }
+
+  let value = [String: Int] {
+    (key: "a", value: 42)
+  }
+  ```
+
+* [SE-0504][]:
+  Introduced Task Cancellation Shields which temporarily prevent the observation of task
+  cancellation in a given scope. This functionality is intended for use with cleanup actions which
+  may otherwise not have run to completion (since their implementation may have been checking for
+  cancellation and returning early). It may also be used within `defer` blocks to conveniently
+  express such guaranteed-to-run-to-completion cleanups.
+
+  ```swift
+  Task.isCancelled // true
+  withTaskCancellationShield {
+    Task.isCancelled // false
+    cleanup() 
+  }
+  ```
+
+## Swift 6.3
+
+* [SE-0489][]:
+  When you encounter errors while encoding or decoding `Codable` types, the resulting error messages are now more human-readable thanks to improved `debugDescription` output.
+
+  Before:
+
+  `typeMismatch(Swift.String, Swift.DecodingError.Context(codingPath: [_CodingKey(stringValue: "Index 0", intValue: 0), CodingKeys(stringValue: "address", intValue: nil), CodingKeys(stringValue: "city", intValue: nil), CodingKeys(stringValue: "birds", intValue: nil), _CodingKey(stringValue: "Index 1", intValue: 1), CodingKeys(stringValue: "name", intValue: nil)], debugDescription: "Expected to decode String but found number instead.", underlyingError: nil))`
+
+  After:
+
+  `DecodingError.typeMismatch: expected value of type String. Path: [0].address.city.birds[1].name. Debug description: Expected to decode String but found number instead.`
+
+* The raw span accessor properties of `Span` and `MutableSpan` (`bytes` and
+  `mutableBytes`) as well as the two generic `append()` methods of
+  `OutputRawSpan` are newly marked with `@unsafe`. These changes are corrections
+  for omissions in the SE-0458, SE-0467 and SE-0485 proposals or their
+  implementations.
+
+  These `@unsafe` annotations are required because of a permissible compiler
+  optimization involving values of types that contain padding. When the compiler
+  stores such a value to addressable memory, it is free to skip any padding
+  bytes. This can potentially leave those bytes uninitialized. This optimization
+  is safe when the memory is only ever read as the same type as the value
+  stored. However, when reinterpreting the memory as raw bytes, the potentially
+  uninitialized bytes violate the prerequisite that `RawSpan` and
+  `MutableRawSpan` represent fully initialized memory. In the case of
+  `OutputRawSpan`, they violate the postcondition that the memory it has written
+  is fully initialized.
+
+  It is safe to use `bytes` when the `Element` type of `Span` or `MutableSpan`
+  has neither internal nor trailing padding bytes, as every byte is then known
+  to be initialized. The same constraint applies to the type parameter of
+  `OutputSpan.append(_:as:)`.
+
+  To safely use `MutableSpan`'s `mutableBytes`, an additional safety constraint
+  applies when the memory is to later be used again as `Element`. In that case,
+  the non-padding bytes of `Element` must allow every bit pattern to be
+  permissible in a valid value of `Element`.
+
+* [SE-0491][]:
+  You can now use a module selector to specify which module Swift should look inside to find a named declaration. A
+  module selector is written before the name it qualifies and consists of the module name and two colons (`::`):
+  
+  ```swift
+  // This type conforms to the `View` protocol from `SwiftUI`, even if other
+  // modules have also declared a type named `View`:
+  struct MyView: SwiftUI::View { ... }
+  ```
+  
+  A module selector can also be applied to the name of a member; this is helpful if extensions in other modules have
+  added an ambiguous overload:
+  
+  ```swift
+  // Calls the `data(using:)` method added by `Foundation`, even if other
+  // modules have added identical overloads of `data(using:)`.
+  let data = "a little bit of text".Foundation::data(using: .utf8)
+  ```
+  
+  When a module selector is used, Swift skips past any enclosing scopes and starts its search at the top level of the
+  module; this means that certain declarations, such as local variables and generic parameter types, cannot be found
+  with a module selector. Constraints in `where` clauses also cannot use a module selector to refer to an associated
+  type.
+  
+  Module selectors are primarily intended to be used when working around unavoidable conflicts, such as when two
+  modules you don't control both use the same name. API designs which force clients to use a module selector are not
+  recommended; it is usually better to rename a declaration instead. (19481048)
+
+* If you maintain a module built with Library Evolution, you can now configure Swift to use module selectors to improve
+  the robustness of its module interface file. This is especially helpful if your module declares a type with the same
+  name as the module itself. To opt in to this behavior, add the `-enable-module-selectors-in-module-interface` flag to
+  the `OTHER_SWIFT_FLAGS` build setting.
+
+* Concurrency-related APIs like `Task` and string-processing-related APIs like `Regex` can now be qualified by the name
+  `Swift`, just like other standard library APIs:
+  
+  ```swift
+  Swift.Task { ... }
+  func match(_ regex: Swift.Regex<(Substring)>) { ... }
+  ```
+  
+  The old `_Concurrency` and `_StringProcessing` names are still supported for backwards compatibility, and Embedded
+  Swift projects must still explicitly `import _Concurrency` to access concurrency APIs.
+
 ## Swift 6.2
+
+* [SE-0472][]:
+  Introduced new `Task.immediate` and `taskGroup.addImmediateTask` APIs, which allow a task to run "immediately" in the
+  calling context if its isolation is compatible with the enclosing one. This can be used to create tasks which execute 
+  without additional scheduling overhead, and allow for finer-grained control over where a task begins running.
+
+  The canonical example for using this new API is using an unstructured immediate task like this:
+  
+  ```swift
+  func synchronous() { // synchronous function
+  // executor / thread: "T1"
+  let task: Task<Void, Never> = Task.immediate {
+  // executor / thread: "T1"
+  guard keepRunning() else { return } // synchronous call (1)
+  
+      // executor / thread: "T1"
+      await noSuspension() // potential suspension point #1 // (2)
+      
+      // executor / thread: "T1"
+      await suspend() // potential suspension point #2 // (3), suspend, (5)
+      // executor / thread: "other"
+  }
+  
+  // (4) continue execution
+  // executor / thread: "T1"
+  }
+  ```
+
+* [SE-0371][]:
+  Actor and global actor annotated types may now declare a synchronous `isolated deinit`, which allows such deinitializer
+  to access actor isolated state while deinitializing the actor. This enables actor deinitializers to safely access
+  and shut down or close resources during an actors deinitialization, without explicitly resorting to unstructured 
+  concurrency tasks.
+
+  ```swift
+  class NonSendableAhmed { 
+    var state: Int = 0
+  }
+
+  @MainActor
+  class Maria {
+    let friend: NonSendableAhmed
+
+    init() {
+      self.friend = NonSendableAhmed()
+    }
+
+    init(sharingFriendOf otherMaria: Maria) {
+      // While the friend is non-Sendable, this initializer and
+      // and the otherMaria are isolated to the MainActor. That is,
+      // they share the same executor. So, it's OK for the non-Sendable value
+      // to cross between otherMaria and self.
+      self.friend = otherMaria.friend
+    }
+    
+    isolated deinit {
+      // Used to be a potential data race. Now, deinit is also
+      // isolated on the MainActor, so this code is perfectly
+      // correct.
+      friend.state += 1
+    }
+  }
+    
+  func example() async {
+    let m1 = await Maria()
+    let m2 = await Maria(sharingFriendOf: m1)
+    doSomething(m1, m2)
+  }
+  ```
+
+* [SE-0469][]:
+  Swift concurrency tasks (both unstructured and structured, via the TaskGroup `addTask` APIs) may now be given 
+  human-readable names, which can be used to support debugging and identifying tasks.
+
+  ```swift
+  let getUsers = Task("Get Users for \(accountID)") {
+    await users.get(accountID)
+  }
+  ```
+
+* [SE-0462][]:
+  Task priority escalation may now be explicitly caused to a `Task`, as well as reacted to using the new task priority escalation handlers:      
+
+  ```swift
+  // priority: low
+  // priority: high!
+  await withTaskPriorityEscalationHandler {
+  await work()
+  } onPriorityEscalated: { oldPriority, newPriority in // may not be triggered if ->high escalation happened before handler was installed
+  // do something
+  }
+  ```
+* [SE-0461][]:
+  Nonisolated asynchronous functions may now execute on the calling actor, when the upcoming feature `NonisolatedNonsendingByDefault`
+  is enabled, or when explicitly opted-into using the `nonisolated(nonsending)` keywords. This allows for fine grained control
+  over where nonisolated asynchronous functions execute, and allows for the default behavior of their execution to be changed
+  from always executing on the global concurrent pool, to the calling actor, which can yield noticeable performance improvements 
+  thanks to less executor hopping when nonisolated and isolated code is invoked in sequence. 
+  
+  This also allows for safely using asynchronous functions on non-sendable types from actors, like so:
+
+  ```swift
+  class NotSendable {
+    func performSync() { ... }
+
+    nonisolated(nonsending)
+    func performAsync() async { ... }
+  }
+
+  actor MyActor {
+    let x: NotSendable
+
+    func call() async {
+      x.performSync() // okay
+
+      await x.performAsync() // okay
+    }
+  }
+  ```
 
 * The Swift compiler no longer diagnoses references to declarations that are
   potentially unavailable because the platform version might not be new enough
@@ -3749,7 +4398,7 @@ concurrency checking.
 
 * The C `long double` type is now imported as `Float80` on i386 and x86_64
   macOS and Linux. The tgmath functions in the Darwin and glibc modules now
-  support `Float80` as well as `Float` and `Double`. Several tgmath
+  support `Float80` as well as `Float` and `Double`. Several tgmath
   functions have been made generic over `[Binary]FloatingPoint` so that they
   will automatically be available for any conforming type.
 
@@ -10756,6 +11405,7 @@ using the `.dynamicType` member to retrieve the type of an expression should mig
 [SE-0365]: <https://github.com/apple/swift-evolution/blob/main/proposals/0365-implicit-self-weak-capture.md>
 [SE-0366]: <https://github.com/apple/swift-evolution/blob/main/proposals/0366-move-function.md>
 [SE-0370]: <https://github.com/apple/swift-evolution/blob/main/proposals/0370-pointer-family-initialization-improvements.md>
+[SE-0371]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0371-isolated-synchronous-deinit.md
 [SE-0376]: <https://github.com/apple/swift-evolution/blob/main/proposals/0376-function-back-deployment.md>
 [SE-0377]: <https://github.com/apple/swift-evolution/blob/main/proposals/0377-parameter-ownership-modifiers.md>
 [SE-0380]: <https://github.com/apple/swift-evolution/blob/main/proposals/0380-if-switch-expressions.md>
@@ -10787,7 +11437,25 @@ using the `.dynamicType` member to retrieve the type of an expression should mig
 [SE-0442]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0442-allow-taskgroup-childtaskresult-type-to-be-inferred.md
 [SE-0444]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0444-member-import-visibility.md
 [SE-0458]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0458-strict-memory-safety.md
+[SE-0461]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0461-async-function-isolation.md
+[SE-0462]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0462-task-priority-escalation-apis.md
+[SE-0469]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0469-task-names.md
 [SE-0470]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0470-isolated-conformances.md
+[SE-0472]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0472-task-start-synchronously-on-caller-context.md
+[SE-0478]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0478-default-isolation-typealias.md
+[SE-0491]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0491-module-selectors.md
+[SE-0489]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0489-codable-error-printing.md
+[SE-0493]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0493-defer-async.md
+[SE-0503]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0503-suppressed-associated-types.md
+[SE-0504]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0504-task-cancellation-shields.md
+[SE-0508]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0508-array-expression-trailing-closures.md
+[SE-0518]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0518-tilde-sendable.md
+[SE-0522]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0522-source-warning-control.md
+[SE-0526]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0526-deadline.md
+[SE-0551]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0551-span-of-one.md
+[SE-0552]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0552-float-pi-rounding.md
+[SE-0558]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0558-mutablespan-bulk-updates.md
+[SE-0564]: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0564-split-continuations.md
 [#64927]: <https://github.com/apple/swift/issues/64927>
 [#42697]: <https://github.com/apple/swift/issues/42697>
 [#42728]: <https://github.com/apple/swift/issues/42728>
@@ -10832,4 +11500,6 @@ using the `.dynamicType` member to retrieve the type of an expression should mig
 [#70065]: <https://github.com/apple/swift/pull/70065>
 [#71075]: <https://github.com/apple/swift/pull/71075>
 [#78389]: <https://github.com/swiftlang/swift/pull/78389>
+[#88082]: <https://github.com/swiftlang/swift/pull/88082>
+[#94769]: <https://github.com/swiftlang/swift/pull/94769>
 [swift-syntax]: https://github.com/apple/swift-syntax

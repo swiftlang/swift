@@ -29,10 +29,7 @@
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/ClangImporter/ClangModule.h"
-#include "swift/Parse/Lexer.h"
-#include "llvm/Support/Compiler.h"
 
 using namespace swift;
 using namespace namelookup;
@@ -68,8 +65,7 @@ const ASTScopeImpl *ASTScopeImpl::findStartingScopeForLookup(
   if (actualSF != sourceFile)
     fileScope = actualSF->getScope().impl;
 
-  const auto *innermost = fileScope->findInnermostEnclosingScope(
-      sourceFile->getParentModule(), loc, nullptr);
+  const auto *innermost = fileScope->findInnermostEnclosingScope(loc, nullptr);
   ASTScopeAssert(innermost->getWasExpanded(),
                  "If looking in a scope, it must have been expanded.");
 
@@ -77,23 +73,22 @@ const ASTScopeImpl *ASTScopeImpl::findStartingScopeForLookup(
 }
 
 ASTScopeImpl *
-ASTScopeImpl::findInnermostEnclosingScope(ModuleDecl *parentModule,
-                                          SourceLoc loc,
+ASTScopeImpl::findInnermostEnclosingScope(SourceLoc loc,
                                           NullablePtr<raw_ostream> os) {
-  return findInnermostEnclosingScopeImpl(parentModule, loc, os,
-                                         getSourceManager(), getScopeCreator());
+  return findInnermostEnclosingScopeImpl(loc, os, getSourceManager(),
+                                         getScopeCreator());
 }
 
 ASTScopeImpl *ASTScopeImpl::findInnermostEnclosingScopeImpl(
-    ModuleDecl *parentModule, SourceLoc loc, NullablePtr<raw_ostream> os,
-    SourceManager &sourceMgr, ScopeCreator &scopeCreator) {
+    SourceLoc loc, NullablePtr<raw_ostream> os, SourceManager &sourceMgr,
+    ScopeCreator &scopeCreator) {
   if (!getWasExpanded())
     expandAndBeCurrent(scopeCreator);
-  auto child = findChildContaining(parentModule, loc, sourceMgr);
+  auto child = findChildContaining(loc, sourceMgr);
   if (!child)
     return this;
-  return child.get()->findInnermostEnclosingScopeImpl(parentModule, loc, os,
-                                                      sourceMgr, scopeCreator);
+  return child.get()->findInnermostEnclosingScopeImpl(loc, os, sourceMgr,
+                                                      scopeCreator);
 }
 
 /// If the \p loc is in a new buffer but \p range is not, consider the location
@@ -111,8 +106,7 @@ static SourceLoc translateLocForReplacedRange(SourceManager &sourceMgr,
 }
 
 NullablePtr<ASTScopeImpl>
-ASTScopeImpl::findChildContaining(ModuleDecl *parentModule,
-                                  SourceLoc loc,
+ASTScopeImpl::findChildContaining(SourceLoc loc,
                                   SourceManager &sourceMgr) const {
   if (loc.isInvalid())
     return nullptr;
@@ -378,10 +372,10 @@ bool CaseLabelItemScope::lookupLocalsOrMembers(DeclConsumer consumer) const {
 }
 
 bool CaseStmtBodyScope::lookupLocalsOrMembers(DeclConsumer consumer) const {
-  for (auto *var : stmt->getCaseBodyVariablesOrEmptyArray())
+  for (auto *var : stmt->getCaseBodyVariables()) {
     if (consumer.consume({var}))
-        return true;
-
+      return true;
+  }
   return false;
 }
 
@@ -412,7 +406,12 @@ bool FunctionBodyScope::lookupLocalsOrMembers(
 
 bool SpecializeAttributeScope::lookupLocalsOrMembers(
     DeclConsumer consumer) const {
-  if (auto *params = whatWasSpecialized->getGenericParams())
+  // For an extension, the generic parameters of every enclosing type, not just
+  // the innermost one, e.g. 'T' and 'U' for 'extension Outer.Inner': its scope
+  // is outside the extended type, so no parent scope provides them.
+  bool isExtension = isa<ExtensionDecl>(whatWasSpecialized);
+  for (auto *params = whatWasSpecialized->getGenericParams(); params;
+       params = isExtension ? params->getOuterParameters() : nullptr)
     for (auto *param : params->getParams())
       if (consumer.consume({param}))
         return true;
@@ -536,7 +535,11 @@ NominalTypeScope::getLookupLimitForDecl() const {
 
   // Otherwise, nominals can be nested inside anything but a ProtocolDecl.
   return ancestorWithDeclSatisfying(
-      [&](const Decl *const d) { return isa<ProtocolDecl>(d); });
+      [&](const Decl *const d) -> bool {
+        if (auto *dc = dyn_cast<DeclContext>(d))
+          return dc->getSelfProtocolDecl();
+        return false;
+      });
 }
 
 NullablePtr<const ASTScopeImpl> ExtensionScope::getLookupLimitForDecl() const {
@@ -596,8 +599,7 @@ llvm::SmallVector<LabeledStmt *, 4>
 ASTScopeImpl::lookupLabeledStmts(SourceFile *sourceFile, SourceLoc loc) {
   // Find the innermost scope from which to start our search.
   auto *const fileScope = sourceFile->getScope().impl;
-  const auto *innermost = fileScope->findInnermostEnclosingScope(
-      sourceFile->getParentModule(), loc, nullptr);
+  const auto *innermost = fileScope->findInnermostEnclosingScope(loc, nullptr);
   ASTScopeAssert(innermost->getWasExpanded(),
                  "If looking in a scope, it must have been expanded.");
 
@@ -625,8 +627,7 @@ std::pair<CaseStmt *, CaseStmt *> ASTScopeImpl::lookupFallthroughSourceAndDest(
     SourceFile *sourceFile, SourceLoc loc) {
   // Find the innermost scope from which to start our search.
   auto *const fileScope = sourceFile->getScope().impl;
-  const auto *innermost = fileScope->findInnermostEnclosingScope(
-      sourceFile->getParentModule(), loc, nullptr);
+  const auto *innermost = fileScope->findInnermostEnclosingScope(loc, nullptr);
   ASTScopeAssert(innermost->getWasExpanded(),
                  "If looking in a scope, it must have been expanded.");
 
@@ -660,8 +661,7 @@ void ASTScopeImpl::lookupEnclosingMacroScope(
     return;
 
   auto *fileScope = sourceFile->getScope().impl;
-  auto *scope = fileScope->findInnermostEnclosingScope(
-      sourceFile->getParentModule(), loc, nullptr);
+  auto *scope = fileScope->findInnermostEnclosingScope(loc, nullptr);
   do {
     if (auto expansionScope = dyn_cast<MacroExpansionDeclScope>(scope)) {
       auto *expansionDecl = expansionScope->decl;
@@ -692,8 +692,7 @@ lookupEnclosingABIAttributeScope(SourceFile *sourceFile, SourceLoc loc) {
     return nullptr;
 
   auto *fileScope = sourceFile->getScope().impl;
-  auto *scope = fileScope->findInnermostEnclosingScope(
-      sourceFile->getParentModule(), loc, nullptr);
+  auto *scope = fileScope->findInnermostEnclosingScope(loc, nullptr);
   do {
     if (auto abiAttrScope = dyn_cast<ABIAttributeScope>(scope)) {
       return abiAttrScope->attr;
@@ -726,7 +725,7 @@ static CatchNode getCatchNode(const ASTScopeImpl *scope) {
 /// Check whether the given location precedes the start of the catch location
 /// despite being technically within the catch node's source range.
 static bool locationIsPriorToStartOfCatchScope(SourceLoc loc, CatchNode node) {
-  auto closure = node.dyn_cast<ClosureExpr *>();
+  auto closure = dyn_cast<ClosureExpr *>(node);
   if (!closure)
     return false;
 
@@ -744,8 +743,7 @@ CatchNode ASTScopeImpl::lookupCatchNode(ModuleDecl *module, SourceLoc loc) {
     return nullptr;
 
   auto *fileScope = sourceFile->getScope().impl;
-  const auto *innermost = fileScope->findInnermostEnclosingScope(
-      module, loc, nullptr);
+  const auto *innermost = fileScope->findInnermostEnclosingScope(loc, nullptr);
   ASTScopeAssert(innermost->getWasExpanded(),
                  "If looking in a scope, it must have been expanded.");
 

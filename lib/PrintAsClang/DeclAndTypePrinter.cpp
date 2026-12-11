@@ -22,6 +22,7 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTVisitor.h"
+#include "swift/AST/Attr.h"
 #include "swift/AST/ClangSwiftTypeCorrespondence.h"
 #include "swift/AST/Comment.h"
 #include "swift/AST/ConformanceLookup.h"
@@ -37,6 +38,7 @@
 #include "swift/AST/TypeVisitor.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/TaggedUnion.h"
 #include "swift/IDE/CommentConversion.h"
 #include "swift/IRGen/IRABIDetailsProvider.h"
 #include "swift/IRGen/Linking.h"
@@ -50,14 +52,14 @@
 #include "clang/AST/DeclObjC.h"
 #include "clang/Basic/CharInfo.h"
 #include "clang/Basic/SourceManager.h"
-#include "llvm/Support/Casting.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace swift;
 using namespace swift::objc_translation;
 
 static bool isNSObjectOrAnyHashable(ASTContext &ctx, Type type) {
-  if (auto classDecl = type->getClassOrBoundGenericClass()) {
+  if (auto classDecl = type->getClassDecl()) {
     return classDecl->getName()
              == ctx.getSwiftId(KnownFoundationEntity::NSObject) &&
            classDecl->getModuleContext()->getName() == ctx.Id_ObjectiveC;
@@ -133,7 +135,11 @@ class DeclAndTypePrinter::Implementation
   DeclAndTypePrinter &owningPrinter;
   OutputLanguageMode outputLang;
 
-  SmallVector<const FunctionType *, 4> openFunctionTypes;
+  /// A part of a C declarator that has to be printed after the declared name
+  /// (if any): the parameter list of a function type, or the dimensions of the
+  /// array that a pointer points to.
+  using Declarator = TaggedUnion<FunctionType *, SmallVector<uint64_t, 2>>;
+  SmallVector<Declarator, 4> openDeclarators;
 
   ASTContext &getASTContext() const {
     return owningPrinter.M.getASTContext();
@@ -185,14 +191,14 @@ public:
     os << "@end\n\n";
   }
 
-  bool shouldInclude(const ValueDecl *VD) {
-    return owningPrinter.shouldInclude(VD);
+  bool shouldInclude(const ValueDecl *VD,
+                     bool isImportedInheritedMember = false) {
+    return owningPrinter.shouldInclude(VD, isImportedInheritedMember);
   }
 
   bool isEmptyExtensionDecl(const ExtensionDecl *ED) {
     auto members = ED->getAllMembers();
-    auto hasMembers = std::any_of(members.begin(), members.end(),
-                                  [this](const Decl *D) -> bool {
+    auto hasMembers = llvm::any_of(members, [this](const Decl *D) -> bool {
       if (auto VD = dyn_cast<ValueDecl>(D))
         if (shouldInclude(VD))
           return true;
@@ -200,10 +206,9 @@ public:
     });
 
     auto protocols = ED->getLocalProtocols(ConformanceLookupKind::OnlyExplicit);
-    auto hasProtocols = std::any_of(protocols.begin(), protocols.end(),
-                                    [this](const ProtocolDecl *PD) -> bool {
-      return shouldInclude(PD);
-    });
+    auto hasProtocols = llvm::any_of(
+        protocols,
+        [this](const ProtocolDecl *PD) -> bool { return shouldInclude(PD); });
 
     return (!hasMembers && !hasProtocols);
   }
@@ -252,8 +257,7 @@ private:
 
   /// Prints the members of a class, extension, or protocol.
   template <bool AllowDelayed = false, typename R>
-  void printMembers(R &&members) {
-    CxxEmissionScopeRAII cxxScopeRAII(owningPrinter);
+  void printMembers(R &&members, ClassDecl *classDecl = nullptr) {
     // Using statements for nested types.
     if (outputLang == OutputLanguageMode::Cxx) {
       for (const Decl *member : members) {
@@ -267,6 +271,7 @@ private:
       }
     }
     bool protocolMembersOptional = false;
+    SmallVector<const ValueDecl *, 4> delayedCxxMembers;
     for (const Decl *member : members) {
       auto VD = dyn_cast<ValueDecl>(member);
       if (!VD || !shouldInclude(VD) || isa<TypeDecl>(VD))
@@ -274,9 +279,11 @@ private:
       if (isa<AccessorDecl>(VD))
         continue;
       if (!AllowDelayed && owningPrinter.objcDelayedMembers.count(VD)) {
-        os << "// '" << VD->getName()
-           << ((outputLang == OutputLanguageMode::Cxx) ? "' cannot be printed\n"
-                                                       : "' below\n");
+        if (outputLang == OutputLanguageMode::Cxx) {
+          delayedCxxMembers.push_back(VD);
+          continue;
+        }
+        os << "// '" << VD->getName() << "' below\n";
         continue;
       }
       if (VD->getAttrs().hasAttribute<OptionalAttr>() !=
@@ -285,6 +292,54 @@ private:
         os << (protocolMembersOptional ? "@optional\n" : "@required\n");
       }
       ASTVisitor::visit(const_cast<ValueDecl*>(VD));
+    }
+    // Preserve existing overloads before adding members that previously could
+    // not be printed because they referenced a same-module generic type.
+    if (!delayedCxxMembers.empty()) {
+      if (classDecl)
+        preserveInheritedFunctionNames(classDecl);
+      printMembers</*AllowDelayed=*/true>(delayedCxxMembers);
+    }
+  }
+
+  void preserveInheritedFunctionNames(ClassDecl *classDecl) {
+    auto &scope = owningPrinter.getCxxDeclEmissionScope();
+    auto preserveName = [&](StringRef name) {
+      // Existing local members already hide inherited overloads of this name.
+      if (!scope.emittedFunctionOverloads.count(name))
+        scope.inheritedFunctionNamesToPreserve.insert(name);
+    };
+    for (auto *base = classDecl->getSuperclassDecl(); base;
+         base = base->getSuperclassDecl()) {
+      for (auto *member : base->getAllMembers()) {
+        auto *VD = dyn_cast<ValueDecl>(member);
+        if (!VD ||
+            !shouldInclude(VD, /*isImportedInheritedMember=*/
+                           VD->getModuleContext() != &owningPrinter.M) ||
+            owningPrinter.objcDelayedMembers.count(VD))
+          continue;
+        // Conservatively preserve exposable inherited names, including those
+        // whose signatures might subsequently be declined by ABI printing.
+        if (auto *AFD = dyn_cast<AbstractFunctionDecl>(VD)) {
+          if (!isa<AccessorDecl>(AFD) && !isa<DestructorDecl>(AFD) &&
+              !AFD->isOperator())
+            preserveName(cxx_translation::getNameForCxx(AFD));
+        } else if (auto *var = dyn_cast<VarDecl>(VD)) {
+          for (auto kind : {AccessorKind::Get, AccessorKind::Set}) {
+            if (auto *accessor = var->getOpaqueAccessor(kind)) {
+              auto *methodTy =
+                  accessor->getMethodInterfaceType()->castTo<FunctionType>();
+              auto resultTy = getForeignResultType(
+                  accessor, methodTy, accessor->getForeignAsyncConvention(),
+                  accessor->getForeignErrorConvention());
+              preserveName(remapPropertyName(accessor, resultTy));
+            }
+          }
+        } else if (auto *subscript = dyn_cast<SubscriptDecl>(VD)) {
+          if (subscript->isInstanceMember())
+            preserveName("operator[]");
+        }
+      }
     }
   }
 
@@ -373,7 +428,12 @@ private:
     if (outputLang == OutputLanguageMode::Cxx) {
       // FIXME: Non objc class.
       ClangClassTypePrinter(os).printClassTypeDecl(
-          CD, [&]() { printMembers(CD->getAllMembers()); }, owningPrinter);
+          CD,
+          [&]() {
+            CxxEmissionScopeRAII cxxScopeRAII(owningPrinter);
+            printMembers(CD->getAllMembers(), CD);
+          },
+          owningPrinter);
       recordEmittedDeclInCurrentCxxLexicalScope(CD);
       return;
     }
@@ -426,6 +486,7 @@ private:
     printer.printValueTypeDecl(
         SD, /*bodyPrinter=*/
         [&]() {
+          CxxEmissionScopeRAII cxxScopeRAII(owningPrinter);
           printMembers(SD->getAllMembers());
           for (const auto *ed :
                owningPrinter.interopContext.getExtensionsForNominalType(SD)) {
@@ -488,6 +549,29 @@ private:
     return false;
   }
 
+  /// Whether instances of this type can be copied with memcpy.
+  bool isTriviallyCopyable(const NominalTypeDecl *objectTypeDecl,
+                           OptionalTypeKind optKind) {
+    if (!objectTypeDecl)
+      return false;
+    // Typed pointers are printed as C pointers, and an optional one as a
+    // nullable C pointer.
+    auto &ctx = objectTypeDecl->getASTContext();
+    bool isTypedPointer = objectTypeDecl == ctx.getUnsafePointerDecl() ||
+                          objectTypeDecl == ctx.getUnsafeMutablePointerDecl();
+    auto knownCxxTypeInfo =
+        owningPrinter.typeMapping.getKnownCxxTypeInfo(objectTypeDecl);
+    // An optional payload bridges to a Swift `Optional` wrapper, unless the
+    // wrapped type maps to a nullable C++ type (e.g. a pointer), in which case
+    // the optionality is folded into that trivial representation.
+    bool resultIsSwiftOptional =
+        optKind != OTK_None && !isTypedPointer &&
+        !(knownCxxTypeInfo && knownCxxTypeInfo->canBeNullable);
+    if (resultIsSwiftOptional)
+      return false;
+    return isTypedPointer || knownCxxTypeInfo || isClangPOD(objectTypeDecl);
+  }
+
   void visitEnumDeclCxx(EnumDecl *ED) {
     assert(owningPrinter.outputLang == OutputLanguageMode::Cxx);
 
@@ -544,9 +628,12 @@ private:
       auto associatedValueList = elementDecl->getParameterList();
       // TODO: add tuple type support
       if (!elementDecl->hasAssociatedValues() ||
-          associatedValueList->size() > 1) {
+          associatedValueList->size() != 1) {
         return;
       }
+      // Projecting the payload out of a borrowed enum needs a copy of it.
+      if (cxx_translation::isNoncopyableValueTypeExposableToCxx(ED))
+        return;
       auto paramType = associatedValueList->front()->getInterfaceType();
 
       std::string declName, defName, name;
@@ -596,23 +683,20 @@ private:
             Type objectType;
             OptionalTypeKind optKind;
             std::tie(objectType, optKind) = getObjectTypeAndOptionality(
-                paramType->getNominalOrBoundGenericNominal(), paramType);
-            auto objectTypeDecl = objectType->getNominalOrBoundGenericNominal();
+                paramType->getNominalDecl(), paramType);
+            auto objectTypeDecl = objectType->getNominalDecl();
             assert(objectTypeDecl != nullptr || paramType->isOptional());
 
-            if (objectTypeDecl &&
-                (owningPrinter.typeMapping.getKnownCxxTypeInfo(
-                     objectTypeDecl) ||
-                 isClangPOD(objectTypeDecl))) {
+            if (isTriviallyCopyable(objectTypeDecl, optKind)) {
               outOfLineOS << "    " << types[paramType] << " result;\n";
               outOfLineOS << "    "
                              "memcpy(&result, payloadFromDestruction, "
                              "sizeof(result));\n";
               outOfLineOS << "    return result;\n  ";
             } else {
-              bool isOptional = false;
+              bool isOptional = optKind != OTK_None;
               if (!objectTypeDecl) {
-                objectTypeDecl = paramType->getNominalOrBoundGenericNominal();
+                objectTypeDecl = paramType->getNominalDecl();
                 isOptional = true;
               }
               outOfLineOS << "    return swift::";
@@ -708,6 +792,8 @@ private:
             [&](auto &types) {
               auto *ED = elementDecl->getParentEnum();
               // Printing function body
+              StringRef resultStorage = "::swift::_impl::ValueTypeStorage::"
+                                        "getUninitializedStorage(result)";
               outOfLineOS << "    auto result = ";
               outOfLineSyntaxPrinter.printNominalTypeQualifier(
                   ED, ED->getModuleContext());
@@ -726,9 +812,8 @@ private:
                                     << cxx_synthesis::getCxxImplNamespaceName()
                                     << "::_impl_RefCountedClass::"
                                        "copyOpaquePointer(val);\n";
-                        outOfLineOS
-                            << "    memcpy(result._getOpaquePointer(), &ptr, "
-                               "sizeof(ptr));\n";
+                        outOfLineOS << "    memcpy(" << resultStorage
+                                    << ", &ptr, sizeof(ptr));\n";
                         outOfLineOS << "} else if constexpr (::swift::"
                                     << cxx_synthesis::getCxxImplNamespaceName()
                                     << "::isValueType<" << type << ">) {\n";
@@ -744,8 +829,8 @@ private:
                                     << "::";
                         outOfLineOS << cxx_synthesis::getCxxImplNamespaceName();
                         outOfLineOS << "::implClassFor<" << type;
-                        outOfLineOS << ">::type::initializeWithTake(result._"
-                                       "getOpaquePointer(), ";
+                        outOfLineOS << ">::type::initializeWithTake("
+                                    << resultStorage << ", ";
                         outOfLineOS << cxx_synthesis::getCxxSwiftNamespaceName()
                                     << "::";
                         outOfLineOS << cxx_synthesis::getCxxImplNamespaceName();
@@ -753,9 +838,8 @@ private:
                         outOfLineOS << ">::type::getOpaquePointer(*valCopy)";
                         outOfLineOS << ");\n";
                         outOfLineOS << "} else {\n";
-                        outOfLineOS
-                            << "    memcpy(result._getOpaquePointer(), &val, "
-                               "sizeof(val));\n";
+                        outOfLineOS << "    memcpy(" << resultStorage
+                                    << ", &val, sizeof(val));\n";
                         outOfLineOS << "}\n";
                       });
                 } else {
@@ -766,26 +850,23 @@ private:
                       DeclAndTypePrinter::getObjectTypeAndOptionality(
                           ED, paramType);
                   auto objectTypeDecl =
-                      objectType->getNominalOrBoundGenericNominal();
+                      objectType->getNominalDecl();
                   assert(objectTypeDecl != nullptr || paramType->isOptional());
 
-                  if (objectTypeDecl &&
-                      (owningPrinter.typeMapping.getKnownCxxTypeInfo(
-                           objectTypeDecl) ||
-                       isClangPOD(objectTypeDecl))) {
-                    outOfLineOS
-                        << "    memcpy(result._getOpaquePointer(), &val, "
-                           "sizeof(val));\n";
-                  } else if (isa_and_nonnull<ClassDecl>(objectTypeDecl)) {
+                  if (isTriviallyCopyable(objectTypeDecl, optKind)) {
+                    outOfLineOS << "    memcpy(" << resultStorage
+                                << ", &val, sizeof(val));\n";
+                  } else if (optKind == OTK_None &&
+                             isa_and_nonnull<ClassDecl>(objectTypeDecl)) {
                     outOfLineOS
                         << "    auto op = swift::"
                         << cxx_synthesis::getCxxImplNamespaceName()
                         << "::_impl_RefCountedClass::copyOpaquePointer(val);\n";
-                    outOfLineOS << "    memcpy(result._getOpaquePointer(), "
-                                   "&op, sizeof(op));\n";
+                    outOfLineOS << "    memcpy(" << resultStorage
+                                << ", &op, sizeof(op));\n";
                   } else {
                     objectTypeDecl =
-                        paramType->getNominalOrBoundGenericNominal();
+                        paramType->getNominalDecl();
                     outOfLineOS << "    alignas(";
                     owningPrinter.printTypeName(
                         outOfLineOS, paramType,
@@ -808,8 +889,8 @@ private:
                     owningPrinter.printTypeName(
                         outOfLineOS, paramType,
                         elementDecl->getParentEnum()->getModuleContext());
-                    outOfLineOS << ">::type::initializeWithTake(result._"
-                                   "getOpaquePointer(), ";
+                    outOfLineOS << ">::type::initializeWithTake("
+                                << resultStorage << ", ";
                     outOfLineOS << cxx_synthesis::getCxxSwiftNamespaceName()
                                 << "::";
                     outOfLineOS << cxx_synthesis::getCxxImplNamespaceName();
@@ -922,6 +1003,7 @@ private:
           os << "  }\n"; // operator cases()'s closing bracket
           os << "\n";
 
+          CxxEmissionScopeRAII cxxScopeRAII(owningPrinter);
           printMembers(ED->getAllMembers());
 
           for (const auto *ext :
@@ -973,7 +1055,7 @@ private:
       }
 
       // Print the raw values, even the ones that we synthesize.
-      auto *ILE = cast<IntegerLiteralExpr>(Elt->getStructuralRawValueExpr());
+      auto *ILE = cast<IntegerLiteralExpr>(Elt->getRawValueExpr());
       os << " = ";
       if (ILE->isNegative())
         os << "-";
@@ -1037,9 +1119,6 @@ private:
 
   /// Returns true if \p clangTy is the typedef for NSUInteger.
   bool isNSUInteger(clang::QualType clangTy) {
-    if (const auto* elaboratedTy = dyn_cast<clang::ElaboratedType>(clangTy)) {
-      clangTy = elaboratedTy->desugar();
-    }
     const auto *typedefTy = dyn_cast<clang::TypedefType>(clangTy);
     if (!typedefTy)
       return false;
@@ -1094,36 +1173,71 @@ private:
            sel.getSelectorPieces().front().str() == "init";
   }
 
+  /// Returns the C++ parameter type strings for a function as they would
+  /// appear in the C++ inline thunk signature.
+  llvm::SmallVector<std::string, 4>
+  getCxxParamTypes(const AbstractFunctionDecl *funcDecl) const {
+    llvm::SmallVector<std::string, 4> result;
+    auto *params = funcDecl->getParameters();
+    if (!params)
+      return result;
+    auto *emittedModule = funcDecl->getModuleContext();
+    for (auto *param : *params) {
+      auto type = param->getInterfaceType();
+      // In C++ different integer types have different bitwidths. To
+      // avoid producing redefinition errors, we are conservative with
+      // these types and consider all integral types the same.
+      if (type->isStdlibInteger()) {
+        result.push_back("int");
+      } else {
+        std::string typeStr;
+        llvm::raw_string_ostream typeOS(typeStr);
+        owningPrinter.printTypeName(typeOS, type, emittedModule);
+        result.push_back(std::move(typeStr));
+      }
+    }
+    return result;
+  }
+
+  bool canPrintInheritedFunctionName(const AbstractFunctionDecl *funcDecl,
+                                     StringRef cxxName) const {
+    auto &scope = owningPrinter.getCxxDeclEmissionScope();
+    if (!scope.inheritedFunctionNamesToPreserve.count(cxxName))
+      return true;
+    scope.additionalUnrepresentableDeclarations.insert(
+        {funcDecl,
+         "A newly printable member would hide an inherited C++ name"});
+    return false;
+  }
+
   /// Returns true if the given function overload is safe to emit in the current
-  /// C++ lexical scope.
-  bool canPrintOverloadOfFunction(const AbstractFunctionDecl *funcDecl) const {
+  /// C++ lexical scope. If \p cxxNameOverride is non-empty, it is used as the
+  /// C++ function name instead of the default name derived from the
+  /// declaration.
+  bool
+  canPrintOverloadOfFunction(const AbstractFunctionDecl *funcDecl,
+                             StringRef cxxNameOverride = StringRef()) const {
     assert(outputLang == OutputLanguageMode::Cxx);
     auto &overloads =
         owningPrinter.getCxxDeclEmissionScope().emittedFunctionOverloads;
-    auto cxxName = cxx_translation::getNameForCxx(funcDecl);
-    auto overloadIt = overloads.find(cxxName);
-    if (overloadIt == overloads.end()) {
-      overloads.insert(std::make_pair(
-          cxxName,
-          llvm::SmallVector<const AbstractFunctionDecl *>({funcDecl})));
-      return true;
-    }
-    auto selfArity =
-        funcDecl->getParameters() ? funcDecl->getParameters()->size() : 0;
-    for (const auto *overload : overloadIt->second) {
-      auto arity =
-          overload->getParameters() ? overload->getParameters()->size() : 0;
-      // Avoid printing out an overload with the same and arity, as that might
-      // be an ambiguous overload on the C++ side.
-      // FIXME: we should take types into account, not all overloads with the
-      // same arity are ambiguous in C++.
-      if (selfArity == arity) {
+    auto cxxName = cxxNameOverride.empty()
+                       ? cxx_translation::getNameForCxx(funcDecl)
+                       : cxxNameOverride;
+    if (!canPrintInheritedFunctionName(funcDecl, cxxName))
+      return false;
+    auto paramTypes = getCxxParamTypes(funcDecl);
+    auto &overloadList = overloads[cxxName];
+    for (const auto &overload : overloadList) {
+      if (overload.cxxParamTypes == paramTypes) {
         owningPrinter.getCxxDeclEmissionScope()
-            .additionalUnrepresentableDeclarations.push_back(funcDecl);
+            .additionalUnrepresentableDeclarations.insert(
+                {funcDecl,
+                 "An overload with the same C++ parameter types already "
+                 "exists"});
         return false;
       }
     }
-    overloadIt->second.push_back(funcDecl);
+    overloadList.push_back({funcDecl, std::move(paramTypes)});
     return true;
   }
 
@@ -1131,6 +1245,11 @@ private:
                                      bool isClassMethod,
                                      bool isNSUIntegerSubscript = false,
                                      const SubscriptDecl *SD = nullptr) {
+    // Members are filtered on their storage, which can be valid while its
+    // accessor is not, e.g. after parse errors. An accessor's isInvalid() only
+    // consults its interface type once computed, so compute it here.
+    if (AFD->getInterfaceType()->hasError() || AFD->isInvalid())
+      return;
     std::optional<ForeignAsyncConvention> asyncConvention =
         AFD->getForeignAsyncConvention();
     std::optional<ForeignErrorConvention> errorConvention =
@@ -1166,8 +1285,29 @@ private:
         if (!dispatchInfo)
           return;
       }
-      // FIXME: handle getters/setters ambiguities here too.
-      if (!isa<AccessorDecl>(AFD)) {
+      // Check for naming conflicts between accessors and explicit methods
+      // using the unified emittedFunctionOverloads map.
+      if (auto *accessor = dyn_cast<AccessorDecl>(AFD)) {
+        // Subscript accessors emit as operator[] and cannot conflict with
+        // named methods, so skip the overload check for them.
+        if (SD) {
+          if (!canPrintInheritedFunctionName(AFD, "operator[]"))
+            return;
+          owningPrinter.getCxxDeclEmissionScope()
+              .emittedFunctionOverloads.try_emplace("operator[]");
+        } else {
+          std::string remappedName = remapPropertyName(accessor, resultTy);
+          if (!canPrintOverloadOfFunction(AFD, remappedName)) {
+            auto comment = ("  // skip emitting accessor method for \'" +
+                            accessor->getStorage()->getBaseIdentifier().str() +
+                            "\'. \'" + remappedName + "\' already declared.\n")
+                               .str();
+            os << comment;
+            owningPrinter.outOfLineDefinitionsOS << comment;
+            return;
+          }
+        }
+      } else {
         if (!canPrintOverloadOfFunction(AFD))
           return;
       }
@@ -1244,7 +1384,8 @@ private:
     // Constructors and methods returning DynamicSelf return
     // instancetype.
     if (isa<ConstructorDecl>(AFD) ||
-        (isa<FuncDecl>(AFD) && cast<FuncDecl>(AFD)->hasDynamicSelfResult() &&
+        (isa<FuncDecl>(AFD) &&
+         cast<FuncDecl>(AFD)->getResultInterfaceType()->hasDynamicSelfType() &&
          !AFD->hasAsync())) {
       if (errorConvention && errorConvention->stripsResultOptionality()) {
         printNullability(OTK_Optional, NullabilityPrintKind::ContextSensitive);
@@ -1415,7 +1556,7 @@ private:
       // because it's a diagnostic inflicted on /clients/, but it's close
       // enough. It really is invalid to call +new when -init is unavailable.
       StringRef annotationName = "SWIFT_UNAVAILABLE_MSG";
-      if (!getASTContext().isSwiftVersionAtLeast(5))
+      if (!getASTContext().isLanguageModeAtLeast(LanguageMode::v5))
         annotationName = "SWIFT_DEPRECATED_MSG";
       os << "+ (nonnull instancetype)new " << annotationName
          << "(\"-init is unavailable\");\n";
@@ -1456,14 +1597,15 @@ private:
       os << "void";
     }
 
-    os << ')';
+    os << ") SWIFT_NOEXCEPT";
 
     // Finish the result type.
     multiPart.finish();
   }
 
   /// Print C or C++ trailing attributes for a function declaration.
-  void printFunctionClangAttributes(FuncDecl *FD, AnyFunctionType *funcTy) {
+  void printFunctionClangAttributes(FuncDecl *FD, AnyFunctionType *funcTy,
+                                    Type resultTy) {
     if (funcTy->getResult()->isUninhabited()) {
       if (funcTy->isThrowing())
         os << " SWIFT_NORETURN_EXCEPT_ERRORS";
@@ -1473,9 +1615,13 @@ private:
                !FD->getAttrs().hasAttribute<DiscardableResultAttr>()) {
       os << " SWIFT_WARN_UNUSED_RESULT";
     }
+    if (outputLang == OutputLanguageMode::Cxx)
+      DeclAndTypeClangFunctionPrinter::printCxxReturnsRetainedAttribute(
+          os, resultTy);
   }
 
-  // Print out the function signature for a @_cdecl function.
+  // Print out the function signature for a C-exported function: @c, @_cdecl,
+  // or @objc on a top-level function (SE-0495).
   void printAbstractFunctionAsCFunction(FuncDecl *FD) {
     printDocumentationComment(FD);
     std::optional<ForeignAsyncConvention> asyncConvention =
@@ -1488,13 +1634,28 @@ private:
     auto resultTy = getForeignResultType(
         FD, funcTy, asyncConvention, errorConvention);
 
-    assert(FD->getAttrs().hasAttribute<CDeclAttr>() && "not a cdecl function");
+    assert(FD->getCDeclKind() && "not a C-exported function");
     os << "SWIFT_EXTERN ";
     printFunctionDeclAsCFunctionDecl(FD, FD->getCDeclName(), resultTy);
-    os << " SWIFT_NOEXCEPT";
-    printFunctionClangAttributes(FD, funcTy);
+    printCFunctionSymbolUSR(FD);
+    printFunctionClangAttributes(FD, funcTy, resultTy);
     printAvailability(FD);
     os << ";\n";
+  }
+
+  /// Print the USR of the Swift declaration of the C function \p FD, so that
+  /// clang indexes references to the function under that USR. Otherwise, the
+  /// 'external_source_symbol' attribute applied to the whole header makes
+  /// clang qualify the USR of the function by the module.
+  void printCFunctionSymbolUSR(FuncDecl *FD) {
+    auto usr = evaluateOrDefault(getASTContext().evaluator,
+                                 USRGenerationRequest{FD, {}}, std::string());
+    if (usr.empty())
+      return;
+    os << " SWIFT_SYMBOL_USR(\"";
+    ClangSyntaxPrinter(getASTContext(), os)
+        .printBaseName(FD->getModuleContext());
+    os << "\", \"" << usr << "\")";
   }
 
   struct FunctionSwiftABIInformation {
@@ -1566,8 +1727,40 @@ private:
     }
     os << "\n";
     if (representation.isObjCxxOnly())
-      os << "#endif\n";
+      os << "#endif // defined(__OBJC__)\n";
     return representation;
+  }
+
+  /// Returns a reason string describing why a function's signature can't be
+  /// represented in C++, identifying the specific unsupported type if possible.
+  std::string getUnsupportedTypeReason(AbstractFunctionDecl *FD) {
+    auto &mod = owningPrinter.M;
+    auto isUnsupported = [&](Type ty) {
+      return DeclAndTypeClangFunctionPrinter::getTypeRepresentation(
+                 owningPrinter.typeMapping, owningPrinter.interopContext,
+                 owningPrinter, &mod, ty)
+          .isUnsupported();
+    };
+
+    if (auto *funcDecl = dyn_cast<FuncDecl>(FD)) {
+      auto resultTy = funcDecl->getResultInterfaceType();
+      if (resultTy && !resultTy->isVoid() && isUnsupported(resultTy))
+        return "Return type '" + resultTy->getString() +
+               "' is not representable in C++";
+    }
+
+    for (auto [i, param] : llvm::enumerate(*FD->getParameters())) {
+      auto paramTy = param->getInterfaceType();
+      if (isUnsupported(paramTy)) {
+        auto name = param->getNameStr();
+        if (name.empty() || name == "_")
+          return "Parameter #" + std::to_string(i) + " of type '" +
+                 paramTy->getString() + "' is not representable in C++";
+        return "Parameter '" + name.str() + "' of type '" +
+               paramTy->getString() + "' is not representable in C++";
+      }
+    }
+    return "";
   }
 
   // Print out the extern C Swift ABI function signature.
@@ -1667,7 +1860,7 @@ private:
         modifiers);
     assert(
         !result.isUnsupported()); // The C signature should be unsupported too.
-    printFunctionClangAttributes(FD, funcTy);
+    printFunctionClangAttributes(FD, funcTy, resultTy);
     printAvailability(FD);
     os << " {\n";
     funcPrinter.printCxxThunkBody(
@@ -1676,7 +1869,7 @@ private:
         FD->getParameters(), funcTy->isThrowing(), funcTy);
     os << "}\n";
     if (result.isObjCxxOnly())
-      os << "#endif\n";
+      os << "#endif // defined(__OBJC__)\n";
   }
 
   enum class PrintLeadingSpace : bool {
@@ -1702,9 +1895,24 @@ public:
     };
 
     for (auto AvAttr : D->getSemanticAvailableAttrs()) {
-      if (AvAttr.getPlatform() == PlatformKind::none) {
-        if (AvAttr.isUnconditionallyUnavailable() &&
-            !AvAttr.getDomain().isSwiftLanguage()) {
+      auto domain = AvAttr.getDomain();
+      if (auto domainDecl = domain.getDecl()) {
+        // If the domain is defined in a Clang module then the attr can be
+        // printed.
+        if (domainDecl->hasClangNode()) {
+          // Versioned custom domains aren't supported yet.
+          ASSERT(!domain.isVersioned());
+
+          maybePrintLeadingSpace();
+          os << "SWIFT_AVAILABILITY_DOMAIN("
+             << domain.getNameForAttributePrinting() << ","
+             << (AvAttr.isUnconditionallyUnavailable() ? "1" : "0") << ")";
+        }
+        continue;
+      }
+
+      if (domain.isUniversal()) {
+        if (AvAttr.isUnconditionallyUnavailable()) {
           // Availability for *
           if (!AvAttr.getRename().empty() && isa<ValueDecl>(D)) {
             // rename
@@ -1749,6 +1957,9 @@ public:
       }
 
       // Availability for a specific platform
+      if (!domain.isPlatform())
+        continue;
+
       if (!AvAttr.getIntroduced().has_value() &&
           !AvAttr.getDeprecated().has_value() &&
           !AvAttr.getObsoleted().has_value() &&
@@ -1757,8 +1968,9 @@ public:
         continue;
       }
 
+      auto platKind = *AvAttr.getPlatform();
       const char *plat;
-      switch (AvAttr.getPlatform()) {
+      switch (platKind) {
       case PlatformKind::macOS:
         plat = "macos";
         break;
@@ -1795,6 +2007,16 @@ public:
       case PlatformKind::visionOSApplicationExtension:
         plat = "visionos_app_extension";
         break;
+      case PlatformKind::DriverKit:
+        plat = "driverkit";
+        break;
+      case PlatformKind::Swift:
+        // FIXME: [runtime availability] Figure out how to support this.
+        llvm::report_fatal_error("unsupported platform kind");
+        break;
+      case PlatformKind::anyAppleOS:
+        plat = "anyappleos";
+        break;
       case PlatformKind::FreeBSD:
         plat = "freebsd";
         break;
@@ -1804,8 +2026,9 @@ public:
       case PlatformKind::Windows:
         plat = "windows";
         break;
-      case PlatformKind::none:
-        llvm_unreachable("handled above");
+      case PlatformKind::Android:
+        plat = "android";
+        break;
       }
 
       maybePrintLeadingSpace();
@@ -1857,9 +2080,7 @@ private:
     assert(!AvAttr.getRename().empty());
 
     auto *renamedDecl = D->getRenamedDecl(AvAttr.getParsedAttr());
-    if (renamedDecl) {
-      assert(shouldInclude(renamedDecl) &&
-             "ObjC printer logic mismatch with renamed decl");
+    if (renamedDecl && shouldInclude(renamedDecl)) {
       SmallString<128> scratch;
       auto renamedObjCRuntimeName =
           renamedDecl->getObjCRuntimeName()->getString(scratch);
@@ -1882,7 +2103,8 @@ private:
                          .printSwiftABIFunctionSignatureAsCxxFunction(FD);
       if (!funcABI) {
         owningPrinter.getCxxDeclEmissionScope()
-            .additionalUnrepresentableDeclarations.push_back(FD);
+            .additionalUnrepresentableDeclarations.insert(
+                {FD, getUnsupportedTypeReason(FD)});
         return;
       }
       if (!canPrintOverloadOfFunction(FD))
@@ -1906,44 +2128,24 @@ private:
     if (auto unwrapped = ty->getOptionalObjectType())
       ty = unwrapped;
 
-    auto genericTy = ty->getAs<BoundGenericStructType>();
+    auto genericTy = ty->getAs<StructType>();
     if (!genericTy || !genericTy->isArray())
       return false;
 
     assert(genericTy->getGenericArgs().size() == 1);
 
     auto argTy = genericTy->getGenericArgs().front();
-    if (auto classDecl = argTy->getClassOrBoundGenericClass())
+    if (auto classDecl = argTy->getClassDecl())
       os << "IBOutletCollection(" << getNameForObjC(classDecl) << ") ";
     else
       os << "IBOutletCollection(id) ";
     return true;
   }
 
-  /// Returns whether \p ty is the C type \c CFTypeRef, or some typealias
-  /// thereof.
-  bool isCFTypeRef(Type ty) {
-    if (auto existential = dyn_cast<ExistentialType>(ty.getPointer()))
-      ty = existential->getConstraintType();
-
-    const TypeAliasDecl *TAD = nullptr;
-    while (auto aliasTy = dyn_cast<TypeAliasType>(ty.getPointer())) {
-      TAD = aliasTy->getDecl();
-      ty = aliasTy->getSinglyDesugaredType();
-    }
-
-    if (!TAD || !TAD->hasClangNode())
-      return false;
-
-    if (owningPrinter.ID_CFTypeRef.empty())
-      owningPrinter.ID_CFTypeRef = getASTContext().getIdentifier("CFTypeRef");
-    return TAD->getName() == owningPrinter.ID_CFTypeRef;
-  }
-
   /// Returns true if \p ty can be used with Objective-C reference-counting
   /// annotations like \c strong and \c weak.
   bool isObjCReferenceCountableObjectType(Type ty) {
-    if (auto classDecl = ty->getClassOrBoundGenericClass()) {
+    if (auto classDecl = ty->getClassDecl()) {
       if (classDecl->isForeignReferenceType())
         return false;
 
@@ -1956,7 +2158,7 @@ private:
       }
     }
 
-    if (ty->isObjCExistentialType() && !isCFTypeRef(ty))
+    if ((ty->isObjCExistentialType() || ty->isAny()) && !ty->isCFTypeRef())
       return true;
 
     return false;
@@ -2028,7 +2230,7 @@ private:
         copyTy = unwrappedTy;
       }
 
-      auto nominal = copyTy->getNominalOrBoundGenericNominal();
+      auto nominal = copyTy->getNominalDecl();
       if (isa_and_nonnull<StructDecl>(nominal)) {
         if (copyTy->isArray() ||
             copyTy->isDictionary() ||
@@ -2040,7 +2242,7 @@ private:
         } else if (copyTy->isUnmanaged()) {
           os << ", unsafe_unretained";
           // Don't print unsafe_unretained twice.
-          if (auto boundTy = copyTy->getAs<BoundGenericType>()) {
+          if (auto boundTy = copyTy->castTo<NominalType>()) {
             ty = boundTy->getGenericArgs().front();
             if (isOptional)
               ty = OptionalType::get(ty);
@@ -2213,7 +2415,7 @@ public:
     Type objcType = conformance.getTypeWitnessByName(ctx.Id_ObjectiveCType);
 
     // Dig out the Objective-C class.
-    return objcType->getClassOrBoundGenericClass();
+    return objcType->getClassDecl();
   }
 
 private:
@@ -2344,7 +2546,7 @@ private:
 
     if (auto *clangTypeDecl =
           dyn_cast<clang::TypeDecl>(alias->getClangDecl())) {
-      assert(!alias->isGeneric()
+      assert(!alias->hasGenericParamList()
              && "generic typealias backed by clang typedecl?");
 
       maybePrintTagKeyword(alias);
@@ -2354,7 +2556,7 @@ private:
         printNullability(optionalKind);
     } else if (auto *clangObjCClass
                = dyn_cast<clang::ObjCInterfaceDecl>(alias->getClangDecl())){
-      assert(!alias->isGeneric()
+      assert(!alias->hasGenericParamList()
              && "generic typealias backed by clang interface?");
 
       os << clangObjCClass->getName() << " *";
@@ -2388,8 +2590,15 @@ private:
   }
 
   void maybePrintTagKeyword(const TypeDecl *NTD) {
-    if (isa<EnumDecl>(NTD) && !NTD->hasClangNode()) {
-      os << "enum ";
+    auto *ED = dyn_cast<EnumDecl>(NTD);
+    if (ED && !NTD->hasClangNode()) {
+      if (ED->isCDeclEnum()) {
+        // We should be able to use the tag macro for all printed enums but
+        // for now restrict it to @c to guard it behind the feature flag.
+        os << "SWIFT_ENUM_TAG ";
+      } else {
+        os << "enum ";
+      }
       return;
     }
 
@@ -2410,7 +2619,10 @@ private:
 
   void visitStructType(StructType *ST,
                        std::optional<OptionalTypeKind> optionalKind) {
-    const StructDecl *SD = ST->getStructOrBoundGenericStruct();
+    if (ST->hasGenericArgs())
+      return printBoundGenericStructType(ST, optionalKind);
+
+    const StructDecl *SD = ST->getStructDecl();
 
     // Handle known type names.
     if (printIfKnownSimpleType(SD, optionalKind))
@@ -2446,7 +2658,7 @@ private:
 
     // Use the type as bridged to Objective-C unless the element type is itself
     // an imported type or a collection.
-    const StructDecl *SD = ty->getStructOrBoundGenericStruct();
+    const StructDecl *SD = ty->getStructDecl();
     if (ty->isMarkerExistential()) {
       ty = ctx.getAnyObjectType();
     } else if (!ty->isKnownStdlibCollectionType() && !isSwiftNewtype(SD)) {
@@ -2460,9 +2672,9 @@ private:
 
   /// If \p BGT represents a generic struct used to import Clang types, print
   /// it out.
-  bool printIfKnownGenericStruct(const BoundGenericStructType *BGT,
+  bool printIfKnownGenericStruct(const StructType *BGT,
                                  std::optional<OptionalTypeKind> optionalKind) {
-    auto bgsTy = Type(const_cast<BoundGenericStructType *>(BGT));
+    auto bgsTy = Type(const_cast<StructType *>(BGT));
 
     if (bgsTy->isUnmanaged()) {
       auto args = BGT->getGenericArgs();
@@ -2486,16 +2698,59 @@ private:
 
     auto args = BGT->getGenericArgs();
     assert(args.size() == 1);
-    visitPart(args.front(), OTK_None);
+
+    // A pointer to a C array is printed `int (*)[4]`.
+    SmallVector<uint64_t, 2> arrayDimensions;
+    Type pointee = lookThroughCArrayType(args.front(), arrayDimensions);
+    visitPart(pointee, OTK_None);
     if (isConst)
       os << " const";
-    os << " *";
+    if (!arrayDimensions.empty())
+      os << " (";
+    else
+      os << ' ';
+    os << '*';
     printNullability(optionalKind);
+    if (!arrayDimensions.empty())
+      openDeclarators.push_back(Declarator(std::move(arrayDimensions)));
     return true;
   }
 
+  /// If \p type is a C array that ClangImporter imported as an `InlineArray` or
+  /// a homogeneous tuple, collect its dimensions and return the innermost
+  /// element type. Otherwise, leave \p dimensions empty and return \p type.
+  static Type lookThroughCArrayType(Type type,
+                                    SmallVectorImpl<uint64_t> &dimensions) {
+    while (true) {
+      if (auto element = type->getInlineArrayElementType()) {
+        auto count = type->getInlineArrayCount();
+        assert(count && "pointer to InlineArray with unknown size is not "
+                        "representable");
+        dimensions.push_back(count->getZExtValue());
+        type = element;
+        continue;
+      }
+
+      if (auto tuple = type->getAs<TupleType>()) {
+        if (tuple->getNumElements() >= 2) {
+          dimensions.push_back(tuple->getNumElements());
+          type = tuple->getElementType(0);
+          continue;
+        }
+      }
+
+      return type;
+    }
+  }
+
   void
-  visitBoundGenericStructType(BoundGenericStructType *BGT,
+  printBoundGenericEnumType(EnumType *BGT,
+                            std::optional<OptionalTypeKind> optionalKind) {
+    printBoundGenericType(BGT, optionalKind);
+  }
+
+  void
+  printBoundGenericStructType(StructType *BGT,
                               std::optional<OptionalTypeKind> optionalKind) {
     // Handle bridged types.
     if (printIfObjCBridgeable(BGT->getDecl(), BGT->getGenericArgs(),
@@ -2505,10 +2760,10 @@ private:
     if (printIfKnownGenericStruct(BGT, optionalKind))
       return;
 
-    visitBoundGenericType(BGT, optionalKind);
+    printBoundGenericType(BGT, optionalKind);
   }
 
-  void printGenericArgs(BoundGenericType *BGT) {
+  void printGenericArgs(NominalType *BGT) {
     printGenericArgs(BGT->getGenericArgs());
   }
 
@@ -2521,10 +2776,10 @@ private:
   }
 
   void
-  visitBoundGenericClassType(BoundGenericClassType *BGT,
+  printBoundGenericClassType(ClassType *BGT,
                              std::optional<OptionalTypeKind> optionalKind) {
     // Only handle imported ObjC generics.
-    auto CD = BGT->getClassOrBoundGenericClass();
+    auto CD = BGT->getClassDecl();
     if (!CD->isObjC())
       return visitType(BGT, optionalKind);
 
@@ -2543,7 +2798,7 @@ private:
     printNullability(optionalKind);
   }
 
-  void visitBoundGenericType(BoundGenericType *BGT,
+  void printBoundGenericType(NominalType *BGT,
                              std::optional<OptionalTypeKind> optionalKind) {
     // Handle bridged types.
     if (!isa<StructDecl>(BGT->getDecl()) &&
@@ -2559,6 +2814,9 @@ private:
 
   void visitEnumType(EnumType *ET,
                      std::optional<OptionalTypeKind> optionalKind) {
+    if (ET->hasGenericArgs())
+      return printBoundGenericEnumType(ET, optionalKind);
+
     const EnumDecl *ED = ET->getDecl();
 
     // Handle bridged types.
@@ -2571,7 +2829,10 @@ private:
 
   void visitClassType(ClassType *CT,
                       std::optional<OptionalTypeKind> optionalKind) {
-    const ClassDecl *CD = CT->getClassOrBoundGenericClass();
+    if (CT->hasGenericArgs())
+      return printBoundGenericClassType(CT, optionalKind);
+
+    const ClassDecl *CD = CT->getClassDecl();
     assert(CD->isObjC() || CD->isForeignReferenceType());
     auto clangDecl = dyn_cast_or_null<clang::NamedDecl>(CD->getClangDecl());
     if (clangDecl) {
@@ -2605,13 +2866,14 @@ private:
     }
 
     if (auto superclass = layout.explicitSuperclass) {
-      auto *CD = superclass->getClassOrBoundGenericClass();
+      auto *CD = superclass->getClassDecl();
       assert(CD->isObjC());
       if (isMetatype) {
         os << "SWIFT_METATYPE(" << getNameForObjC(CD) << ")";
       } else {
         os << getNameForObjC(CD);
-        if (auto *BGT = superclass->getAs<BoundGenericClassType>())
+        if (auto *BGT = superclass->getAs<ClassType>();
+            BGT && BGT->hasGenericArgs())
           printGenericArgs(BGT);
       }
     } else {
@@ -2669,7 +2931,7 @@ private:
 
     if (auto *extension = dyn_cast<ExtensionDecl>(decl->getDeclContext())) {
       const ClassDecl *extendedClass = extension->getSelfClassDecl();
-      assert(extendedClass->isGeneric());
+      assert(extendedClass->hasGenericParamList());
       assert(extension->getGenericParams()->size() ==
              extendedClass->getGenericParams()->size() &&
              "extensions with custom generic parameters?");
@@ -2698,7 +2960,7 @@ private:
     visitPart(FT->getResult(), OTK_None);
     os << " (" << pointerSigil;
     printNullability(optionalKind);
-    openFunctionTypes.push_back(FT);
+    openDeclarators.push_back(Declarator(FT));
   }
 
   void visitFunctionType(FunctionType *FT,
@@ -2716,13 +2978,24 @@ private:
     }
   }
 
-  /// Print the part of a function type that appears after where the variable
-  /// name would go.
+  /// Print the part of a function or array type that appears after where the
+  /// variable name would go.
   ///
   /// This is necessary to handle C's awful declarator syntax.
   /// "(A) -> ((B) -> C)" becomes "C (^ (^)(A))(B)".
-  void finishFunctionType(const FunctionType *FT) {
-    os << ")(";
+  void finishDeclarator(const Declarator &open) {
+    os << ')';
+
+    // Handle C array types.
+    if (auto dimensions = open.dyn_cast<SmallVector<uint64_t, 2>>()) {
+      for (uint64_t dimension : *dimensions)
+        os << '[' << dimension << ']';
+      return;
+    }
+
+    // Handle function types.
+    FunctionType *FT = open.get<FunctionType *>();
+    os << '(';
     if (!FT->getParams().empty()) {
       interleave(
           FT->getParams(),
@@ -2789,23 +3062,22 @@ private:
   /// RAII class for printing multi-part C types, such as functions and arrays.
   class PrintMultiPartType {
     PrinterImpl &Printer;
-    decltype(PrinterImpl::openFunctionTypes) savedFunctionTypes;
+    decltype(PrinterImpl::openDeclarators) savedDeclarators;
 
     PrintMultiPartType(const PrintMultiPartType &) = delete;
   public:
     explicit PrintMultiPartType(PrinterImpl &Printer)
       : Printer(Printer) {
-      savedFunctionTypes.swap(Printer.openFunctionTypes);
+      savedDeclarators.swap(Printer.openDeclarators);
     }
 
     void finish() {
-      auto &openFunctionTypes = Printer.openFunctionTypes;
-      while (!openFunctionTypes.empty()) {
-        const FunctionType *openFunctionTy = openFunctionTypes.pop_back_val();
-        Printer.finishFunctionType(openFunctionTy);
+      auto &openDeclarators = Printer.openDeclarators;
+      while (!openDeclarators.empty()) {
+        Printer.finishDeclarator(openDeclarators.pop_back_val());
       }
-      openFunctionTypes = std::move(savedFunctionTypes);
-      savedFunctionTypes.clear();
+      openDeclarators = std::move(savedDeclarators);
+      savedDeclarators.clear();
     }
 
     ~PrintMultiPartType() {
@@ -2816,7 +3088,7 @@ private:
   /// Print a full type, optionally declaring the given \p name.
   ///
   /// This will properly handle nested function types (see
-  /// finishFunctionType()). If only a part of a type is being printed, use
+  /// finishDeclarator()). If only a part of a type is being printed, use
   /// visitPart().
 public:
   void print(Type ty, std::optional<OptionalTypeKind> optionalKind,
@@ -2888,10 +3160,15 @@ static bool hasExposeAttr(const ValueDecl *VD) {
   // Clang decls don't need to be explicitly exposed.
   if (VD->hasClangNode())
     return true;
-  for (auto *EA : VD->getAttrs().getAttributes<ExposeAttr>()) {
-    if (EA->getExposureKind() == ExposureKind::Cxx)
-      return true;
+  switch (cxx_translation::getCxxExposure(VD)) {
+  case cxx_translation::CxxExposure::Exposed:
+    return true;
+  case cxx_translation::CxxExposure::NotExposed:
+    return false;
+  case cxx_translation::CxxExposure::Unannotated:
+    break;
   }
+  // Members of stdlib and Clang types, which are exposed without an attribute.
   if (const auto *NMT = dyn_cast<NominalTypeDecl>(VD->getDeclContext()))
     return hasExposeAttr(NMT);
   if (const auto *ED = dyn_cast<ExtensionDecl>(VD->getDeclContext())) {
@@ -2976,6 +3253,10 @@ static bool isEnumExposableToCxx(const ValueDecl *VD,
       if (auto *params = elementDecl->getParameterList()) {
         for (const auto *param : *params) {
           auto paramType = param->getInterfaceType();
+          // A noncopyable payload would have to be moved into the case
+          // constructor and consumed back out of the enum.
+          if (!paramType->hasTypeParameter() && paramType->isNoncopyable())
+            return false;
           if (DeclAndTypeClangFunctionPrinter::getTypeRepresentation(
                   printer.getTypeMapping(), printer.getInteropContext(),
                   printer, enumDecl->getModuleContext(), paramType)
@@ -2988,40 +3269,69 @@ static bool isEnumExposableToCxx(const ValueDecl *VD,
   return true;
 }
 
-bool DeclAndTypePrinter::shouldInclude(const ValueDecl *VD) {
+bool DeclAndTypePrinter::shouldInclude(const ValueDecl *VD,
+                                       bool isImportedInheritedMember) {
   if (VD->isInvalid())
     return false;
 
-  if (requiresExposedAttribute && !hasExposeAttr(VD))
+  if (!isImportedInheritedMember && requiresExposedAttribute &&
+      !hasExposeAttr(VD))
+    return false;
+
+  if (cxx_translation::getCxxExposure(VD) ==
+      cxx_translation::CxxExposure::NotExposed)
     return false;
 
   if (!isVisible(VD))
     return false;
 
   if (outputLang == OutputLanguageMode::Cxx) {
-    if (!isExposedToThisModule(M, VD, exposedModules))
+    if (!isImportedInheritedMember &&
+        !isExposedToThisModule(M, VD, exposedModules))
       return false;
-    if (!cxx_translation::isExposableToCxx(
-            VD,
-            [this](const NominalTypeDecl *decl) { return isZeroSized(decl); }))
+    if (!cxx_translation::isExposableToCxx(VD, this))
       return false;
     if (!isEnumExposableToCxx(VD, *this))
       return false;
+    // A stub only fills the vtable slot of an initializer the class does not
+    // inherit; calling it traps.
+    if (auto *ctor = dyn_cast<ConstructorDecl>(VD))
+      if (ctor->hasStubImplementation())
+        return false;
+    // Nested types are only printed as part of their enclosing type.
+    if (isa<NominalTypeDecl>(VD) && !VD->hasClangNode())
+      if (auto *parent = VD->getDeclContext()->getSelfNominalTypeDecl())
+        if (!parent->hasClangNode() && !shouldInclude(parent))
+          return false;
   }
 
-  // In C output mode print only the C variant `@cdecl` (no `@_cdecl`),
+  // In C output mode print only the C variant `@c` (no `@_cdecl`),
   // while in other modes print only `@_cdecl`.
   std::optional<ForeignLanguage> cdeclKind = std::nullopt;
   if (auto *FD = dyn_cast<AbstractFunctionDecl>(VD))
     cdeclKind = FD->getCDeclKind();
+
+  // A @cxx function implements a C++ declaration that already exists in an
+  // imported C++ header; never redeclare it in a generated header.
+  if (cdeclKind == ForeignLanguage::Cxx)
+    return false;
+
   if (cdeclKind &&
       (*cdeclKind == ForeignLanguage::C) !=
        (outputLang == OutputLanguageMode::C))
     return false;
 
-  // C output mode only accepts @cdecl functions.
+  // C output mode only prints @c functions and enums.
   if (outputLang == OutputLanguageMode::C &&
-      !cdeclKind) {
+      !cdeclKind && !isa<EnumDecl>(VD)) {
+    return false;
+  }
+
+  // The C mode prints @c enums and reject other enums,
+  // while other modes accept other enums and reject @c ones.
+  if (isa<EnumDecl>(VD) &&
+      VD->getAttrs().hasAttribute<CDeclAttr>() !=
+        (outputLang == OutputLanguageMode::C)) {
     return false;
   }
 
@@ -3034,6 +3344,15 @@ bool DeclAndTypePrinter::shouldInclude(const ValueDecl *VD) {
   if (excludeForObjCImplementation(VD))
     return false;
 
+  // The optimizer keeps what the header may reference based on this
+  // predicate, so it must not miss anything the header prints. The standard
+  // library, which the header may print too, has its own exposure rules.
+  CONDITIONAL_ASSERT(outputLang != OutputLanguageMode::Cxx ||
+                     isImportedInheritedMember ||
+                     VD->getModuleContext() != &M || M.isStdlibModule() ||
+                     cxx_translation::mayBePrintedInCxxHeader(
+                         VD, minRequiredAccess, requiresExposedAttribute));
+
   return true;
 }
 
@@ -3045,6 +3364,15 @@ bool DeclAndTypePrinter::isZeroSized(const NominalTypeDecl *decl) {
   if (sizeAndAlignment)
     return sizeAndAlignment->size == 0;
   return false;
+}
+
+bool DeclAndTypePrinter::isOpaqueLayout(const NominalTypeDecl *decl) {
+  if (decl->isResilient())
+    return true;
+  // The size and alignment are also unknown when a field is resilient.
+  return !interopContext.getIrABIDetails().getTypeSizeAlignment(
+      decl, decl->hasGenericParamList() ? ResilienceExpansion::Minimal
+                                        : ResilienceExpansion::Maximal);
 }
 
 bool DeclAndTypePrinter::isVisible(const ValueDecl *vd) const {
@@ -3094,6 +3422,8 @@ const TypeDecl *DeclAndTypePrinter::getObjCTypeDecl(const TypeDecl* TD) {
 
 StringRef
 DeclAndTypePrinter::maybeGetOSObjectBaseName(const clang::NamedDecl *decl) {
+  if (!decl)
+    return StringRef();
   StringRef name = decl->getName();
   if (!name.consume_front("OS_"))
     return StringRef();

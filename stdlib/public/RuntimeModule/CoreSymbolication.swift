@@ -15,12 +15,12 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if os(iOS) || os(macOS) || os(tvOS) || os(watchOS)
+#if os(anyAppleOS)
 
 import Swift
 
 internal import Darwin
-internal import BacktracingImpl.OS.Darwin
+@_implementationOnly import BacktracingImpl.OS.Darwin
 
 // .. Dynamic binding ..........................................................
 

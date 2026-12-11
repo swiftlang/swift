@@ -16,7 +16,6 @@
 #include "swift/SIL/SILDebugScope.h"
 #include "swift/SIL/SILVisitor.h"
 #include "swift/SIL/SILModule.h"
-#include <functional>
 
 namespace swift {
 
@@ -81,7 +80,7 @@ class SILLinkerVisitor : public SILInstructionVisitor<SILLinkerVisitor, void> {
   llvm::DenseSet<ProtocolConformance *> VisitedConformances;
 
   /// Worklist of SILFunctions we are processing.
-  llvm::SmallVector<SILFunction *, 128> Worklist;
+  llvm::SmallVector<SILFunction *, 32> Worklist;
 
   llvm::SmallVector<SILFunction *, 32> toVerify;
 
@@ -103,7 +102,11 @@ public:
 
   /// Process the witnesstable of \p conformanceRef.
   /// Returns true if any deserialization was performed.
-  bool processConformance(ProtocolConformanceRef conformanceRef);
+  ///
+  /// \p referencedFromInitExistential has the same meaning as for
+  /// visitProtocolConformance.
+  bool processConformance(ProtocolConformanceRef conformanceRef,
+                          bool referencedFromInitExistential = false);
 
   /// Deserialize the VTable mapped to C if it exists and all SIL the VTable
   /// transitively references.
@@ -129,6 +132,8 @@ public:
   }
   void visitInitExistentialAddrInst(InitExistentialAddrInst *IEI);
   void visitInitExistentialRefInst(InitExistentialRefInst *IERI);
+  void visitAllocExistentialBoxInst(AllocExistentialBoxInst *AEBI);
+  void visitInitExistentialMetatypeInst(InitExistentialMetatypeInst *IEMI);
   void visitBuiltinInst(BuiltinInst *bi);
   void visitAllocRefInst(AllocRefInst *ARI);
   void visitAllocRefDynamicInst(AllocRefDynamicInst *ARI);
@@ -156,6 +161,11 @@ private:
   }
 
   void linkInVTable(ClassDecl *D);
+
+  /// Force-deserialize the witness tables for an existential's conformances.
+  /// See the definition for why this is needed in embedded mode.
+  void linkInExistentialConformances(
+      ArrayRef<ProtocolConformanceRef> conformances);
 
   // Main loop of the visitor. Called by one of the other *visit* methods.
   void process();

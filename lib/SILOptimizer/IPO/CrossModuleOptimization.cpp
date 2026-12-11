@@ -15,14 +15,15 @@
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "cross-module-serialization-setup"
-#include "swift/AST/Module.h"
+#include "swift/AST/Expr.h"
 #include "swift/AST/ImportCache.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/AST/Module.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/IRGen/TBDGen.h"
-#include "swift/SIL/ApplySite.h"
 #include "swift/SIL/SILCloner.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILModule.h"
+#include "swift/SIL/SILUndef.h"
 #include "swift/SILOptimizer/Analysis/BasicCalleeAnalysis.h"
 #include "swift/SILOptimizer/Analysis/FunctionOrder.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
@@ -30,7 +31,6 @@
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILInliner.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/Debug.h"
 
 using namespace swift;
 
@@ -71,13 +71,17 @@ class CrossModuleOptimization {
   typedef llvm::DenseMap<SILFunction *, bool> FunctionFlags;
   FunctionFlags canSerializeFlags;
 
+  /// The functions whose instructions serializeFunction() has visited.
+  llvm::SmallPtrSet<SILFunction *, 16> functionsVisitedForSerialization;
+
 public:
   CrossModuleOptimization(SILModule &M, bool conservative, bool everything)
-    : M(M), conservative(conservative), everything(everything) { }
+      : M(M), conservative(conservative), everything(everything) {}
 
   void serializeFunctionsInModule(SILPassManager *manager);
   void serializeWitnessTablesInModule();
   void serializeVTablesInModule();
+  void serializeMoveonlyDeinitsInModule();
 
 private:
   bool isReferenceSerializeCandidate(SILFunction *F, SILOptions options);
@@ -89,6 +93,10 @@ private:
   bool isPackageOrPublic(AccessLevel accessLevel);
 
   void trySerializeFunctions(ArrayRef<SILFunction *> functions);
+
+  bool isEmbedded() const { return M.getOptions().EmbeddedSwift; }
+  bool isEmittedIntoClients(SILFunction *function);
+  bool hasInterfaceModel(const Decl *decl);
 
   bool canSerializeFunction(SILFunction *function,
                             FunctionFlags &canSerializeFlags,
@@ -103,6 +111,8 @@ private:
   bool canSerializeType(SILType type);
   bool canSerializeType(CanType type);
   bool canSerializeDecl(NominalTypeDecl *decl);
+  bool canClientsSubstituteOpaqueType(OpaqueTypeArchetypeType *archetype,
+                                      int maxDepth = 16);
 
   /// Check whether decls imported with certain access levels or attributes
   /// can be serialized.
@@ -114,10 +124,10 @@ private:
   bool canUseFromInline(SILFunction *func);
 
   void serializeFunction(SILFunction *function,
-                   const FunctionFlags &canSerializeFlags);
+                         FunctionFlags &canSerializeFlags);
 
   void serializeInstruction(SILInstruction *inst,
-                                    const FunctionFlags &canSerializeFlags);
+                            FunctionFlags &canSerializeFlags);
 
   void serializeGlobal(SILGlobalVariable *global);
 
@@ -156,17 +166,53 @@ private:
   VisitMode mode;
   bool isInstSerializable = true;
 
+  /// Temporary blocks created by `remapBasicBlock`, which are deleted again in
+  /// `postProcess`.
+  llvm::SmallVector<SILBasicBlock *, 2> tempBlocks;
+
+  void eraseTempBlocks() {
+    if (tempBlocks.empty())
+      return;
+
+    SILFunction *f = &getBuilder().getFunction();
+    // Deleting a block sets the `needBreakInfiniteLoops` flag. But the temporary
+    // blocks are empty and not reachable, so they cannot create infinite loops.
+    bool origFlag = f->needBreakInfiniteLoops();
+    for (SILBasicBlock *tempBlock : tempBlocks)
+      tempBlock->eraseFromParent();
+    tempBlocks.clear();
+    f->setNeedBreakInfiniteLoops(origFlag);
+  }
+
 public:
   InstructionVisitor(SILFunction &F, CrossModuleOptimization &CMS, VisitMode visitMode) :
     SILCloner(F), CMS(CMS), mode(visitMode) {}
 
-  SILType remapType(SILType Ty) {
-    if (Ty.hasLocalArchetype()) {
-      Ty = Ty.subst(getBuilder().getModule(),
+  ~InstructionVisitor() {
+    // In case a visited instruction was not recorded as cloned instruction,
+    // `postProcess` didn't run and the temporary blocks are still around.
+    eraseTempBlocks();
+
+    // We use the cloner for type visiting which may clone `unreachable` instructions.
+    // However, this does not introduce any incomplete lifetimes.
+    Builder.getFunction().setNeedCompleteLifetimes(false);
+  }
+
+  /// Replaces local archetypes with the local archetypes of the new generic
+  /// environments which the cloner created for cloned instructions which
+  /// define local archetypes (e.g. `open_existential_addr`).
+  SILType substLocalArchetypes(SILType Ty) {
+    if (!Ty.hasLocalArchetype())
+      return Ty;
+
+    return Ty.subst(getBuilder().getModule(),
                     Functor, Functor, CanGenericSignature(),
                     SubstFlags::SubstitutePrimaryArchetypes |
-                    SubstFlags::SubstituteLocalArchetypes);
-    }
+                        SubstFlags::SubstituteLocalArchetypes);
+  }
+
+  SILType remapType(SILType Ty) {
+    Ty = substLocalArchetypes(Ty);
 
     switch (mode) {
       case VisitMode::DetectSerializableInst:
@@ -239,6 +285,10 @@ public:
   void postProcess(SILInstruction *Orig, SILInstruction *Cloned) {
     SILCloner<InstructionVisitor>::postProcess(Orig, Cloned);
     Cloned->eraseFromParent();
+
+    // The cloned instruction was the only user of the temporary blocks which
+    // `remapBasicBlock` created for it.
+    eraseTempBlocks();
   }
 
   // This method retrieves the operand passed as \p Value as mapped
@@ -263,14 +313,56 @@ public:
     case VisitMode::SerializeInst:
       break;
     }
+
+    // If the operand type contains local archetypes, the cloner re-mapped
+    // those archetypes to newly created generic environments (see
+    // `substLocalArchetypes`). But because we don't really clone - the cloned
+    // instructions are deleted immediately in `postProcess` - operands are not
+    // re-mapped and their types still refer to the original local archetypes.
+    // That would create instructions whose (re-mapped) type doesn't match the
+    // type of its operands, which some SILBuilder APIs check, e.g.
+    // `createValueMetatype`.
+    // Therefore use an undef value with the re-mapped type in this case.
+    SILType substTy = substLocalArchetypes(Value->getType());
+    if (substTy != Value->getType())
+      return SILUndef::get(&getBuilder().getFunction(), substTy);
+
     return Value;
   }
 
-  SILBasicBlock *remapBasicBlock(SILBasicBlock *BB) { return BB; }
+  SILBasicBlock *remapBasicBlock(SILBasicBlock *BB) {
+    // The successor blocks of a cloned terminator are not cloned - we return
+    // the original blocks here. Therefore their arguments still refer to the
+    // original local archetypes, whereas the terminator's operands are
+    // re-mapped (see `getMappedValue`). That would create terminators whose
+    // successor argument types don't match the types of its operands, which
+    // some SILBuilder APIs check, e.g. `createCheckedCastBranch`.
+    // Therefore use a temporary block with re-mapped argument types in this
+    // case. It's deleted again in `postProcess`, together with the cloned
+    // terminator.
+    if (llvm::none_of(BB->getArguments(), [&](SILArgument *arg) {
+          return substLocalArchetypes(arg->getType()) != arg->getType();
+        })) {
+      return BB;
+    }
+
+    SILBasicBlock *tempBlock = getBuilder().getFunction().createBasicBlock();
+    for (SILArgument *arg : BB->getArguments()) {
+      tempBlock->createPhiArgument(substLocalArchetypes(arg->getType()),
+                                   arg->getOwnershipKind());
+    }
+    tempBlocks.push_back(tempBlock);
+    return tempBlock;
+  }
 
   bool canSerializeTypesInInst(SILInstruction *inst) {
     return isInstSerializable;
   }
+
+  /// Debug info must never change what gets optimized, so debug values are not
+  /// visited. They are not serialized except in Embedded Swift, where all
+  /// types are usable anyway.
+  void visitDebugValueInst(DebugValueInst *inst) {}
 };
 
 static bool isPackageCMOEnabled(ModuleDecl *mod) {
@@ -343,9 +435,9 @@ static bool isSerializeCandidate(SILFunction *F, SILOptions options) {
 
 bool CrossModuleOptimization::isReferenceSerializeCandidate(SILFunction *F, 
                                                             SILOptions options) {
+  if (isSerializedWithRightKind(F->getModule(), F))
+    return true;
   if (isPackageCMOEnabled(F->getModule().getSwiftModule())) {
-    if (isSerializedWithRightKind(F->getModule(), F))
-      return true;
     return hasPublicOrPackageVisibility(F->getLinkage(),
                                         /*includePackage*/ true);
   }
@@ -363,11 +455,60 @@ bool CrossModuleOptimization::isReferenceSerializeCandidate(SILGlobalVariable *G
   return hasPublicVisibility(G->getLinkage());
 }
 
+/// Determine whether the given declaration has the "interface" code
+/// generation model, meaning that it has a unique definition in this module.
+bool CrossModuleOptimization::hasInterfaceModel(const Decl *decl) {
+  return decl->getEffectiveCodeGenerationModel() ==
+         CodeGenerationModel::Interface;
+}
+
+/// In Embedded Swift, determine whether the code for the given function is
+/// emitted into clients, so they need its body. Code with the "interface"
+/// model has a unique definition in this module, which clients refer to by
+/// symbol.
+bool CrossModuleOptimization::isEmittedIntoClients(SILFunction *function) {
+  assert(isEmbedded());
+
+  if (function->isNeverEmitIntoClient())
+    return false;
+
+  // Any module that uses a generic function can create the same
+  // specialization of it, so clients only need the body of a specialization
+  // that serialized code refers to.
+  if (function->isSpecialization() && !function->isExportedSpecialization())
+    return false;
+
+  // A closure is emitted wherever the declaration containing it is.
+  if (auto declRef = function->getDeclRef()) {
+    if (auto *closure = declRef.getAbstractClosureExpr()) {
+      const DeclContext *dc = closure;
+      while (dc->getParent() && dc->getParent()->isLocalContext())
+        dc = dc->getParent();
+      if (auto *decl = dc->getAsDecl())
+        return !hasInterfaceModel(decl);
+      return true;
+    }
+  }
+
+  // A global's one-time initializer is only called from its addressor, which
+  // is serialized if clients need it.
+  if (function->isGlobalInitOnceFunction())
+    return false;
+
+  // Other functions, such as witness thunks, can be reached from serialized
+  // witness tables, and clients need their bodies to specialize them.
+  return true;
+}
+
 /// Select functions in the module which should be serialized.
 void CrossModuleOptimization::trySerializeFunctions(
     ArrayRef<SILFunction *> functions) {
   for (SILFunction *F : functions) {
-    if (isSerializeCandidate(F, M.getOptions()) || everything) {
+    bool isCandidate =
+        (everything && isEmbedded())
+            ? isEmittedIntoClients(F)
+            : (isSerializeCandidate(F, M.getOptions()) || everything);
+    if (isCandidate) {
       if (canSerializeFunction(F, canSerializeFlags, /*maxDepth*/ 64)) {
         serializeFunction(F, canSerializeFlags);
       }
@@ -439,6 +580,11 @@ void CrossModuleOptimization::serializeWitnessTablesInModule() {
 void CrossModuleOptimization::serializeVTablesInModule() {
   if (everything) {
     for (SILVTable *vt : M.getVTables()) {
+      // In Embedded Swift, a class with the "interface" model has unique
+      // metadata in this module, which clients refer to by symbol.
+      if (isEmbedded() && hasInterfaceModel(vt->getClass()))
+        continue;
+
       vt->setSerializedKind(IsSerialized);
       for (auto &entry : vt->getEntries()) {
         makeFunctionUsableFromInline(entry.getImplementation());
@@ -471,6 +617,24 @@ void CrossModuleOptimization::serializeVTablesInModule() {
   }
 }
 
+void CrossModuleOptimization::serializeMoveonlyDeinitsInModule() {
+  for (SILMoveOnlyDeinit *deinit : M.getMoveOnlyDeinits()) {
+    if (deinit->isAnySerialized())
+      continue;
+    SILFunction *deinitFunc = deinit->getImplementation();
+    if (!canUseFromInline(deinitFunc))
+      continue;
+
+    if (everything)
+      makeFunctionUsableFromInline(deinitFunc);
+    if (deinitFunc->hasValidLinkageForFragileRef(IsSerialized)) {
+      deinit->setSerializedKind(IsSerialized);
+    } else if (deinitFunc->hasValidLinkageForFragileRef(IsSerializedForPackage)) {
+      deinit->setSerializedKind(IsSerializedForPackage);
+    }
+  }
+}
+
 /// Recursively walk the call graph and select functions to be serialized.
 ///
 /// The results are stored in \p canSerializeFlags and the result for \p
@@ -487,6 +651,11 @@ bool CrossModuleOptimization::canSerializeFunction(
   // Temporarily set the flag to false (to avoid infinite recursion) until we set
   // it to true at the end of this function.
   canSerializeFlags[function] = false;
+
+  // We can't serialize a function that explicitly opted out of being
+  // serialized.
+  if (function->isNeverEmitIntoClient())
+    return false;
 
   if (everything) {
     canSerializeFlags[function] = true;
@@ -505,6 +674,24 @@ bool CrossModuleOptimization::canSerializeFunction(
 
   if (!function->isDefinition() || function->isAvailableExternally())
     return false;
+
+  CanSILFunctionType fnTy = function->getLoweredFunctionType();
+  for (auto &result : fnTy->getResults()) {
+    if (result.getInterfaceType()->hasOpaqueArchetype()) {
+      // We don't support functions with opaque result types, yet.
+      return false;
+    }
+  }
+
+  // Opaque types can also be hidden in substitutions, e.g.
+  // `@substituted <τ_0_0> () -> @out τ_0_0 for <@_opaqueReturnTypeOf(...)>`.
+  if (fnTy->hasOpaqueArchetype() &&
+      fnTy.findIf([this](Type t) {
+        auto *opaque = t->getAs<OpaqueTypeArchetypeType>();
+        return opaque && !canClientsSubstituteOpaqueType(opaque);
+      })) {
+    return false;
+  }
 
   // Avoid a stack overflow in case of a very deeply nested call graph.
   if (maxDepth <= 0)
@@ -531,22 +718,28 @@ bool CrossModuleOptimization::canSerializeFunction(
   // or should at least increase the size limit.
   bool skipSizeLimitCheck = isPackageCMOEnabled(M.getSwiftModule());
 
-  if (!conservative) {
+  int sizeLimit = CMOFunctionSizeLimit;
+
+  if (conservative) {
+    // Even in conservative mode we want to serialize most generic functions,
+    // except they are large (for code size reasons).
+    if (fnTy->isPolymorphic())
+      sizeLimit = sizeLimit * 20;
+  } else {
     // The basic heuristic: serialize all generic functions, because it makes a
     // huge difference if generic functions can be specialized or not.
-    if (function->getLoweredFunctionType()->isPolymorphic())
+    if (fnTy->isPolymorphic())
       skipSizeLimitCheck = true;
     if (function->getLinkage() == SILLinkage::Shared)
       skipSizeLimitCheck = true;
   }
 
   if (!skipSizeLimitCheck) {
-    // Also serialize "small" non-generic functions.
     int size = 0;
     for (SILBasicBlock &block : *function) {
       for (SILInstruction &inst : block) {
         size += (int)instructionInlineCost(inst);
-        if (size >= CMOFunctionSizeLimit)
+        if (size >= sizeLimit)
           return false;
       }
     }
@@ -703,8 +896,11 @@ bool CrossModuleOptimization::canSerializeType(CanType type) {
   bool success = !type.findIf(
      [this](Type rawSubType) {
        CanType subType = rawSubType->getCanonicalType();
-       if (auto nominal = subType->getNominalOrBoundGenericNominal()) {
+       if (auto nominal = subType->getNominalDecl()) {
          return !canSerializeDecl(nominal);
+       }
+       if (auto opaque = dyn_cast<OpaqueTypeArchetypeType>(subType)) {
+         return !canClientsSubstituteOpaqueType(opaque);
        }
        // Types that might not have nominal include Builtin types (e.g. Builtin.Int64),
        // generic parameter types (e.g. T as in Foo<T>), SIL function result types
@@ -714,6 +910,49 @@ bool CrossModuleOptimization::canSerializeType(CanType type) {
 
   canTypesChecked[type] = success;
   return success;
+}
+
+/// Returns true if a client module substitutes the opaque archetype
+/// \p archetype with the same underlying type as this module does.
+///
+/// Within this module, opaque types are looked through to their underlying
+/// types, e.g. the argument types of a function with an opaque result type.
+/// A client can only look through opaque types if the underlying types are
+/// visible to it. If a client stops earlier, e.g. because the underlying type
+/// is a private type or the opaque result type of a private function, the
+/// types in a deserialized function don't match.
+bool CrossModuleOptimization::canClientsSubstituteOpaqueType(
+    OpaqueTypeArchetypeType *archetype, int maxDepth) {
+  OpaqueTypeDecl *decl = archetype->getDecl();
+
+  // Opaque types from other modules are substituted the same way in this
+  // module and in clients.
+  if (decl->getModuleContext() != M.getSwiftModule())
+    return true;
+
+  auto subs = decl->getUniqueUnderlyingTypeSubstitutions();
+  if (!subs)
+    return true;
+
+  if (maxDepth <= 0)
+    return false;
+
+  for (Type replType : subs->getReplacementTypes()) {
+    bool notVisible = replType.findIf([&](Type subType) {
+      TypeDecl *typeDecl = subType->getAnyNominal();
+      auto *opaque = subType->getAs<OpaqueTypeArchetypeType>();
+      if (opaque)
+        typeDecl = opaque->getDecl();
+      if (!typeDecl)
+        return false;
+      if (typeDecl->getEffectiveAccess() < AccessLevel::Package)
+        return true;
+      return opaque && !canClientsSubstituteOpaqueType(opaque, maxDepth - 1);
+    });
+    if (notVisible)
+      return false;
+  }
+  return true;
 }
 
 bool CrossModuleOptimization::canSerializeDecl(NominalTypeDecl *decl) {
@@ -732,6 +971,10 @@ bool CrossModuleOptimization::canSerializeDecl(NominalTypeDecl *decl) {
 }
 
 bool CrossModuleOptimization::canSerializeGlobal(SILGlobalVariable *global) {
+  // If we are prevented from serializing this global, don't.
+  if (global->codeGenerationModel() == CodeGenerationModel::Interface)
+    return false;
+
   // Check for referenced functions in the initializer.
   for (const SILInstruction &initInst : *global) {
     if (auto *FRI = dyn_cast<FunctionRefInst>(&initInst)) {
@@ -880,31 +1123,75 @@ bool CrossModuleOptimization::canUseFromInline(SILFunction *function) {
   return true;
 }
 
+/// Determine whether \p function is a specialization that clients can create
+/// themselves, which is serialized only along with code that refers to it.
+static bool isNonExportedSpecialization(const SILFunction *function) {
+  return function->isSpecialization() && !function->isExportedSpecialization();
+}
+
+/// Determine whether \p inst refers to a specialization that clients can
+/// create themselves. Besides function references, a key path pattern can
+/// refer to specialized accessor thunks.
+static bool isReferenceToSpecialization(const SILInstruction &inst) {
+  if (auto *FRI = dyn_cast<FunctionRefBaseInst>(&inst))
+    return isNonExportedSpecialization(FRI->getInitiallyReferencedFunction());
+
+  if (auto *KPI = dyn_cast<KeyPathInst>(&inst)) {
+    bool refersToSpecialization = false;
+    KPI->getPattern()->visitReferencedFunctionsAndMethods(
+        [&](SILFunction *func) {
+          if (isNonExportedSpecialization(func))
+            refersToSpecialization = true;
+        },
+        [](SILDeclRef) {});
+    return refersToSpecialization;
+  }
+
+  return false;
+}
+
 /// Serialize \p function and recursively all referenced functions which are
 /// marked in \p canSerializeFlags.
-void CrossModuleOptimization::serializeFunction(SILFunction *function,
-                                                const FunctionFlags &canSerializeFlags) {
-  if (isSerializedWithRightKind(M, function))
+void CrossModuleOptimization::serializeFunction(
+    SILFunction *function, FunctionFlags &canSerializeFlags) {
+  // A function that is already serialized needs no further work, except in
+  // Embedded Swift: a function of this module that was serialized before this
+  // pass, such as a witness thunk emitted by SILGen, still needs the loop below
+  // to visit its references to specializations.
+  bool wasSerialized = isSerializedWithRightKind(M, function);
+  if (wasSerialized &&
+      (!everything || !isEmbedded() || function->isAvailableExternally()))
     return;
 
-  if (!canSerializeFlags.lookup(function))
+  if (!wasSerialized && !canSerializeFlags.lookup(function))
     return;
 
-  if (isPackageCMOEnabled(M.getSwiftModule())) {
-    // If a private thunk (such as a protocol witness method for
-    // a package protocol member) does not reference any private
-    // or internal symbols, thus is serialized, it's set to shared
-    // linkage, so that functions that reference the thunk can be
-    // serialized as well.
-    if (function->getLinkage() == SILLinkage::Private ||
-        function->getLinkage() == SILLinkage::Hidden)
-      function->setLinkage(SILLinkage::Shared);
+  // Avoid infinite recursion in case of a cycle in the call graph.
+  if (!functionsVisitedForSerialization.insert(function).second)
+    return;
+
+  if (!wasSerialized) {
+    if (isPackageCMOEnabled(M.getSwiftModule())) {
+      // If a private thunk (such as a protocol witness method for
+      // a package protocol member) does not reference any private
+      // or internal symbols, thus is serialized, it's set to shared
+      // linkage, so that functions that reference the thunk can be
+      // serialized as well.
+      if (function->getLinkage() == SILLinkage::Private ||
+          function->getLinkage() == SILLinkage::Hidden)
+        function->setLinkage(SILLinkage::Shared);
+    }
+    function->setSerializedKind(getRightSerializedKind(M));
   }
-  function->setSerializedKind(getRightSerializedKind(M));
 
   InstructionVisitor visitor(*function, *this, InstructionVisitor::VisitMode::SerializeInst);
   for (SILBasicBlock &block : *function) {
     for (SILInstruction &inst : block) {
+      // Anything else that an already serialized function refers to can
+      // already be referenced from serialized code.
+      if (wasSerialized && !isReferenceToSpecialization(inst))
+        continue;
+
       visitor.getBuilder().setInsertionPoint(&inst);
       visitor.visit(&inst);
       serializeInstruction(&inst, canSerializeFlags);
@@ -917,14 +1204,21 @@ void CrossModuleOptimization::serializeFunction(SILFunction *function,
 /// Prepare \p inst for serialization.
 ///
 /// If \p inst is a function_ref, recursively visits the referenced function.
-void CrossModuleOptimization::serializeInstruction(SILInstruction *inst,
-                                       const FunctionFlags &canSerializeFlags) {
+void CrossModuleOptimization::serializeInstruction(
+    SILInstruction *inst, FunctionFlags &canSerializeFlags) {
   // Put callees onto the worklist if they should be serialized as well.
   if (auto *FRI = dyn_cast<FunctionRefBaseInst>(inst)) {
-    SILFunction *callee = FRI->getReferencedFunctionOrNull();
+    SILFunction *callee = FRI->getInitiallyReferencedFunction();
     assert(callee);
     if (!callee->isDefinition() || callee->isAvailableExternally())
       return;
+    // In Embedded Swift, only code that is emitted into clients is a
+    // candidate for serialization. Anything else that serialized code refers
+    // to, such as a global's one-time initializer called from a serialized
+    // addressor, has to be serialized along with it, unless it has a unique
+    // definition here.
+    if (everything && isEmbedded())
+      (void)canSerializeFunction(callee, canSerializeFlags, /*maxDepth=*/64);
     if (canUseFromInline(callee)) {
       if (conservative) {
         // In conservative mode, avoid making non-public functions public,
@@ -950,7 +1244,9 @@ void CrossModuleOptimization::serializeInstruction(SILInstruction *inst,
     }
     serializeFunction(callee, canSerializeFlags);
     assert(isSerializedWithRightKind(M, callee) ||
-           isPackageOrPublic(callee->getLinkage()));
+           isPackageOrPublic(callee->getLinkage()) ||
+           M.getSwiftModule()->getASTContext().LangOpts.hasFeature(
+              Feature::Embedded));
     return;
   }
 
@@ -968,7 +1264,14 @@ void CrossModuleOptimization::serializeInstruction(SILInstruction *inst,
   }
   if (auto *KPI = dyn_cast<KeyPathInst>(inst)) {
     KPI->getPattern()->visitReferencedFunctionsAndMethods(
-        [this](SILFunction *func) { makeFunctionUsableFromInline(func); },
+        [&](SILFunction *func) {
+          makeFunctionUsableFromInline(func);
+          // In Embedded Swift, the specialized accessor thunks of a
+          // specialized key path pattern are serialized along with it.
+          if (everything && isEmbedded() && isNonExportedSpecialization(func) &&
+              canSerializeFunction(func, canSerializeFlags, /*maxDepth=*/64))
+            serializeFunction(func, canSerializeFlags);
+        },
         [this](SILDeclRef method) { keepMethodAlive(method); });
     return;
   }
@@ -982,16 +1285,28 @@ void CrossModuleOptimization::serializeInstruction(SILInstruction *inst,
 }
 
 void CrossModuleOptimization::serializeGlobal(SILGlobalVariable *global) {
-  if (isSerializedWithRightKind(M, global))
+  // As in serializeFunction(), a global of this module that is already
+  // serialized still needs its static initializer's references to
+  // specializations visited in Embedded Swift.
+  bool wasSerialized = isSerializedWithRightKind(M, global);
+  if (wasSerialized && (!everything || !isEmbedded() ||
+                        isAvailableExternally(global->getLinkage())))
     return;
-  for (const SILInstruction &initInst : *global) {
+
+  global->setSerializedKind(getRightSerializedKind(M));
+  for (SILInstruction &initInst : *global) {
+    if (everything && isEmbedded() && isReferenceToSpecialization(initInst)) {
+      serializeInstruction(&initInst, canSerializeFlags);
+      continue;
+    }
+    if (wasSerialized)
+      continue;
     if (auto *FRI = dyn_cast<FunctionRefInst>(&initInst)) {
       SILFunction *callee = FRI->getReferencedFunction();
       if (callee->isDefinition() && !callee->isAvailableExternally())
         makeFunctionUsableFromInline(callee);
     }
   }
-  global->setSerializedKind(getRightSerializedKind(M));
 }
 
 void CrossModuleOptimization::keepMethodAlive(SILDeclRef method) {
@@ -1005,7 +1320,10 @@ void CrossModuleOptimization::keepMethodAlive(SILDeclRef method) {
 void CrossModuleOptimization::makeFunctionUsableFromInline(SILFunction *function) {
   assert(canUseFromInline(function));
   if (!isAvailableExternally(function->getLinkage()) &&
-      !isPackageOrPublic(function->getLinkage())) {
+      !isPackageOrPublic(function->getLinkage()) &&
+      !(function->getLinkage() == SILLinkage::Shared &&
+        M.getSwiftModule()->getASTContext().LangOpts.hasFeature(
+            Feature::Embedded))) {
     function->setLinkage(SILLinkage::Public);
   }
 }
@@ -1014,6 +1332,12 @@ void CrossModuleOptimization::makeFunctionUsableFromInline(SILFunction *function
 void CrossModuleOptimization::makeDeclUsableFromInline(ValueDecl *decl) {
   if (decl->getEffectiveAccess() >= AccessLevel::Package)
     return;  
+
+  // In Embedded Swift every ValueDecl is "usableFromInline". There is code that
+  // makes sure that the ABI linkage is public.
+  if (decl->getASTContext().LangOpts.hasFeature(Feature::Embedded) ||
+      decl->getModuleContext()->isAggressiveCMOEnabled())
+    return;
 
   // This function should not be called in Package CMO mode.
   assert(!isPackageCMOEnabled(M.getSwiftModule()));
@@ -1029,7 +1353,7 @@ void CrossModuleOptimization::makeDeclUsableFromInline(ValueDecl *decl) {
     // immutable at this point.
     auto &ctx = decl->getASTContext();
     auto *attr = new (ctx) UsableFromInlineAttr(/*implicit=*/true);
-    decl->getAttrs().add(attr);
+    decl->addAttribute(attr);
 
     if (everything) {
       // The following does _not_ apply to the Package CMO as
@@ -1037,7 +1361,10 @@ void CrossModuleOptimization::makeDeclUsableFromInline(ValueDecl *decl) {
       //
       // With non-package CMO, serialize vtables, their superclass
       // vtables, and make all vfunctions usable from inline.
-      if (auto *classDecl = dyn_cast<ClassDecl>(decl)) {
+      auto *classDecl = dyn_cast<ClassDecl>(decl);
+      if (classDecl && isEmbedded() && hasInterfaceModel(classDecl))
+        classDecl = nullptr;
+      if (classDecl) {
         auto *vTable = M.lookUpVTable(classDecl);
         vTable->setSerializedKind(IsSerialized);
         for (auto &entry : vTable->getEntries()) {
@@ -1074,7 +1401,7 @@ void CrossModuleOptimization::makeTypeUsableFromInline(CanType type) {
   if (!typesHandled.insert(type.getPointer()).second)
     return;
 
-  if (NominalTypeDecl *NT = type->getNominalOrBoundGenericNominal()) {
+  if (NominalTypeDecl *NT = type->getNominalDecl()) {
     makeDeclUsableFromInline(NT);
   }
 
@@ -1082,7 +1409,7 @@ void CrossModuleOptimization::makeTypeUsableFromInline(CanType type) {
   type.visit([this](Type rawSubType) {
     CanType subType = rawSubType->getCanonicalType();
     if (typesHandled.insert(subType.getPointer()).second) {
-      if (NominalTypeDecl *subNT = subType->getNominalOrBoundGenericNominal()) {
+      if (NominalTypeDecl *subNT = subType->getNominalDecl()) {
         makeDeclUsableFromInline(subNT);
       }
     }
@@ -1134,6 +1461,7 @@ class CrossModuleOptimizationPass: public SILModuleTransform {
     // Serialize SIL v-tables and witness-tables if package-cmo is enabled.
     CMO.serializeVTablesInModule();
     CMO.serializeWitnessTablesInModule();
+    CMO.serializeMoveonlyDeinitsInModule();
   }
 };
 

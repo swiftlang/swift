@@ -19,17 +19,14 @@
 #include "ImportEnumInfo.h"
 #include "ImporterImpl.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/Statistic.h"
 #include "swift/Basic/StringExtras.h"
 #include "swift/Parse/Lexer.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/Lex/MacroInfo.h"
 #include "clang/Lex/Preprocessor.h"
-
-#include "llvm/ADT/Statistic.h"
-#define DEBUG_TYPE "Enum Info"
-STATISTIC(EnumInfoNumCacheHits, "# of times the enum info cache was hit");
-STATISTIC(EnumInfoNumCacheMisses, "# of times the enum info cache was missed");
+#include "llvm/ADT/StringSwitch.h"
 
 using namespace swift;
 using namespace importer;
@@ -125,18 +122,15 @@ void EnumInfo::classifyEnum(const clang::EnumDecl *decl,
   // only.
   auto loc = decl->getBeginLoc();
   if (loc.isMacroID()) {
-    StringRef MacroName = pp.getImmediateMacroName(loc);
-    if (MacroName == "CF_ENUM" || MacroName == "__CF_NAMED_ENUM" ||
-        MacroName == "OBJC_ENUM" || MacroName == "SWIFT_ENUM" ||
-        MacroName == "SWIFT_ENUM_NAMED") {
-      kind = EnumKind::NonFrozenEnum;
+    kind = llvm::StringSwitch<EnumKind>(pp.getImmediateMacroName(loc))
+               .Cases({"CF_ENUM", "__CF_NAMED_ENUM", "OBJC_ENUM", "SWIFT_ENUM",
+                       "SWIFT_ENUM_NAMED"},
+                      EnumKind::NonFrozenEnum)
+               .Cases({"CF_OPTIONS", "OBJC_OPTIONS", "SWIFT_OPTIONS"},
+                      EnumKind::Options)
+               .Default(EnumKind::Unknown);
+    if (kind != EnumKind::Unknown)
       return;
-    }
-    if (MacroName == "CF_OPTIONS" || MacroName == "OBJC_OPTIONS" ||
-        MacroName == "SWIFT_OPTIONS") {
-      kind = EnumKind::Options;
-      return;
-    }
   }
 
   // Hardcode a particular annoying case in the OS X headers.
@@ -244,7 +238,7 @@ StringRef importer::getCommonPluralPrefix(StringRef singular,
 }
 
 const clang::Type *importer::getUnderlyingType(const clang::EnumDecl *decl) {
-  return importer::desugarIfElaborated(decl->getIntegerType().getTypePtr());
+  return decl->getIntegerType().getTypePtr();
 }
 
 ImportedType importer::findOptionSetEnum(clang::QualType type,
@@ -260,7 +254,7 @@ ImportedType importer::findOptionSetEnum(clang::QualType type,
     return ImportedType();
   }
 
-  auto clangEnum = findAnonymousEnumForTypedef(Impl.SwiftContext, typedefType);
+  auto clangEnum = findAnonymousEnumForTypedef(Impl, typedefType);
   if (!clangEnum)
     return ImportedType();
 
@@ -422,10 +416,12 @@ void EnumInfo::determineConstantNamePrefix(const clang::EnumDecl *decl) {
 EnumInfo EnumInfoCache::getEnumInfo(const clang::EnumDecl *decl) {
   auto iter = enumInfos.find(decl);
   if (iter != enumInfos.end()) {
-    ++EnumInfoNumCacheHits;
+    if (Stats)
+      ++Stats->getFrontendCounters().ClangEnumInfoCacheHit;
     return iter->second;
   }
-  ++EnumInfoNumCacheMisses;
+  if (Stats)
+    ++Stats->getFrontendCounters().ClangEnumInfoCacheMiss;
   EnumInfo enumInfo(decl, clangPP);
   enumInfos[decl] = enumInfo;
   return enumInfo;

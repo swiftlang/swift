@@ -14,15 +14,11 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Version.h"
 #include "swift/Basic/LLVM.h"
-#include "clang/Basic/CharInfo.h"
-#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <vector>
 
 #define TOSTR2(X) #X
 #define TOSTR(X) TOSTR2(X)
@@ -112,6 +108,9 @@ Version::Version(const llvm::VersionTuple &version) {
       Components.emplace_back(*subminor);
       if (auto build = version.getBuild()) {
         Components.emplace_back(*build);
+        if (auto subbuild = version.getSubbuild()) {
+          Components.emplace_back(*subbuild);
+        }
       }
     }
   }
@@ -132,11 +131,14 @@ Version::operator llvm::VersionTuple() const
                               (unsigned)Components[1],
                               (unsigned)Components[2]);
  case 4:
- case 5:
    return llvm::VersionTuple((unsigned)Components[0],
                               (unsigned)Components[1],
                               (unsigned)Components[2],
                               (unsigned)Components[3]);
+ case 5:
+   return llvm::VersionTuple((unsigned)Components[0], (unsigned)Components[1],
+                             (unsigned)Components[2], (unsigned)Components[3],
+                             (unsigned)Components[4]);
  default:
    llvm_unreachable("swift::version::Version with 6 or more components");
   }
@@ -182,14 +184,15 @@ std::optional<Version> Version::getEffectiveLanguageVersion() const {
                   "getCurrentLanguageVersion is no longer correct here");
     return Version::getCurrentLanguageVersion();
 
-  // FIXME: When Swift 7 becomes real, remove 'REQUIRES: swift7' from tests
-  //        using '-swift-version 7'.
+  // FIXME: When Swift 7 becomes real, tests using '-swift-version future' to
+  //        test changes planned for Swift 7 should use '-swift-version 7'
+  //        instead and stop requiring 'swift_future'.
 
   case Version::getFutureMajorLanguageVersion():
     // Allow the future language mode version in asserts compilers *only* so
     // that we can start testing changes planned for after the current latest
     // language mode. Note that it'll not be listed in
-    // `Version::getValidEffectiveVersions()`.
+    // `LanguageMode::allSupportedModes()`.
 #ifdef NDEBUG
     LLVM_FALLTHROUGH;
 #else
@@ -328,10 +331,6 @@ StringRef getCurrentCompilerChannel() {
 
   // Leave it to downstream compilers to define the different channels.
   return StringRef();
-}
-
-unsigned getUpcomingCxxInteropCompatVersion() {
-  return SWIFT_VERSION_MAJOR + 1;
 }
 
 std::string getCompilerVersion() {

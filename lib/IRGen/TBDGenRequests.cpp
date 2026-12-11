@@ -39,13 +39,13 @@ namespace swift {
 //----------------------------------------------------------------------------//
 
 FileUnit *TBDGenDescriptor::getSingleFile() const {
-  return Input.dyn_cast<FileUnit *>();
+  return dyn_cast<FileUnit *>(Input);
 }
 
 ModuleDecl *TBDGenDescriptor::getParentModule() const {
-  if (auto *module = Input.dyn_cast<ModuleDecl *>())
+  if (auto *module = dyn_cast<ModuleDecl *>(Input))
     return module;
-  return Input.get<FileUnit *>()->getParentModule();
+  return cast<FileUnit *>(Input)->getParentModule();
 }
 
 const StringRef TBDGenDescriptor::getDataLayoutString() const {
@@ -69,12 +69,12 @@ llvm::hash_code swift::hash_value(const TBDGenDescriptor &desc) {
 void swift::simple_display(llvm::raw_ostream &out,
                            const TBDGenDescriptor &desc) {
   out << "Generate TBD for ";
-  if (auto *module = desc.getFileOrModule().dyn_cast<ModuleDecl *>()) {
+  if (auto *module = dyn_cast<ModuleDecl *>(desc.getFileOrModule())) {
     out << "module ";
     simple_display(out, module);
   } else {
     out << "file ";
-    simple_display(out, desc.getFileOrModule().get<FileUnit *>());
+    simple_display(out, cast<FileUnit *>(desc.getFileOrModule()));
   }
 }
 

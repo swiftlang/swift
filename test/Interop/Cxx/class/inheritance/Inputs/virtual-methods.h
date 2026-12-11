@@ -1,39 +1,52 @@
-extern "C" void puts(const char *_Null_unspecified);
+#pragma once
 
-inline void testFunctionCollected() {
-  puts("test\n");
-}
+inline void testFunctionCollected() {}
 
 struct Base {
   virtual void foo() = 0;
 };
 
-struct Base2 { virtual int f() = 0; };
-struct Base3 { virtual int f() { return 24; } };
-struct Derived2 : public Base2 { virtual int f() {  return 42; } };
-struct Derived3 : public Base3 { virtual int f() {  return 42; } };
-struct Derived4 : public Base3 { };
-struct DerivedFromDerived2 : public Derived2 {};
-
 template <class T>
 struct Derived : Base {
-  inline void foo() override {
-    testFunctionCollected();
-  }
-
-  void callMe() {
-  }
+  inline void foo() override { testFunctionCollected(); }
+  void callMe() {}
 };
 
 using DerivedInt = Derived<int>;
 
 template <class T>
 struct Unused : Base {
-  inline void foo() override {
-  }
+  inline void foo() override {}
 };
 
 using UnusedInt = Unused<int>;
+
+struct Base2 { virtual int f() = 0; };
+struct Derived2 : public Base2 { virtual int f() {  return 999; } };
+
+struct Base3 { virtual int f() { return 111; } };
+struct Derived3 : public Base3 { virtual int f() {  return 222; } };
+struct Derived4 : public Base3 {};
+struct DerivedFromDerived2 : public Derived2 {};
+
+struct VirtualRenamedBase {
+  virtual int cxxName() const
+      __attribute__((swift_name("swiftName()")))
+      { return 101; }
+};
+struct VirtualRenamedInherited : VirtualRenamedBase {};
+struct VirtualRenamedOverridden : VirtualRenamedBase {
+  virtual int cxxName() const override { return 303; }
+};
+
+struct PureVirtualRenamedBase {
+  virtual int cxxName() const
+      __attribute__((swift_name("swiftName()"))) = 0;
+};
+struct PureVirtualRenamedInherited : PureVirtualRenamedBase {};
+struct PureVirtualRenamedOverridden : PureVirtualRenamedBase {
+  virtual int cxxName() const override { return 404; }
+};
 
 struct VirtualNonAbstractBase {
   virtual void nonAbstractMethod() const;
@@ -50,47 +63,17 @@ struct DerivedFromCallsPureMethod : CallsPureMethod {
 
 struct DerivedFromDerivedFromCallsPureMethod : DerivedFromCallsPureMethod {};
 
-struct HasDestructor {
-  ~HasDestructor() {}
+struct VirtualBaseWithData {
+  int v = 1;
+  virtual int getV() const { return v; }
 };
 
-// MARK: Reference Types:
-
-#define IMMORTAL_FRT                                                           \
-  __attribute__((swift_attr("import_reference")))                              \
-  __attribute__((swift_attr("retain:immortal")))                               \
-  __attribute__((swift_attr("release:immortal")))
-
-struct IMMORTAL_FRT ImmortalBase {
-  int value = 0;
-
-  virtual int get42() const { return 42; }
-  virtual int getOverridden42() const { return 123; }
-  virtual int getIntValue() const { return value; }
+struct LeftOfVirtualBase : virtual VirtualBaseWithData {
+  int l = 2;
 };
 
-struct IMMORTAL_FRT Immortal : public ImmortalBase {
-  static Immortal *_Nonnull create() { return new Immortal(); }
-
-  virtual int getOverridden42() const override { return 42; }
-  virtual void setIntValue(int newValue) { this->value = newValue; }
+struct RightOfVirtualBase : virtual VirtualBaseWithData {
+  int r = 3;
 };
 
-struct IMMORTAL_FRT DerivedFromImmortal : public Immortal {
-  static DerivedFromImmortal *_Nonnull create() { return new DerivedFromImmortal(); }
-};
-
-struct IMMORTAL_FRT Immortal2 {
-public:
-  virtual void virtualMethod(HasDestructor) = 0;
-};
-
-inline const ImmortalBase *_Nonnull castToImmortalBase(
-    const Immortal *_Nonnull immortal) {
-  return static_cast<const ImmortalBase *>(immortal);
-}
-
-inline const Immortal *_Nonnull castToImmortal(
-    const DerivedFromImmortal *_Nonnull immortal) {
-  return static_cast<const Immortal *>(immortal);
-}
+struct DiamondThroughVirtualBase : LeftOfVirtualBase, RightOfVirtualBase {};

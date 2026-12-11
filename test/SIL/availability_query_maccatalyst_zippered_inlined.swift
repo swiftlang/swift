@@ -1,7 +1,7 @@
 // RUN: %empty-directory(%t)
 // RUN: split-file %s %t
 
-// RUN: %target-swift-frontend -emit-module %t/Library.swift -swift-version 5 -enable-library-evolution -module-name Library -target %target-cpu-apple-macosx13 -target-variant %target-cpu-apple-ios16-macabi -o %t -emit-module-interface-path %t/Library.swiftinterface
+// RUN: %target-swift-frontend -emit-module %t/Library.swift -enable-library-evolution -module-name Library -target %target-cpu-apple-macosx13 -target-variant %target-cpu-apple-ios16-macabi -o %t -emit-module-interface-path %t/Library.swiftinterface
 // RUN: %target-swift-frontend -emit-sil %t/main.swift -target %target-cpu-apple-macosx13 -target-variant %target-cpu-apple-ios16-macabi -I %t | %FileCheck %t/main.swift
 
 // Remove the .swiftmodule and test again with the library module built from interface.
@@ -28,7 +28,7 @@ import Library
 
 test()
 
-// CHECK-LABEL: sil shared @$s7Library4testyyF
+// CHECK-LABEL: sil shared [export_implementation] @$s7Library4testyyF
 // CHECK: [[MACOS_MAJOR:%.*]] = integer_literal $Builtin.Word, 14
 // CHECK: [[MACOS_MINOR:%.*]] = integer_literal $Builtin.Word, 0
 // CHECK: [[MACOS_PATCH:%.*]] = integer_literal $Builtin.Word, 0

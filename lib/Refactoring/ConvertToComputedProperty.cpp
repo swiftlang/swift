@@ -25,7 +25,7 @@ bool RefactoringActionConvertToComputedProperty::isApplicable(
     return false;
   }
 
-  auto D = Info.ContainedNodes[0].dyn_cast<Decl *>();
+  auto D = dyn_cast<Decl *>(Info.ContainedNodes[0]);
   if (!D) {
     return false;
   }
@@ -67,7 +67,7 @@ bool RefactoringActionConvertToComputedProperty::isApplicable(
 
 bool RefactoringActionConvertToComputedProperty::performChange() {
   // Get an initialization
-  auto D = RangeInfo.ContainedNodes[0].dyn_cast<Decl *>();
+  auto D = dyn_cast<Decl *>(RangeInfo.ContainedNodes[0]);
   auto Binding = dyn_cast<PatternBindingDecl>(D);
   SmallString<128> scratch;
   auto Init = Binding->getInitStringRepresentation(0, scratch);

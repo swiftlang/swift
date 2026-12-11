@@ -25,13 +25,11 @@
 #include "swift/AST/SILGenRequests.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/ParseSILSupport.h"
 #include "swift/SIL/AbstractionPattern.h"
-#include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/ParseTestSpecification.h"
 #include "swift/SIL/SILArgument.h"
@@ -40,12 +38,12 @@
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILMoveOnlyDeinit.h"
 #include "swift/SIL/SILUndef.h"
+#include "swift/SIL/SILValue.h"
 #include "swift/SIL/TypeLowering.h"
 #include "swift/Sema/SILTypeResolutionContext.h"
 #include "swift/Subsystems.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/SaveAndRestore.h"
 
 #include <variant>
 
@@ -70,16 +68,6 @@ ParseIncompleteOSSA("parse-incomplete-ossa",
 //===----------------------------------------------------------------------===//
 
 SILParserState::~SILParserState() {
-  if (!ForwardRefFns.empty()) {
-    for (auto Entry : ForwardRefFns) {
-      if (Entry.second.Loc.isValid()) {
-        M.getASTContext().Diags.diagnose(Entry.second.Loc,
-                                         diag::sil_use_of_undefined_value,
-                                         Entry.first.str());
-      }
-    }
-  }
-
   // Turn any debug-info-only function declarations into zombies.
   markZombies();
 }
@@ -91,6 +79,21 @@ void SILParserState::markZombies() {
       M.eraseFunction(Fn);
     }
   }
+}
+
+bool SILParserState::diagnoseUndefinedValues(DiagnosticEngine &diags) {
+  bool hasError = false;
+  if (!ForwardRefFns.empty()) {
+    for (auto Entry : ForwardRefFns) {
+      if (Entry.second.Loc.isValid()) {
+        diags.diagnose(Entry.second.Loc,
+                       diag::sil_use_of_undefined_value,
+                       Entry.first.str());
+        hasError = true;
+      }
+    }
+  }
+  return hasError;
 }
 
 std::unique_ptr<SILModule>
@@ -111,6 +114,10 @@ ParseSILModuleRequest::evaluate(Evaluator &evaluator,
   }
 
   auto hadError = parser.parseTopLevelSIL();
+
+  if (parserState.diagnoseUndefinedValues(parser.Diags))
+    hadError = true;
+
   if (hadError) {
     // The rest of the SIL pipeline expects well-formed SIL, so if we encounter
     // a parsing error, just return an empty SIL module.
@@ -131,7 +138,7 @@ ParseSILModuleRequest::evaluate(Evaluator &evaluator,
 
   // If SIL parsing succeeded, verify the generated SIL.
   if (!parser.Diags.hadAnyError() && !DisableInputVerify) {
-    silMod->verify(/*SingleFunction=*/true, !ParseIncompleteOSSA);
+    silMod->verify(/*checkLinearLifetime=*/!ParseIncompleteOSSA);
   }
 
   return silMod;
@@ -189,6 +196,58 @@ bool SILParser::parseVerbatim(StringRef name) {
   return false;
 }
 
+static bool parseSILProfileCounter(SILParser &SP, ProfileCounter &Counter) {
+  uint64_t Count = 0;
+  if (SP.P.parseToken(tok::l_paren, diag::expected_tok_in_sil_instr, "(") ||
+      SP.parseInteger(Count, diag::sil_invalid_constant) ||
+      SP.P.parseToken(tok::r_paren, diag::expected_tok_in_sil_instr, ")"))
+    return true;
+
+  Counter = ProfileCounter(Count);
+  return false;
+}
+
+static bool startsWithSILProfileCounter(SILParser &SP) {
+  return SP.P.Tok.is(tok::sil_exclamation) ||
+         (SP.P.Tok.is(tok::comma) && SP.P.peekToken().is(tok::sil_exclamation));
+}
+
+static bool parseSILCondBranchProfileCounters(SILParser &SP,
+                                              ProfileCounter &TrueCount,
+                                              ProfileCounter &FalseCount) {
+  while (startsWithSILProfileCounter(SP)) {
+    SP.P.consumeIf(tok::comma);
+    if (SP.P.parseToken(tok::sil_exclamation, diag::expected_tok_in_sil_instr,
+                        "!"))
+      return true;
+
+    Identifier Id;
+    SourceLoc IdLoc;
+    if (SP.parseSILIdentifier(Id, IdLoc, diag::expected_tok_in_sil_instr,
+                              "true_count or false_count"))
+      return true;
+
+    ProfileCounter Count;
+    if (parseSILProfileCounter(SP, Count))
+      return true;
+
+    if (Id.str() == "true_count") {
+      TrueCount = Count;
+      continue;
+    }
+    if (Id.str() == "false_count") {
+      FalseCount = Count;
+      continue;
+    }
+
+    SP.P.diagnose(IdLoc, diag::expected_tok_in_sil_instr,
+                  "true_count or false_count");
+    return true;
+  }
+
+  return false;
+}
+
 SILParser::~SILParser() {
   for (auto &Entry : ForwardRefLocalValues) {
     if (ValueBase *dummyVal = LocalValues[Entry.first()]) {
@@ -212,7 +271,7 @@ bool SILParser::diagnoseProblems() {
 
     HadError = true;
   }
-  
+
   if (!ForwardRefLocalValues.empty()) {
     // FIXME: These are going to come out in nondeterministic order.
     for (auto &Entry : ForwardRefLocalValues)
@@ -220,7 +279,7 @@ bool SILParser::diagnoseProblems() {
                  Entry.first());
     HadError = true;
   }
-  
+
   return HadError;
 }
 
@@ -228,6 +287,7 @@ bool SILParser::diagnoseProblems() {
 /// it up and return an appropriate SIL function.
 SILFunction *SILParser::getGlobalNameForDefinition(Identifier name,
                                                    CanSILFunctionType ty,
+                                                   ActorIsolation isolation,
                                                    SourceLoc sourceLoc) {
   SILParserFunctionBuilder builder(SILMod);
   auto silLoc = RegularLocation(sourceLoc);
@@ -243,7 +303,8 @@ SILFunction *SILParser::getGlobalNameForDefinition(Identifier name,
       P.diagnose(sourceLoc, diag::sil_value_use_type_mismatch, name.str(),
                  fn->getLoweredFunctionType(), ty);
       P.diagnose(iter->second.Loc, diag::sil_prior_reference);
-      fn = builder.createFunctionForForwardReference("" /*name*/, ty, silLoc);
+      fn = builder.createFunctionForForwardReference("" /*name*/, ty, isolation,
+                                                     silLoc);
     }
 
     assert(fn->isExternalDeclaration() && "Forward defns cannot have bodies!");
@@ -262,17 +323,20 @@ SILFunction *SILParser::getGlobalNameForDefinition(Identifier name,
   // defined already.
   if (SILMod.lookUpFunction(name.str()) != nullptr) {
     P.diagnose(sourceLoc, diag::sil_value_redefinition, name.str());
-    return builder.createFunctionForForwardReference("" /*name*/, ty, silLoc);
+    return builder.createFunctionForForwardReference("" /*name*/, ty, isolation,
+                                                     silLoc);
   }
 
   // Otherwise, this definition is the first use of this name.
-  return builder.createFunctionForForwardReference(name.str(), ty, silLoc);
+  return builder.createFunctionForForwardReference(name.str(), ty, isolation,
+                                                   silLoc);
 }
 
 /// getGlobalNameForReference - Given a reference to a global name, look it
 /// up and return an appropriate SIL function.
 SILFunction *SILParser::getGlobalNameForReference(Identifier name,
                                                   CanSILFunctionType funcTy,
+                                                  ActorIsolation isolation,
                                                   SourceLoc sourceLoc,
                                                   bool ignoreFwdRef) {
   SILParserFunctionBuilder builder(SILMod);
@@ -289,13 +353,13 @@ SILFunction *SILParser::getGlobalNameForReference(Identifier name,
                fn->getLoweredFunctionType(), funcTy);
 
     return builder.createFunctionForForwardReference("" /*name*/, funcTy,
-                                                     silLoc);
+                                                     isolation, silLoc);
   }
-  
+
   // If we didn't find a function, create a new one - it must be a forward
   // reference.
-  auto *fn =
-      builder.createFunctionForForwardReference(name.str(), funcTy, silLoc);
+  auto *fn = builder.createFunctionForForwardReference(name.str(), funcTy,
+                                                       isolation, silLoc);
   TUState.ForwardRefFns[name] = {fn, ignoreFwdRef ? SourceLoc() : sourceLoc};
   return fn;
 }
@@ -375,7 +439,7 @@ SILValue SILParser::getLocalValue(UnresolvedValueName Name, SILType Type,
 
     return SILValue(Entry);
   }
-  
+
   // Otherwise, this is a forward reference.  Create a dummy node to represent
   // it until we see a real definition.
   ForwardRefLocalValues[Name.Name] = Name.NameLoc;
@@ -653,11 +717,10 @@ void SILParser::convertRequirements(ArrayRef<RequirementRepr> From,
                                        Req.getLayoutConstraint());
       To.push_back(ConvertedRequirement);
 
-      if (SILMod.getASTContext().LangOpts.hasFeature(Feature::LayoutPrespecialization)) {
-        if (auto *attributedTy = dyn_cast<AttributedTypeRepr>(Req.getSubjectRepr())) {
-          if (attributedTy->has(TypeAttrKind::NoMetadata)) {
-            typeErasedParams.push_back(Subject);
-          }
+      if (auto *attributedTy =
+              dyn_cast<AttributedTypeRepr>(Req.getSubjectRepr())) {
+        if (attributedTy->has(TypeAttrKind::NoMetadata)) {
+          typeErasedParams.push_back(Subject);
         }
       }
 
@@ -668,90 +731,136 @@ void SILParser::convertRequirements(ArrayRef<RequirementRepr> From,
   }
 }
 
+namespace {
+struct DeclSILOptional {
+    bool *isTransparent = nullptr;
+    SerializedKind_t *serializedKind = nullptr;
+    bool *isCanonical = nullptr;
+    bool *hasOwnershipSSA = nullptr;
+    bool *hasLoweredAddresses = nullptr;
+    bool *hasUnresolvedLifetimes = nullptr;
+    IsThunk_t *isThunk = nullptr;
+    IsDynamicallyReplaceable_t *isDynamic = nullptr;
+    IsDistributed_t *isDistributed = nullptr;
+    IsRuntimeAccessible_t *isRuntimeAccessible = nullptr;
+    ForceEnableLexicalLifetimes_t *forceEnableLexicalLifetimes = nullptr;
+    UseStackForPackMetadata_t *useStackForPackMetadata = nullptr;
+    bool *hasUnsafeNonEscapableResult = nullptr;
+    IsExactSelfClass_t *isExactSelfClass = nullptr;
+    SILFunction **dynamicallyReplacedFunction = nullptr;
+    SILFunction **usedAdHocRequirementWitness = nullptr;
+    Identifier *objCReplacementFor = nullptr;
+    SILFunction::Purpose *specialPurpose = nullptr;
+    Inline_t *inlineStrategy = nullptr;
+    OptimizationMode *optimizationMode = nullptr;
+    PerformanceConstraints *perfConstraints = nullptr;
+    bool *isPerformanceConstraint = nullptr;
+    bool *markedAsUsed = nullptr;
+    StringRef *asmName = nullptr;
+    StringRef *section = nullptr;
+    bool *isLet = nullptr;
+    bool *isWeakImported = nullptr;
+    std::optional<CodeGenerationModel> *codeGenerationModel = nullptr;
+    bool *needStackProtection = nullptr;
+    bool *isSpecialized = nullptr;
+    AvailabilityRange *availability = nullptr;
+    bool *isWithoutActuallyEscapingThunk = nullptr;
+    bool *hasOwnershipForTrivial = nullptr;
+    SmallVectorImpl<std::string> *Semantics = nullptr;
+    SmallVectorImpl<ParsedSpecAttr> *SpecAttrs = nullptr;
+    ValueDecl **ClangDecl = nullptr;
+    EffectsKind *MRK = nullptr;
+    ActorIsolation *actorIsolation = nullptr;
+    std::optional<SILStage> *functionStage = nullptr;
+    bool *isClosure = nullptr;
+};
+} // end anonymous namespace
+
 static bool parseDeclSILOptional(
-    bool *isTransparent, SerializedKind_t *serializedKind, bool *isCanonical,
-    bool *hasOwnershipSSA, IsThunk_t *isThunk,
-    IsDynamicallyReplaceable_t *isDynamic, IsDistributed_t *isDistributed,
-    IsRuntimeAccessible_t *isRuntimeAccessible,
-    ForceEnableLexicalLifetimes_t *forceEnableLexicalLifetimes,
-    UseStackForPackMetadata_t *useStackForPackMetadata,
-    bool *hasUnsafeNonEscapableResult, IsExactSelfClass_t *isExactSelfClass,
-    SILFunction **dynamicallyReplacedFunction,
-    SILFunction **usedAdHocRequirementWitness, Identifier *objCReplacementFor,
-    SILFunction::Purpose *specialPurpose, Inline_t *inlineStrategy,
-    OptimizationMode *optimizationMode, PerformanceConstraints *perfConstraints,
-    bool *isPerformanceConstraint, bool *markedAsUsed, StringRef *section,
-    bool *isLet, bool *isWeakImported, bool *needStackProtection, bool *isSpecialized,
-    AvailabilityRange *availability, bool *isWithoutActuallyEscapingThunk,
-    SmallVectorImpl<std::string> *Semantics,
-    SmallVectorImpl<ParsedSpecAttr> *SpecAttrs, ValueDecl **ClangDecl,
-    EffectsKind *MRK, SILParser &SP, SILModule &M) {
+  const DeclSILOptional &options, SILParser &SP, SILModule &M) {
   while (SP.P.consumeIf(tok::l_square)) {
-    if (isLet && SP.P.Tok.is(tok::kw_let)) {
-      *isLet = true;
+    if (options.isLet && SP.P.Tok.is(tok::kw_let)) {
+      *options.isLet = true;
       SP.P.consumeToken(tok::kw_let);
       SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
       continue;
     }
-    else if (SP.P.Tok.isNot(tok::identifier)) {
+    if (SP.P.Tok.isNot(tok::identifier)) {
       SP.P.diagnose(SP.P.Tok, diag::expected_in_attribute_list);
       return true;
-    } else if (isTransparent && SP.P.Tok.getText() == "transparent")
-      *isTransparent = true;
-    else if (serializedKind && SP.P.Tok.getText() == "serialized")
-      *serializedKind = IsSerialized;
-    else if (serializedKind && SP.P.Tok.getText() == "serialized_for_package")
-      *serializedKind = IsSerializedForPackage;
-    else if (isDynamic && SP.P.Tok.getText() == "dynamically_replacable")
-      *isDynamic = IsDynamic;
-    else if (isDistributed && SP.P.Tok.getText() == "distributed")
-      *isDistributed = IsDistributed;
-    else if (isRuntimeAccessible && SP.P.Tok.getText() == "runtime_accessible")
-      *isRuntimeAccessible = IsRuntimeAccessible;
-    else if (forceEnableLexicalLifetimes &&
+    }
+    if (options.isTransparent && SP.P.Tok.getText() == "transparent")
+      *options.isTransparent = true;
+    else if (options.serializedKind && SP.P.Tok.getText() == "serialized")
+      *options.serializedKind = IsSerialized;
+    else if (options.serializedKind && SP.P.Tok.getText() == "serialized_for_package")
+      *options.serializedKind = IsSerializedForPackage;
+    else if (options.isDynamic && SP.P.Tok.getText() == "dynamically_replacable")
+      *options.isDynamic = IsDynamic;
+    else if (options.isDistributed && SP.P.Tok.getText() == "distributed")
+      *options.isDistributed = IsDistributed;
+    else if (options.isRuntimeAccessible && SP.P.Tok.getText() == "runtime_accessible")
+      *options.isRuntimeAccessible = IsRuntimeAccessible;
+    else if (options.forceEnableLexicalLifetimes &&
              SP.P.Tok.getText() == "lexical_lifetimes")
-      *forceEnableLexicalLifetimes = DoForceEnableLexicalLifetimes;
-    else if (useStackForPackMetadata &&
+      *options.forceEnableLexicalLifetimes = DoForceEnableLexicalLifetimes;
+    else if (options.useStackForPackMetadata &&
              SP.P.Tok.getText() == "no_onstack_pack_metadata")
-      *useStackForPackMetadata = DoNotUseStackForPackMetadata;
-    else if (hasUnsafeNonEscapableResult &&
+      *options.useStackForPackMetadata = DoNotUseStackForPackMetadata;
+    else if (options.hasUnsafeNonEscapableResult &&
              SP.P.Tok.getText() == "unsafe_nonescapable_result")
-      *hasUnsafeNonEscapableResult = hasUnsafeNonEscapableResult;
-    else if (isExactSelfClass && SP.P.Tok.getText() == "exact_self_class")
-      *isExactSelfClass = IsExactSelfClass;
-    else if (isCanonical && SP.P.Tok.getText() == "canonical")
-      *isCanonical = true;
-    else if (hasOwnershipSSA && SP.P.Tok.getText() == "ossa")
-      *hasOwnershipSSA = true;
-    else if (needStackProtection && SP.P.Tok.getText() == "stack_protection")
-      *needStackProtection = true;
-    else if (isSpecialized && SP.P.Tok.getText() == "specialized")
-      *isSpecialized = true;
-    else if (isThunk && SP.P.Tok.getText() == "thunk")
-      *isThunk = IsThunk;
-    else if (isThunk && SP.P.Tok.getText() == "signature_optimized_thunk")
-      *isThunk = IsSignatureOptimizedThunk;
-    else if (isThunk && SP.P.Tok.getText() == "reabstraction_thunk")
-      *isThunk = IsReabstractionThunk;
-    else if (isThunk && SP.P.Tok.getText() == "back_deployed_thunk")
-      *isThunk = IsBackDeployedThunk;
-    else if (isWithoutActuallyEscapingThunk
+      *options.hasUnsafeNonEscapableResult = true;
+    else if (options.isExactSelfClass && SP.P.Tok.getText() == "exact_self_class")
+      *options.isExactSelfClass = IsExactSelfClass;
+    else if (options.isCanonical && SP.P.Tok.getText() == "canonical")
+      *options.isCanonical = true;
+    else if (options.hasOwnershipSSA && SP.P.Tok.getText() == "ossa")
+      *options.hasOwnershipSSA = true;
+    else if (options.hasOwnershipForTrivial && SP.P.Tok.getText() == "ownership_for_trivial")
+      *options.hasOwnershipForTrivial = true;
+    else if (options.hasLoweredAddresses && SP.P.Tok.getText() == "opaque")
+      *options.hasLoweredAddresses = false;
+    else if (options.hasUnresolvedLifetimes && SP.P.Tok.getText() == "unresolved")
+      *options.hasUnresolvedLifetimes = true;
+    else if (options.needStackProtection && SP.P.Tok.getText() == "stack_protection")
+      *options.needStackProtection = true;
+    else if (options.isSpecialized && SP.P.Tok.getText() == "specialized")
+      *options.isSpecialized = true;
+    else if (options.isThunk && SP.P.Tok.getText() == "thunk")
+      *options.isThunk = IsThunk;
+    else if (options.isThunk && SP.P.Tok.getText() == "signature_optimized_thunk")
+      *options.isThunk = IsSignatureOptimizedThunk;
+    else if (options.isThunk && SP.P.Tok.getText() == "reabstraction_thunk")
+      *options.isThunk = IsReabstractionThunk;
+    else if (options.isThunk && SP.P.Tok.getText() == "back_deployed_thunk")
+      *options.isThunk = IsBackDeployedThunk;
+    else if (options.isThunk && SP.P.Tok.getText() == "distributed_thunk")
+      *options.isThunk = IsDistributedThunk;
+    else if (options.isThunk && SP.P.Tok.getText() == "distributed_proxy_adapter_thunk")
+      *options.isThunk = IsDistributedProxyAdapterThunk;
+    else if (options.isWithoutActuallyEscapingThunk
              && SP.P.Tok.getText() == "without_actually_escaping")
-      *isWithoutActuallyEscapingThunk = true;
-    else if (specialPurpose && SP.P.Tok.getText() == "global_init")
-      *specialPurpose = SILFunction::Purpose::GlobalInit;
-    else if (specialPurpose && SP.P.Tok.getText() == "lazy_getter")
-      *specialPurpose = SILFunction::Purpose::LazyPropertyGetter;
-    else if (specialPurpose && SP.P.Tok.getText() == "global_init_once_fn")
-      *specialPurpose = SILFunction::Purpose::GlobalInitOnceFunction;
-    else if (isWeakImported && SP.P.Tok.getText() == "weak_imported") {
+      *options.isWithoutActuallyEscapingThunk = true;
+    else if (options.isClosure && SP.P.Tok.getText() == "closure")
+      *options.isClosure = true;
+    else if (options.specialPurpose && SP.P.Tok.getText() == "global_init")
+      *options.specialPurpose = SILFunction::Purpose::GlobalInit;
+    else if (options.specialPurpose && SP.P.Tok.getText() == "lazy_getter")
+      *options.specialPurpose = SILFunction::Purpose::LazyPropertyGetter;
+    else if (options.specialPurpose && SP.P.Tok.getText() == "global_init_once_fn")
+      *options.specialPurpose = SILFunction::Purpose::GlobalInitOnceFunction;
+    else if (options.isWeakImported && SP.P.Tok.getText() == "weak_imported") {
       if (M.getASTContext().LangOpts.Target.isOSBinFormatCOFF())
         SP.P.diagnose(SP.P.Tok, diag::attr_name_unsupported_on_target,
                       SP.P.Tok.getText(),
                       M.getASTContext().LangOpts.Target.str());
       else
-        *isWeakImported = true;
-    } else if (availability && SP.P.Tok.getText() == "available") {
+        *options.isWeakImported = true;
+    } else if (options.codeGenerationModel && SP.P.Tok.getText() == "export_interface") {
+      *options.codeGenerationModel = CodeGenerationModel::Interface;
+    } else if (options.codeGenerationModel && SP.P.Tok.getText() == "export_implementation") {
+      *options.codeGenerationModel = CodeGenerationModel::Implementation;
+    } else if (options.availability && SP.P.Tok.getText() == "available") {
       SP.P.consumeToken(tok::identifier);
 
       SourceRange range;
@@ -760,58 +869,121 @@ static bool parseDeclSILOptional(
                                  diag::sil_availability_expected_version))
         return true;
 
-      *availability = AvailabilityRange(version);
+      *options.availability = AvailabilityRange(version);
 
       SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
       continue;
-    } else if (inlineStrategy && SP.P.Tok.getText() == "noinline")
-      *inlineStrategy = NoInline;
-    else if (optimizationMode && SP.P.Tok.getText() == "Onone")
-      *optimizationMode = OptimizationMode::NoOptimization;
-    else if (optimizationMode && SP.P.Tok.getText() == "Ospeed")
-      *optimizationMode = OptimizationMode::ForSpeed;
-    else if (optimizationMode && SP.P.Tok.getText() == "Osize")
-      *optimizationMode = OptimizationMode::ForSize;
-    else if (perfConstraints && SP.P.Tok.getText() == "no_locks")
-      *perfConstraints = PerformanceConstraints::NoLocks;
-    else if (perfConstraints && SP.P.Tok.getText() == "no_allocation")
-      *perfConstraints = PerformanceConstraints::NoAllocation;
-    else if (perfConstraints && SP.P.Tok.getText() == "no_runtime")
-      *perfConstraints = PerformanceConstraints::NoRuntime;
-    else if (perfConstraints && SP.P.Tok.getText() == "no_existentials")
-      *perfConstraints = PerformanceConstraints::NoExistentials;
-    else if (perfConstraints && SP.P.Tok.getText() == "no_objc_bridging")
-      *perfConstraints = PerformanceConstraints::NoObjCBridging;
-    else if (isPerformanceConstraint && SP.P.Tok.getText() == "perf_constraint")
-      *isPerformanceConstraint = true;
-    else if (markedAsUsed && SP.P.Tok.getText() == "used")
-      *markedAsUsed = true;
-    else if (section && SP.P.Tok.getText() == "section") {
+    } else if (options.inlineStrategy && SP.P.Tok.getText() == "noinline")
+      *options.inlineStrategy = NoInline;
+    else if (options.optimizationMode && SP.P.Tok.getText() == "Onone")
+      *options.optimizationMode = OptimizationMode::NoOptimization;
+    else if (options.optimizationMode && SP.P.Tok.getText() == "Ospeed")
+      *options.optimizationMode = OptimizationMode::ForSpeed;
+    else if (options.optimizationMode && SP.P.Tok.getText() == "Osize")
+      *options.optimizationMode = OptimizationMode::ForSize;
+    else if (options.perfConstraints && SP.P.Tok.getText() == "no_locks")
+      *options.perfConstraints = PerformanceConstraints::NoLocks;
+    else if (options.perfConstraints && SP.P.Tok.getText() == "no_allocation")
+      *options.perfConstraints = PerformanceConstraints::NoAllocation;
+    else if (options.perfConstraints && SP.P.Tok.getText() == "no_runtime")
+      *options.perfConstraints = PerformanceConstraints::NoRuntime;
+    else if (options.perfConstraints && SP.P.Tok.getText() == "no_existentials")
+      *options.perfConstraints = PerformanceConstraints::NoExistentials;
+    else if (options.perfConstraints && SP.P.Tok.getText() == "no_objc_bridging")
+      *options.perfConstraints = PerformanceConstraints::NoObjCBridging;
+    else if (options.perfConstraints && SP.P.Tok.getText() == "manual_ownership")
+      *options.perfConstraints = PerformanceConstraints::ManualOwnership;
+    else if (options.isPerformanceConstraint && SP.P.Tok.getText() == "perf_constraint")
+      *options.isPerformanceConstraint = true;
+    else if (options.markedAsUsed && SP.P.Tok.getText() == "used")
+      *options.markedAsUsed = true;
+    else if (options.actorIsolation && SP.P.Tok.getText() == "isolation") {
       SP.P.consumeToken(tok::identifier);
       if (SP.P.Tok.getKind() != tok::string_literal) {
         SP.P.diagnose(SP.P.Tok, diag::expected_in_attribute_list);
         return true;
       }
-  
+      StringRef rawString = SP.P.Tok.getText().drop_front().drop_back();
+      // TODO: By using a raw string here, we can perhaps put in a simple string
+      // representation of an actor that can be parsed back. For now this is
+      // just a quick hack so we can write tests.
+      auto optIsolation = ActorIsolation::forSILString(
+          M, SP.P.Context.getIdentifier(rawString).str());
+      if (!optIsolation) {
+        SP.P.diagnose(SP.P.Tok, diag::expected_in_attribute_list);
+        return true;
+      }
+      *options.actorIsolation = *optIsolation;
+      SP.P.consumeToken(tok::string_literal);
+      SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
+      continue;
+    } else if (options.functionStage && SP.P.Tok.getText() == "stage") {
+      SP.P.consumeToken(tok::identifier);
+      if (SP.P.parseToken(tok::equal, diag::expected_in_attribute_list))
+        return true;
+      if (SP.P.Tok.isNot(tok::identifier)) {
+        SP.P.diagnose(SP.P.Tok, diag::expected_sil_stage_name);
+        return true;
+      }
+
+      SourceLoc stageLoc = SP.P.Tok.getLoc();
+      auto stage = getSILStageByName(SP.P.Tok.getText());
+      if (!stage) {
+        SP.P.diagnose(SP.P.Tok, diag::expected_sil_stage_name);
+        return true;
+      }
+
+      if (*stage < M.getStageFloor()) {
+        SP.P.diagnose(stageLoc, diag::sil_function_stage_below_module_stage,
+                      getSILStageName(*stage),
+                      getSILStageName(M.getStageFloor()));
+        return true;
+      }
+      *options.functionStage = stage;
+      SP.P.consumeToken(tok::identifier);
+      SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
+      continue;
+    } else if (options.asmName && SP.P.Tok.getText() == "asmname") {
+      SP.P.consumeToken(tok::identifier);
+      if (SP.P.Tok.getKind() != tok::string_literal) {
+        SP.P.diagnose(SP.P.Tok, diag::expected_in_attribute_list);
+        return true;
+      }
+
       // Drop the double quotes.
       StringRef rawString = SP.P.Tok.getText().drop_front().drop_back();
-      *section = SP.P.Context.getIdentifier(rawString).str();
+      *options.asmName = SP.P.Context.getIdentifier(rawString).str();
       SP.P.consumeToken(tok::string_literal);
 
       SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
       continue;
-    }
-    else if (inlineStrategy && SP.P.Tok.getText() == "always_inline")
-      *inlineStrategy = AlwaysInline;
-    else if (MRK && SP.P.Tok.getText() == "readnone")
-      *MRK = EffectsKind::ReadNone;
-    else if (MRK && SP.P.Tok.getText() == "readonly")
-      *MRK = EffectsKind::ReadOnly;
-    else if (MRK && SP.P.Tok.getText() == "readwrite")
-      *MRK = EffectsKind::ReadWrite;
-    else if (MRK && SP.P.Tok.getText() == "releasenone")
-      *MRK = EffectsKind::ReleaseNone;
-    else if (dynamicallyReplacedFunction && SP.P.Tok.getText() == "dynamic_replacement_for") {
+    } else if (options.section && SP.P.Tok.getText() == "section") {
+      SP.P.consumeToken(tok::identifier);
+      if (SP.P.Tok.getKind() != tok::string_literal) {
+        SP.P.diagnose(SP.P.Tok, diag::expected_in_attribute_list);
+        return true;
+      }
+
+      // Drop the double quotes.
+      StringRef rawString = SP.P.Tok.getText().drop_front().drop_back();
+      *options.section = SP.P.Context.getIdentifier(rawString).str();
+      SP.P.consumeToken(tok::string_literal);
+
+      SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
+      continue;
+    } else if (options.inlineStrategy && SP.P.Tok.getText() == "heuristic_always_inline")
+      *options.inlineStrategy = HeuristicAlwaysInline;
+    else if (options.inlineStrategy && SP.P.Tok.getText() == "always_inline")
+      *options.inlineStrategy = AlwaysInline;
+    else if (options.MRK && SP.P.Tok.getText() == "readnone")
+      *options.MRK = EffectsKind::ReadNone;
+    else if (options.MRK && SP.P.Tok.getText() == "readonly")
+      *options.MRK = EffectsKind::ReadOnly;
+    else if (options.MRK && SP.P.Tok.getText() == "readwrite")
+      *options.MRK = EffectsKind::ReadWrite;
+    else if (options.MRK && SP.P.Tok.getText() == "releasenone")
+      *options.MRK = EffectsKind::ReleaseNone;
+    else if (options.dynamicallyReplacedFunction && SP.P.Tok.getText() == "dynamic_replacement_for") {
       SP.P.consumeToken(tok::identifier);
       if (SP.P.Tok.getKind() != tok::string_literal) {
         SP.P.diagnose(SP.P.Tok, diag::expected_in_attribute_list);
@@ -826,12 +998,12 @@ static bool parseDeclSILOptional(
                       Id);
         return true;
       }
-      *dynamicallyReplacedFunction = Func;
+      *options.dynamicallyReplacedFunction = Func;
       SP.P.consumeToken(tok::string_literal);
 
       SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
       continue;
-    } else if (usedAdHocRequirementWitness && SP.P.Tok.getText() == "ref_adhoc_requirement_witness") {
+    } else if (options.usedAdHocRequirementWitness && SP.P.Tok.getText() == "ref_adhoc_requirement_witness") {
       SP.P.consumeToken(tok::identifier);
       if (SP.P.Tok.getKind() != tok::string_literal) {
         SP.P.diagnose(SP.P.Tok, diag::expected_in_attribute_list);
@@ -846,12 +1018,12 @@ static bool parseDeclSILOptional(
                       Id);
         return true;
       }
-      *usedAdHocRequirementWitness = Func;
+      *options.usedAdHocRequirementWitness = Func;
       SP.P.consumeToken(tok::string_literal);
 
       SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
       continue;
-    } else if (objCReplacementFor &&
+    } else if (options.objCReplacementFor &&
                SP.P.Tok.getText() == "objc_replacement_for") {
       SP.P.consumeToken(tok::identifier);
       if (SP.P.Tok.getKind() != tok::string_literal) {
@@ -860,37 +1032,40 @@ static bool parseDeclSILOptional(
       }
       // Drop the double quotes.
       StringRef replacedFunc = SP.P.Tok.getText().drop_front().drop_back();
-      *objCReplacementFor = SP.P.Context.getIdentifier(replacedFunc);
+      *options.objCReplacementFor = SP.P.Context.getIdentifier(replacedFunc);
       SP.P.consumeToken(tok::string_literal);
 
       SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
       continue;
-    } else if (Semantics && SP.P.Tok.getText() == "_semantics") {
+    } else if (options.Semantics && SP.P.Tok.getText() == "_semantics") {
       SP.P.consumeToken(tok::identifier);
       if (SP.P.Tok.getKind() != tok::string_literal) {
         SP.P.diagnose(SP.P.Tok, diag::expected_in_attribute_list);
         return true;
       }
-  
+
       // Drop the double quotes.
       StringRef rawString = SP.P.Tok.getText().drop_front().drop_back();
-      Semantics->push_back(rawString.str());
+      options.Semantics->push_back(rawString.str());
       SP.P.consumeToken(tok::string_literal);
 
       SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
       continue;
-    } else if (SpecAttrs && SP.P.Tok.getText() == "_specialize") {
+    } else if (options.SpecAttrs && (SP.P.Tok.getText() == "_specialize" ||
+                                     SP.P.Tok.getText() == "specialized")) {
       SourceLoc AtLoc = SP.P.Tok.getLoc();
       SourceLoc Loc(AtLoc);
 
-      // Parse a _specialized attribute, building a parsed substitution list
-      // and pushing a new ParsedSpecAttr on the SpecAttrs list. Conformances
-      // cannot be generated until the function declaration is fully parsed so
-      // that the function's generic signature can be consulted.
+      // Parse a _specialize or specialized attribute, building a parsed
+      // substitution list and pushing a new ParsedSpecAttr on the SpecAttrs
+      // list. Conformances cannot be generated until the function declaration
+      // is fully parsed so that the function's generic signature can be
+      // consulted.
       ParsedSpecAttr SpecAttr;
       SpecAttr.requirements = {};
       SpecAttr.exported = false;
       SpecAttr.kind = SILSpecializeAttr::SpecializationKind::Full;
+      SpecAttr.specializedSpelling = SP.P.Tok.getText() == "specialized";
       AbstractSpecializeAttr *Attr;
       StringRef targetFunctionName;
       ModuleDecl *module = nullptr;
@@ -942,15 +1117,15 @@ static bool parseDeclSILOptional(
       SpecAttr.exported = Attr->isExported();
       SpecAttr.target = targetFunction;
       SpecAttr.availability = availability;
-      SpecAttrs->emplace_back(SpecAttr);
+      options.SpecAttrs->emplace_back(SpecAttr);
       if (!Attr->getSPIGroups().empty()) {
         SpecAttr.spiGroupID = Attr->getSPIGroups()[0];
       }
       continue;
     }
-    else if (ClangDecl && SP.P.Tok.getText() == "clang") {
+    else if (options.ClangDecl && SP.P.Tok.getText() == "clang") {
       SP.P.consumeToken(tok::identifier);
-      if (SP.parseSILDottedPathWithoutPound(*ClangDecl))
+      if (SP.parseSILDottedPathWithoutPound(*options.ClangDecl))
         return true;
 
       SP.P.parseToken(tok::r_square, diag::expected_in_attribute_list);
@@ -1056,7 +1231,7 @@ bool SILParser::parseASTType(CanType &result,
       parsedType.get(), /*isSILType=*/false, genericSig, genericParams);
   if (wantContextualType && genericSig) {
     resolvedType = genericSig.getGenericEnvironment()
-        ->mapTypeIntoContext(resolvedType);
+        ->mapTypeIntoEnvironment(resolvedType);
   }
 
   if (resolvedType->hasError())
@@ -1092,7 +1267,7 @@ bool SILParser::parseASTTypeOrValue(CanType &result,
       parsedType.get(), /*isSILType=*/false, genericSig, genericParams);
   if (wantContextualType && genericSig) {
     resolvedType = genericSig.getGenericEnvironment()
-        ->mapTypeIntoContext(resolvedType);
+        ->mapTypeIntoEnvironment(resolvedType);
   }
 
   if (resolvedType->hasError())
@@ -1125,7 +1300,7 @@ void SILParser::bindSILGenericParams(TypeRepr *TyR) {
 
         if (auto *genericParams = fnType->getPatternGenericParams()) {
           auto sig = handleSILGenericParams(genericParams, SF,
-                                            /*allowInverses=*/false);
+                                            DefaultRequirementOptions());
           fnType->setPatternGenericSignature(sig);
         }
       }
@@ -1177,9 +1352,9 @@ bool SILParser::parseSILType(SILType &Result,
   parsedAttrs.parse(P);
 
   // Global functions are implicitly @convention(thin) if not specified otherwise.
-  if (IsFuncDecl && !llvm::any_of(parsedAttrs.Attributes,
-                                  [](TypeOrCustomAttr attr) {
-        if (auto typeAttr = attr.dyn_cast<TypeAttribute*>())
+  if (IsFuncDecl &&
+      !llvm::any_of(parsedAttrs.Attributes, [](TypeOrCustomAttr attr) {
+        if (auto typeAttr = dyn_cast<TypeAttribute *>(attr))
           return isa<ConventionTypeAttr>(typeAttr);
         return false;
       })) {
@@ -1196,13 +1371,13 @@ bool SILParser::parseSILType(SILType &Result,
     return true;
 
   bindSILGenericParams(TyR.get());
-  
+
   // Apply attributes to the type.
   auto *attrRepr = parsedAttrs.applyAttributesToType(P, TyR.get());
   auto Ty = performTypeResolution(attrRepr, /*IsSILType=*/true, OuterGenericSig,
                                   OuterGenericParams);
   if (OuterGenericSig) {
-    Ty = OuterGenericSig.getGenericEnvironment()->mapTypeIntoContext(Ty);
+    Ty = OuterGenericSig.getGenericEnvironment()->mapTypeIntoEnvironment(Ty);
   }
 
   if (Ty->hasError())
@@ -1265,10 +1440,10 @@ bool SILParser::parseSILDottedPathWithoutPound(ValueDecl *&Decl,
     P, FullName[0], /*typeLookup=*/FullName.size() > 1);
   // It is possible that the last member lookup can return multiple lookup
   // results. One example is the overloaded member functions.
-  if (Res.is<ModuleDecl*>()) {
+  if (isa<ModuleDecl *>(Res)) {
     assert(FullName.size() > 1 &&
            "A single module is not a full path to SILDeclRef");
-    auto Mod = Res.get<ModuleDecl*>();
+    auto Mod = cast<ModuleDecl *>(Res);
     values.clear();
     VD = lookupMember(P, ModuleType::get(Mod), FullName[1], Locs[1], values,
                       FullName.size() == 2/*ExpectMultipleResults*/);
@@ -1278,7 +1453,7 @@ bool SILParser::parseSILDottedPathWithoutPound(ValueDecl *&Decl,
                         I == FullName.size() - 1/*ExpectMultipleResults*/);
     }
   } else {
-    VD = Res.get<ValueDecl*>();
+    VD = cast<ValueDecl *>(Res);
     for (unsigned I = 1, E = FullName.size(); I < E; ++I) {
       values.clear();
       VD = lookupMember(P, VD->getInterfaceType(), FullName[I], Locs[I], values,
@@ -1289,6 +1464,50 @@ bool SILParser::parseSILDottedPathWithoutPound(ValueDecl *&Decl,
   return false;
 }
 
+static bool satisfies(ValueDecl *decl,
+                      SILParser::ValueDeclPredicate predicate) {
+  if (!decl)
+    return true;
+
+  switch (predicate) {
+  case SILParser::ValueDeclPredicate::None:
+    return true;
+
+  case SILParser::ValueDeclPredicate::Storage:
+    return isa<AbstractStorageDecl>(decl);
+
+  case SILParser::ValueDeclPredicate::Var:
+    return isa<VarDecl>(decl);
+
+  case SILParser::ValueDeclPredicate::StoredVar: {
+    if (auto prop = dyn_cast<VarDecl>(decl)) {
+      return prop->hasStorage();
+    }
+    return false;
+  }
+
+  }
+  llvm_unreachable("unknown ValueDeclPredicate");
+}
+
+bool SILParser::applyValueDeclPredicate(ValueDeclPredicate predicate,
+                                        ValueDecl *&Decl,
+                                        SmallVectorImpl<ValueDecl *> &values) {
+  if (satisfies(Decl, predicate))
+    return false;
+
+  for (auto value : values) {
+    if (satisfies(value, predicate)) {
+      Decl = value;
+      return false;
+    }
+  }
+
+  P.diagnose(P.PreviousLoc, diag::sil_no_named_decl_matching_predicate,
+             Decl->getName(), unsigned(predicate));
+  return true;
+}
+
 static std::optional<AccessorKind> getAccessorKind(StringRef ident) {
   return llvm::StringSwitch<std::optional<AccessorKind>>(ident)
       .Case("getter", AccessorKind::Get)
@@ -1296,10 +1515,33 @@ static std::optional<AccessorKind> getAccessorKind(StringRef ident) {
       .Case("addressor", AccessorKind::Address)
       .Case("mutableAddressor", AccessorKind::MutableAddress)
       .Case("read", AccessorKind::Read)
-      .Case("read2", AccessorKind::Read2)
+      .Case("read2", AccessorKind::YieldingBorrow)
+      .Case("yielding_borrow", AccessorKind::YieldingBorrow)
       .Case("modify", AccessorKind::Modify)
-      .Case("modify2", AccessorKind::Modify2)
+      .Case("modify2", AccessorKind::YieldingMutate)
+      .Case("yielding_mutate", AccessorKind::YieldingMutate)
+      .Case("borrow", AccessorKind::Borrow)
+      .Case("mutate", AccessorKind::Mutate)
       .Default(std::nullopt);
+}
+
+/// Consume an optional `(0x<addr>)` pointer payload.
+/// Only skips the payload if it looks exactly like a hex literal wrapped in parens,
+/// otherwise leaves produces a syntax error.
+static void consumeOptionalDeclPointerPayload(Parser &P) {
+  if (!P.Tok.is(tok::l_paren))
+    return;
+
+  Parser::CancellableBacktrackingScope backtrack(P);
+  P.consumeToken(tok::l_paren);
+  if (!P.Tok.is(tok::integer_literal) ||
+      !P.Tok.getText().starts_with("0x"))
+    return;
+  P.consumeToken(tok::integer_literal);
+  if (!P.Tok.is(tok::r_paren))
+    return;
+  P.consumeToken(tok::r_paren);
+  backtrack.cancelBacktrack();
 }
 
 ///  sil-decl-ref ::= '#' sil-identifier ('.' sil-identifier)* sil-decl-subref?
@@ -1333,7 +1575,7 @@ bool SILParser::parseSILDeclRef(SILDeclRef &Result,
   if (!P.consumeIf(tok::sil_exclamation)) {
     // Construct SILDeclRef.
     Result = SILDeclRef(VD, Kind, IsObjC,
-                        /*distributed=*/false, /*knownToBeLocal=*/false,
+                        /*knownToBeLocal=*/false,
                         /*runtimeAccessible=*/false,
                         SILDeclRef::BackDeploymentKind::None, DerivativeId);
     return false;
@@ -1413,11 +1655,33 @@ bool SILParser::parseSILDeclRef(SILDeclRef &Result,
       } else if (!ParseState && Id.str() == "backinginit") {
         Kind = SILDeclRef::Kind::PropertyWrapperBackingInitializer;
         ParseState = 1;
+      } else if (!ParseState && Id.str() == "wrappedfieldinitaccessor") {
+        Kind = SILDeclRef::Kind::PropertyWrappedFieldInitAccessor;
+        ParseState = 1;
       } else if (!ParseState && Id.str() == "projectedvalueinit") {
         Kind = SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue;
         ParseState = 1;
       } else if (Id.str() == "foreign") {
         IsObjC = true;
+        break;
+      } else if (Id.str() == "distributed") {
+        // No need to store isDistributed=true; this is computed off the decl.
+        #ifndef NDEBUG
+        auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(VD);
+        assert((!afd || afd->isDistributed()) &&
+               "Parsed SILDeclRef has '!distributed' but referred to decl is not distributed!");
+        #endif
+        consumeOptionalDeclPointerPayload(P); // ignore payload of legacy `!distributed(0x...)`
+        ParseState = 1;
+        break;
+      } else if (Id.str() == "distributed_thunk") {
+        Kind = SILDeclRef::Kind::DistributedThunk;
+        if (auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(VD)) {
+          if (auto *thunk = afd->getDistributedThunk())
+            VD = thunk;
+        }
+        consumeOptionalDeclPointerPayload(P); // ignore payload of legacy `!distributed_thunk(0x...)`
+        ParseState = 1;
         break;
       } else if (Id.str() == "jvp" || Id.str() == "vjp") {
         IndexSubset *parameterIndices = nullptr;
@@ -1458,7 +1722,7 @@ bool SILParser::parseSILDeclRef(SILDeclRef &Result,
 
   // Construct SILDeclRef.
   Result = SILDeclRef(VD, Kind, IsObjC,
-                      /*distributed=*/false, /*knownToBeLocal=*/false,
+                      /*knownToBeLocal=*/false,
                       /*runtimeAccessible=*/false,
                       SILDeclRef::BackDeploymentKind::None, DerivativeId);
   return false;
@@ -1564,10 +1828,6 @@ bool SILParser::parseSILDebugInfoExpression(SILDebugInfoExpression &DIExpr) {
   static const SILDIExprOperator AllOps[] = {
     SILDIExprOperator::Dereference,
     SILDIExprOperator::Fragment,
-    SILDIExprOperator::Plus,
-    SILDIExprOperator::Minus,
-    SILDIExprOperator::ConstUInt,
-    SILDIExprOperator::ConstSInt,
     SILDIExprOperator::TupleFragment
   };
 
@@ -1651,7 +1911,7 @@ bool SILParser::parseSILDebugInfoExpression(SILDebugInfoExpression &DIExpr) {
 
 static bool peekSILDebugLocation(Parser &P) {
   auto T = P.peekToken().getText();
-  return P.Tok.is(tok::comma) && (T == "loc" || T == "scope");
+  return P.Tok.is(tok::comma) && (T == "loc" || T == "scope" || T == "transform");
 }
 
 bool SILParser::parseSILDebugVar(SILDebugVariable &Var) {
@@ -1748,6 +2008,50 @@ bool SILParser::parseSILDebugVar(SILDebugVariable &Var) {
   return false;
 }
 
+bool SILParser::parseSILDebugTransformBlock(SILBasicBlock *&DebugBB,
+                                         SILBuilder &B) {
+  // Nothing to do if the next tokens aren't ", transform".
+  if (!P.Tok.is(tok::comma) || P.peekToken().getText() != "transform")
+    return false;
+
+  P.consumeToken(tok::comma);
+  P.consumeToken(); // consume "transform"
+
+  if (P.parseToken(tok::l_brace, diag::expected_sil_rbrace))
+    return true;
+
+  SILFunction *F = &B.getFunction();
+  DebugBB = F->createEmptyDebugReconstructionBlock();
+
+  // Save the outer local-value scope so that %0, %1, … inside the
+  // transform block don't collide with function values.
+  llvm::StringMap<ValueBase *> SavedLocalValues;
+  llvm::StringMap<SourceLoc> SavedForwardRefs;
+  std::swap(LocalValues, SavedLocalValues);
+  std::swap(ForwardRefLocalValues, SavedForwardRefs);
+
+  // Parse the block header: "bb0(%name : $Type, ...): "
+  if (P.Tok.getText().starts_with("bb"))
+    P.consumeToken(); // consume "bb0" label
+  if (parseSILBasicBlockArgList(DebugBB, /*isEntry=*/false))
+    return true;
+
+  // Parse instructions until the closing '}'.
+  SILBuilder DebugBuilder(DebugBB, F->getDebugScope());
+  DebugBuilder.setCurrentDebugScope(B.getCurrentDebugScope());
+  while (!P.Tok.is(tok::r_brace)) {
+    if (parseSILInstruction(DebugBuilder))
+      return true;
+  }
+  P.consumeToken(tok::r_brace);
+
+  // Restore outer scope.
+  std::swap(LocalValues, SavedLocalValues);
+  std::swap(ForwardRefLocalValues, SavedForwardRefs);
+
+  return false;
+}
+
 bool SILParser::parseSILBBArgsAtBranch(SmallVector<SILValue, 6> &Args,
                                        SILBuilder &B) {
   if (P.Tok.is(tok::l_paren)) {
@@ -1781,14 +2085,14 @@ bool SILParser::parseSubstitutions(SmallVectorImpl<ParsedSubstitution> &parsed,
   // Check for an opening '<' bracket.
   if (!P.startsWithLess(P.Tok))
     return false;
-  
+
   if (!GenericSig)
     GenericSig = ContextGenericSig;
   if (GenericParams == nullptr)
     GenericParams = ContextGenericParams;
 
   P.consumeStartingLess();
-  
+
   // Parse a list of Substitutions.
   do {
     SourceLoc Loc = P.Tok.getLoc();
@@ -1801,21 +2105,21 @@ bool SILParser::parseSubstitutions(SmallVectorImpl<ParsedSubstitution> &parsed,
     auto Ty = performTypeResolution(TyR.get(), /*IsSILType=*/false, GenericSig,
                                     GenericParams);
     if (GenericSig) {
-      Ty = GenericSig.getGenericEnvironment()->mapTypeIntoContext(Ty);
+      Ty = GenericSig.getGenericEnvironment()->mapTypeIntoEnvironment(Ty);
     }
 
     if (Ty->hasError())
       return true;
     parsed.push_back({Loc, Ty});
   } while (P.consumeIf(tok::comma));
-  
+
   // Consume the closing '>'.
   if (!P.startsWithGreater(P.Tok)) {
     P.diagnose(P.Tok, diag::expected_tok_in_sil_instr, ">");
     return true;
   }
   P.consumeStartingGreater();
-  
+
   return false;
 }
 
@@ -1932,6 +2236,14 @@ bool SILParser::parseSILLocation(SILLocation &Loc) {
     P.consumeStartingCharacterOfCurrentToken();
   }
 
+  if (P.Tok.is(tok::identifier) && P.Tok.getText() == "null") {
+    P.consumeToken();
+    Loc = SILLocation::invalid();
+    if (isAutoGenerated)
+      Loc.markAutoGenerated();
+    return false;
+  }
+
   if (P.Tok.getKind() != tok::string_literal) {
     P.diagnose(P.Tok, diag::expected_tok_in_sil_instr, "string");
     return true;
@@ -1993,6 +2305,23 @@ bool SILParser::parseForwardingOwnershipKind(
   return false;
 }
 
+bool SILParser::parseTailElems(SmallVectorImpl<SILType> &ElementTypes,
+                               SmallVectorImpl<SILValue> &ElementCounts,
+                               SILBuilder &B) {
+  SILType ElemTy;
+  if (parseSILType(ElemTy) || !P.Tok.isAnyOperator() || P.Tok.getText() != "*")
+    return true;
+  P.consumeToken();
+
+  SILValue ElemCount;
+  if (parseTypedValueRef(ElemCount, B))
+    return true;
+
+  ElementTypes.push_back(ElemTy);
+  ElementCounts.push_back(ElemCount);
+  return false;
+}
+
 ///  (',' sil-loc)? (',' sil-scope-ref)?
 bool SILParser::parseSILDebugLocation(SILLocation &L, SILBuilder &B) {
   // Parse the debug information, if any.
@@ -2023,32 +2352,6 @@ bool SILParser::parseSILDebugLocation(SILLocation &L, SILBuilder &B) {
     if (DS)
       B.setCurrentDebugScope(DS);
   }
-  return false;
-}
-
-static bool parseAssignByWrapperMode(AssignByWrapperInst::Mode &Result,
-                                          SILParser &P) {
-  StringRef Str;
-  // If we do not parse '[' ... ']', we have unknown. Set value and return.
-  if (!parseSILOptional(Str, P)) {
-    Result = AssignByWrapperInst::Unknown;
-    return false;
-  }
-
-  // Then try to parse one of our other initialization kinds. We do not support
-  // parsing unknown here so we use that as our fail value.
-  auto Tmp = llvm::StringSwitch<AssignByWrapperInst::Mode>(Str)
-        .Case("init", AssignByWrapperInst::Initialization)
-        .Case("assign", AssignByWrapperInst::Assign)
-        .Case("assign_wrapped_value", AssignByWrapperInst::AssignWrappedValue)
-        .Default(AssignByWrapperInst::Unknown);
-
-  // Thus return true (following the conventions in this file) if we fail.
-  if (Tmp == AssignByWrapperInst::Unknown)
-    return true;
-
-  // Otherwise, assign Result and return false.
-  Result = Tmp;
   return false;
 }
 
@@ -2226,7 +2529,7 @@ static bool parseSILDifferentiabilityWitnessConfigAndFunction(
         P.Context, origGenSig,
         /*addedGenericParams=*/{},
         std::move(witnessRequirements),
-        /*allowInverses=*/false);
+        DefaultRequirementOptions());
   }
   auto origFnType = resultOrigFn->getLoweredFunctionType();
   auto *parameterIndices = IndexSubset::get(
@@ -2285,7 +2588,17 @@ bool SILParser::parseSILDeclRef(SILDeclRef &Member, bool FnTypeRequired) {
       auto lookupTy =
         decl->getInterfaceType()
             ->removeArgumentLabels(decl->getNumCurryLevels());
-      if (declTy == lookupTy->getCanonicalType()) {
+      // The type of a mutate accessor has an inout result, which its printed
+      // type does not spell.
+      CanType candidateTy = declTy;
+      auto *accessor = dyn_cast<AccessorDecl>(decl);
+      if (accessor && accessor->isMutateAccessor()) {
+        if (auto fnTy = dyn_cast<AnyFunctionType>(declTy)) {
+          candidateTy = fnTy.withExtInfo(
+              fnTy->getExtInfo().intoBuilder().withHasInOutResult().build());
+        }
+      }
+      if (candidateTy == lookupTy->getCanonicalType()) {
         TheDecl = decl;
         // Update SILDeclRef to point to the right Decl.
         Member.loc = decl;
@@ -2324,13 +2637,13 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
              || P.parseToken(tok::sil_dollar,
                              diag::expected_tok_in_sil_instr, "$"))
            return true;
-         
+
          if (!P.Tok.is(tok::integer_literal)
              || parseIntegerLiteral(P.Tok.getText(), 0, index))
            return true;
-         
+
          P.consumeToken(tok::integer_literal);
-         
+
          SourceLoc formalTyLoc;
          SourceLoc loweredTyLoc;
          GenericSignature ignoredParsedSig;
@@ -2347,10 +2660,10 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
                              ignoredParsedSig, ignoredParsedParams,
                              patternSig, patternParams))
            return true;
-         
+
          if (patternSig)
            loweredTy = SILType::getPrimitiveType(loweredTy.getRawASTType()
-                                                     ->mapTypeOutOfContext()
+                                                     ->mapTypeOutOfEnvironment()
                                                      ->getCanonicalType(),
                                                  loweredTy.getCategory());
 
@@ -2359,7 +2672,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
          Type contextFormalTy = formalTy;
          if (patternSig) {
            contextFormalTy = patternSig.getGenericEnvironment()
-              ->mapTypeIntoContext(formalTy);
+              ->mapTypeIntoEnvironment(formalTy);
          }
          auto lookup = lookupConformance(contextFormalTy, proto);
          if (lookup.isInvalid()) {
@@ -2371,7 +2684,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
          auto conformance = ProtocolConformanceRef(lookup);
 
          indexes.push_back({index, formalTy, loweredTy, conformance});
-         
+
          if (operandTypes.size() <= index)
            operandTypes.resize(index+1);
          if (operandTypes[index] && operandTypes[index] != loweredTy) {
@@ -2382,7 +2695,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
            return true;
          }
          operandTypes[index] = loweredTy;
-         
+
          if (P.consumeIf(tok::comma))
            continue;
          if (P.consumeIf(tok::r_square))
@@ -2391,11 +2704,11 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
        }
        return false;
      };
-  
+
   if (componentKind.str() == "stored_property") {
     ValueDecl *prop;
     CanType ty;
-    if (parseSILDottedPath(prop)
+    if (parseSILDottedPath(prop, ValueDeclPredicate::StoredVar)
         || P.parseToken(tok::colon, diag::expected_tok_in_sil_instr, ":")
         || P.parseToken(tok::sil_dollar,
                         diag::expected_tok_in_sil_instr, "$")
@@ -2407,13 +2720,13 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
   } else if (componentKind.str() == "gettable_property"
              || componentKind.str() == "settable_property") {
     bool isSettable = componentKind.str()[0] == 's';
-    
+
     CanType componentTy;
     if (P.parseToken(tok::sil_dollar,diag::expected_tok_in_sil_instr,"$")
         || parseASTType(componentTy, patternSig, patternParams)
         || P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ","))
       return true;
-    
+
     SILFunction *idFn = nullptr;
     SILDeclRef idDecl;
     VarDecl *idProperty = nullptr;
@@ -2444,7 +2757,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
           if (P.peekToken().is(tok::pound)) {
             ValueDecl *propertyValueDecl;
             P.consumeToken(tok::pound);
-            if (parseSILDottedPath(propertyValueDecl))
+            if (parseSILDottedPath(propertyValueDecl, ValueDeclPredicate::Var))
               return true;
             idProperty = cast<VarDecl>(propertyValueDecl);
           } else if (parseSILDeclRef(idDecl, /*fnType*/ true))
@@ -2472,7 +2785,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
         ValueDecl *parsedExternalDecl;
         SmallVector<ParsedSubstitution, 4> parsedSubs;
 
-        if (parseSILDottedPath(parsedExternalDecl)
+        if (parseSILDottedPath(parsedExternalDecl, ValueDeclPredicate::Storage)
             || parseSubstitutions(parsedSubs, patternSig, patternParams))
           return true;
 
@@ -2493,7 +2806,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
           // Map the substitutions out of the pattern context so that they
           // use interface types.
           externalSubs =
-            externalSubs.mapReplacementTypesOutOfContext().getCanonical();
+            externalSubs.mapReplacementTypesOutOfEnvironment().getCanonical();
         }
 
       } else {
@@ -2501,11 +2814,11 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
                    subKind);
         return true;
       }
-      
+
       if (!P.consumeIf(tok::comma))
         break;
     }
-    
+
     if ((idFn == nullptr && idDecl.isNull() && idProperty == nullptr)
         || getter == nullptr
         || (isSettable && setter == nullptr)) {
@@ -2514,7 +2827,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
                  isSettable);
       return true;
     }
-    
+
     if ((idFn != nullptr) + (!idDecl.isNull()) + (idProperty != nullptr)
           != 1) {
       P.diagnose(componentLoc,
@@ -2522,7 +2835,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
                  isSettable);
       return true;
     }
-    
+
     KeyPathPatternComponent::ComputedPropertyId id;
     if (idFn)
       id = idFn;
@@ -2532,15 +2845,15 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
       id = idProperty;
     else
       llvm_unreachable("no id?!");
-    
+
     auto indexesCopy = P.Context.AllocateCopy(indexes);
-    
+
     if (!indexes.empty() && (!equals || !hash)) {
       P.diagnose(componentLoc,
                  diag::sil_keypath_computed_property_missing_part,
                  isSettable);
     }
-    
+
     if (isSettable) {
       component = KeyPathPatternComponent::forComputedSettableProperty(
                              id, getter, setter,
@@ -2562,7 +2875,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
         || parseASTType(ty, patternSig, patternParams))
       return true;
     KeyPathPatternComponent::Kind kind;
-    
+
     if (componentKind.str() == "optional_wrap") {
       kind = KeyPathPatternComponent::Kind::OptionalWrap;
     } else if (componentKind.str() == "optional_chain") {
@@ -2572,7 +2885,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
     } else {
       llvm_unreachable("unpossible");
     }
-    
+
     component = KeyPathPatternComponent::forOptional(kind, ty);
     return false;
   } else if (componentKind.str() == "tuple_element") {
@@ -2585,7 +2898,7 @@ SILParser::parseKeyPathPatternComponent(KeyPathPatternComponent &component,
         || P.parseToken(tok::sil_dollar, diag::expected_tok_in_sil_instr, "$")
         || parseASTType(ty, patternSig, patternParams))
       return true;
-      
+
     component = KeyPathPatternComponent::forTupleElement(tupleIndex, ty);
     return false;
   } else {
@@ -2665,6 +2978,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
         DoesNotUseMoveableValueDebugInfo;
     auto hasPointerEscape = DoesNotHavePointerEscape;
+    bool inferredImmutable = false;
     StringRef attrName;
     SourceLoc attrLoc;
     while (parseSILOptional(attrName, attrLoc, *this)) {
@@ -2676,10 +2990,12 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         usesMoveableValueDebugInfo = UsesMoveableValueDebugInfo;
       } else if (attrName == "pointer_escape") {
         hasPointerEscape = HasPointerEscape;
+      } else if (attrName == "inferred_immutable") {
+        inferredImmutable = true;
       } else {
         P.diagnose(attrLoc, diag::sil_invalid_attribute_for_expected, attrName,
-                   "dynamic_lifetime, reflection, pointer_escape or "
-                   "usesMoveableValueDebugInfo");
+                   "dynamic_lifetime, reflection, pointer_escape, "
+                   "inferred_immutable or usesMoveableValueDebugInfo");
       }
     }
 
@@ -2695,10 +3011,10 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     if (Ty.isMoveOnly())
       usesMoveableValueDebugInfo = UsesMoveableValueDebugInfo;
 
-    ResultVal = B.createAllocBox(InstLoc, Ty.castTo<SILBoxType>(), VarInfo,
-                                 hasDynamicLifetime, hasReflection,
-                                 usesMoveableValueDebugInfo,
-                                 /*skipVarDeclAssert*/ false, hasPointerEscape);
+    ResultVal = B.createAllocBox(
+        InstLoc, Ty.castTo<SILBoxType>(), VarInfo, hasDynamicLifetime,
+        hasReflection, usesMoveableValueDebugInfo,
+        /*skipVarDeclAssert*/ false, hasPointerEscape, inferredImmutable);
     break;
   }
   case SILInstructionKind::ApplyInst:
@@ -3153,6 +3469,20 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     break;
   }
 
+  case SILInstructionKind::OpenCOMExistentialInst: {
+    if (parseTypedValueRef(Val, B) || parseVerbatim("to") || parseSILType(Ty))
+      return true;
+
+    ValueOwnershipKind forwardingOwnership = Val->getOwnershipKind();
+    if (parseForwardingOwnershipKind(forwardingOwnership) ||
+        parseSILDebugLocation(InstLoc, B))
+      return true;
+
+    ResultVal =
+        B.createOpenCOMExistential(InstLoc, Val, Ty, forwardingOwnership);
+    break;
+  }
+
   case SILInstructionKind::OpenExistentialValueInst: {
     if (parseTypedValueRef(Val, B) || parseVerbatim("to") || parseSILType(Ty))
       return true;
@@ -3275,18 +3605,19 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       return true;
 
     // Map it out of context.  It should be a type pack parameter.
-    shapeClass = shapeClass->mapTypeOutOfContext()->getCanonicalType();
+    shapeClass = shapeClass->mapTypeOutOfEnvironment()->getCanonicalType();
     auto shapeParam = dyn_cast<GenericTypeParamType>(shapeClass);
     if (!shapeParam || !shapeParam->isParameterPack()) {
       P.diagnose(shapeClassLoc, diag::opened_shape_class_not_pack_param);
       return true;
     }
 
-    // Parse the UUID for the opening.
-    UUID uuid;
+    // Parse the ID for the opening.
+    unsigned id;
+    SourceLoc idLoc;
     if (!P.consumeIf(tok::comma) ||
-        parseVerbatim("uuid") ||
-        P.parseUUIDString(uuid, diag::sil_expected_uuid))
+        parseVerbatim("id") ||
+        P.parseUnsignedInteger(id, idLoc, diag::sil_expected_uuid))
       return true;
 
     // Build the opened-element signature, which adds the parameters for
@@ -3296,12 +3627,12 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         openedGenericsSig.getCanonicalSignature(), shapeParam);
 
     auto openedEnv = GenericEnvironment::forOpenedElement(openedElementSig,
-                         uuid, shapeParam, openedSubMap);
+                         id, shapeParam, openedSubMap);
 
     auto openInst = B.createOpenPackElement(InstLoc, Val, openedEnv);
     ResultVal = openInst;
 
-    auto &entry = OpenedPackElements[uuid];
+    auto &entry = OpenedPackElements[id];
     if (entry.DefinitionPoint.isValid()) {
       P.diagnose(OpcodeLoc, diag::multiple_open_pack_element);
       P.diagnose(entry.DefinitionPoint, diag::sil_previous_instruction);
@@ -3424,6 +3755,11 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
   REFCOUNTING_INSTRUCTION(Name##Release)                                       \
   UNARY_INSTRUCTION(StrongCopy##Name##Value)
 #include "swift/AST/ReferenceStorage.def"
+    UNARY_INSTRUCTION(MakeBorrow)
+    UNARY_INSTRUCTION(DereferenceBorrow)
+    UNARY_INSTRUCTION(MakeAddrBorrow)
+    UNARY_INSTRUCTION(DereferenceAddrBorrow)
+    UNARY_INSTRUCTION(DereferenceBorrowAddr)
 #undef UNARY_INSTRUCTION
 #undef REFCOUNTING_INSTRUCTION
 
@@ -3436,14 +3772,11 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     break;
   }
   case SILInstructionKind::DestroyValueInst: {
-    PoisonRefs_t poisonRefs = DontPoisonRefs;
     IsDeadEnd_t isDeadEnd = IsntDeadEnd;
     StringRef attributeName;
     SourceLoc attributeLoc;
     while (parseSILOptional(attributeName, attributeLoc, *this)) {
-      if (attributeName == "poison")
-        poisonRefs = PoisonRefs;
-      else if (attributeName == "dead_end")
+      if (attributeName == "dead_end")
         isDeadEnd = IsDeadEnd;
       else {
         P.diagnose(attributeLoc, diag::sil_invalid_attribute_for_instruction,
@@ -3453,7 +3786,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     }
     if (parseTypedValueRef(Val, B) || parseSILDebugLocation(InstLoc, B))
       return true;
-    ResultVal = B.createDestroyValue(InstLoc, Val, poisonRefs, isDeadEnd);
+    ResultVal = B.createDestroyValue(InstLoc, Val, isDeadEnd);
     break;
   }
   case SILInstructionKind::BeginCOWMutationInst: {
@@ -3480,6 +3813,12 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     ResultVal = B.createEndCOWMutationAddr(InstLoc, Val);
     break;
   }
+  case SILInstructionKind::EndFormalScopeInst: {
+    if (parseTypedValueRef(Val, B) || parseSILDebugLocation(InstLoc, B))
+      return true;
+    ResultVal = B.createEndFormalScope(InstLoc, Val);
+    break;
+  }
   case SILInstructionKind::DestroyNotEscapedClosureInst: {
     bool IsObjcVerificationType = false;
     if (parseSILOptional(IsObjcVerificationType, *this, "objc"))
@@ -3494,19 +3833,16 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
   }
 
   case SILInstructionKind::DebugValueInst: {
-    PoisonRefs_t poisonRefs = DontPoisonRefs;
     bool hasTrace = false;
     UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
         DoesNotUseMoveableValueDebugInfo;
     SILDebugVariable VarInfo;
 
-    // Allow for poison and moved to be in either order.
+    // Allow for trace and moved to be in either order.
     StringRef attributeName;
     SourceLoc attributeLoc;
     while (parseSILOptional(attributeName, attributeLoc, *this)) {
-      if (attributeName == "poison")
-        poisonRefs = PoisonRefs;
-      else if (attributeName == "trace")
+      if (attributeName == "trace")
         hasTrace = true;
       else if (attributeName == "moveable_value_debuginfo")
         usesMoveableValueDebugInfo = UsesMoveableValueDebugInfo;
@@ -3517,17 +3853,39 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       }
     }
 
-    if (parseTypedValueRef(Val, B) || parseSILDebugVar(VarInfo) ||
+    SILBasicBlock *DebugBB = nullptr;
+
+    // Parse operands: either a single typed value or a parenthesized list.
+    SmallVector<SILValue, 4> Operands;
+    if (P.Tok.is(tok::l_paren)) {
+      P.consumeToken(tok::l_paren);
+      if (!P.Tok.is(tok::r_paren)) {
+        do {
+          SILValue Operand;
+          if (parseTypedValueRef(Operand, B))
+            return true;
+          Operands.push_back(Operand);
+        } while (P.consumeIf(tok::comma));
+      }
+      if (P.parseToken(tok::r_paren, diag::expected_tok_in_sil_instr, ")"))
+        return true;
+    } else {
+      if (parseTypedValueRef(Val, B))
+        return true;
+      Operands.push_back(Val);
+    }
+
+    if (parseSILDebugVar(VarInfo) ||
+        parseSILDebugTransformBlock(DebugBB, B) ||
         parseSILDebugLocation(InstLoc, B))
       return true;
-    if (Val->getType().isAddress())
-      assert(!poisonRefs && "debug_value w/ address value does not support poison");
 
-    if (Val->getType().isMoveOnly())
-      usesMoveableValueDebugInfo = UsesMoveableValueDebugInfo;
-
-    ResultVal = B.createDebugValue(InstLoc, Val, VarInfo, poisonRefs,
+    ResultVal = B.createDebugValue(InstLoc, Operands, VarInfo,
                                    usesMoveableValueDebugInfo, hasTrace);
+
+    if (DebugBB)
+      cast<DebugValueInst>(ResultVal)->setDebugReconstructionBlock(DebugBB);
+
     break;
   }
 
@@ -3601,6 +3959,29 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     break;
   }
 
+  case SILInstructionKind::ImplicitActorToOpaqueIsolationCastInst: {
+    SourceLoc ValueLoc;
+    SILValue Value;
+
+    if (parseTypedValueRef(Value, ValueLoc, B) ||
+        parseSILDebugLocation(InstLoc, B)) {
+      return true;
+    }
+
+    if (B.getFunction().hasOwnership()) {
+      if (!Value->getOwnershipKind().isCompatibleWith(
+              OwnershipKind::Guaranteed)) {
+        P.diagnose(ValueLoc, diag::sil_operand_has_wrong_ownership_kind,
+                   Value->getOwnershipKind().asString(),
+                   OwnershipKind(OwnershipKind::Guaranteed).asString());
+        return true;
+      }
+    }
+
+    ResultVal = B.createImplicitActorToOpaqueIsolationCast(InstLoc, Value);
+    break;
+  }
+
   case SILInstructionKind::MoveValueInst: {
     bool allowsDiagnostics = false;
     auto isLexical = IsNotLexical;
@@ -3653,7 +4034,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       P.diagnose(InstLoc.getSourceLoc(), diag);
       return true;
     }
-    
+
     auto Strict = MarkUnresolvedNonCopyableValueInst::IsNotStrict;
     if (AttrName == "strict") {
       Strict = MarkUnresolvedNonCopyableValueInst::IsStrict;
@@ -3690,6 +4071,37 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     auto *MVI = B.createMarkUnresolvedNonCopyableValueInst(InstLoc, Val, CKind,
                                                            Strict);
     ResultVal = MVI;
+    break;
+  }
+
+  case SILInstructionKind::DiagnoseInst: {
+    StringRef AttrName;
+    if (!parseSILOptional(AttrName, *this)) {
+      P.diagnose(InstLoc.getSourceLoc(), diag::sil_diagnose_requires_attribute);
+      return true;
+    }
+
+    using DiagnoseKind = DiagnoseInst::DiagnoseKind;
+    DiagnoseKind Kind = llvm::StringSwitch<DiagnoseKind>(AttrName)
+                            .Case("unpermitted_copy",
+                                  DiagnoseKind::UnpermittedCopy)
+                            .Case("let_reinit", DiagnoseKind::LetReinit)
+                            .Case("missing_super_init",
+                                  DiagnoseKind::MissingSuperInit)
+                            .Default(DiagnoseKind::Invalid);
+
+    if (Kind == DiagnoseKind::Invalid) {
+      P.diagnose(InstLoc.getSourceLoc(), diag::sil_diagnose_invalid_attribute,
+                 AttrName);
+      return true;
+    }
+
+    if (parseTypedValueRef(Val, B))
+      return true;
+    if (parseSILDebugLocation(InstLoc, B))
+      return true;
+
+    ResultVal = B.createDiagnose(InstLoc, Val, Kind);
     break;
   }
 
@@ -3814,6 +4226,34 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     break;
   }
 
+  case SILInstructionKind::UncheckedOwnershipInst: {
+    if (parseTypedValueRef(Val, B))
+      return true;
+    ValueOwnershipKind forwardingOwnership = Val->getOwnershipKind();
+    if (parseForwardingOwnershipKind(forwardingOwnership))
+      return true;
+    if (parseSILDebugLocation(InstLoc, B))
+      return true;
+    ResultVal = B.createUncheckedOwnership(InstLoc, Val, forwardingOwnership);
+    break;
+  }
+
+  case SILInstructionKind::ValueToAddressInst: {
+    if (parseTypedValueRef(Val, B))
+      return true;
+    if (parseSILDebugLocation(InstLoc, B))
+      return true;
+
+    if (!Val->getType().isObject()) {
+      P.diagnose(InstLoc.getSourceLoc(), diag::sil_operand_not_object,
+                 "operand", OpcodeName);
+      return true;
+    }
+
+    ResultVal = B.createValueToAddress(InstLoc, Val);
+    break;
+  }
+
   case SILInstructionKind::LoadInst: {
     std::optional<LoadOwnershipQualifier> Qualifier;
     SourceLoc AddrLoc;
@@ -3837,7 +4277,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
 
   case SILInstructionKind::LoadBorrowInst: {
     SourceLoc AddrLoc;
-    
+
     bool IsUnchecked = false;
     StringRef AttrName;
     SourceLoc AttrLoc;
@@ -3852,11 +4292,22 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       }
     }
 
-    if (parseTypedValueRef(Val, AddrLoc, B) ||
-        parseSILDebugLocation(InstLoc, B))
+    if (parseTypedValueRef(Val, AddrLoc, B))
       return true;
 
-    auto LB = B.createLoadBorrow(InstLoc, Val);
+    SILValue valueHint;
+    if (P.Tok.is(tok::comma) && !peekSILDebugLocation(P)) {
+      P.consumeToken(tok::comma);
+      if (parseVerbatim("value_hint") ||
+          parseTypedValueRef(valueHint, AddrLoc, B)) {
+        return true;
+      }
+    }
+
+    if (parseSILDebugLocation(InstLoc, B))
+      return true;
+
+    auto LB = B.createLoadBorrow(InstLoc, Val, valueHint);
     LB->setUnchecked(IsUnchecked);
     ResultVal = LB;
     break;
@@ -3962,7 +4413,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     if (parseSILQualifier<MarkDependenceKind>(dependenceKind,
                                               parseDependenceKind)
         || parseTypedValueRef(Val, B) || parseVerbatim("on")
-        || parseTypedValueRef(Base, B)) { 
+        || parseTypedValueRef(Base, B)) {
       return true;
     }
     if (!dependenceKind) {
@@ -4213,8 +4664,9 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     Identifier ToToken;
     SourceLoc ToLoc;
     bool not_guaranteed = false;
-    bool without_actually_escaping = false;
+    auto convertKind = ConvertFunctionInst::Kind::Ordinary;
     bool needsStackProtection = false;
+    bool isImmortal = false;
     if (Opcode == SILInstructionKind::ConvertEscapeToNoEscapeInst) {
       StringRef attrName;
       if (parseSILOptional(attrName, *this)) {
@@ -4226,8 +4678,11 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     } if (Opcode == SILInstructionKind::AddressToPointerInst) {
       if (parseSILOptional(needsStackProtection, *this, "stack_protection"))
         return true;
+    } if (Opcode == SILInstructionKind::RawPointerToRefInst) {
+      if (parseSILOptional(isImmortal, *this, "immortal"))
+        return true;
     }
-  
+
     if (parseTypedValueRef(Val, B) ||
         parseSILIdentifier(ToToken, ToLoc, diag::expected_tok_in_sil_instr,
                            "to"))
@@ -4241,7 +4696,9 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       StringRef attrName;
       if (parseSILOptional(attrName, *this)) {
         if (attrName == "without_actually_escaping")
-          without_actually_escaping = true;
+          convertKind = ConvertFunctionInst::Kind::WithoutActuallyEscaping;
+        else if (attrName == "without_actually_deiniting")
+          convertKind = ConvertFunctionInst::Kind::WithoutActuallyDeiniting;
         else
           return true;
       }
@@ -4283,8 +4740,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       ResultVal = B.createUpcast(InstLoc, Val, Ty, forwardingOwnership);
       break;
     case SILInstructionKind::ConvertFunctionInst:
-      ResultVal = B.createConvertFunction(
-          InstLoc, Val, Ty, without_actually_escaping, forwardingOwnership);
+      ResultVal = B.createConvertFunction(InstLoc, Val, Ty, convertKind,
+                                          forwardingOwnership);
       break;
     case SILInstructionKind::ConvertEscapeToNoEscapeInst:
       ResultVal =
@@ -4304,7 +4761,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       ResultVal = B.createRefToRawPointer(InstLoc, Val, Ty);
       break;
     case SILInstructionKind::RawPointerToRefInst:
-      ResultVal = B.createRawPointerToRef(InstLoc, Val, Ty);
+      ResultVal = B.createRawPointerToRef(InstLoc, Val, Ty, isImmortal);
       break;
 #define LOADABLE_REF_STORAGE(Name, ...)                                        \
   case SILInstructionKind::RefTo##Name##Inst:                                  \
@@ -4408,6 +4865,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
                     .Case("take_always", CastConsumptionKind::TakeAlways)
                     .Case("take_on_success", CastConsumptionKind::TakeOnSuccess)
                     .Case("copy_on_success", CastConsumptionKind::CopyOnSuccess)
+                    .Case("test_only", CastConsumptionKind::TestOnly)
                     .Default(std::nullopt);
 
     if (!kind) {
@@ -4417,7 +4875,22 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     }
     auto consumptionKind = kind.value();
 
-    if (parseSourceAndDestAddress() || parseConditionalBranchDestinations() ||
+    // A test_only cast produces no value, so it names only a formal target
+    // type where the other kinds name a destination address:
+    //   checked_cast_addr_br test_only $A in %0 : $*A to $B, bb1, bb2
+    if (consumptionKind == CastConsumptionKind::TestOnly) {
+      if (parseFormalTypeAndValue(SourceType, SourceAddr) ||
+          parseVerbatim("to") || parseASTType(TargetType))
+        return true;
+    } else if (parseSourceAndDestAddress()) {
+      return true;
+    }
+
+    // The printer emits !true_count/!false_count, so read them back; without
+    // this the weights are silently dropped on a SIL round trip.
+    ProfileCounter trueCount, falseCount;
+    if (parseConditionalBranchDestinations() ||
+        parseSILCondBranchProfileCounters(*this, trueCount, falseCount) ||
         parseSILDebugLocation(InstLoc, B))
       return true;
 
@@ -4425,7 +4898,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         InstLoc, options, consumptionKind, SourceAddr, SourceType,
         DestAddr, TargetType,
         getBBForReference(SuccessBBName, SuccessBBLoc),
-        getBBForReference(FailureBBName, FailureBBLoc));
+        getBBForReference(FailureBBName, FailureBBLoc), trueCount, falseCount);
     break;
   }
   case SILInstructionKind::UncheckedRefCastAddrInst:
@@ -4437,14 +4910,15 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     break;
 
   case SILInstructionKind::UnconditionalCheckedCastAddrInst: {
-    CheckedCastInstOptions options = parseCheckedCastInstOptions(nullptr);
+    bool isCopy = false;
+    CheckedCastInstOptions options =
+        parseCheckedCastInstOptions(nullptr, &isCopy);
 
     if (parseSourceAndDestAddress() || parseSILDebugLocation(InstLoc, B))
       return true;
 
     ResultVal = B.createUnconditionalCheckedCastAddr(
-        InstLoc, options, SourceAddr, SourceType,
-        DestAddr, TargetType);
+        InstLoc, options, SourceAddr, SourceType, DestAddr, TargetType, isCopy);
     break;
   }
   case SILInstructionKind::UnconditionalCheckedCastInst: {
@@ -4633,32 +5107,6 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     break;
   }
 
-  case SILInstructionKind::AssignByWrapperInst: {
-    SILValue Src, DestAddr, InitFn, SetFn;
-    SourceLoc DestLoc;
-    AssignByWrapperInst::Mode mode;
-
-    if (parseTypedValueRef(Src, B) || parseVerbatim("to") ||
-        parseAssignByWrapperMode(mode, *this) ||
-        parseTypedValueRef(DestAddr, DestLoc, B) ||
-        P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
-        parseVerbatim("init") || parseTypedValueRef(InitFn, B) ||
-        P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
-        parseVerbatim("set") || parseTypedValueRef(SetFn, B) ||
-        parseSILDebugLocation(InstLoc, B))
-      return true;
-
-    if (!DestAddr->getType().isAddress()) {
-      P.diagnose(DestLoc, diag::sil_operand_not_address, "destination",
-                 OpcodeName);
-      return true;
-    }
-
-    ResultVal = B.createAssignByWrapper(InstLoc, Src, DestAddr,
-                                        InitFn, SetFn, mode);
-    break;
-  }
-
   case SILInstructionKind::MoveOnlyWrapperToCopyableAddrInst: {
     SILValue addrVal;
     SourceLoc addrLoc;
@@ -4738,7 +5186,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
 
     if (parseAssignOrInitMode(Mode, *this) ||
         parseAssignOrInitAssignments(assignments, *this) ||
-        parseSILDottedPath(Prop) ||
+        parseSILDottedPath(Prop, ValueDeclPredicate::Var) ||
         P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
         parseVerbatim("self") || parseTypedValueRef(Self, B) ||
         P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
@@ -4769,6 +5217,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     ParsedEnum<bool> aborting;
     ParsedEnum<bool> noNestedConflict;
     ParsedEnum<bool> fromBuiltin;
+    ParsedEnum<bool> unresolved;
 
     bool isBeginAccess =
         (Opcode == SILInstructionKind::BeginAccessInst ||
@@ -4805,6 +5254,9 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         maybeSetEnum(Opcode != SILInstructionKind::EndAccessInst, fromBuiltin,
                      value, attr, identLoc);
       };
+      auto setUnresolved = [&](bool value) {
+        maybeSetEnum(isBeginAccess, unresolved, value, attr, identLoc);
+      };
 
       if (attr == "unknown") {
         setEnforcement(SILAccessEnforcement::Unknown);
@@ -4830,6 +5282,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         setNoNestedConflict(true);
       } else if (attr == "builtin") {
         setFromBuiltin(true);
+      } else if (attr == "unresolved") {
+        setUnresolved(true);
       } else {
         P.diagnose(identLoc, diag::unknown_attr_name, attr);
       }
@@ -4856,6 +5310,9 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
 
     if (!fromBuiltin.isSet())
       fromBuiltin.Value = false;
+    
+    if (!unresolved.isSet())
+      unresolved.Value = false;
 
     SILValue addrVal;
     SourceLoc addrLoc;
@@ -4879,7 +5336,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
 
     if (Opcode == SILInstructionKind::BeginAccessInst) {
       ResultVal = B.createBeginAccess(InstLoc, addrVal, *kind, *enforcement,
-                                      *noNestedConflict, *fromBuiltin);
+                                      *noNestedConflict, *fromBuiltin,
+                                      *unresolved);
     } else if (Opcode == SILInstructionKind::EndAccessInst) {
       ResultVal = B.createEndAccess(InstLoc, addrVal, *aborting);
     } else if (Opcode == SILInstructionKind::BeginUnpairedAccessInst) {
@@ -4960,11 +5418,24 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     break;
   }
   case SILInstructionKind::AllocPackMetadataInst: {
+    auto isNested = StackAllocationIsNested;
+    StringRef attributeName;
+    SourceLoc attributeLoc;
+    while (parseSILOptional(attributeName, attributeLoc, *this)) {
+      if (attributeName == "non_nested")
+        isNested = StackAllocationIsNotNested;
+      else {
+        P.diagnose(attributeLoc, diag::sil_invalid_attribute_for_instruction,
+                   attributeName, "alloc_pack_metadata");
+        return true;
+      }
+    }
+
     SILType Ty;
     if (parseSILType(Ty))
       return true;
 
-    ResultVal = B.createAllocPackMetadata(InstLoc, Ty);
+    ResultVal = B.createAllocPackMetadata(InstLoc, Ty, isNested);
     break;
   }
   case SILInstructionKind::AllocStackInst: {
@@ -4973,6 +5444,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     auto isFromVarDecl = IsNotFromVarDecl;
     UsesMoveableValueDebugInfo_t usesMoveableValueDebugInfo =
         DoesNotUseMoveableValueDebugInfo;
+    auto isNested = StackAllocationIsNested;
 
     StringRef attributeName;
     SourceLoc attributeLoc;
@@ -4985,6 +5457,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         isFromVarDecl = IsFromVarDecl;
       else if (attributeName == "moveable_value_debuginfo")
         usesMoveableValueDebugInfo = UsesMoveableValueDebugInfo;
+      else if (attributeName == "non_nested")
+        isNested = StackAllocationIsNotNested;
       else {
         P.diagnose(attributeLoc, diag::sil_invalid_attribute_for_instruction,
                    attributeName, "alloc_stack");
@@ -5004,14 +5478,16 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       usesMoveableValueDebugInfo = UsesMoveableValueDebugInfo;
 
     // It doesn't make sense to attach a debug var info if the name is empty
+    AllocStackInst *ASI;
     if (VarInfo.Name.size())
-      ResultVal = B.createAllocStack(InstLoc, Ty, VarInfo, hasDynamicLifetime,
-                                     isLexical, isFromVarDecl,
-                                     usesMoveableValueDebugInfo);
+      ASI = B.createAllocStack(InstLoc, Ty, VarInfo, hasDynamicLifetime,
+                               isLexical, isFromVarDecl,
+                               usesMoveableValueDebugInfo);
     else
-      ResultVal =
-          B.createAllocStack(InstLoc, Ty, {}, hasDynamicLifetime, isLexical,
-                             isFromVarDecl, usesMoveableValueDebugInfo);
+      ASI = B.createAllocStack(InstLoc, Ty, {}, hasDynamicLifetime, isLexical,
+                               isFromVarDecl, usesMoveableValueDebugInfo);
+    ASI->setStackAllocationIsNested(isNested);
+    ResultVal = ASI;
     break;
   }
   case SILInstructionKind::MetatypeInst: {
@@ -5030,6 +5506,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     bool IsObjC = false;
     bool OnStack = false;
     bool isBare = false;
+    auto isNested = StackAllocationIsNested;
     SmallVector<SILType, 2> ElementTypes;
     SmallVector<SILValue, 2> ElementCounts;
     while (P.consumeIf(tok::l_square)) {
@@ -5042,19 +5519,11 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         OnStack = true;
       } else if (Optional == "bare" && Opcode == SILInstructionKind::AllocRefInst) {
         isBare = true;
+      } else if (Optional == "non_nested") {
+        isNested = StackAllocationIsNotNested;
       } else if (Optional == "tail_elems") {
-        SILType ElemTy;
-        if (parseSILType(ElemTy) || !P.Tok.isAnyOperator() ||
-            P.Tok.getText() != "*")
+        if (parseTailElems(ElementTypes, ElementCounts, B))
           return true;
-        P.consumeToken();
-
-        SILValue ElemCount;
-        if (parseTypedValueRef(ElemCount, B))
-          return true;
-
-        ElementTypes.push_back(ElemTy);
-        ElementCounts.push_back(ElemCount);
       } else {
         return true;
       }
@@ -5080,11 +5549,11 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     }
     if (Opcode == SILInstructionKind::AllocRefDynamicInst) {
       ResultVal = B.createAllocRefDynamic(InstLoc, Metadata, ObjectType, IsObjC,
-                                          OnStack,
+                                          OnStack, isNested,
                                           ElementTypes, ElementCounts);
     } else {
       ResultVal = B.createAllocRef(InstLoc, ObjectType, IsObjC, OnStack, isBare,
-                                   ElementTypes, ElementCounts);
+                                   isNested, ElementTypes, ElementCounts);
     }
     break;
   }
@@ -5115,9 +5584,23 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     ResultVal = B.createDeallocPackMetadata(InstLoc, Val);
     break;
   case SILInstructionKind::DeallocRefInst: {
+    SmallVector<SILType, 2> ElementTypes;
+    SmallVector<SILValue, 2> ElementCounts;
+    while (P.consumeIf(tok::l_square)) {
+      Identifier Id;
+      parseSILIdentifier(Id, diag::expected_in_attribute_list);
+      StringRef Optional = Id.str();
+      if (Optional == "tail_elems") {
+        if (parseTailElems(ElementTypes, ElementCounts, B))
+          return true;
+      } else {
+        return true;
+      }
+      P.parseToken(tok::r_square, diag::expected_in_attribute_list);
+    }
     if (parseTypedValueRef(Val, B) || parseSILDebugLocation(InstLoc, B))
       return true;
-    ResultVal = B.createDeallocRef(InstLoc, Val);
+    ResultVal = B.createDeallocRef(InstLoc, Val, ElementTypes, ElementCounts);
     break;
   }
   case SILInstructionKind::DeallocPartialRefInst: {
@@ -5347,34 +5830,59 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     }
     case SILInstructionKind::InitEnumDataAddrInst:
     case SILInstructionKind::UncheckedEnumDataInst:
-    case SILInstructionKind::UncheckedTakeEnumDataAddrInst: {
-      SILValue Operand;
+    case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
+    case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
+    case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst: {
+      SILValue Enum;
       SILDeclRef EltRef;
-      if (parseTypedValueRef(Operand, B) ||
+      if (parseTypedValueRef(Enum, B) ||
           P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
           parseSILDeclRef(EltRef))
         return true;
 
-      ValueOwnershipKind forwardingOwnership = Operand->getOwnershipKind();
+      ValueOwnershipKind forwardingOwnership = Enum->getOwnershipKind();
       if (Opcode == SILInstructionKind::UncheckedEnumDataInst)
         parseForwardingOwnershipKind(forwardingOwnership);
 
       if (parseSILDebugLocation(InstLoc, B))
         return true;
       EnumElementDecl *Elt = cast<EnumElementDecl>(EltRef.getDecl());
-      auto ResultTy = Operand->getType().getEnumElementType(
+      auto ResultTy = Enum->getType().getEnumElementType(
           Elt, SILMod, B.getTypeExpansionContext());
 
       switch (Opcode) {
       case swift::SILInstructionKind::InitEnumDataAddrInst:
-        ResultVal = B.createInitEnumDataAddr(InstLoc, Operand, Elt, ResultTy);
+        ResultVal = B.createInitEnumDataAddr(InstLoc, Enum, Elt, ResultTy);
         break;
       case swift::SILInstructionKind::UncheckedTakeEnumDataAddrInst:
         ResultVal =
-            B.createUncheckedTakeEnumDataAddr(InstLoc, Operand, Elt, ResultTy);
+            B.createUncheckedTakeEnumDataAddr(InstLoc, Enum, Elt, ResultTy);
         break;
+      case swift::SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
+        ResultVal =
+            B.createUncheckedInPlaceEnumDataAddr(InstLoc, Enum, Elt, ResultTy);
+        break;
+      case swift::SILInstructionKind::UncheckedBorrowEnumDataAddrInst: {
+        SILValue Scratch;
+        Identifier InToken;
+        SourceLoc InLoc;
+        if (parseSILIdentifier(InToken, InLoc, diag::expected_tok_in_sil_instr, "in")
+            || parseTypedValueRef(Scratch, B)) {
+          return true;
+        }
+        if (InToken.str() != "in") {
+          P.diagnose(InLoc, diag::expected_tok_in_sil_instr, "to");
+          return true;
+        }
+
+        ResultVal =
+            B.createUncheckedBorrowEnumDataAddr(InstLoc, Enum, Scratch,
+                                                Elt, ResultTy);
+
+        break;
+      }
       case swift::SILInstructionKind::UncheckedEnumDataInst: {
-        ResultVal = B.createUncheckedEnumData(InstLoc, Operand, Elt, ResultTy,
+        ResultVal = B.createUncheckedEnumData(InstLoc, Enum, Elt, ResultTy,
                                               forwardingOwnership);
         break;
       }
@@ -5435,6 +5943,28 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       if (parseTypedValueRef(Val, B) || parseSILDebugLocation(InstLoc, B))
         return true;
       ResultVal = B.createReturn(InstLoc, Val);
+      break;
+    }
+    case SILInstructionKind::ReturnBorrowInst: {
+      SILValue returnValue;
+      if (parseTypedValueRef(returnValue, B))
+        return true;
+
+      if (parseVerbatim("from_scopes") ||
+          P.parseToken(tok::l_paren, diag::expected_tok_in_sil_instr, "("))
+        return true;
+
+      if (P.Tok.isNot(tok::r_paren)) {
+        do {
+          if (parseTypedValueRef(Val, B))
+            return true;
+          OpList.push_back(Val);
+        } while (P.consumeIf(tok::comma));
+      }
+      if (P.parseToken(tok::r_paren, diag::expected_tok_in_sil_instr, ")"))
+        return true;
+
+      ResultVal = B.createReturnBorrow(InstLoc, returnValue, OpList);
       break;
     }
     case SILInstructionKind::ThrowInst: {
@@ -5519,22 +6049,22 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       UnresolvedValueName Cond;
       Identifier BBName, BBName2;
       SourceLoc NameLoc, NameLoc2;
-      SmallVector<SILValue, 6> Args, Args2;
+      ProfileCounter TrueCount, FalseCount;
       if (parseValueName(Cond) ||
           P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
           parseSILIdentifier(BBName, NameLoc, diag::expected_sil_block_name) ||
-          parseSILBBArgsAtBranch(Args, B) ||
           P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
           parseSILIdentifier(BBName2, NameLoc2,
                              diag::expected_sil_block_name) ||
-          parseSILBBArgsAtBranch(Args2, B) || parseSILDebugLocation(InstLoc, B))
+          parseSILCondBranchProfileCounters(*this, TrueCount, FalseCount) ||
+          parseSILDebugLocation(InstLoc, B))
         return true;
 
       auto I1Ty = SILType::getBuiltinIntegerType(1, SILMod.getASTContext());
       SILValue CondVal = getLocalValue(Cond, I1Ty, InstLoc, B);
       ResultVal = B.createCondBranch(
-          InstLoc, CondVal, getBBForReference(BBName, NameLoc), Args,
-          getBBForReference(BBName2, NameLoc2), Args2);
+          InstLoc, CondVal, getBBForReference(BBName, NameLoc),
+          getBBForReference(BBName2, NameLoc2), TrueCount, FalseCount);
       break;
     }
     case SILInstructionKind::UnreachableInst:
@@ -5546,6 +6076,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     case SILInstructionKind::ClassMethodInst:
     case SILInstructionKind::SuperMethodInst:
     case SILInstructionKind::ObjCMethodInst:
+    case SILInstructionKind::COMMethodInst:
     case SILInstructionKind::ObjCSuperMethodInst: {
       SILDeclRef Member;
       SILType MethodTy;
@@ -5572,6 +6103,9 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         break;
       case SILInstructionKind::ObjCMethodInst:
         ResultVal = B.createObjCMethod(InstLoc, Val, Member, MethodTy);
+        break;
+      case SILInstructionKind::COMMethodInst:
+        ResultVal = B.createCOMMethod(InstLoc, Val, Member, MethodTy);
         break;
       case SILInstructionKind::ObjCSuperMethodInst:
         ResultVal = B.createObjCSuperMethod(InstLoc, Val, Member, MethodTy);
@@ -5616,6 +6150,26 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
 
       ResultVal = B.createWitnessMethod(InstLoc, LookupTy, conformance, Member,
                                         MethodTy);
+      break;
+    }
+    case SILInstructionKind::InitBorrowAddrInst: {
+      SILValue dest, referent;
+      Identifier withToken;
+      SourceLoc destLoc, referentLoc, withLoc;
+
+      if (parseTypedValueRef(dest, destLoc, B)
+          || parseSILIdentifier(withToken, withLoc, diag::expected_tok_in_sil_instr,
+                                "with")
+          || parseTypedValueRef(referent, referentLoc, B)) {
+        return true;
+      }
+
+      if (withToken.str() != "with") {
+        P.diagnose(withLoc, diag::expected_tok_in_sil_instr, "with");
+        return true;
+      }
+
+      ResultVal = B.createInitBorrowAddr(InstLoc, dest, referent);
       break;
     }
     case SILInstructionKind::CopyAddrInst: {
@@ -5796,7 +6350,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       SourceLoc NameLoc = P.Tok.getLoc();
       if (parseTypedValueRef(Val, B) ||
           P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
-          parseSILDottedPath(FieldV))
+          parseSILDottedPath(FieldV, ValueDeclPredicate::StoredVar))
         return true;
 
       ValueOwnershipKind forwardingOwnership = Val->getOwnershipKind();
@@ -5833,7 +6387,8 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
       if (parseSILOptional(IsImmutable, *this, "immutable") ||
           parseTypedValueRef(Val, B) ||
           P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
-          parseSILDottedPath(FieldV) || parseSILDebugLocation(InstLoc, B))
+          parseSILDottedPath(FieldV, ValueDeclPredicate::StoredVar) ||
+          parseSILDebugLocation(InstLoc, B))
         return true;
       if (!FieldV || !isa<VarDecl>(FieldV)) {
         P.diagnose(NameLoc, diag::sil_ref_inst_wrong_field);
@@ -5862,12 +6417,27 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     case SILInstructionKind::IndexAddrInst: {
       SILValue IndexVal;
       bool needsStackProtection = false;
-      if (parseSILOptional(needsStackProtection, *this, "stack_protection") ||
-          parseTypedValueRef(Val, B) ||
+      bool isProjection = false;
+      StringRef AttrName;
+      SourceLoc AttrLoc;
+      while (parseSILOptional(AttrName, AttrLoc, *this)) {
+        if (AttrName == "stack_protection") {
+          needsStackProtection = true;
+        } else if (AttrName == "projection") {
+          isProjection = true;
+        } else {
+          P.diagnose(InstLoc.getSourceLoc(),
+                     diag::sil_invalid_attribute_for_instruction, AttrName,
+                     "index_addr");
+          return true;
+        }
+      }
+      if (parseTypedValueRef(Val, B) ||
           P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",") ||
           parseTypedValueRef(IndexVal, B) || parseSILDebugLocation(InstLoc, B))
         return true;
-      ResultVal = B.createIndexAddr(InstLoc, Val, IndexVal, needsStackProtection);
+      ResultVal = B.createIndexAddr(InstLoc, Val, IndexVal, needsStackProtection,
+                                    isProjection);
       break;
     }
     case SILInstructionKind::VectorBaseAddrInst: {
@@ -6244,13 +6814,9 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         return true;
 
       // Lower the type at the abstraction level of the existential.
-      auto archetype =
-          ExistentialArchetypeType::get(Val->getType().getASTType())
-              ->getCanonicalType();
-
       auto &F = B.getFunction();
       SILType LoweredTy =
-          F.getLoweredType(Lowering::AbstractionPattern(archetype), Ty)
+          F.getLoweredType(Lowering::AbstractionPattern::getOpaque(), Ty)
               .getAddressType();
 
       // Collect conformances for the type.
@@ -6669,7 +7235,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
           || parseSILIdentifier(ResumeBBName, ResumeNameLoc, diag::expected_sil_block_name)) {
         return true;
       }
-      
+
       if (P.consumeIf(tok::comma)) {
           if (P.parseSpecificIdentifier("error", diag::expected_tok_in_sil_instr, "error")
               || parseSILIdentifier(ErrorBBName, ErrorNameLoc, diag::expected_sil_block_name)
@@ -6677,7 +7243,7 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
             return true;
           }
       }
-      
+
       SILBasicBlock *resumeBB, *errorBB = nullptr;
       resumeBB = getBBForReference(ResumeBBName, ResumeNameLoc);
       if (!ErrorBBName.empty()) {
@@ -6695,15 +7261,15 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
         if (P.parseToken(tok::kw_throws, diag::expected_tok_in_sil_instr, "throws")
             || P.parseToken(tok::r_square, diag::expected_tok_in_sil_instr, "]"))
           return true;
-        
+
         throws = true;
       }
-      
+
       CanType resumeTy;
       if (parseASTType(resumeTy)) {
         return true;
       }
-      
+
       SILValue resumeBuffer;
       if (Opcode == SILInstructionKind::GetAsyncContinuationAddrInst) {
         if (P.parseToken(tok::comma, diag::expected_tok_in_sil_instr, ",")
@@ -6711,10 +7277,10 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
           return true;
         }
       }
-      
+
       if (parseSILDebugLocation(InstLoc, B))
         return true;
-      
+
       if (Opcode == SILInstructionKind::GetAsyncContinuationAddrInst) {
         ResultVal = B.createGetAsyncContinuationAddr(InstLoc, resumeBuffer,
                                                      resumeTy, throws);
@@ -6835,12 +7401,15 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
   auto PartialApplyIsolation = SILFunctionTypeIsolation::forUnknown();
   ApplyOptions ApplyOpts;
   bool IsNoEscape = false;
+  std::optional<ExecutionSemantics> PartialApplySemantics;
+  bool IsUnresolved = false;
 
   StringRef AttrName;
   SourceLoc AttrLoc;
   SILOptionalAttrValue AttrValue;
   SourceLoc AttrValueLoc;
   std::optional<ApplyIsolationCrossing> isolationCrossing;
+  std::optional<StackAllocationIsNested_t> isNested;
 
   while (parseSILOptional(AttrName, AttrLoc, AttrValue, AttrValueLoc, *this)) {
     if (AttrName == "nothrow") {
@@ -6861,6 +7430,13 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
       continue;
     }
 
+    if (AttrName == "nonisolated_nonsending") {
+      assert(!bool(AttrValue));
+      PartialApplyIsolation =
+          SILFunctionTypeIsolation::forNonisolatedNonsending();
+      continue;
+    }
+
     if (AttrName == "isolated_any") {
       assert(!bool(AttrValue));
       PartialApplyIsolation = SILFunctionTypeIsolation::forErased();
@@ -6873,9 +7449,27 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
       continue;
     }
 
+    if (AttrName == "non_nested") {
+      assert(!bool(AttrValue));
+      isNested = StackAllocationIsNotNested;
+      continue;
+    }
+
+    if (AttrName == "called_at_most_once") {
+      assert(!bool(AttrValue));
+      PartialApplySemantics = ExecutionSemantics::AtMostOnce;
+      continue;
+    }
+
+    if (AttrName == "called_once") {
+      assert(!bool(AttrValue));
+      PartialApplySemantics = ExecutionSemantics::Once;
+      continue;
+    }
+
     if (AttrName == "callee_isolation") {
-      auto applyIsolation =
-          ActorIsolation::forSILString(std::get<StringRef>(*AttrValue));
+      auto applyIsolation = ActorIsolation::forSILString(
+          B.getModule(), std::get<StringRef>(*AttrValue));
       if (!applyIsolation) {
         P.diagnose(AttrValueLoc, diag::expected_in_attribute_list);
         return true;
@@ -6887,8 +7481,8 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
     }
 
     if (AttrName == "caller_isolation") {
-      auto applyIsolation =
-          ActorIsolation::forSILString(std::get<StringRef>(*AttrValue));
+      auto applyIsolation = ActorIsolation::forSILString(
+          B.getModule(), std::get<StringRef>(*AttrValue));
       if (!applyIsolation) {
         P.diagnose(AttrValueLoc, diag::expected_in_attribute_list);
         return true;
@@ -6896,6 +7490,11 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
       if (!isolationCrossing)
         isolationCrossing.emplace();
       isolationCrossing->CallerIsolation = *applyIsolation;
+      continue;
+    }
+    
+    if (AttrName == "unresolved") {
+      IsUnresolved = true;
       continue;
     }
 
@@ -6907,7 +7506,7 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
   SmallVector<ParsedSubstitution, 4> parsedSubs;
   if (parseSubstitutions(parsedSubs))
     return true;
-    
+
   if (P.parseToken(tok::l_paren, diag::expected_tok_in_sil_instr, "("))
     return true;
 
@@ -6955,7 +7554,8 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
         silFnTy->substGenericArgs(SILMod, subs, B.getTypeExpansionContext());
     FnTy = SILType::getPrimitiveObjectType(substFTI);
   }
-  SILFunctionConventions substConv(substFTI, B.getModule());
+  SILFunctionConventions substConv(
+      substFTI, SILAddressConventions::forFunction(B.getFunction()));
 
   // Validate the operand count.
   if (substConv.getNumSILArguments() != ArgNames.size() &&
@@ -7006,7 +7606,7 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
   case SILInstructionKind::BeginApplyInst: {
     if (parseSILDebugLocation(InstLoc, B))
       return true;
-    
+
     unsigned ArgNo = 0;
     SmallVector<SILValue, 4> Args;
     for (auto &ArgName : ArgNames) {
@@ -7016,7 +7616,8 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
     }
 
     ResultVal = B.createBeginApply(InstLoc, FnVal, subs, Args, ApplyOpts,
-                                   nullptr, isolationCrossing);
+                                   nullptr, isolationCrossing, std::nullopt,
+                                   IsUnresolved);
     break;
   }
   case SILInstructionKind::PartialApplyInst: {
@@ -7054,9 +7655,10 @@ bool SILParser::parseCallInstruction(SILLocation InstLoc,
     // FIXME: Why the arbitrary order difference in IRBuilder type argument?
     ResultVal = B.createPartialApply(
         InstLoc, FnVal, subs, Args, PartialApplyConvention,
-        PartialApplyIsolation,
+        PartialApplyIsolation, PartialApplySemantics,
         IsNoEscape ? PartialApplyInst::OnStackKind::OnStack
-                   : PartialApplyInst::OnStackKind::NotOnStack);
+                   : PartialApplyInst::OnStackKind::NotOnStack,
+        isNested ? *isNested : StackAllocationIsNested);
     break;
   }
   case SILInstructionKind::TryApplyInst: {
@@ -7106,8 +7708,9 @@ bool SILParser::parseSILFunctionRef(SILLocation InstLoc,
     P.diagnose(Loc, diag::expected_sil_function_type);
     return true;
   }
-  
-  ResultFn = getGlobalNameForReference(Name, FnTy, Loc);
+
+  ResultFn = getGlobalNameForReference(
+      Name, FnTy, ActorIsolation::forUnspecified(), Loc);
   return false;
 }
 
@@ -7138,9 +7741,7 @@ bool SILParser::isStartOfSILInstruction() {
 
 ///   sil-basic-block:
 ///     sil-instruction+
-///     identifier sil-bb-argument-list? ':' sil-instruction+
-///   sil-bb-argument-list:
-///     '(' sil-typed-valueref (',' sil-typed-valueref)+ ')'
+///     identifier sil-basic-block-arg-list sil-instruction+
 bool SILParser::parseSILBasicBlock(SILBuilder &B) {
   SILBasicBlock *BB;
 
@@ -7154,110 +7755,10 @@ bool SILParser::parseSILBasicBlock(SILBuilder &B) {
       return true;
 
     BB = getBBForDefinition(BBName, NameLoc);
-    // For now, since we always assume that PhiArguments have
-    // OwnershipKind::None, do not parse or do anything special. Eventually
-    // we will parse the convention.
-    bool IsEntry = BB->isEntry();
-
-    // If there is a basic block argument list, process it.
-    if (P.consumeIf(tok::l_paren)) {
-      do {
-        SILType Ty;
-        ValueOwnershipKind OwnershipKind = OwnershipKind::None;
-        SourceLoc NameLoc;
-        StringRef Name = P.Tok.getText();
-        if (P.parseToken(tok::sil_local_name, NameLoc,
-                         diag::expected_sil_value_name) ||
-            P.parseToken(tok::colon, diag::expected_sil_colon_value_ref))
-          return true;
-
-        bool foundNoImplicitCopy = false;
-        bool foundClosureCapture = false;
-        bool foundLexical = false;
-        bool foundEagerMove = false;
-        bool foundReborrow = false;
-        bool hasPointerEscape = false;
-        while (auto attributeName = parseOptionalAttribute(
-                   {"noImplicitCopy", "_lexical", "_eagerMove",
-                    "closureCapture", "reborrow", "pointer_escape"})) {
-          if (*attributeName == "noImplicitCopy")
-            foundNoImplicitCopy = true;
-          else if (*attributeName == "_lexical")
-            foundLexical = true;
-          else if (*attributeName == "_eagerMove")
-            foundEagerMove = true;
-          else if (*attributeName == "closureCapture")
-            foundClosureCapture = true;
-          else if (*attributeName == "reborrow")
-            foundReborrow = true;
-          else if (*attributeName == "pointer_escape")
-            hasPointerEscape = true;
-          else {
-            llvm_unreachable("Unexpected attribute!");
-          }
-        }
-
-        LifetimeAnnotation lifetime = LifetimeAnnotation::None;
-        if (foundEagerMove && foundLexical) {
-          P.diagnose(NameLoc, diag::sil_arg_both_lexical_and_eagerMove);
-          return true;
-        } else if (foundEagerMove) {
-          lifetime = LifetimeAnnotation::EagerMove;
-        } else if (foundLexical) {
-          lifetime = LifetimeAnnotation::Lexical;
-        }
-
-        // If SILOwnership is enabled and we are not assuming that we are
-        // parsing unqualified SIL, look for printed value ownership kinds.
-        if (F->hasOwnership()) {
-          if (P.Tok.is(tok::at_sign)) {
-            if (parseSILOwnership(OwnershipKind))
-              return true;
-          } else if (foundReborrow) {
-            OwnershipKind = OwnershipKind::Guaranteed;
-          }
-        }
-
-        if (parseSILType(Ty))
-          return true;
-
-        SILArgument *Arg;
-        if (IsEntry) {
-          auto *fArg = BB->createFunctionArgument(Ty);
-          fArg->setNoImplicitCopy(foundNoImplicitCopy);
-          fArg->setClosureCapture(foundClosureCapture);
-          fArg->setLifetimeAnnotation(lifetime);
-          fArg->setReborrow(foundReborrow);
-          fArg->setHasPointerEscape(hasPointerEscape);
-          Arg = fArg;
-
-          // Today, we construct the ownership kind straight from the function
-          // type. Make sure they are in sync, otherwise bail. We want this to
-          // be an exact check rather than a compatibility check since we do not
-          // want incompatibilities in between @any and other types of ownership
-          // to be ignored.
-          if (F->hasOwnership() && Arg->getOwnershipKind() != OwnershipKind) {
-            auto diagID =
-                diag::silfunc_and_silarg_have_incompatible_sil_value_ownership;
-            P.diagnose(NameLoc, diagID, Arg->getOwnershipKind().asString(),
-                       OwnershipKind.asString());
-            return true;
-          }
-        } else {
-          Arg = BB->createPhiArgument(Ty, OwnershipKind, /*decl*/ nullptr,
-                                      foundReborrow, hasPointerEscape);
-        }
-        setLocalValue(Arg, Name, NameLoc);
-      } while (P.consumeIf(tok::comma));
-      
-      if (P.parseToken(tok::r_paren, diag::sil_basicblock_arg_rparen))
-        return true;
-    }
-    
-    if (P.parseToken(tok::colon, diag::expected_sil_block_colon))
+    if (parseSILBasicBlockArgList(BB, BB->isEntry()))
       return true;
   }
-  
+
   // Make sure the block is at the end of the function so that forward
   // references don't affect block layout.
   F->moveBlockBefore(BB, F->end());
@@ -7268,6 +7769,124 @@ bool SILParser::parseSILBasicBlock(SILBuilder &B) {
       return true;
   } while (isStartOfSILInstruction());
 
+  return false;
+}
+
+///   sil-basic-block-arg-list:
+///     sil-bb-argument-list? ':'
+///   sil-bb-argument-list:
+///     '(' sil-typed-valueref (',' sil-typed-valueref)+ ')'
+bool SILParser::parseSILBasicBlockArgList(SILBasicBlock *BB, bool isEntry) {
+  // If there is a basic block argument list, process it.
+  if (P.consumeIf(tok::l_paren)) {
+    do {
+      SILType Ty;
+      ValueOwnershipKind OwnershipKind = OwnershipKind::None;
+      SourceLoc NameLoc;
+      StringRef Name = P.Tok.getText();
+      if (P.parseToken(tok::sil_local_name, NameLoc,
+                       diag::expected_sil_value_name) ||
+          P.parseToken(tok::colon, diag::expected_sil_colon_value_ref))
+        return true;
+
+      bool foundNoImplicitCopy = false;
+      bool foundClosureCapture = false;
+      bool foundLexical = false;
+      bool foundEagerMove = false;
+      bool foundReborrow = false;
+      bool hasPointerEscape = false;
+      bool foundInferredImmutable = false;
+      while (
+          auto attributeName = parseOptionalAttribute(
+              {"noImplicitCopy", "_lexical", "_eagerMove", "closureCapture",
+               "reborrow", "pointer_escape", "inferredImmutable"})) {
+        if (*attributeName == "noImplicitCopy")
+          foundNoImplicitCopy = true;
+        else if (*attributeName == "_lexical")
+          foundLexical = true;
+        else if (*attributeName == "_eagerMove")
+          foundEagerMove = true;
+        else if (*attributeName == "closureCapture")
+          foundClosureCapture = true;
+        else if (*attributeName == "reborrow")
+          foundReborrow = true;
+        else if (*attributeName == "pointer_escape")
+          hasPointerEscape = true;
+        else if (*attributeName == "inferredImmutable")
+          foundInferredImmutable = true;
+        else {
+          llvm_unreachable("Unexpected attribute!");
+        }
+      }
+
+      LifetimeAnnotation lifetime = LifetimeAnnotation::None;
+      if (foundEagerMove && foundLexical) {
+        P.diagnose(NameLoc, diag::sil_arg_both_lexical_and_eagerMove);
+        return true;
+      } else if (foundEagerMove) {
+        lifetime = LifetimeAnnotation::EagerMove;
+      } else if (foundLexical) {
+        lifetime = LifetimeAnnotation::Lexical;
+      }
+
+      // If SILOwnership is enabled and we are not assuming that we are
+      // parsing unqualified SIL, look for printed value ownership kinds.
+      if (F->hasOwnership()) {
+        if (P.Tok.is(tok::at_sign)) {
+          if (parseSILOwnership(OwnershipKind))
+            return true;
+        } else if (foundReborrow) {
+          OwnershipKind = OwnershipKind::Guaranteed;
+        }
+      }
+
+      if (parseSILType(Ty))
+        return true;
+
+      SILArgument *Arg;
+      if (isEntry) {
+        auto *fArg = BB->createFunctionArgument(Ty);
+        fArg->setNoImplicitCopy(foundNoImplicitCopy);
+        fArg->setClosureCapture(foundClosureCapture);
+        fArg->setLifetimeAnnotation(lifetime);
+        fArg->setReborrow(foundReborrow);
+        fArg->setHasPointerEscape(hasPointerEscape);
+        fArg->setInferredImmutable(foundInferredImmutable);
+        Arg = fArg;
+
+        // Today, we construct the ownership kind straight from the function
+        // type. Make sure they are in sync, otherwise bail. We want this to
+        // be an exact check rather than a compatibility check since we do not
+        // want incompatibilities in between @any and other types of ownership
+        // to be ignored.
+        if (F->hasOwnership() && Arg->getOwnershipKind() != OwnershipKind) {
+          // If the function has ownership for trivial values enabled, then
+          // the body is allowed to set ownership kind independently from the
+          // outer function type.
+          if (F->hasOwnershipForTrivialValues()
+              && F->getTypeProperties(Arg->getType()).isTrivial()) {
+            fArg->setOwnershipKind(OwnershipKind);
+          } else {
+            auto diagID =
+                diag::silfunc_and_silarg_have_incompatible_sil_value_ownership;
+            P.diagnose(NameLoc, diagID, Arg->getOwnershipKind().asString(),
+                      OwnershipKind.asString());
+            return true;
+          }
+        }
+      } else {
+        Arg = BB->createPhiArgument(Ty, OwnershipKind, /*decl*/ nullptr,
+                                    foundReborrow, hasPointerEscape);
+      }
+      setLocalValue(Arg, Name, NameLoc);
+    } while (P.consumeIf(tok::comma));
+
+    if (P.parseToken(tok::r_paren, diag::sil_basicblock_arg_rparen))
+      return true;
+  }
+
+  if (P.parseToken(tok::colon, diag::expected_sil_block_colon))
+    return true;
   return false;
 }
 
@@ -7302,17 +7921,23 @@ bool SILParserState::parseDeclSIL(Parser &P) {
   bool hasUnsafeNonEscapableResult = false;
   IsExactSelfClass_t isExactSelfClass = IsNotExactSelfClass;
   bool hasOwnershipSSA = false;
+  bool hasLoweredAddresses = false;
+  bool hasUnresolvedLifetimes = false;
   IsThunk_t isThunk = IsNotThunk;
   SILFunction::Purpose specialPurpose = SILFunction::Purpose::None;
   bool isWeakImported = false;
+  std::optional<CodeGenerationModel> codeGenerationModel;
   bool needStackProtection = false;
   AvailabilityRange availability = AvailabilityRange::alwaysAvailable();
   bool isWithoutActuallyEscapingThunk = false;
+  bool isClosure = false;
   Inline_t inlineStrategy = InlineDefault;
   OptimizationMode optimizationMode = OptimizationMode::NotSet;
   PerformanceConstraints perfConstr = PerformanceConstraints::None;
   bool isPerformanceConstraint = false;
   bool markedAsUsed = false;
+  bool hasOwnershipForTrivial = false;
+  StringRef asmName;
   StringRef section;
   SmallVector<std::string, 1> Semantics;
   SmallVector<ParsedSpecAttr, 4> SpecAttrs;
@@ -7321,18 +7946,24 @@ bool SILParserState::parseDeclSIL(Parser &P) {
   SILFunction *DynamicallyReplacedFunction = nullptr;
   SILFunction *AdHocWitnessFunction = nullptr;
   Identifier objCReplacementFor;
+  ActorIsolation actorIsolation;
+  std::optional<SILStage> functionStage;
   if (parseSILLinkage(FnLinkage, P) ||
-      parseDeclSILOptional(
+      parseDeclSILOptional({
           &isTransparent, &isSerialized, &isCanonical, &hasOwnershipSSA,
-          &isThunk, &isDynamic, &isDistributed, &isRuntimeAccessible,
-          &forceEnableLexicalLifetimes, &useStackForPackMetadata,
-          &hasUnsafeNonEscapableResult, &isExactSelfClass,
-          &DynamicallyReplacedFunction, &AdHocWitnessFunction,
-          &objCReplacementFor, &specialPurpose, &inlineStrategy,
-          &optimizationMode, &perfConstr, &isPerformanceConstraint,
-          &markedAsUsed, &section, nullptr, &isWeakImported,
-          &needStackProtection, nullptr, &availability, &isWithoutActuallyEscapingThunk,
-          &Semantics, &SpecAttrs, &ClangDecl, &MRK, FunctionState, M) ||
+          &hasLoweredAddresses, &hasUnresolvedLifetimes, &isThunk, &isDynamic,
+          &isDistributed, &isRuntimeAccessible, &forceEnableLexicalLifetimes,
+          &useStackForPackMetadata, &hasUnsafeNonEscapableResult,
+          &isExactSelfClass, &DynamicallyReplacedFunction,
+          &AdHocWitnessFunction, &objCReplacementFor, &specialPurpose,
+          &inlineStrategy, &optimizationMode, &perfConstr,
+          &isPerformanceConstraint, &markedAsUsed, &asmName, &section, nullptr,
+          &isWeakImported, &codeGenerationModel, &needStackProtection, nullptr,
+          &availability, &isWithoutActuallyEscapingThunk,
+          &hasOwnershipForTrivial, &Semantics,
+          &SpecAttrs, &ClangDecl, &MRK, &actorIsolation, &functionStage,
+          &isClosure},
+          FunctionState, M) ||
       P.parseToken(tok::at_sign, diag::expected_sil_function_name) ||
       P.parseIdentifier(FnName, FnNameLoc, /*diagnoseDollarPrefix=*/false,
                         diag::expected_sil_function_name) ||
@@ -7351,15 +7982,19 @@ bool SILParserState::parseDeclSIL(Parser &P) {
       P.diagnose(FnNameLoc, diag::expected_sil_function_type);
       return true;
     }
-  
-    FunctionState.F =
-      FunctionState.getGlobalNameForDefinition(FnName, SILFnType, FnNameLoc);
+
+    FunctionState.F = FunctionState.getGlobalNameForDefinition(
+        FnName, SILFnType, actorIsolation, FnNameLoc);
     FunctionState.F->setBare(IsBare);
     FunctionState.F->setTransparent(IsTransparent_t(isTransparent));
     FunctionState.F->setSerializedKind(SerializedKind_t(isSerialized));
     FunctionState.F->setWasDeserializedCanonical(isCanonical);
+    if (functionStage)
+      FunctionState.F->setFunctionStage(*functionStage);
     if (!hasOwnershipSSA)
       FunctionState.F->setOwnershipEliminated();
+    FunctionState.F->setHasLoweredAddresses(hasLoweredAddresses);
+    FunctionState.F->setHasUnresolvedLifetimes(hasUnresolvedLifetimes);
     FunctionState.F->setThunk(IsThunk_t(isThunk));
     FunctionState.F->setIsDynamic(isDynamic);
     FunctionState.F->setIsDistributed(isDistributed);
@@ -7369,6 +8004,7 @@ bool SILParserState::parseDeclSIL(Parser &P) {
     FunctionState.F->setUseStackForPackMetadata(useStackForPackMetadata);
     FunctionState.F->setHasUnsafeNonEscapableResult(
       hasUnsafeNonEscapableResult);
+    FunctionState.F->setOwnershipForTrivialValues(hasOwnershipForTrivial);
     FunctionState.F->setIsExactSelfClass(isExactSelfClass);
     FunctionState.F->setDynamicallyReplacedFunction(
         DynamicallyReplacedFunction);
@@ -7378,20 +8014,26 @@ bool SILParserState::parseDeclSIL(Parser &P) {
       FunctionState.F->setObjCReplacement(objCReplacementFor);
     FunctionState.F->setSpecialPurpose(specialPurpose);
     FunctionState.F->setIsAlwaysWeakImported(isWeakImported);
+    FunctionState.F->setCodeGenerationModel(codeGenerationModel);
     FunctionState.F->setAvailabilityForLinkage(availability);
     FunctionState.F->setWithoutActuallyEscapingThunk(
       isWithoutActuallyEscapingThunk);
+    FunctionState.F->setIsClosure(isClosure);
     FunctionState.F->setInlineStrategy(inlineStrategy);
     FunctionState.F->setOptimizationMode(optimizationMode);
     FunctionState.F->setPerfConstraints(perfConstr);
     FunctionState.F->setIsPerformanceConstraint(isPerformanceConstraint);
     FunctionState.F->setEffectsKind(MRK);
+    FunctionState.F->setMarkedAsUsed(markedAsUsed);
+    FunctionState.F->setAsmName(asmName);
+    FunctionState.F->setSection(section);
 
     if (ClangDecl)
       FunctionState.F->setClangNodeOwner(ClangDecl);
     for (auto &Attr : Semantics) {
       FunctionState.F->addSemanticsAttr(Attr);
     }
+
     // Now that we have a SILFunction parse the body, if present.
 
     bool isDefinition = false;
@@ -7435,10 +8077,11 @@ bool SILParserState::parseDeclSIL(Parser &P) {
                                                     fenv->getGenericSignature(),
                                                     /*addedGenericParams=*/{ },
                                                     std::move(requirements),
-                                                    /*allowInverses=*/false);
+                                                    DefaultRequirementOptions());
             FunctionState.F->addSpecializeAttr(SILSpecializeAttr::create(
                 FunctionState.F->getModule(), genericSig, typeErasedParams, Attr.exported,
-                Attr.kind, Attr.target, Attr.spiGroupID, Attr.spiModule, Attr.availability));
+                Attr.kind, Attr.target, Attr.spiGroupID, Attr.spiModule, Attr.availability,
+                Attr.specializedSpelling));
           }
         }
 
@@ -7459,6 +8102,10 @@ bool SILParserState::parseDeclSIL(Parser &P) {
         if (M.hasUnresolvedLocalArchetypeDefinitions())
           llvm_unreachable(
               "All forward definitions of local archetypes should be resolved");
+        // We expect the parsed SIL to comply with the no-infinite loops rule.
+        FunctionState.F->setNeedBreakInfiniteLoops(false);
+        // We expect the parsed SIL to have complete lifetimes.
+        FunctionState.F->setNeedCompleteLifetimes(false);
       }
     }
 
@@ -7489,30 +8136,21 @@ bool SILParserState::parseDeclSILStage(Parser &P) {
     return true;
   }
   SILStage stage;
-  if (P.Tok.isContextualKeyword("raw")) {
-    stage = SILStage::Raw;
-    P.consumeToken();
-  } else if (P.Tok.isContextualKeyword("canonical")) {
-    stage = SILStage::Canonical;
-    P.consumeToken();
-  } else if (P.Tok.isContextualKeyword("lowered")) {
-    stage = SILStage::Lowered;
+  if (auto parsed = getSILStageByName(P.Tok.getText())) {
+    stage = *parsed;
     P.consumeToken();
   } else {
     P.diagnose(P.Tok, diag::expected_sil_stage_name);
     P.consumeToken();
     return true;
   }
-  
+
   if (DidParseSILStage) {
     P.diagnose(stageLoc, diag::multiple_sil_stage_decls);
     return false;
   }
-  
-  M.setStage(stage);
-  if (M.getOptions().EnableSILOpaqueValues) {
-    M.setLoweredAddresses(stage != SILStage::Raw);
-  }
+
+  M.commitStage(stage);
   DidParseSILStage = true;
   return false;
 }
@@ -7577,16 +8215,22 @@ bool SILParserState::parseSILGlobal(Parser &P) {
   SILType GlobalType;
   SourceLoc NameLoc;
   SerializedKind_t isSerialized = IsNotSerialized;
+  bool isMarkedAsUsed = false;
+  StringRef asmName;
+  StringRef section;
   bool isLet = false;
+  std::optional<CodeGenerationModel> codeGenerationModel;
 
   SILParser State(P);
+  DeclSILOptional options;
+  options.serializedKind = &isSerialized,
+  options.markedAsUsed = &isMarkedAsUsed,
+  options.asmName = &asmName,
+  options.section = &section,
+  options.isLet = &isLet,
+  options.codeGenerationModel = &codeGenerationModel;
   if (parseSILLinkage(GlobalLinkage, P) ||
-      parseDeclSILOptional(nullptr, &isSerialized, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           &isLet, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, State, M) ||
+      parseDeclSILOptional(options, State, M) ||
       P.parseToken(tok::at_sign, diag::expected_sil_value_name) ||
       P.parseIdentifier(GlobalName, NameLoc, /*diagnoseDollarPrefix=*/false,
                         diag::expected_sil_value_name) ||
@@ -7612,6 +8256,12 @@ bool SILParserState::parseSILGlobal(Parser &P) {
       RegularLocation(NameLoc), VD.value());
 
   GV->setLet(isLet);
+  GV->setMarkedAsUsed(isMarkedAsUsed);
+  GV->setAsmName(asmName);
+  GV->setSection(section);
+  if (codeGenerationModel)
+    GV->setCodeGenerationModel(codeGenerationModel);
+
   // Parse static initializer if exists.
   if (State.P.consumeIf(tok::equal) && State.P.consumeIf(tok::l_brace)) {
     SILBuilder B(GV);
@@ -7634,17 +8284,14 @@ bool SILParserState::parseSILProperty(Parser &P) {
   SILParser SP(P);
 
   SerializedKind_t Serialized = IsNotSerialized;
-  if (parseDeclSILOptional(nullptr, &Serialized, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, SP, M))
+  DeclSILOptional silOptional;
+  silOptional.serializedKind = &Serialized;
+  if (parseDeclSILOptional(silOptional, SP, M))
     return true;
-  
+
   ValueDecl *VD;
   
-  if (SP.parseSILDottedPath(VD))
+  if (SP.parseSILDottedPath(VD, SILParser::ValueDeclPredicate::Storage))
     return true;
   
   GenericParamList *patternParams;
@@ -7673,7 +8320,7 @@ bool SILParserState::parseSILProperty(Parser &P) {
 
   if (P.parseToken(tok::l_paren, diag::expected_tok_in_sil_instr, "("))
     return true;
-  
+
   if (!P.consumeIf(tok::r_paren)) {
     KeyPathPatternComponent parsedComponent;
     if (P.parseIdentifier(ComponentKind, ComponentLoc,
@@ -7684,13 +8331,34 @@ bool SILParserState::parseSILProperty(Parser &P) {
                  patternSig, patternParams)
         || P.parseToken(tok::r_paren, diag::expected_tok_in_sil_instr, ")"))
       return true;
-    
+
     Component = std::move(parsedComponent);
   }
-  
+
   SILProperty::create(M, Serialized,
                       cast<AbstractStorageDecl>(VD), Component);
   return false;
+}
+
+static ProtocolDecl *parseProtocolDecl(Parser &P, SILParser &SP) {
+  Identifier DeclName;
+  SourceLoc DeclLoc;
+  if (SP.parseSILIdentifier(DeclName, DeclLoc, diag::expected_sil_value_name))
+    return nullptr;
+
+  // Find the protocol decl. The protocol can be imported.
+  llvm::PointerUnion<ValueDecl*, ModuleDecl *> Res =
+    lookupTopDecl(P, DeclName, /*typeLookup=*/true);
+  assert(isa<ValueDecl *>(Res) && "Protocol look-up should return a Decl");
+  ValueDecl *VD = cast<ValueDecl *>(Res);
+  if (!VD) {
+    P.diagnose(DeclLoc, diag::sil_witness_protocol_not_found, DeclName);
+    return nullptr;
+  }
+  auto *proto = dyn_cast<ProtocolDecl>(VD);
+  if (!proto)
+    P.diagnose(DeclLoc, diag::sil_witness_protocol_not_found, DeclName);
+  return proto;
 }
 
 /// decl-sil-vtable: [[only in SIL mode]]
@@ -7704,14 +8372,10 @@ bool SILParserState::parseSILVTable(Parser &P) {
   SILParser VTableState(P);
 
   SerializedKind_t Serialized = IsNotSerialized;
-  if (parseDeclSILOptional(nullptr, &Serialized, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, VTableState, M))
+  DeclSILOptional silOptional;
+  silOptional.serializedKind = &Serialized;
+  if (parseDeclSILOptional(silOptional, VTableState, M))
     return true;
-
 
   ClassDecl *theClass = nullptr;
   SILType specializedClassTy;
@@ -7726,8 +8390,8 @@ bool SILParserState::parseSILVTable(Parser &P) {
     // Find the class decl.
     llvm::PointerUnion<ValueDecl*, ModuleDecl *> Res =
       lookupTopDecl(P, Name, /*typeLookup=*/true);
-    assert(Res.is<ValueDecl*>() && "Class look-up should return a Decl");
-    ValueDecl *VD = Res.get<ValueDecl*>();
+    assert(isa<ValueDecl *>(Res) && "Class look-up should return a Decl");
+    ValueDecl *VD = cast<ValueDecl *>(Res);
     if (!VD) {
       P.diagnose(Loc, diag::sil_vtable_class_not_found, Name);
       return true;
@@ -7741,7 +8405,7 @@ bool SILParserState::parseSILVTable(Parser &P) {
   } else {
     if (SILParser(P).parseSILType(specializedClassTy))
       return true;
-    theClass = specializedClassTy.getClassOrBoundGenericClass();
+    theClass = specializedClassTy.getClassDecl();
     if (!theClass) {
       return true;
     }
@@ -7754,8 +8418,28 @@ bool SILParserState::parseSILVTable(Parser &P) {
   Lexer::SILBodyRAII Tmp(*P.L);
   // Parse the entry list.
   std::vector<SILVTable::Entry> vtableEntries;
+  std::vector<SILVTable::ConformanceEntry> conformances;
   if (P.Tok.isNot(tok::r_brace)) {
     do {
+      if (P.Tok.is(tok::identifier)) {
+        SILParser witnessState(P);
+        if (P.Tok.getText() == "no_conformance") {
+          P.consumeToken();
+          ProtocolDecl *proto = parseProtocolDecl(P, witnessState);
+          if (!proto)
+            return true;
+          conformances.push_back(proto);
+          continue;
+        } else if (P.Tok.getText() == "conformance") {
+          P.consumeToken();
+          auto conf = witnessState.parseProtocolConformance();
+          if (conf.isInvalid() || !conf.isConcrete())
+            return true;
+          conformances.push_back(conf.getConcrete());
+          continue;
+        }
+      }
+
       SILDeclRef Ref;
       Identifier FuncName;
       SourceLoc FuncLoc;
@@ -7812,7 +8496,10 @@ bool SILParserState::parseSILVTable(Parser &P) {
   P.parseMatchingToken(tok::r_brace, RBraceLoc, diag::expected_sil_rbrace,
                        LBraceLoc);
 
-  SILVTable::create(M, theClass, specializedClassTy, Serialized, vtableEntries);
+  auto *vT = SILVTable::create(M, theClass, specializedClassTy, Serialized, vtableEntries);
+  for (auto cEntry : conformances) {
+    vT->appendConformance(cEntry);
+  }
   return false;
 }
 
@@ -7827,35 +8514,43 @@ bool SILParserState::parseSILMoveOnlyDeinit(Parser &parser) {
   SILParser moveOnlyDeinitTableState(parser);
 
   SerializedKind_t Serialized = IsNotSerialized;
-  if (parseDeclSILOptional(nullptr, &Serialized, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, moveOnlyDeinitTableState, M))
+  DeclSILOptional silOptional;
+  silOptional.serializedKind = &Serialized;
+  if (parseDeclSILOptional(silOptional,
+                           moveOnlyDeinitTableState, M))
     return true;
 
-  // Parse the class name.
-  Identifier name;
-  SourceLoc loc;
-  if (moveOnlyDeinitTableState.parseSILIdentifier(
-          name, loc, diag::expected_sil_value_name))
-    return true;
+  // Parse the nominal type name, or the type of a specialized deinit.
+  NominalTypeDecl *theNominalDecl = nullptr;
+  SILType specializedNominalTy;
+  if (parser.Tok.is(tok::sil_dollar)) {
+    if (SILParser(parser).parseSILType(specializedNominalTy))
+      return true;
+    theNominalDecl = specializedNominalTy.getNominalDecl();
+    if (!theNominalDecl)
+      return true;
+  } else {
+    Identifier name;
+    SourceLoc loc;
+    if (moveOnlyDeinitTableState.parseSILIdentifier(
+            name, loc, diag::expected_sil_value_name))
+      return true;
 
-  // Find the nominal decl.
-  llvm::PointerUnion<ValueDecl *, ModuleDecl *> res =
-      lookupTopDecl(parser, name, /*typeLookup=*/true);
-  assert(res.is<ValueDecl *>() && "Class Nominal-up should return a Decl");
-  ValueDecl *varDecl = res.get<ValueDecl *>();
-  if (!varDecl) {
-    parser.diagnose(loc, diag::sil_moveonlydeinit_nominal_not_found, name);
-    return true;
-  }
+    // Find the nominal decl.
+    llvm::PointerUnion<ValueDecl *, ModuleDecl *> res =
+        lookupTopDecl(parser, name, /*typeLookup=*/true);
+    assert(isa<ValueDecl *>(res) && "Class Nominal-up should return a Decl");
+    ValueDecl *varDecl = cast<ValueDecl *>(res);
+    if (!varDecl) {
+      parser.diagnose(loc, diag::sil_moveonlydeinit_nominal_not_found, name);
+      return true;
+    }
 
-  auto *theNominalDecl = dyn_cast<NominalTypeDecl>(varDecl);
-  if (!theNominalDecl) {
-    parser.diagnose(loc, diag::sil_moveonlydeinit_nominal_not_found, name);
-    return true;
+    theNominalDecl = dyn_cast<NominalTypeDecl>(varDecl);
+    if (!theNominalDecl) {
+      parser.diagnose(loc, diag::sil_moveonlydeinit_nominal_not_found, name);
+      return true;
+    }
   }
 
   SourceLoc lBraceLoc = parser.Tok.getLoc();
@@ -7888,7 +8583,8 @@ bool SILParserState::parseSILMoveOnlyDeinit(Parser &parser) {
   parser.parseMatchingToken(tok::r_brace, RBraceLoc, diag::expected_sil_rbrace,
                             lBraceLoc);
 
-  SILMoveOnlyDeinit::create(M, theNominalDecl, Serialized, func);
+  SILMoveOnlyDeinit::create(M, theNominalDecl, specializedNominalTy, Serialized,
+                            func);
   return false;
 }
 
@@ -7901,8 +8597,8 @@ static ClassDecl *parseClassDecl(Parser &P, SILParser &SP) {
   // Find the protocol decl. The protocol can be imported.
   llvm::PointerUnion<ValueDecl *, ModuleDecl *> Res =
       lookupTopDecl(P, DeclName, /*typeLookup=*/true);
-  assert(Res.is<ValueDecl *>() && "Protocol look-up should return a Decl");
-  ValueDecl *VD = Res.get<ValueDecl *>();
+  assert(isa<ValueDecl *>(Res) && "Protocol look-up should return a Decl");
+  ValueDecl *VD = cast<ValueDecl *>(Res);
   if (!VD) {
     P.diagnose(DeclLoc, diag::sil_default_override_class_not_found, DeclName);
     return nullptr;
@@ -7911,27 +8607,6 @@ static ClassDecl *parseClassDecl(Parser &P, SILParser &SP) {
   if (!decl)
     P.diagnose(DeclLoc, diag::sil_default_override_decl_not_class, DeclName);
   return decl;
-}
-
-static ProtocolDecl *parseProtocolDecl(Parser &P, SILParser &SP) {
-  Identifier DeclName;
-  SourceLoc DeclLoc;
-  if (SP.parseSILIdentifier(DeclName, DeclLoc, diag::expected_sil_value_name))
-    return nullptr;
-
-  // Find the protocol decl. The protocol can be imported.
-  llvm::PointerUnion<ValueDecl*, ModuleDecl *> Res =
-    lookupTopDecl(P, DeclName, /*typeLookup=*/true);
-  assert(Res.is<ValueDecl*>() && "Protocol look-up should return a Decl");
-  ValueDecl *VD = Res.get<ValueDecl*>();
-  if (!VD) {
-    P.diagnose(DeclLoc, diag::sil_witness_protocol_not_found, DeclName);
-    return nullptr;
-  }
-  auto *proto = dyn_cast<ProtocolDecl>(VD);
-  if (!proto)
-    P.diagnose(DeclLoc, diag::sil_witness_protocol_not_found, DeclName);
-  return proto;
 }
 
 static AssociatedTypeDecl *parseAssociatedTypeDecl(Parser &P, SILParser &SP,
@@ -8026,7 +8701,7 @@ parseRootProtocolConformance(Parser &P, SILParser &SP, Type ConformingTy,
   // conformance. We pass getDeclaredInterfaceType() to find the normal
   // conformance.
   Type lookupTy = ConformingTy;
-  if (auto bound = lookupTy->getAs<BoundGenericType>())
+  if (auto bound = lookupTy->getAs<NominalType>())
     lookupTy = bound->getDecl()->getDeclaredInterfaceType();
   auto lookup = lookupConformance(lookupTy, proto);
   if (lookup.isInvalid()) {
@@ -8061,7 +8736,8 @@ ProtocolConformanceRef SILParser::parseProtocolConformance(
   return parseProtocolConformanceHelper(proto, genericSig, genericParams);
 }
 
-CheckedCastInstOptions SILParser::parseCheckedCastInstOptions(bool *isExact) {
+CheckedCastInstOptions SILParser::parseCheckedCastInstOptions(bool *isExact,
+                                                              bool *isCopy) {
   CheckedCastInstOptions options;
   StringRef attrName;
 
@@ -8073,6 +8749,8 @@ CheckedCastInstOptions SILParser::parseCheckedCastInstOptions(bool *isExact) {
 
     if (attrName == "exact" && isExact)
       *isExact = true;
+    if (attrName == "copy" && isCopy)
+      *isCopy = true;
   }
 
   return options;
@@ -8096,7 +8774,7 @@ ProtocolConformanceRef SILParser::parseProtocolConformanceHelper(
                                             witnessSig, witnessParams);
   if (witnessSig) {
     ConformingTy = witnessSig.getGenericEnvironment()
-        ->mapTypeIntoContext(ConformingTy);
+        ->mapTypeIntoEnvironment(ConformingTy);
   }
 
   if (ConformingTy->hasError())
@@ -8221,7 +8899,7 @@ static bool parseSILWitnessTableEntry(
                                        witnessSig, &silContext,
                                        &P.SF);
       if (witnessSig) {
-        Ty = witnessSig.getGenericEnvironment()->mapTypeIntoContext(Ty);
+        Ty = witnessSig.getGenericEnvironment()->mapTypeIntoEnvironment(Ty);
       }
 
       if (Ty->hasError())
@@ -8264,7 +8942,7 @@ static bool parseSILWitnessTableEntry(
                                        witnessSig, &silContext,
                                        &P.SF);
       if (witnessSig) {
-        Ty = witnessSig.getGenericEnvironment()->mapTypeIntoContext(Ty);
+        Ty = witnessSig.getGenericEnvironment()->mapTypeIntoEnvironment(Ty);
       }
 
       if (Ty->hasError())
@@ -8305,7 +8983,7 @@ static bool parseSILWitnessTableEntry(
                                      witnessSig, &silContext,
                                      &P.SF);
     if (witnessSig) {
-      Ty = witnessSig.getGenericEnvironment()->mapTypeIntoContext(Ty);
+      Ty = witnessSig.getGenericEnvironment()->mapTypeIntoEnvironment(Ty);
     }
 
     if (Ty->hasError())
@@ -8365,19 +9043,17 @@ static bool parseSILWitnessTableEntry(
 bool SILParserState::parseSILWitnessTable(Parser &P) {
   P.consumeToken(tok::kw_sil_witness_table);
   SILParser WitnessState(P);
-  
+
   // Parse the linkage.
   std::optional<SILLinkage> Linkage;
   parseSILLinkage(Linkage, P);
 
   SerializedKind_t isSerialized = IsNotSerialized;
   bool isSpecialized = false;
-  if (parseDeclSILOptional(nullptr, &isSerialized, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, &isSpecialized, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, nullptr, WitnessState, M))
+  DeclSILOptional silOptional;
+  silOptional.serializedKind = &isSerialized;
+  silOptional.isSpecialized = &isSpecialized;
+  if (parseDeclSILOptional(silOptional, WitnessState, M))
     return true;
 
   // Parse the protocol conformance.
@@ -8443,7 +9119,7 @@ bool SILParserState::parseSILWitnessTable(Parser &P) {
   SourceLoc RBraceLoc;
   P.parseMatchingToken(tok::r_brace, RBraceLoc, diag::expected_sil_rbrace,
                        LBraceLoc);
-  
+
   // Default to public linkage.
   if (!Linkage)
     Linkage = SILLinkage::Public;
@@ -8457,7 +9133,7 @@ bool SILParserState::parseSILWitnessTable(Parser &P) {
   return false;
 }
 
-/// decl-sil-default-witness ::= 'sil_default_witness_table' 
+/// decl-sil-default-witness ::= 'sil_default_witness_table'
 ///                              sil-linkage identifier
 ///                              decl-sil-default-witness-body
 /// decl-sil-default-witness-body:
@@ -8468,11 +9144,11 @@ bool SILParserState::parseSILWitnessTable(Parser &P) {
 bool SILParserState::parseSILDefaultWitnessTable(Parser &P) {
   P.consumeToken(tok::kw_sil_default_witness_table);
   SILParser WitnessState(P);
-  
+
   // Parse the linkage.
   std::optional<SILLinkage> Linkage;
   parseSILLinkage(Linkage, P);
-  
+
   // Parse the protocol.
   ProtocolDecl *protocol = parseProtocolDecl(P, WitnessState);
   if (!protocol)
@@ -8506,7 +9182,7 @@ bool SILParserState::parseSILDefaultWitnessTable(Parser &P) {
   SourceLoc RBraceLoc;
   P.parseMatchingToken(tok::r_brace, RBraceLoc, diag::expected_sil_rbrace,
                        LBraceLoc);
-  
+
   // Default to public linkage.
   if (!Linkage)
     Linkage = SILLinkage::Public;
@@ -8612,6 +9288,7 @@ bool SILParserState::parseSILDefaultOverrideTable(Parser &P) {
 /// decl-sil-differentiability-witness ::=
 ///   'sil_differentiability_witness'
 ///   ('[' 'serialized' ']')?
+///   ('[' 'default' ']')?
 ///   sil-linkage?
 ///   sil-differentiability-witness-config-and-function
 ///   decl-sil-differentiability-witness-body?
@@ -8646,6 +9323,18 @@ bool SILParserState::parseSILDifferentiabilityWitness(Parser &P) {
       return true;
   }
 
+  // Parse '[default]' flag (optional).
+  bool isDefault = false;
+  SourceLoc defaultTokLoc;
+  if (P.Tok.is(tok::l_square) && P.peekToken().is(tok::kw_default)) {
+    isDefault = true;
+    defaultTokLoc = P.Tok.getLoc();
+    P.consumeToken(tok::l_square);
+    P.consumeToken(tok::kw_default);
+    if (P.parseToken(tok::r_square, diag::sil_diff_witness_expected_token, "]"))
+      return true;
+  }
+
   // We need to turn on InSILBody to parse the function references.
   Lexer::SILBodyRAII tmp(*P.L);
 
@@ -8667,7 +9356,7 @@ bool SILParserState::parseSILDifferentiabilityWitness(Parser &P) {
     SILDifferentiabilityWitness::createDeclaration(
         M, linkage ? *linkage : SILLinkage::DefaultForDeclaration, originalFn,
         kind, config.parameterIndices, config.resultIndices,
-        config.derivativeGenericSignature);
+        config.derivativeGenericSignature, isDefault);
     return false;
   }
 
@@ -8704,7 +9393,7 @@ bool SILParserState::parseSILDifferentiabilityWitness(Parser &P) {
   SILDifferentiabilityWitness::createDefinition(
       M, linkage ? *linkage : SILLinkage::DefaultForDefinition, originalFn,
       kind, config.parameterIndices, config.resultIndices,
-      config.derivativeGenericSignature, jvp, vjp, isSerialized);
+      config.derivativeGenericSignature, jvp, vjp, isSerialized, isDefault);
   return false;
 }
 
@@ -8910,7 +9599,8 @@ bool SILParserState::parseSILScope(Parser &P) {
       P.diagnose(FnLoc, diag::expected_sil_function_type);
       return true;
     }
-    ParentFn = ScopeState.getGlobalNameForReference(FnName, FnTy, FnLoc, true);
+    ParentFn = ScopeState.getGlobalNameForReference(
+        FnName, FnTy, ActorIsolation::forUnspecified(), FnLoc, true);
     ScopeState.TUState.PotentialZombieFns.insert(ParentFn);
   }
 

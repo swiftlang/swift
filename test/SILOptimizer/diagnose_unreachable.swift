@@ -507,7 +507,7 @@ struct OuterStruct {
 }
 
 @dynamicMemberLookup
-public enum DynamicLookupEnum {
+enum DynamicLookupEnum {
     subscript<T>(dynamicMember keyPath: KeyPath<OuterStruct, T>) -> T {
         fatalError()
     }
@@ -568,5 +568,50 @@ func test_no_warnings_with_fatalError_when_wrapped_in_buildExpression() {
     case 0: "0"
     default: fatalError() // Ok, no warning even though fatalError() is wrapped
     }
+  }
+}
+
+class C2 {
+  var s: String
+  var i: Int
+
+  init(s: String, b: Bool) {
+    var i = 0
+    if b {
+      exit()  // no-warning
+    }
+    self.s = s
+    i = i + 1
+    self.i = i
+  }
+}
+
+func noWarningForWait(for task: Task<Never, any Error>) async throws -> Never {
+    try await task.value
+}
+
+class NoWarningClassDeinit {
+  deinit {
+    fatalError() // no-warning
+  }
+}
+
+struct NoWarningNoncopyableDeinit: ~Copyable {
+  deinit {
+    fatalError() // no-warning
+  }
+}
+
+struct NoWarningNoncopyableDeinitWithFields: ~Copyable {
+  var x: Int
+  deinit {
+    fatalError() // no-warning
+  }
+}
+
+struct NoWarningGenericNoncopyableDeinit<T: ~Copyable>: ~Copyable {
+  var value: T
+  deinit {
+    fatalError() // no-warning
   }
 }

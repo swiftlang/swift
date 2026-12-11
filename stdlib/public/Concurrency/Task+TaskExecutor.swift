@@ -25,7 +25,7 @@ import Swift
 /// For an in depth discussion of this topic, see ``TaskExecutor``.
 ///
 /// ### Disabling task executor preference
-/// Passing `nil` as executor means disabling any preference preference (if it was set) and the task hierarchy
+/// Passing `nil` as executor means disabling any preference (if it was set) and the task hierarchy
 /// will execute without any executor preference until a different preference is set.
 ///
 /// ### Asynchronous function execution semantics in presence of task executor preferences
@@ -123,6 +123,8 @@ import Swift
 ///     If `nil` it is interpreted as "no preference" and calling this method
 ///     will have no impact on execution semantics of the `operation`
 ///   - operation: the operation to execute on the passed executor
+///   - isolation: the actor isolation context of the caller, inherited by default.
+///     The `operation` closure runs on this actor when one is provided.
 /// - Returns: the value returned from the `operation` closure
 /// - Throws: if the operation closure throws
 /// - SeeAlso: ``TaskExecutor``
@@ -146,9 +148,9 @@ public func withTaskExecutorPreference<T, Failure>(
   }
 
   let taskExecutorBuiltin: Builtin.Executor =
-    taskExecutor.asUnownedTaskExecutor().executor
+    unsafe taskExecutor.asUnownedTaskExecutor().executor
 
-  let record = _pushTaskExecutorPreference(taskExecutorBuiltin)
+  let record = unsafe _pushTaskExecutorPreference(taskExecutorBuiltin)
   defer {
     unsafe _popTaskExecutorPreference(record: record)
   }
@@ -177,9 +179,9 @@ public func _unsafeInheritExecutor_withTaskExecutorPreference<T: Sendable>(
   }
 
   let taskExecutorBuiltin: Builtin.Executor =
-    taskExecutor.asUnownedTaskExecutor().executor
+    unsafe taskExecutor.asUnownedTaskExecutor().executor
 
-  let record = _pushTaskExecutorPreference(taskExecutorBuiltin)
+  let record = unsafe _pushTaskExecutorPreference(taskExecutorBuiltin)
   defer {
     unsafe _popTaskExecutorPreference(record: record)
   }
@@ -224,6 +226,8 @@ internal func _popTaskExecutorPreference(
   record: TaskExecutorPreferenceStatusRecord
 )
 
+#endif // !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
+
 /// Get the "undefined" task executor reference.
 ///
 /// It can be used to compare against, and is semantically equivalent to
@@ -241,5 +245,3 @@ internal func _getUndefinedTaskExecutor() -> Builtin.Executor {
   // and return it directly.
   unsafe unsafeBitCast((UInt(0), UInt(0)), to: Builtin.Executor.self)
 }
-
-#endif // !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY

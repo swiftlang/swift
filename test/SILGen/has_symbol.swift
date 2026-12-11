@@ -1,5 +1,6 @@
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -emit-module -emit-module-path %t/has_symbol_helper.swiftmodule -parse-as-library %S/Inputs/has_symbol_helper.swift -enable-library-evolution
+// RUN: %target-swift-frontend -emit-silgen-ossa -o /dev/null -sil-verify-all -enable-sil-opaque-values %s -I %t -module-name test
 // RUN: %target-swift-frontend -emit-silgen %s -I %t -module-name test | %FileCheck %s
 
 // UNSUPPORTED: OS=windows-msvc
@@ -30,7 +31,7 @@ func testGlobalFunctions() {
 
 // --- cdeclFunc() ---
 // CHECK: sil @$s17has_symbol_helper9cdeclFuncyyF : $@convention(thin) () -> ()
-// CHECK: sil [serialized] @cdecl_func : $@convention(c) () -> ()
+// CHECK: sil [serialized] [asmname "cdecl_func"] @$s17has_symbol_helper9cdeclFuncyyFTo : $@convention(c) () -> ()
 
 // --- forwardDeclaredFunc() ---
 // CHECK: sil @forward_declared_func : $@convention(thin) () -> ()

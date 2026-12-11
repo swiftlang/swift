@@ -17,10 +17,10 @@
 
 #include "CFTypeInfo.h"
 #include "ClangClassTemplateNamePrinter.h"
-#include "ClangDiagnosticConsumer.h"
 #include "ImportEnumInfo.h"
 #include "ImporterImpl.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ASTPrinter.h"
 #include "swift/AST/ClangSwiftTypeCorrespondence.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsClangImporter.h"
@@ -28,40 +28,50 @@
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/STLExtras.h"
+#include "swift/Basic/Statistic.h"
 #include "swift/Basic/StringExtras.h"
 #include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/Parse/ParseDeclName.h"
-#include "swift/Strings.h"
 #include "swift/Subsystems.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/Mangle.h"
+#include "clang/AST/Type.h"
 #include "clang/Basic/IdentifierTable.h"
 #include "clang/Basic/Module.h"
 #include "clang/Basic/OperatorKinds.h"
 #include "clang/Lex/Preprocessor.h"
-#include "clang/Parse/Parser.h"
 #include "clang/Sema/Lookup.h"
 #include "clang/Sema/Sema.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <algorithm>
 #include <memory>
 #include <optional>
 
-#include "llvm/ADT/Statistic.h"
-#define DEBUG_TYPE "Import Name"
-STATISTIC(ImportNameNumCacheHits, "# of times the import name cache was hit");
-STATISTIC(ImportNameNumCacheMisses, "# of times the import name cache was missed");
-
 using namespace swift;
 using namespace importer;
 
-// Commonly-used Clang classes.
-using clang::CompilerInstance;
-using clang::CompilerInvocation;
+void ImportNameVersion::dump(llvm::raw_ostream &out) const {
+  if (withoutCArrayProjection() == raw())
+    out << "raw";
+  else
+    out << asClangVersionTuple().getAsString();
+  if (supportsConcurrency())
+    out << " (concurrency)";
+  if (getCArrayProjection() == CArrayProjection::Legacy)
+    out << " (legacy C arrays)";
+  else if (getCArrayProjection() == CArrayProjection::HiddenStorage)
+    out << " (hidden C array storage)";
+}
+
+void ImportNameVersion::dump() const {
+  dump(llvm::errs());
+  llvm::errs() << "\n";
+}
 
 Identifier importer::getOperatorName(ASTContext &ctx,
                                      clang::OverloadedOperatorKind op) {
@@ -74,6 +84,7 @@ Identifier importer::getOperatorName(ASTContext &ctx,
     return ctx.getIdentifier("__operator" #Name);
 #include "clang/Basic/OperatorKinds.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 Identifier importer::getOperatorName(ASTContext &ctx, Identifier op) {
@@ -292,12 +303,8 @@ static bool isSwiftReservedName(StringRef name) {
 /// name.
 static bool shouldLowercaseValueName(StringRef name) {
   // If we see any lowercase characters, we can lowercase.
-  for (auto c : name) {
-    if (clang::isLowercase(c)) return true;
-  }
-
   // Otherwise, lowercasing will either be a no-op or we have ALL_CAPS.
-  return false;
+  return llvm::any_of(name, clang::isLowercase);
 }
 
 /// Will recursively print out the fully qualified context for the given name.
@@ -332,7 +339,10 @@ static void printFullContextPrefix(ImportedName name, ImportNameVersion version,
   assert(newDeclContextNamed && "should of been set");
   auto parentName = Impl.importFullName(newDeclContextNamed, version);
   printFullContextPrefix(parentName, version, os, Impl);
-  os << parentName.getDeclName() << ".";
+  auto baseNameStr = parentName.getDeclName().getBaseName().userFacingName();
+  printIdentifierEscapingIfNeeded(baseNameStr, os,
+                                  PrintNameContext::TypeMember);
+  os << ".";
 }
 
 void ClangImporter::Implementation::printSwiftName(ImportedName name,
@@ -365,7 +375,13 @@ void ClangImporter::Implementation::printSwiftName(ImportedName name,
     printFullContextPrefix(name, version, os, *this);
 
   // Base name.
-  os << name.getDeclName().getBaseName();
+  auto baseName = name.getDeclName().getBaseName();
+  if (baseName.isSpecial()) {
+    os << baseName.userFacingName();
+  } else {
+    printIdentifierEscapingIfNeeded(baseName.userFacingName(), os,
+                                    PrintNameContext::Normal);
+  }
 
   // Determine the number of argument labels we'll be producing.
   auto argumentNames = name.getDeclName().getArgumentNames();
@@ -388,10 +404,13 @@ void ClangImporter::Implementation::printSwiftName(ImportedName name,
     }
 
     if (currentArgName < argumentNames.size()) {
-      if (argumentNames[currentArgName].empty())
+      if (argumentNames[currentArgName].empty()) {
         os << "_";
-      else
-        os << argumentNames[currentArgName].str();
+      } else {
+        auto labelStr = argumentNames[currentArgName].str();
+        printIdentifierEscapingIfNeeded(
+            labelStr, os, PrintNameContext::FunctionParameterExternal);
+      }
       os << ":";
       ++currentArgName;
       continue;
@@ -421,16 +440,12 @@ namespace {
                             SmallVectorImpl<std::pair<const DeclType *,
                                                       ImportedName>>
                               &overriddenNames) {
-    typedef std::pair<const DeclType *, ImportedName> OverriddenName;
+    using OverriddenName = std::pair<const DeclType *, ImportedName>;
     llvm::SmallPtrSet<DeclName, 4> known;
     (void)known.insert(DeclName());
-    overriddenNames.erase(
-        std::remove_if(overriddenNames.begin(), overriddenNames.end(),
-                       [&](OverriddenName overridden) {
-                         return !known.insert(overridden.second.getDeclName())
-                                     .second;
-                       }),
-        overriddenNames.end());
+    llvm::erase_if(overriddenNames, [&](OverriddenName overridden) {
+      return !known.insert(overridden.second.getDeclName()).second;
+    });
 
     if (overriddenNames.size() < 2)
       return;
@@ -555,6 +570,10 @@ struct AnySwiftNameAttr {
   friend bool operator==(AnySwiftNameAttr lhs, AnySwiftNameAttr rhs) {
     return lhs.name == rhs.name && lhs.isAsync == rhs.isAsync;
   }
+
+  friend bool operator!=(AnySwiftNameAttr lhs, AnySwiftNameAttr rhs) {
+    return !(lhs == rhs);
+  }
 };
 
 /// Aggregate struct for the common members of clang::SwiftVersionedAdditionAttr and
@@ -625,6 +644,10 @@ findSwiftNameAttr(const clang::Decl *decl, ImportNameVersion version) {
   if (version == ImportNameVersion::raw())
     return std::nullopt;
 
+  // Attributes on a function template are attached to the templated decl.
+  if (auto *ftd = dyn_cast<clang::FunctionTemplateDecl>(decl))
+    decl = ftd->getTemplatedDecl();
+
   /// Decode the given Clang attribute to try to determine whether it is
   /// a Swift name attribute.
   auto decodeAttr =
@@ -646,9 +669,12 @@ findSwiftNameAttr(const clang::Decl *decl, ImportNameVersion version) {
   if (version > ImportNameVersion::swift2()) {
     // FIXME: Until Apple gets a chance to update UIKit's API notes, always use
     // the new name for certain properties.
-    if (auto *namedDecl = dyn_cast<clang::NamedDecl>(decl))
+    if (auto *namedDecl = dyn_cast<clang::NamedDecl>(decl)) {
       if (importer::isSpecialUIKitStructZeroProperty(namedDecl))
         version = ImportNameVersion::swift4_2();
+      if (importer::isSpecialAppKitFunctionKeyProperty(namedDecl))
+        return std::nullopt;
+    }
 
     // Dig out the attribute that specifies the Swift name.
     std::optional<AnySwiftNameAttr> activeAttr;
@@ -779,14 +805,13 @@ getFactoryAsInit(const clang::ObjCInterfaceDecl *classDecl,
   if (auto customNameAttr = findSwiftNameAttr(method, version)) {
     if (customNameAttr->name.starts_with("init("))
       return FactoryAsInitKind::AsInitializer;
-    else
-      return FactoryAsInitKind::AsClassMethod;
+    return FactoryAsInitKind::AsClassMethod;
   }
 
   return FactoryAsInitKind::Infer;
 }
 
-std::optional<CtorInitializerKind>
+static std::optional<CtorInitializerKind>
 determineCtorInitializerKind(const clang::ObjCMethodDecl *method) {
   const clang::ObjCInterfaceDecl *interface = method->getClassInterface();
 
@@ -851,11 +876,36 @@ static bool shouldImportAsInitializer(const clang::ObjCMethodDecl *method,
     return false;
   }
 
-  if (determineFactoryInitializerKind(method))
-    return true;
+  return static_cast<bool>(determineFactoryInitializerKind(method));
+}
 
-  // Not imported as an initializer.
-  return false;
+/// Determine whether this C/C++ function or method can be imported as an
+/// initializer of the type named by \p parsedName.
+static bool shouldImportAsInitializer(const clang::FunctionDecl *D,
+                                      const ParsedDeclName &parsedName) {
+  if (isa<clang::CXXConstructorDecl>(D))
+    return true;
+  if (auto *method = dyn_cast<clang::CXXMethodDecl>(D)) {
+    if (!method->isStatic())
+      return false;
+
+    clang::QualType resultType = method->getReturnType();
+    if (resultType->isPointerType() || resultType->isReferenceType())
+      resultType = resultType->getPointeeType();
+
+    const clang::CXXRecordDecl *resultRecord = resultType->getAsCXXRecordDecl();
+    if (!resultRecord)
+      return false;
+    resultRecord = resultRecord->getCanonicalDecl();
+
+    if (parsedName.isMember())
+      return resultRecord->getName() == parsedName.ContextNames.front();
+
+    return resultRecord == method->getParent()->getCanonicalDecl();
+  }
+
+  // Free functions only support the "Type.init(...)" form.
+  return parsedName.isMember();
 }
 
 /// Attempt to omit needless words from the given function name.
@@ -969,9 +1019,11 @@ NameImporter::determineEffectiveContext(const clang::NamedDecl *decl,
       LLVM_FALLTHROUGH;
     case EnumKind::Constants:
     case EnumKind::Unknown:
-      // The enum constant goes into the redeclaration context of the
-      // enum.
-      res = enumDecl->getRedeclContext();
+      // The enum constant goes into the parent context of the enum,
+      // skipping past the (transparent) unscoped enum itself but stopping at
+      // any enclosing record. This makes record-nested enumerators behave as
+      // members in both C and C++ rather than getting promoted to file scope.
+      res = enumDecl->getNonTransparentDeclContext();
       break;
     }
     // Import onto a swift_newtype if present
@@ -1056,7 +1108,7 @@ bool NameImporter::hasNamingConflict(const clang::NamedDecl *decl,
   if (clangSema.LookupName(lookupResult, /*scope=*/clangSema.TUScope,
                            /*AllowBuiltinCreation=*/false,
                            /*ForceNoCPlusPlus=*/!clangSema.TUScope)) {
-    if (std::any_of(lookupResult.begin(), lookupResult.end(), conflicts))
+    if (llvm::any_of(lookupResult, conflicts))
       return true;
   }
 
@@ -1066,7 +1118,7 @@ bool NameImporter::hasNamingConflict(const clang::NamedDecl *decl,
           .isCPlusPlus()) {
     lookupResult.clear(clang::Sema::LookupTagName);
     if (clangSema.LookupName(lookupResult, /*scope=*/nullptr)) {
-      if (std::any_of(lookupResult.begin(), lookupResult.end(), conflicts))
+      if (llvm::any_of(lookupResult, conflicts))
         return true;
     }
   }
@@ -1123,6 +1175,65 @@ static bool shouldBeSwiftPrivate(NameImporter &nameImporter,
   }
 
   return false;
+}
+
+static bool overridesVirtualMethods(const clang::CXXMethodDecl *method) {
+  return method->isVirtual() && method->size_overridden_methods() > 0;
+}
+
+static std::pair<std::optional<AnySwiftNameAttr>, bool>
+getOverridingMethodSwiftName(const clang::CXXMethodDecl *method,
+                             ImportNameVersion version) {
+  bool seen = false;
+  std::optional<AnySwiftNameAttr> firstName;
+  for (const auto *overridden : method->overridden_methods()) {
+    auto [name, ambiguous] =
+        overridesVirtualMethods(overridden)
+            ? getOverridingMethodSwiftName(overridden, version)
+            : std::make_pair(findSwiftNameAttr(overridden, version), false);
+
+    if (ambiguous)
+      return {std::nullopt, true};
+
+    if (!seen) {
+      firstName = name;
+      seen = true;
+    } else if (name != firstName) {
+      return {std::nullopt, true};
+    }
+  }
+  return {firstName, false};
+}
+
+bool ClangImporter::Implementation::isAmbiguouslyOverridden(
+    const clang::CXXRecordDecl *Record, const clang::CXXMethodDecl *Method) {
+  if (!Method->isVirtual())
+    // This isn't virtual, so it can't be overridden.
+    return false;
+
+  auto [it, inserted] = ambiguousVirtualOverrides.try_emplace(Record);
+  if (!inserted)
+    return it->second.contains(Method);
+
+  // First time we are looking this up in Record. Build the set of ambiguously
+  // overridden virtual methods for it and cache the result.
+  bool result = false;
+  for (const auto *RecordMethod : Record->methods()) {
+    if (!overridesVirtualMethods(RecordMethod))
+      continue;
+
+    auto [_, ambiguous] =
+        getOverridingMethodSwiftName(RecordMethod, CurrentVersion);
+
+    if (ambiguous) {
+      for (const auto *overridden : RecordMethod->overridden_methods()) {
+        it->second.insert(overridden);
+        if (overridden == Method)
+          result = true;
+      }
+    }
+  }
+  return result;
 }
 
 std::optional<ForeignErrorConvention::Info>
@@ -1193,13 +1304,12 @@ NameImporter::considerErrorImport(const clang::ObjCMethodDecl *clangDecl,
       // If there was a conflict on the first argument, and this was
       // the first argument and we're not stripping error suffixes, just
       // give up completely on error import.
-      if (index == 0 && suffixToStrip.empty()) {
+      if (index == 0 && suffixToStrip.empty())
         return std::nullopt;
-
-        // If there was a conflict stripping an error suffix, adjust the
-        // name but don't change the base name.  This avoids creating a
-        // spurious _: () argument.
-      } else if (index == 0 && !suffixToStrip.empty()) {
+      // If there was a conflict stripping an error suffix, adjust the
+      // name but don't change the base name.  This avoids creating a
+      // spurious _: () argument.
+      if (index == 0 && !suffixToStrip.empty()) {
         suffixToStrip = {};
         baseName = origBaseName;
 
@@ -1227,12 +1337,12 @@ NameImporter::considerErrorImport(const clang::ObjCMethodDecl *clangDecl,
 }
 
 bool swift::isCompletionHandlerParamName(StringRef paramName) {
-  return paramName == "completionHandler" ||
-      paramName == "withCompletionHandler" ||
-      paramName == "completion" || paramName == "withCompletion" ||
-      paramName == "completionBlock" || paramName == "withCompletionBlock" ||
-      paramName == "reply" || paramName == "withReply" ||
-      paramName == "replyTo" || paramName == "withReplyTo";
+  return llvm::StringSwitch<bool>(paramName)
+      .Cases({"completionHandler", "withCompletionHandler", "completion",
+              "withCompletion", "completionBlock", "withCompletionBlock"},
+             true)
+      .Cases({"reply", "withReply", "replyTo", "withReplyTo"}, true)
+      .Default(false);
 }
 
 // Determine whether the given type is a nullable NSError type.
@@ -1488,31 +1598,21 @@ static bool suppressFactoryMethodAsInit(const clang::ObjCMethodDecl *method,
 static void
 addDefaultArgNamesForClangFunction(const clang::FunctionDecl *funcDecl,
                                    SmallVectorImpl<StringRef> &argumentNames) {
-  for (size_t i = 0; i < funcDecl->param_size(); ++i) {
-    if (funcDecl->getParamDecl(i)->getType()->isRValueReferenceType())
+  for (auto *param : funcDecl->parameters()) {
+    if (param->getType()->isRValueReferenceType())
       argumentNames.push_back("consuming");
     else
-      argumentNames.push_back(StringRef());
+      argumentNames.emplace_back();
   }
   if (funcDecl->isVariadic())
-    argumentNames.push_back(StringRef());
-}
-
-static StringRef renameUnsafeMethod(ASTContext &ctx,
-                                    const clang::NamedDecl *decl,
-                                    StringRef name) {
-  if (isa<clang::CXXMethodDecl>(decl) &&
-      !evaluateOrDefault(ctx.evaluator, IsSafeUseOfCxxDecl({decl}), {})) {
-    return ctx.getIdentifier(("__" + name + "Unsafe").str()).str();
-  }
-
-  return name;
+    argumentNames.emplace_back();
 }
 
 std::optional<StringRef>
 NameImporter::findCustomName(const clang::Decl *decl,
                              ImportNameVersion version) {
-  if (auto nameAttr = findSwiftNameAttr(decl, version)) {
+  if (auto nameAttr = findSwiftNameAttr(decl,
+                                        version.withoutCArrayProjection())) {
     return nameAttr->name;
   }
   return std::nullopt;
@@ -1530,6 +1630,16 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
   // being "named" declarations.
   if (isa<clang::ObjCCategoryDecl>(D))
     return ImportedName();
+
+  // C++ interop was not available in Swift 2
+  if (!swift3OrLaterName &&
+      isa_and_nonnull<clang::CXXMethodDecl>(D->getAsFunction())) {
+    return ImportedName();
+  }
+  // If this function uses C++23 deducing this, bail.
+  if (auto functionDecl = dyn_cast<clang::FunctionDecl>(D))
+    if (functionDecl->hasCXXExplicitFunctionObjectParameter())
+      return {};
 
   // Dig out the definition, if there is one.
   if (auto def = getDefinitionForClangTypeDecl(D)) {
@@ -1617,7 +1727,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
 
       // Compute the initializer kind from the derived method, though.
       if (auto kind = determineCtorInitializerKind(method))
-        overriddenNames[0].second.info.initKind = *kind;
+        overriddenNames[0].second.info.setInitKind(*kind);
 
       return overriddenNames[0].second;
     }
@@ -1666,6 +1776,14 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
     if (!parsedName || parsedName.isOperator())
       return result;
 
+    // swift_name can't rename a declaration to `deinit`; forming a FuncDecl
+    // with that special name asserts. Ignore it and import under the original
+    // name.
+    if (parsedName.BaseNameKind == DeclBaseName::Kind::Destructor) {
+      skipCustomName = true;
+      result.info.hasInvalidCustomName = true;
+    }
+
     // If we have an Objective-C method that is being mapped to an
     // initializer (e.g., a factory method whose name doesn't fit the
     // convention for factory methods), make sure that it can be
@@ -1674,14 +1792,15 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
     auto method = dyn_cast<clang::ObjCMethodDecl>(D);
     if (method) {
       unsigned initPrefixLength;
-      if (parsedName.BaseName == "init" && parsedName.IsFunctionName) {
+      if (parsedName.BaseNameKind == DeclBaseName::Kind::Constructor &&
+          parsedName.IsFunctionName) {
         if (!shouldImportAsInitializer(method, version, initPrefixLength)) {
           // We cannot import this as an initializer anyway.
           return ImportedName();
         }
 
         if (auto kind = determineCtorInitializerKind(method))
-          result.info.initKind = *kind;
+          result.info.setInitKind(*kind);
 
         // If this swift_name attribute maps a factory method to an
         // initializer and we were asked not to do so, ignore the
@@ -1699,26 +1818,69 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
         skipCustomName = true;
         result.info.hasInvalidCustomName = true;
       }
+    } else if (auto *func = D->getAsFunction()) {
+      // Look through function templates to the templated decl.
+      if (auto *cxxMethod = dyn_cast<clang::CXXMethodDecl>(func)) {
+        // `swift_name` attribute is not supported in virtual methods overrides
+        if (cxxMethod->isVirtual() && cxxMethod->size_overridden_methods() > 0)
+          skipCustomName = true;
+      }
+
+      // `swift_name` attribute is not supported in virtual methods overrides
+      if (auto method = dyn_cast<clang::CXXMethodDecl>(func);
+          method && overridesVirtualMethods(method))
+        skipCustomName = true;
+
+      if (!skipCustomName &&
+          parsedName.BaseNameKind == DeclBaseName::Kind::Constructor &&
+          !shouldImportAsInitializer(func, parsedName))
+        skipCustomName = true;
+
+      if (!skipCustomName &&
+          parsedName.BaseNameKind == DeclBaseName::Kind::Constructor) {
+        if (auto method = dyn_cast<clang::CXXMethodDecl>(func))
+          if (method->isStatic() &&
+              getUncachedForeignReferenceTypeInfo(method->getParent())
+                  .isReference())
+            // This lets a Swift subclass of this FRT initialize itself using
+            // base's constructor.
+            result.info.setInitKind(CtorInitializerKind::ConvenienceFactory);
+      }
     }
 
     if (!skipCustomName) {
       result.info.hasCustomName = true;
       result.declName = parsedName.formDeclName(
-          swiftCtx, /*isSubscript=*/false,
-          isa<clang::ClassTemplateSpecializationDecl>(D));
+          swiftCtx, isa<clang::ClassTemplateSpecializationDecl>(D));
+
+      if (result.declName && result.declName.isSimpleName()) {
+        const clang::FunctionDecl *fnDecl = dyn_cast<clang::FunctionDecl>(D);
+        if (!fnDecl) {
+          if (auto *fnTemplate = dyn_cast<clang::FunctionTemplateDecl>(D))
+            fnDecl = fnTemplate->getAsFunction();
+        }
+        if (fnDecl) {
+          // Function-typed clang decls require a compound (non-simple) name.
+          SmallVector<Identifier, 4> emptyArgs(fnDecl->getNumParams(),
+                                               Identifier());
+          result.declName = DeclName(
+              swiftCtx, result.declName.getBaseName(), emptyArgs);
+        }
+      }
 
       // Handle globals treated as members.
       if (parsedName.isMember()) {
         // FIXME: Make sure this thing is global.
-        result.effectiveContext = parsedName.ContextName;
+        result.effectiveContext =
+            swiftCtx.AllocateCopy(parsedName.fullContextName());
         if (parsedName.SelfIndex) {
           result.info.hasSelfIndex = true;
           result.info.selfIndex = *parsedName.SelfIndex;
         }
         result.info.importAsMember = true;
 
-        if (parsedName.BaseName == "init")
-          result.info.initKind = CtorInitializerKind::Factory;
+        if (parsedName.BaseNameKind == DeclBaseName::Kind::Constructor)
+          result.info.setInitKind(CtorInitializerKind::Factory);
       }
 
       // Map property getters/setters.
@@ -1760,7 +1922,9 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
             // Update the name to reflect the new parameter labels.
             result.declName = formDeclName(
                 swiftCtx, parsedName.BaseName, parsedName.ArgumentLabels,
-                /*isFunction=*/true, isInitializer, /*isSubscript=*/false,
+                /*isFunction=*/true,
+                isInitializer ? DeclBaseName::Kind::Constructor
+                              : DeclBaseName::Kind::Normal,
                 isa<clang::ClassTemplateSpecializationDecl>(D));
           } else if (nameAttr->isAsync) {
             // The custom name was for an async import, but we didn't in fact
@@ -1778,7 +1942,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
   if (auto field = dyn_cast<clang::FieldDecl>(D)) {
     static_assert((clang::Decl::lastField - clang::Decl::firstField) == 2,
                   "update logic for new FieldDecl subclasses");
-    if (isa<clang::ObjCIvarDecl>(D) || isa<clang::ObjCAtDefsFieldDecl>(D))
+    if (isa<clang::ObjCIvarDecl, clang::ObjCAtDefsFieldDecl>(D))
       // These are not ordinary fields and are not imported into Swift.
       return result;
 
@@ -1894,7 +2058,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
   case clang::DeclarationName::CXXConstructorName: {
     isInitializer = true;
     isFunction = true;
-    result.info.initKind = CtorInitializerKind::Designated;
+    result.info.setInitKind(CtorInitializerKind::Designated);
     baseName = "init";
     auto ctor = dyn_cast<clang::CXXConstructorDecl>(D);
     if (auto templateCtor = dyn_cast<clang::FunctionTemplateDecl>(D))
@@ -1906,25 +2070,13 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
     break;
   }
 
-  case clang::DeclarationName::CXXConversionFunctionName: {
-    auto conversionDecl = dyn_cast<clang::CXXConversionDecl>(D);
-    if (!conversionDecl)
-      return ImportedName();
-    auto toType = conversionDecl->getConversionType();
-    // Only import `operator bool()` for now.
-    if (toType->isBooleanType()) {
-      isFunction = true;
-      baseName = "__convertToBool";
-      addDefaultArgNamesForClangFunction(conversionDecl, argumentNames);
-      break;
-    }
-    return ImportedName();
-  }
+  case clang::DeclarationName::CXXConversionFunctionName:
   case clang::DeclarationName::CXXDestructorName:
   case clang::DeclarationName::CXXLiteralOperatorName:
   case clang::DeclarationName::CXXUsingDirective:
   case clang::DeclarationName::CXXDeductionGuideName:
     // TODO: Handling these is part of C++ interoperability.
+    // Note that operator bool() is handled in lookupAndImportOperatorBool()
     return ImportedName();
 
   case clang::DeclarationName::CXXOperatorName: {
@@ -1936,6 +2088,12 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
 
     if (!functionDecl)
       return ImportedName();
+
+    // We do not import && qualified operators yet.
+    if (const auto *method = dyn_cast<clang::CXXMethodDecl>(functionDecl)) {
+      if (method->getRefQualifier() == clang::RefQualifierKind::RQ_RValue)
+        return ImportedName();
+    }
 
     switch (op) {
     case clang::OverloadedOperatorKind::OO_Plus:
@@ -1950,6 +2108,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
     case clang::OverloadedOperatorKind::OO_Caret:
     case clang::OverloadedOperatorKind::OO_Amp:
     case clang::OverloadedOperatorKind::OO_Pipe:
+    case clang::OverloadedOperatorKind::OO_Tilde:
     case clang::OverloadedOperatorKind::OO_Exclaim:
     case clang::OverloadedOperatorKind::OO_Less:
     case clang::OverloadedOperatorKind::OO_Greater:
@@ -2084,7 +2243,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
 
     if (isInitializer) {
       if (auto kind = determineCtorInitializerKind(objcMethod))
-        result.info.initKind = *kind;
+        result.info.setInitKind(*kind);
 
       // If we would import a factory method as an initializer but were
       // asked not to, don't consider this as an initializer.
@@ -2111,7 +2270,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
 
     for (unsigned index = 0; index != numArgs; ++index) {
       if (index == 0) {
-        argumentNames.push_back(StringRef());
+        argumentNames.emplace_back();
       } else {
         StringRef argName = selector.getNameForSlot(index);
         argumentNames.push_back(argName);
@@ -2124,11 +2283,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
       auto argName = selector.getNameForSlot(0).substr(initializerPrefixLen);
 
       // Drop "With" if present after the "init".
-      bool droppedWith = false;
-      if (argName.starts_with("With")) {
-        argName = argName.substr(4);
-        droppedWith = true;
-      }
+      bool droppedWith = argName.consume_front("With");
 
       // Lowercase the remaining argument name.
       argName = camel_case::toLowercaseWord(argName, selectorSplitScratch);
@@ -2205,8 +2360,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
 
     StringRef removePrefix = enumInfo.getConstantNamePrefix();
     if (!removePrefix.empty()) {
-      if (baseName.starts_with(removePrefix)) {
-        baseName = baseName.substr(removePrefix.size());
+      if (baseName.consume_front(removePrefix)) {
         strippedPrefix = true;
       } else if (givenName) {
         // Calculate the new prefix.
@@ -2246,7 +2400,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
     if (objcProto->hasDefinition()) {
       if (hasNamingConflict(D, objcProto->getIdentifier(), nullptr)) {
         baseNameWithProtocolSuffix = baseName;
-        baseNameWithProtocolSuffix += SWIFT_PROTOCOL_SUFFIX;
+        baseNameWithProtocolSuffix += ProtocolSuffix;
         baseName = baseNameWithProtocolSuffix;
       }
     }
@@ -2271,7 +2425,7 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
           dyn_cast<clang::ClassTemplateSpecializationDecl>(D)) {
     if (!isa<clang::ClassTemplatePartialSpecializationDecl>(D)) {
       auto name = printClassTemplateSpecializationName(classTemplateSpecDecl,
-                                                       swiftCtx, this, version);
+                                                       this, version);
       baseName = swiftCtx.getIdentifier(name).get();
     }
   }
@@ -2279,36 +2433,74 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
   SmallString<16> newName;
   // Check if we need to rename the C++ method to disambiguate it.
   if (auto method = dyn_cast<clang::CXXMethodDecl>(D)) {
+    bool shouldAddMutable = false;
+    bool shouldAddConsuming = false;
     if (!method->isConst() && !method->isOverloadedOperator() && !method->isStatic()) {
       // See if any other methods within the same struct have the same name, but
       // differ in constness.
       auto otherDecls = dc->lookup(method->getDeclName());
-      bool shouldRename = false;
       for (auto otherDecl : otherDecls) {
         if (otherDecl == D)
           continue;
         if (auto otherMethod = dyn_cast<clang::CXXMethodDecl>(otherDecl)) {
           // TODO: what if the other method is also non-const?
           if (otherMethod->isConst()) {
-            shouldRename = true;
+            shouldAddMutable = true;
             break;
           }
         }
       }
-
-      if (shouldRename) {
-        newName = baseName;
-        newName += "Mutating";
-        baseName = newName;
+    }
+    if (method->getRefQualifier() == clang::RefQualifierKind::RQ_RValue &&
+        !method->isOverloadedOperator()) {
+      // See if any other methods within the same struct have the same name, but
+      // differ in ref qualifier.
+      auto otherDecls = dc->lookup(method->getDeclName());
+      for (auto otherDecl : otherDecls) {
+        if (otherDecl == D)
+          continue;
+        if (auto otherMethod = dyn_cast<clang::CXXMethodDecl>(otherDecl)) {
+          if (otherMethod->getRefQualifier() ==
+              clang::RefQualifierKind::RQ_LValue) {
+            shouldAddConsuming = true;
+            break;
+          }
+        }
       }
     }
-    if (method->isImplicit() &&
-        baseName.starts_with("__synthesizedVirtualCall_")) {
+    if (shouldAddMutable || shouldAddConsuming) {
+      newName = baseName;
+      if (shouldAddMutable)
+        newName += "Mutating";
+      if (shouldAddConsuming)
+        newName += "Consuming";
+      baseName = newName;
+    }
+    constexpr llvm::StringLiteral virtualCallPrefix =
+        "__synthesizedVirtualCall_";
+    if (method->isImplicit() && baseName.starts_with(virtualCallPrefix)) {
       // If this is a thunk for a virtual method of a C++ reference type, we
       // strip away the underscored prefix. This method should be visible and
       // callable from Swift.
-      newName = baseName.substr(StringRef("__synthesizedVirtualCall_").size());
+      newName = baseName.substr(virtualCallPrefix.size());
       baseName = newName;
+    }
+
+    if (overridesVirtualMethods(method)) {
+      auto [effectiveName, isAmbiguous] =
+          getOverridingMethodSwiftName(method, version);
+      if (isAmbiguous)
+        return ImportedName();
+
+      if (effectiveName) {
+        ParsedDeclName parsed = parseDeclName(effectiveName->name);
+        if (!parsed)
+          return ImportedName();
+        baseName = parsed.BaseName;
+        argumentNames.clear();
+        for (auto label : parsed.ArgumentLabels)
+          argumentNames.push_back(label);
+      }
     }
   }
 
@@ -2405,11 +2597,11 @@ ImportedName NameImporter::importNameImpl(const clang::NamedDecl *D,
     }
   }
 
-  baseName = renameUnsafeMethod(swiftCtx, D, baseName);
-
-  result.declName = formDeclName(swiftCtx, baseName, argumentNames, isFunction,
-                                 isInitializer, /*isSubscript=*/false,
-                                 isa<clang::ClassTemplateSpecializationDecl>(D));
+  result.declName =
+      formDeclName(swiftCtx, baseName, argumentNames, isFunction,
+                   isInitializer ? DeclBaseName::Kind::Constructor
+                                 : DeclBaseName::Kind::Normal,
+                   isa<clang::ClassTemplateSpecializationDecl>(D));
   return result;
 }
 
@@ -2430,15 +2622,10 @@ static bool shouldIgnoreMacro(StringRef name, const clang::MacroInfo *macro,
     return true;
 
   // Consult the list of macros to suppress.
-  auto suppressMacro = llvm::StringSwitch<bool>(name)
+  return llvm::StringSwitch<bool>(name)
 #define SUPPRESS_MACRO(NAME) .Case(#NAME, true)
 #include "MacroTable.def"
                            .Default(false);
-
-  if (suppressMacro)
-    return true;
-
-  return false;
 }
 
 bool ClangImporter::shouldIgnoreMacro(StringRef Name,
@@ -2455,34 +2642,56 @@ Identifier ImportedName::getBaseIdentifier(ASTContext &ctx) const {
 }
 
 Identifier
-NameImporter::importMacroName(const clang::IdentifierInfo *clangIdentifier,
-                              const clang::MacroInfo *macro) {
+NameImporter::importMacroName(const clang::IdentifierInfo *II,
+                              const clang::MacroInfo *MI,
+                              const clang::Module *M,
+                              Identifier *invalidCustomName) {
+  if (invalidCustomName)
+    *invalidCustomName = Identifier();
+
   // If we're supposed to ignore this macro, return an empty identifier.
-  if (::shouldIgnoreMacro(clangIdentifier->getName(), macro,
-                          getClangPreprocessor()))
+  if (::shouldIgnoreMacro(II->getName(), MI, getClangPreprocessor()))
     return Identifier();
 
-  // No transformation is applied to the name.
-  StringRef name = clangIdentifier->getName();
-  return swiftCtx.getIdentifier(name);
+  // Honor an APINotes 'SwiftName:' override, if one applies. A macro constant
+  // can only be renamed to a simple identifier, so reject function, operator,
+  // and member names, which are meaningless here.
+  if (auto notes = getClangSema().ProcessAPINotes(M, II, MI->getDefinitionLoc())) {
+    if (!notes->SwiftName.empty()) {
+      ParsedDeclName ident = parseDeclName(notes->SwiftName);
+      if (ident && !ident.isOperator() && !ident.IsFunctionName &&
+          !ident.isMember())
+        return swiftCtx.getIdentifier(ident.BaseName);
+      if (invalidCustomName)
+        *invalidCustomName = swiftCtx.getIdentifier(notes->SwiftName);
+    }
+  }
+
+  // Otherwise, no transformation is applied to the name.
+  return swiftCtx.getIdentifier(II->getName());
 }
 
 ImportedName NameImporter::importName(const clang::NamedDecl *decl,
-                                      ImportNameVersion version,
+                                      ImportNameVersion exactVersion,
                                       clang::DeclarationName givenName) {
+  // Strip bits that don't affect names.
+  auto version = exactVersion.withoutCArrayProjection();
+
   CacheKeyType key(decl, version);
   if (!givenName) {
-    if (auto cachedRes = importNameCache[key]) {
-      ++ImportNameNumCacheHits;
+    if (auto cachedRes = importNameCache.lookup(key)) {
+      if (auto *Stats = swiftCtx.Stats)
+        ++Stats->getFrontendCounters().ClangNameImportCacheHit;
       return cachedRes;
     }
   }
-  ++ImportNameNumCacheMisses;
+  if (auto *Stats = swiftCtx.Stats)
+    ++Stats->getFrontendCounters().ClangNameImportCacheMiss;
   auto res = importNameImpl(decl, version, givenName);
 
   // Add information about the async version of the name to the non-async
-  // version of the name.
-  if (!version.supportsConcurrency()) {
+  // version of the name. Only Objective-C methods can be imported as async.
+  if (!version.supportsConcurrency() && isa<clang::ObjCMethodDecl>(decl)) {
     if (auto importedAsyncName = importName(decl, version.withConcurrency(true),
                                             givenName)) {
       res.info.hasAsyncAlternateInfo = importedAsyncName.info.hasAsyncInfo;

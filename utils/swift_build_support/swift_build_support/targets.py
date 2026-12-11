@@ -72,7 +72,7 @@ class Platform(object):
                 return True
         return False
 
-    def swift_flags(self, args):
+    def swift_flags(self, args, resource_path=None):
         """
         Swift compiler flags for a platform, useful for cross-compiling
         """
@@ -125,10 +125,6 @@ class DarwinPlatform(Platform):
         # The names match up with the xcrun SDK names.
         xcrun_sdk_name = self.name
 
-        if (xcrun_sdk_name == 'watchos' and arch == 'armv7k' and
-           Version(args.darwin_deployment_version_watchos) < Version('9.0')):
-            return True
-
         sdk_path = xcrun.sdk_path(sdk=xcrun_sdk_name, toolchain=toolchain)
         if not sdk_path:
             raise RuntimeError('Cannot find SDK path for %s' % xcrun_sdk_name)
@@ -154,17 +150,21 @@ class AndroidPlatform(Platform):
         """
         return True
 
-    def swift_flags(self, args):
+    def swift_flags(self, args, resource_path=None):
         flags = '-target %s-unknown-linux-android%s ' % (args.android_arch,
                                                          args.android_api_level)
 
-        flags += '-resource-dir %s/swift-%s-%s/lib/swift ' % (
-                 args.build_root, self.name, args.android_arch)
+        if resource_path is not None:
+            flags += '-resource-dir %s ' % (resource_path)
+        else:
+            flags += '-resource-dir %s/swift-%s-%s/lib/swift ' % (
+                     args.build_root, self.name, args.android_arch)
 
         android_toolchain_path = self.ndk_toolchain_path(args)
 
         flags += '-sdk %s/sysroot ' % (android_toolchain_path)
-        flags += '-tools-directory %s/bin' % (android_toolchain_path)
+        flags += '-tools-directory %s/bin ' % (android_toolchain_path)
+        flags += '-Xclang-linker -Wl,-z,max-page-size=16384'
         return flags
 
     def cmake_options(self, args):
@@ -175,6 +175,9 @@ class AndroidPlatform(Platform):
                        args.android_arch == 'armv7'
                        else 'armv7-a')
         options.define('CMAKE_ANDROID_NDK:PATH', args.android_ndk)
+        # Use the shared C++ runtime, like the Swift runtime libraries do,
+        # so that libraries like _FoundationICU don't carry their own copy.
+        options.define('CMAKE_ANDROID_STL_TYPE', 'c++_shared')
         return options
 
     def ndk_toolchain_path(self, args):
@@ -254,7 +257,7 @@ class StdlibDeploymentTarget(object):
                                       sdk_name="TVOS_SIMULATOR",
                                       is_simulator=True)
 
-    AppleWatch = DarwinPlatform("watchos", archs=["armv7k", "arm64_32"],
+    AppleWatch = DarwinPlatform("watchos", archs=["arm64_32", "arm64"],
                                 sdk_name="WATCHOS")
 
     AppleWatchSimulator = DarwinPlatform("watchsimulator",
@@ -274,7 +277,7 @@ class StdlibDeploymentTarget(object):
     # to build the stdlib as standalone and/or statically linked.
     Freestanding = Platform("freestanding", archs=[
         "i386", "x86_64",
-        "armv7", "armv7s", "armv7k", "armv7m", "armv7em",
+        "armv7", "armv7s", "armv7k", "armv7m", "armv7em", "armv8m.main", "armv8.1m.main",
         "arm64", "arm64e", "arm64_32"])
 
     Linux = Platform("linux", archs=[

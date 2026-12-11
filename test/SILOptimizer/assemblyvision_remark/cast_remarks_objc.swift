@@ -1,4 +1,4 @@
-// RUN: %target-swiftc_driver -O -Rpass-missed=sil-assembly-vision-remark-gen -Xllvm -sil-disable-pass=FunctionSignatureOpts -emit-sil %s -o /dev/null -Xfrontend -verify
+// RUN: %target-swiftc_driver -O -Xllvm -assemblyvisionremarkgen-diagnose-copy-destroy-addr=false -Rpass-missed=sil-assembly-vision-remark-gen -Xllvm -sil-disable-pass=FunctionSignatureOpts -emit-sil %s -o /dev/null -Xfrontend -verify
 
 // REQUIRES: objc_interop
 // REQUIRES: optimized_stdlib
@@ -18,7 +18,7 @@ public func forcedCast<NS, T>(_ ns: NS) -> T {
 
 public func forcedCast2<NS, T>(_ ns: NS) -> T {
   // Make sure the colon info is right so that the arrow is under the a.
-  let x = ns
+  let x = ns      // expected-note        {{of 'x'}}
   return x as! T  // expected-remark @:12 {{unconditional runtime cast of value with type 'NS' to 'T'}}
                   // expected-note @-4:34 {{of 'ns'}}
 }
@@ -26,8 +26,9 @@ public func forcedCast2<NS, T>(_ ns: NS) -> T {
 public func forcedCast3<NS, T>(_ ns: NS) -> T {
   // Make sure the colon info is right so that the arrow is under the a.
   var x = ns // expected-warning {{variable 'x' was never mutated}}
+             // expected-note @-1 {{of 'x'}}
   return x as! T  // expected-remark @:12 {{unconditional runtime cast of value with type 'NS' to 'T'}}
-                  // expected-note @-4:34 {{of 'ns'}}
+                  // expected-note @-5:34 {{of 'ns'}}
 }
 
 public func forcedCast4<NS, T>(_ ns: NS, _ ns2: NS) -> T {
@@ -35,8 +36,6 @@ public func forcedCast4<NS, T>(_ ns: NS, _ ns2: NS) -> T {
   var x = ns
   x = ns2
   return x as! T  // expected-remark @:12 {{unconditional runtime cast of value with type 'NS' to 'T'}}
-                  // expected-note @-5:44 {{of 'ns2'}}
-                  // expected-note @-4:7 {{of 'x'}}
 }
 
 public func condCast<NS, T>(_ ns: NS) -> T? {
@@ -47,7 +46,7 @@ public func condCast<NS, T>(_ ns: NS) -> T? {
 
 public func condCast2<NS, T>(_ ns: NS) -> T? {
   // Make sure the colon info is right so that the arrow is under the a.
-  let x = ns
+  let x = ns      // expected-note        {{of 'x'}}
   return x as? T  // expected-remark @:12 {{conditional runtime cast of value with type 'NS' to 'T'}}
                   // expected-note @-4:32 {{of 'ns'}}
 }
@@ -55,8 +54,9 @@ public func condCast2<NS, T>(_ ns: NS) -> T? {
 public func condCast3<NS, T>(_ ns: NS) -> T? {
   // Make sure the colon info is right so that the arrow is under the a.
   var x = ns // expected-warning {{variable 'x' was never mutated}}
+             // expected-note @-1 {{of 'x'}}
   return x as? T  // expected-remark @:12 {{conditional runtime cast of value with type 'NS' to 'T'}}
-                  // expected-note @-4:32 {{of 'ns'}}
+                  // expected-note @-5:32 {{of 'ns'}}
 }
 
 public func condCast4<NS, T>(_ ns: NS, _ ns2: NS) -> T? {
@@ -64,8 +64,6 @@ public func condCast4<NS, T>(_ ns: NS, _ ns2: NS) -> T? {
   var x = ns
   x = ns2
   return x as? T  // expected-remark @:12 {{conditional runtime cast of value with type 'NS' to 'T'}}
-                  // expected-note @-5:42 {{of 'ns2'}}
-                  // expected-note @-4:7 {{of 'x'}}
 }
 
 public func condCast5<NS, T>(_ ns: NS) -> T? {
@@ -120,7 +118,7 @@ public func forcedCast3<NS: AnyObject, T: AnyObject>(_ ns: NS) -> T {
   var x = ns // expected-warning {{variable 'x' was never mutated}}
   return x as! T  // expected-remark @:12 {{unconditional runtime cast of value with type 'NS' to 'T'}}
                   // expected-note @-7:56 {{of 'ns'}}
-                  // expected-remark @-2 {{retain of type 'NS'}}
+                  // expected-remark @-2:12 {{retain of type 'NS'}}
 }
 
 // Interestingly today, with AnyObject codegen, we do not lose the assignment to
@@ -131,7 +129,7 @@ public func forcedCast4<NS: AnyObject, T: AnyObject>(_ ns: NS, _ ns2: NS) -> T {
   x = ns2
   return x as! T  // expected-remark @:12 {{unconditional runtime cast of value with type 'NS' to 'T'}}
                   // expected-note @-5:66 {{of 'ns2'}}
-                  // expected-remark @-2 {{retain of type 'NS'}}
+                  // expected-remark @-2:12 {{retain of type 'NS'}}
 }
 
 public func condCast<NS: AnyObject, T: AnyObject>(_ ns: NS) -> T? {
@@ -160,7 +158,7 @@ public func condCast3<NS: AnyObject, T: AnyObject>(_ ns: NS) -> T? {
   var x = ns // expected-warning {{variable 'x' was never mutated}}
   return x as? T  // expected-remark @:12 {{conditional runtime cast of value with type 'NS' to 'T'}}
                   // expected-note @-7:54 {{of 'ns'}}
-                  // expected-remark @-2 {{retain of type 'NS'}}
+                  // expected-remark @-2:12 {{retain of type 'NS'}}
 }
 
 public func condCast4<NS: AnyObject, T: AnyObject>(_ ns: NS, _ ns2: NS) -> T? {
@@ -169,7 +167,7 @@ public func condCast4<NS: AnyObject, T: AnyObject>(_ ns: NS, _ ns2: NS) -> T? {
   x = ns2
   return x as? T // expected-remark @:12 {{conditional runtime cast of value with type 'NS' to 'T'}}
                  // expected-note @-5:64 {{of 'ns2'}}
-                 // expected-remark @-2 {{retain of type 'NS'}}
+                 // expected-remark @-2:12 {{retain of type 'NS'}}
 }
 
 public func condCast5<NS: AnyObject, T: AnyObject>(_ ns: NS) -> T? {
@@ -199,11 +197,6 @@ public func condCast6<NS: AnyObject, T: AnyObject>(_ ns: NS) -> T? {
 // We need to be able to recognize the conformances. We can't do this yet! But
 // we will be able to!
 
-#if false
-// After fixing ARCSequenceOpts in https://github.com/apple/swift/pull/66221,
-// it seems that there are some retains and releases not removed where they should be removed:
-// TODO: reenable these test once rdar://110058022 is fixed
-
 @inline(never)
 public func testForcedCastNStoSwiftString(_ nsString: NSString) -> String {
   let o: String = forcedCast(nsString)
@@ -216,4 +209,3 @@ public func testConditionalCastNStoSwiftString(_ nsString: NSString) -> String? 
   return o
 }
 
-#endif

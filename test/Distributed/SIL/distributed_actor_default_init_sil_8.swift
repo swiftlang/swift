@@ -3,7 +3,6 @@
 // RUN: %target-swift-frontend -module-name default_deinit -primary-file %s -Xllvm -sil-print-types -emit-sil -verify -target %target-swift-5.7-abi-triple -I %t | %FileCheck %s --enable-var-scope --dump-input=fail
 // REQUIRES: concurrency
 // REQUIRES: distributed
-// REQUIRES: swift_in_compiler
 
 /// The convention in this test is that the Swift declaration comes before its FileCheck lines.
 
@@ -49,10 +48,9 @@ distributed actor MyDistActor {
 // CHECK:    [[TP_FIELD2:%[0-9]+]] = ref_element_addr [[SELF]] : $MyDistActor, #MyDistActor.actorSystem
 // CHECK:    [[RELOADED_SYS1:%[0-9]+]] = load [[TP_FIELD2]] : $*FakeRoundtripActorSystem
 // CHECK:    [[SELF_METATYPE:%[0-9]+]] = metatype $@thick MyDistActor.Type
-// CHECK:    strong_retain [[RELOADED_SYS1]] : $FakeRoundtripActorSystem
 // CHECK:    [[ASSIGN_ID_FN:%[0-9]+]] = function_ref @$s27FakeDistributedActorSystems0a9RoundtripC6SystemC8assignIDyAA0C7AddressVxm0B00bC0RzlF
 // CHECK:    [[ID:%[0-9]+]] = apply [[ASSIGN_ID_FN]]<MyDistActor>([[SELF_METATYPE]], {{.*}})
-// CHECK:    strong_release {{.*}} : $FakeRoundtripActorSystem
+// CHECK:    destroy_addr {{.*}} : $*FakeRoundtripActorSystem
                 // *** save identity ***
 // CHECK:    [[ID_FIELD:%[0-9]+]] = ref_element_addr [[SELF]] : $MyDistActor, #MyDistActor.id
 // CHECK:    copy_addr {{.*}} to [init] [[ID_FIELD]] : $*ActorAddress
@@ -72,7 +70,6 @@ distributed actor MyDistActor {
 // CHECK:    return [[SELF]] : $MyDistActor
 
 // CHECK:  [[SYSTEM_ERROR_BB]]([[ERROR_ARG:%[0-9]+]] : $any Error):
-// CHECK:    strong_retain [[ERROR_ARG]] : $any Error
 // CHECK:    function_ref @$s27FakeDistributedActorSystems0a9RoundtripC6SystemCACycfC
 // CHECK:    store {{.*}} to {{.*}} : $*FakeRoundtripActorSystem
 // CHECK:    store {{.*}} to {{.*}} : $*ActorAddress

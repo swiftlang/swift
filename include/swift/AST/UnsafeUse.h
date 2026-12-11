@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2019 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -19,7 +19,6 @@
 #include "swift/AST/ProtocolConformanceRef.h"
 #include "swift/AST/Type.h"
 #include "swift/Basic/SourceLoc.h"
-#include "swift/Basic/Unreachable.h"
 
 namespace swift {
 
@@ -65,6 +64,12 @@ public:
 private:
   Kind kind;
 
+  /// Whether the entity this use refers to was marked '@unsafe(always)'.
+  ///
+  /// This is computed when the use is formed, because answering it involves
+  /// walking types and the answer is needed several times per use.
+  bool always;
+
   union {
     struct {
       const Decl *decl;
@@ -105,7 +110,17 @@ private:
     const ImportDecl *importDecl;
   } storage;
 
-  UnsafeUse(Kind kind) : kind(kind) { }
+  UnsafeUse(Kind kind, bool always) : kind(kind), always(always) { }
+
+  /// Whether the given declaration was marked '@unsafe(always)'.
+  static bool isAlwaysUnsafe(const Decl *decl) {
+    return decl && decl->isAlwaysUnsafe();
+  }
+
+  /// Whether the given type involves a type marked '@unsafe(always)'.
+  static bool isAlwaysUnsafe(Type type) {
+    return type && type->findAlwaysUnsafeType();
+  }
 
   static UnsafeUse forPolymorphic(
       Kind kind,
@@ -115,7 +130,10 @@ private:
   ) {
     assert(kind == Override || kind == Witness);
 
-    UnsafeUse result(kind);
+    // Override and witness type matching is exact, so an always-unsafe type in
+    // the signature would already have made the base or requirement unsafe;
+    // only the attribute can differ here.
+    UnsafeUse result(kind, isAlwaysUnsafe(decl));
     result.storage.polymorphic.decl = decl;
     result.storage.polymorphic.original = original;
     result.storage.polymorphic.conformance = conformance;
@@ -136,7 +154,28 @@ private:
            kind == ReferenceToUnsafeThroughTypealias ||
            kind == CallToUnsafe);
 
-    UnsafeUse result(kind);
+    // Unsafety that comes from a language construct rather than an '@unsafe'
+    // attribute is never always-unsafe. Storage is unsafe because of its
+    // *type*, so an '@unsafe(always)' on the storage declaration itself says
+    // nothing about how hard that type is to use.
+    bool always;
+    switch (kind) {
+    case UnownedUnsafe:
+    case ExclusivityUnchecked:
+    case NonisolatedUnsafe:
+      always = false;
+      break;
+
+    case ReferenceToUnsafeStorage:
+      always = isAlwaysUnsafe(type);
+      break;
+
+    default:
+      always = isAlwaysUnsafe(decl) || isAlwaysUnsafe(type);
+      break;
+    }
+
+    UnsafeUse result(kind, always);
     result.storage.entity.decl = decl;
     result.storage.entity.type = type.getPointer();
     result.storage.entity.location = location.getOpaquePointerValue();
@@ -158,7 +197,7 @@ public:
                                   Type typeWitness,
                                   NormalProtocolConformance *conformance,
                                   SourceLoc location) {
-    UnsafeUse result(TypeWitness);
+    UnsafeUse result(TypeWitness, isAlwaysUnsafe(typeWitness));
     result.storage.typeWitness.assocType = assocType;
     result.storage.typeWitness.type = typeWitness.getPointer();
     result.storage.typeWitness.conformance = conformance;
@@ -170,7 +209,8 @@ public:
                                   ProtocolConformanceRef conformance,
                                   SourceLoc location) {
     assert(subjectType);
-    UnsafeUse result(UnsafeConformance);
+    // A conformance cannot (yet) be marked '@unsafe(always)'.
+    UnsafeUse result(UnsafeConformance, /*always=*/false);
     result.storage.conformance.type = subjectType.getPointer();
     result.storage.conformance.conformanceRef = conformance.getOpaqueValue();
     result.storage.conformance.location = location.getOpaquePointerValue();
@@ -215,7 +255,8 @@ public:
   static UnsafeUse forCallArgument(
       Expr *call, const Decl *calleeDecl, Type paramType,
       Identifier argumentName, unsigned argumentIndex, Expr *argument) {
-    UnsafeUse result(CallArgument);
+    UnsafeUse result(CallArgument, isAlwaysUnsafe(paramType) ||
+                                      isAlwaysUnsafe(argument->getType()));
     result.storage.callArgument.call = call;
     result.storage.callArgument.calleeDecl = calleeDecl;
     result.storage.callArgument.paramType = paramType.getPointer();
@@ -226,13 +267,16 @@ public:
   }
 
   static UnsafeUse forTemporarilyEscaping(MakeTemporarilyEscapableExpr *expr) {
-    UnsafeUse result(TemporarilyEscaping);
+    // This unsafety comes from the language construct, not from an '@unsafe'
+    // attribute, so it is never always-unsafe.
+    UnsafeUse result(TemporarilyEscaping, /*always=*/false);
     result.storage.temporarilyEscaping = expr;
     return result;
   }
 
   static UnsafeUse forPreconcurrencyImport(const ImportDecl *importDecl) {
-    UnsafeUse result(PreconcurrencyImport);
+    // As above: '@preconcurrency' is not an '@unsafe' attribute.
+    UnsafeUse result(PreconcurrencyImport, /*always=*/false);
     result.storage.importDecl = importDecl;
     return result;
   }
@@ -247,14 +291,12 @@ public:
       return getDecl()->getLoc();
 
     case UnsafeConformance:
-      return SourceLoc(
-          llvm::SMLoc::getFromPointer(
-            (const char *)storage.conformance.location));
+      return SourceLoc::getFromPointer(
+          (const char *)storage.conformance.location);
 
     case TypeWitness:
-      return SourceLoc(
-          llvm::SMLoc::getFromPointer(
-            (const char *)storage.typeWitness.location));
+      return SourceLoc::getFromPointer(
+          (const char *)storage.typeWitness.location);
 
     case UnownedUnsafe:
     case ExclusivityUnchecked:
@@ -263,8 +305,7 @@ public:
     case ReferenceToUnsafeStorage:
     case ReferenceToUnsafeThroughTypealias:
     case CallToUnsafe:
-      return SourceLoc(
-          llvm::SMLoc::getFromPointer((const char *)storage.entity.location));
+      return SourceLoc::getFromPointer((const char *)storage.entity.location);
 
     case CallArgument:
       return storage.callArgument.call->getLoc();
@@ -275,6 +316,7 @@ public:
     case PreconcurrencyImport:
       return storage.importDecl->getLoc();
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Replace the location, if possible.
@@ -336,6 +378,7 @@ public:
     case PreconcurrencyImport:
       return storage.importDecl;
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Get the associated type declaration for a type witness.
@@ -343,6 +386,14 @@ public:
     assert(getKind() == TypeWitness);
     return storage.typeWitness.assocType;
   }
+
+  /// Whether this use must be acknowledged with 'unsafe' even when strict
+  /// memory safety checking is disabled, because the entity it refers to was
+  /// marked '@unsafe(always)'.
+  ///
+  /// Forms of unsafety that come from a language construct rather than from an
+  /// '@unsafe' attribute are never always-unsafe.
+  bool isAlways() const { return always; }
 
   /// Get the original declaration for an issue with a polymorphic
   /// implementation, e.g., an overridden declaration or a protocol
@@ -367,6 +418,7 @@ public:
     case TemporarilyEscaping:
       return nullptr;
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Get the type of the reference, if there is one.
@@ -398,6 +450,7 @@ public:
     case TemporarilyEscaping:
       return storage.temporarilyEscaping->getOpaqueValue()->getType();
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Get the protocol conformance, if there is one.
@@ -426,6 +479,7 @@ public:
     case PreconcurrencyImport:
       return ProtocolConformanceRef::forInvalid();
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Get information about the call argument.

@@ -50,6 +50,10 @@ extension DefaultIndices: Collection {
     return _endIndex
   }
 
+  /// Accesses the index at the specified position.
+  ///
+  /// - Parameter i: The position of the index to access. `i` must be a valid
+  ///   index of the collection that is not equal to the `endIndex` property.
   @inlinable
   public subscript(i: Index) -> Elements.Index {
     // FIXME: swift-3-indexing-model: range check.
@@ -82,19 +86,19 @@ extension DefaultIndices: Collection {
     return self
   }
   
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func index(_ i: Index, offsetBy distance: Int) -> Index {
     return _elements.index(i, offsetBy: distance)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func index(
     _ i: Index, offsetBy distance: Int, limitedBy limit: Index
   ) -> Index? {
     return _elements.index(i, offsetBy: distance, limitedBy: limit)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func distance(from start: Index, to end: Index) -> Int {
     return _elements.distance(from: start, to: end)
   }

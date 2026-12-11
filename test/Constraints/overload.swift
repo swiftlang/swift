@@ -350,6 +350,28 @@ do {
   }
 }
 
+// Make sure that the solver properly handles mix of non-default integer and floating-point literals
+do {
+  func test(
+    withInitialValue initialValue: Float,
+    increment: Float,
+    count: Int) -> [Float] {}
+
+  func test(
+    withInitialValue initialValue: Double,
+    increment: Double,
+    count: Int) -> [Double] {}
+
+
+  func testDoubleVsFloat(count: Int) {
+    let returnedResult = test(withInitialValue: 0,
+                              increment: 0.1,
+                              count: count)
+
+    let _: [Double] = returnedResult // Ok
+  }
+}
+
 do {
   struct S {
     let x: Int
@@ -376,4 +398,59 @@ do {
   func testMissingAddressOf(s: inout S) {
     overloaded(s.y) // expected-error {{passing value of type 'Int' to an inout parameter requires explicit '&'}}
   }
+}
+
+// Reduced from GRDB open source project -- optional injection followed by
+// existential erasure must be considered better than AnyHashable conversion for this
+// to type check.
+do {
+  protocol DatabaseValueConvertible {}
+
+  struct DatabaseValue: DatabaseValueConvertible {}
+
+  class Row {
+    init(_ dictionary: [String: (any DatabaseValueConvertible)?]) { fatalError() }
+    init?(_ dictionary: [AnyHashable: Any]) { fatalError() }
+  }
+
+  func f(key: [String: DatabaseValue]) -> Row {
+    let row = Row(key)
+
+    // We have to pick the non-failable init above, otherwise this will have
+    // the wrong type.
+    return row
+  }
+}
+
+do {
+  struct S {}
+
+  func test(of: [String]) {} // expected-note {{candidate expects value of type '[String]' for parameter #1 (got '[S.Type]')}}
+  func test(of: [Int]) {} // expected-note {{candidate expects value of type '[Int]' for parameter #1 (got '[S.Type]')}}
+
+  test(of: [S.self]) // expected-error {{no exact matches in call to local function 'test'}}
+}
+
+// Reduced from grpc-swift -- coverage for overload sets involving properties.
+// We didn't get the right generic signature in this case.
+struct ServerInterceptorContext<Response> {
+  func send(_: GRPCServerResponsePart<Response>) {}
+}
+
+struct MessageMetadata {
+  init() {}
+}
+
+enum GRPCServerResponsePart<Response> {
+  case message(Response, MessageMetadata)
+
+  var message: Response? {
+    return nil
+  }
+}
+
+struct Echo_EchoResponse {}
+
+func test(context: ServerInterceptorContext<Echo_EchoResponse>, response: Echo_EchoResponse) {
+  context.send(.message(response, .init()))
 }

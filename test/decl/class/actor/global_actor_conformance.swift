@@ -6,12 +6,15 @@ actor SomeActor { }
 
 @globalActor
 struct GlobalActor {
-  static var shared: SomeActor { SomeActor() }
+  static let shared = SomeActor()
 }
 
 @globalActor
 struct GenericGlobalActor<T> {
   static var shared: SomeActor { SomeActor() }
+  // expected-warning@-1{{GlobalActor witness static property 'shared' may return different actor instances, which would lead to global actor isolation violations}}
+  // expected-note@-2{{declare it as 'static let' to guarantee a stable instance}}
+  // expected-note@-3{{if this property always returns the same instance, silence the warning with '@diagnose(UnstableGlobalActorShared, as: ignored)'}}
 }
 
 protocol P1 {
@@ -57,10 +60,10 @@ protocol NonIsolatedRequirement {
 // expected-warning@+1{{conformance of 'OnMain' to protocol 'NonIsolatedRequirement' crosses into main actor-isolated code}}
 extension OnMain: NonIsolatedRequirement {
   // expected-note@-1{{turn data races into runtime errors with '@preconcurrency'}}
-  // expected-note@-2{{mark all declarations used in the conformance 'nonisolated'}}
-  // expected-note@-3{{isolate this conformance to the main actor with '@MainActor'}}
+  // expected-note@-2{{isolate this conformance to the main actor with '@MainActor'}}
   // expected-note@+1 {{main actor-isolated instance method 'requirement()' cannot satisfy nonisolated requirement}}
   func requirement() {}
+  // expected-note@-1{{mark instance method 'requirement()' 'nonisolated'}}{{3-3=nonisolated }}
 }
 
 // expected-note@+1 {{calls to global function 'downgrade()' from outside of its actor context are implicitly asynchronous}}

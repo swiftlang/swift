@@ -1,4 +1,6 @@
 // RUN: %target-run-simple-swift( -Xfrontend -disable-availability-checking -swift-version 6 -g -import-objc-header %S/Inputs/RunOnMainActor.h %import-libdispatch -Xfrontend -default-isolation=MainActor )
+// RUN: %target-run-simple-swift( -Xfrontend -disable-availability-checking -swift-version 6 -g -import-objc-header %S/Inputs/RunOnMainActor.h %import-libdispatch -Xfrontend -default-isolation=MainActor  -swift-version 5 -strict-concurrency=complete -enable-upcoming-feature NonisolatedNonsendingByDefault)
+// REQUIRES: swift_feature_NonisolatedNonsendingByDefault
 
 // REQUIRES: executable_test
 // REQUIRES: concurrency
@@ -11,6 +13,10 @@
 // For now we do not support back deployment or use os stdlib
 // UNSUPPORTED: back_deployment_concurrency
 // UNSUPPORTED: use_os_stdlib
+
+// Bare `dispatch_assert_queue` symbol is hidden on visionOS 1.0
+// (only `$V2` is exported).
+// UNSUPPORTED: OS=xros
 
 // Just a runtime test as a sanity check.
 

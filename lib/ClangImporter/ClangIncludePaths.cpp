@@ -14,22 +14,24 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsClangImporter.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/AST/SearchPathOptions.h"
 #include "swift/Basic/Platform.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "clang/Driver/Driver.h"
 #include "clang/Driver/ToolChain.h"
 #include "clang/Frontend/CompilerInstance.h"
+#include "clang/Options/Options.h"
+#include "llvm/Support/IOSandbox.h"
 #include "llvm/WindowsDriver/MSVCPaths.h"
 
 using namespace swift;
 
 using Path = SmallString<128>;
 
-static std::optional<Path> getActualModuleMapPath(
-    StringRef name, SearchPathOptions &Opts, const LangOptions &LangOpts,
-    const llvm::Triple &triple, bool isArchSpecific,
-    const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &vfs) {
+static std::optional<Path>
+getActualModuleMapPath(StringRef name, SearchPathOptions &Opts,
+                       const LangOptions &LangOpts, const llvm::Triple &triple,
+                       bool isArchSpecific, llvm::vfs::FileSystem &vfs) {
   StringRef platform;
   if (swift::tripleIsMacCatalystEnvironment(triple))
     platform = "macosx";
@@ -44,8 +46,7 @@ static std::optional<Path> getActualModuleMapPath(
   Path result;
 
   if (!Opts.RuntimeResourcePath.empty()) {
-    result.append(Opts.RuntimeResourcePath.begin(),
-                  Opts.RuntimeResourcePath.end());
+    result.assign(Opts.RuntimeResourcePath);
     llvm::sys::path::append(result, platform);
     if (isArchSpecific) {
       llvm::sys::path::append(result, arch);
@@ -55,14 +56,19 @@ static std::optional<Path> getActualModuleMapPath(
     // Only specify the module map if that file actually exists.  It may not;
     // for example in the case that `swiftc -target x86_64-unknown-linux-gnu
     // -emit-ir` is invoked using a Swift compiler not built for Linux targets.
-    if (vfs->exists(result))
-      return result;
+    if (vfs.exists(result)) {
+      // A relative -resource-dir produces a relative path here, but the VFS
+      // overlay requires an absolute path for the file it redirects to.
+      // Only use this candidate if it can be resolved against the VFS's cwd.
+      std::error_code EC = vfs.makeAbsolute(result);
+      if (!EC)
+        return result;
+    }
   }
 
   StringRef SDKPath = Opts.getSDKPath();
   if (!SDKPath.empty()) {
-    result.clear();
-    result.append(SDKPath.begin(), SDKPath.end());
+    result.assign(SDKPath);
     llvm::sys::path::append(result, "usr", "lib", "swift");
     llvm::sys::path::append(result, platform);
     if (isArchSpecific) {
@@ -73,8 +79,14 @@ static std::optional<Path> getActualModuleMapPath(
     // Only specify the module map if that file actually exists.  It may not;
     // for example in the case that `swiftc -target x86_64-unknown-linux-gnu
     // -emit-ir` is invoked using a Swift compiler not built for Linux targets.
-    if (vfs->exists(result))
-      return result;
+    if (vfs.exists(result)) {
+      // The SDK fallback can also be relative when -sdk is relative. Resolve
+      // it against the VFS's cwd to obtain an absolute redirect target, and
+      // only use it if that succeeds.
+      std::error_code EC = vfs.makeAbsolute(result);
+      if (!EC)
+        return result;
+    }
   }
 
   return std::nullopt;
@@ -103,16 +115,42 @@ static std::optional<Path> getLibStdCxxModuleMapPath(
     const llvm::Triple &triple,
     const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &vfs) {
   return getActualModuleMapPath("libstdcxx.modulemap", opts, langOpts, triple,
+                                /*isArchSpecific*/ false, *vfs);
+}
+
+std::optional<SmallString<128>> swift::getCxxShimModuleMapPath(
+    SearchPathOptions &opts, const LangOptions &langOpts,
+    const llvm::Triple &triple, llvm::vfs::FileSystem &vfs) {
+  return getActualModuleMapPath("libcxxshim.modulemap", opts, langOpts, triple,
                                 /*isArchSpecific*/ false, vfs);
 }
 
 std::optional<SmallString<128>>
-swift::getCxxShimModuleMapPath(SearchPathOptions &opts,
-                               const LangOptions &langOpts,
-                               const llvm::Triple &triple) {
-  return getActualModuleMapPath("libcxxshim.modulemap", opts, langOpts, triple,
-                                /*isArchSpecific*/ false,
-                                llvm::vfs::getRealFileSystem());
+swift::getResourceDirModuleMapPath(const SearchPathOptions &opts,
+                                   llvm::vfs::FileSystem &vfs) {
+  if (opts.RuntimeResourcePath.empty())
+    return std::nullopt;
+
+  Path result(opts.RuntimeResourcePath);
+  llvm::sys::path::append(result, "module.modulemap");
+  if (!vfs.exists(result))
+    return std::nullopt;
+
+  // A relative -resource-dir produces a relative path here; make it absolute
+  // so it doesn't depend on Clang's working directory.
+  if (vfs.makeAbsolute(result))
+    return std::nullopt;
+  return result;
+}
+
+bool swift::implicitModuleMapsDisabled(ArrayRef<std::string> clangArgs) {
+  for (const auto &arg : llvm::reverse(clangArgs)) {
+    if (arg == "-fno-implicit-module-maps")
+      return true;
+    if (arg == "-fimplicit-module-maps")
+      return false;
+  }
+  return false;
 }
 
 static llvm::opt::InputArgList
@@ -122,18 +160,23 @@ parseClangDriverArgs(const clang::driver::Driver &clangDriver,
   return clangDriver.getOpts().ParseArgs(args, unused1, unused2);
 }
 
-std::pair<clang::driver::Driver,
-          llvm::IntrusiveRefCntPtr<clang::DiagnosticsEngine>>
+std::tuple<clang::driver::Driver,
+           llvm::IntrusiveRefCntPtr<clang::DiagnosticsEngine>,
+           std::unique_ptr<clang::DiagnosticOptions>>
 ClangImporter::createClangDriver(
     const LangOptions &LangOpts, const ClangImporterOptions &ClangImporterOpts,
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs) {
+
+  auto diagVFS = vfs ? vfs : llvm::vfs::createPhysicalFileSystem();
+
+  auto diagOpts = std::make_unique<clang::DiagnosticOptions>();
   auto *silentDiagConsumer = new clang::DiagnosticConsumer();
   auto clangDiags = clang::CompilerInstance::createDiagnostics(
-      new clang::DiagnosticOptions(), silentDiagConsumer);
+      *diagVFS, *diagOpts, silentDiagConsumer);
   clang::driver::Driver clangDriver(ClangImporterOpts.clangPath,
                                     LangOpts.Target.str(), *clangDiags,
                                     "clang LLVM compiler", vfs);
-  return {std::move(clangDriver), clangDiags};
+  return {std::move(clangDriver), clangDiags, std::move(diagOpts)};
 }
 
 /// Given a list of include paths and a list of file names, finds the first
@@ -141,18 +184,18 @@ ClangImporter::createClangDriver(
 /// finding the include path for a specific library among a list of include
 /// paths.
 ///
-/// \return a path without dots (`../`, './').
+/// \return an absolute path without dots (`../`, './').
 static std::optional<Path> findFirstIncludeDir(
     const llvm::opt::InputArgList &args,
     const ArrayRef<const char *> expectedFileNames,
     const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &vfs) {
   // C++ stdlib paths are added as `-internal-isystem`.
   std::vector<std::string> includeDirs =
-      args.getAllArgValues(clang::driver::options::OPT_internal_isystem);
+      args.getAllArgValues(clang::options::OPT_internal_isystem);
   // C stdlib paths are added as `-internal-externc-isystem`.
   llvm::append_range(includeDirs,
                      args.getAllArgValues(
-                         clang::driver::options::OPT_internal_externc_isystem));
+                         clang::options::OPT_internal_externc_isystem));
 
   for (const auto &includeDir : includeDirs) {
     Path dir(includeDir);
@@ -167,6 +210,10 @@ static std::optional<Path> findFirstIncludeDir(
     }
 
     if (allExpectedExist) {
+      // A relative SDK can produce relative include directories. The injected
+      // module map's virtual path must be absolute in the VFS overlay.
+      if (vfs->makeAbsolute(dir))
+        continue;
       // VFS does not allow mapping paths that contain `../` or `./`.
       llvm::sys::path::remove_dots(dir, /*remove_dot_dot=*/true);
       return dir;
@@ -181,18 +228,27 @@ ClangImporter::createClangArgs(const ClangImporterOptions &ClangImporterOpts,
                                clang::driver::Driver &clangDriver) {
   // Flags passed to Swift with `-Xcc` might affect include paths.
   std::vector<const char *> clangArgs;
+  clangArgs.reserve(ClangImporterOpts.ExtraArgs.size());
   for (const auto &each : ClangImporterOpts.ExtraArgs) {
     clangArgs.push_back(each.c_str());
   }
   llvm::opt::InputArgList clangDriverArgs =
       parseClangDriverArgs(clangDriver, clangArgs);
-  // If an SDK path was explicitly passed to Swift, make sure to pass it to
-  // Clang driver as well. It affects the resulting include paths.
+  // If a sysroot was explicitly passed to Swift, make sure to pass it to the
+  // Clang driver as well. It affects the resulting include paths. Fall back to
+  // the SDK path when no explicit sysroot is present.
   auto sdkPath = SearchPathOpts.getSDKPath();
   if (!sdkPath.empty())
     clangDriver.SysRoot = sdkPath.str();
   if (auto sysroot = SearchPathOpts.getSysRoot())
     clangDriver.SysRoot = sysroot->str();
+  // An explicit --sysroot= or -isysroot in ExtraArgs takes precedence over
+  // the SDK/sysroot set above; --sysroot= is checked first as the canonical
+  // driver-level form.
+  if (const auto *A = clangDriverArgs.getLastArg(
+          clang::options::OPT__sysroot_EQ,
+          clang::options::OPT_isysroot))
+    clangDriver.SysRoot = A->getValue();
   return clangDriverArgs;
 }
 
@@ -204,15 +260,21 @@ getLibcFileMapping(const ASTContext &ctx, StringRef modulemapFileName,
   const llvm::Triple &triple = ctx.LangOpts.Target;
 
   // Extract the libc path from Clang driver.
-  auto [clangDriver, clangDiagEngine] = ClangImporter::createClangDriver(
-      ctx.LangOpts, ctx.ClangImporterOpts, vfs);
+  auto [clangDriver, clangDiagEngine, clangDiagOpts] =
+      ClangImporter::createClangDriver(ctx.LangOpts, ctx.ClangImporterOpts,
+                                       vfs);
   auto clangDriverArgs = ClangImporter::createClangArgs(
       ctx.ClangImporterOpts, ctx.SearchPathOpts, clangDriver);
 
   llvm::opt::ArgStringList includeArgStrings;
-  const auto &clangToolchain =
-      clangDriver.getToolChain(clangDriverArgs, triple);
-  clangToolchain.AddClangSystemIncludeArgs(clangDriverArgs, includeArgStrings);
+  {
+    // The Clang driver is not sandboxed, as in clang.
+    auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+    const auto &clangToolchain = clangDriver.getToolChain(
+        clangDriverArgs, llvm::Triple(triple.normalize()));
+    clangToolchain.AddClangSystemIncludeArgs(clangDriverArgs,
+                                             includeArgStrings);
+  }
   auto parsedIncludeArgs = parseClangDriverArgs(clangDriver, includeArgStrings);
 
   // Find the include path that contains libc headers. We use three arbitrarily
@@ -232,7 +294,7 @@ getLibcFileMapping(const ASTContext &ctx, StringRef modulemapFileName,
   Path actualModuleMapPath;
   if (auto path = getActualModuleMapPath(modulemapFileName, ctx.SearchPathOpts,
                                          ctx.LangOpts, triple,
-                                         /*isArchSpecific*/ true, vfs))
+                                         /*isArchSpecific*/ true, *vfs))
     actualModuleMapPath = path.value();
   else
     // FIXME: Emit a warning of some kind.
@@ -283,22 +345,27 @@ static void getLibStdCxxFileMapping(
     return;
 
   // Extract the libstdc++ installation path from Clang driver.
-  auto [clangDriver, clangDiagEngine] = ClangImporter::createClangDriver(
-      ctx.LangOpts, ctx.ClangImporterOpts, vfs);
+  auto [clangDriver, clangDiagEngine, clangDiagOpts] =
+      ClangImporter::createClangDriver(ctx.LangOpts, ctx.ClangImporterOpts,
+                                       vfs);
   auto clangDriverArgs = ClangImporter::createClangArgs(
       ctx.ClangImporterOpts, ctx.SearchPathOpts, clangDriver);
 
   llvm::opt::ArgStringList stdlibArgStrings;
-  const auto &clangToolchain =
-      clangDriver.getToolChain(clangDriverArgs, triple);
-  clangToolchain.AddClangCXXStdlibIncludeArgs(clangDriverArgs,
-                                              stdlibArgStrings);
+  {
+    // The Clang driver is not sandboxed, as in clang.
+    auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+    const auto &clangToolchain = clangDriver.getToolChain(
+        clangDriverArgs, llvm::Triple(triple.normalize()));
+    clangToolchain.AddClangCXXStdlibIncludeArgs(clangDriverArgs,
+                                                stdlibArgStrings);
+  }
   auto parsedStdlibArgs = parseClangDriverArgs(clangDriver, stdlibArgStrings);
 
   // If we were explicitly asked to not bring in the C++ stdlib, bail.
-  if (parsedStdlibArgs.hasArg(clang::driver::options::OPT_nostdinc,
-                              clang::driver::options::OPT_nostdincxx,
-                              clang::driver::options::OPT_nostdlibinc))
+  if (parsedStdlibArgs.hasArg(clang::options::OPT_nostdinc,
+                              clang::options::OPT_nostdincxx,
+                              clang::options::OPT_nostdlibinc))
     return;
 
   Path cxxStdlibDir;
@@ -367,7 +434,7 @@ static void getLibStdCxxFileMapping(
     return;
   }
 
-  StringRef additionalFiles[] = {
+  std::vector<StringRef> additionalFiles = {
       // libstdc++ 4.8.5 bundled with CentOS 7 does not include corecvt.
       "codecvt",
       // C++17 and newer:
@@ -412,7 +479,43 @@ static void getLibStdCxxFileMapping(
       "bits/unique_lock.h", "bits/unique_ptr.h", "bits/unordered_map.h",
       "bits/unordered_set.h", "bits/uses_allocator.h",
       "bits/uses_allocator_args.h", "bits/valarray_after.h",
-      "bits/valarray_array.h", "bits/valarray_before.h"};
+      "bits/valarray_array.h", "bits/valarray_before.h", "bits/version.h",
+      // C++20 and newer:
+      "barrier",
+      "bit",
+      "compare",
+      "concepts",
+      "format",
+      "latch",
+      "numbers",
+      "ranges",
+      "semaphore",
+      "source_location",
+      "span",
+      "stop_token",
+      "syncstream",
+      "version",
+      // C++23 and newer:
+      "expected",
+      "flat_map",
+      "flat_set",
+      "mdspan",
+      "print",
+      "spanstream",
+      "stacktrace",
+      "stdfloat",
+  };
+  // <coroutine> in libstdc++ has an #error that fires if coroutines were not
+  // enabled via a compile time flag. This prevents us from listing <coroutine>
+  // in the modulemap unconditionally.
+  // <generator> relies on <coroutine>.
+  if (parsedStdlibArgs.hasFlag(clang::options::OPT_fcoroutines,
+                               clang::options::OPT_fno_coroutines,
+                               /*default*/ false)) {
+    additionalFiles.push_back("coroutine");
+    additionalFiles.push_back("generator");
+  }
+
   std::string additionalHeaderDirectives;
   llvm::raw_string_ostream os(additionalHeaderDirectives);
   os << contents.substr(0, headerInjectionPoint);
@@ -427,26 +530,26 @@ static void getLibStdCxxFileMapping(
     includeHeaderInModuleMap(additionalFile);
   os << contents.substr(headerInjectionPoint);
 
-  fileMapping.overridenFiles.push_back(
-      {std::string(injectedModuleMapPath), std::move(os.str())});
+  fileMapping.overridenFiles.emplace_back(llvm::MemoryBuffer::getMemBufferCopy(
+      additionalHeaderDirectives, injectedModuleMapPath));
 }
 
 namespace {
-std::string
-GetPlatformAuxiliaryFile(StringRef Platform, StringRef File,
-                         const SearchPathOptions &Options) {
+std::string GetPlatformAuxiliaryFile(StringRef Platform, StringRef File,
+                                     llvm::vfs::FileSystem &VFS,
+                                     const SearchPathOptions &Options) {
   StringRef SDKPath = Options.getSDKPath();
   if (!SDKPath.empty()) {
     llvm::SmallString<261> path{SDKPath};
     llvm::sys::path::append(path, "usr", "share", File);
-    if (llvm::sys::fs::exists(path))
+    if (VFS.exists(path))
       return path.str().str();
   }
 
   if (!Options.RuntimeResourcePath.empty()) {
     llvm::SmallString<261> path{Options.RuntimeResourcePath};
     llvm::sys::path::append(path, Platform, File);
-    if (llvm::sys::fs::exists(path))
+    if (VFS.exists(path))
       return path.str().str();
   }
 
@@ -455,8 +558,7 @@ GetPlatformAuxiliaryFile(StringRef Platform, StringRef File,
 
 void GetWindowsFileMappings(
     ClangInvocationFileMapping &fileMapping, const ASTContext &Context,
-    const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &driverVFS,
-    bool &requiresBuiltinHeadersInSystemModules) {
+    const llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &driverVFS) {
   const llvm::Triple &Triple = Context.LangOpts.Target;
   const SearchPathOptions &SearchPathOpts = Context.SearchPathOpts;
   std::string AuxiliaryFile;
@@ -464,12 +566,18 @@ void GetWindowsFileMappings(
   if (!Triple.isWindowsMSVCEnvironment())
     return;
 
-  auto [Driver, clangDiagEngine] = ClangImporter::createClangDriver(
-      Context.LangOpts, Context.ClangImporterOpts, driverVFS);
+  auto [Driver, clangDiagEngine, clangDiagOpts] =
+      ClangImporter::createClangDriver(Context.LangOpts,
+                                       Context.ClangImporterOpts, driverVFS);
   const llvm::opt::InputArgList Args = ClangImporter::createClangArgs(
       Context.ClangImporterOpts, Context.SearchPathOpts, Driver);
-  const clang::driver::ToolChain &ToolChain = Driver.getToolChain(Args, Triple);
-  llvm::vfs::FileSystem &VFS = ToolChain.getVFS();
+  const clang::driver::ToolChain *ToolChain = nullptr;
+  {
+    // The Clang driver is not sandboxed, as in clang.
+    auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+    ToolChain = &Driver.getToolChain(Args, llvm::Triple(Triple.normalize()));
+  }
+  llvm::vfs::FileSystem &VFS = ToolChain->getVFS();
 
   struct {
     std::string Path;
@@ -482,19 +590,58 @@ void GetWindowsFileMappings(
                              WindowsSDK.Path, WindowsSDK.MajorVersion,
                              WindowsSDK.IncludeVersion,
                              WindowsSDK.LibraryVersion)) {
+    assert(WindowsSDK.MajorVersion > 8);
     llvm::SmallString<261> WinSDKInjection{WindowsSDK.Path};
-    llvm::sys::path::append(WinSDKInjection, "Include");
-    if (WindowsSDK.MajorVersion > 8)
-      llvm::sys::path::append(WinSDKInjection, WindowsSDK.IncludeVersion, "um");
-    llvm::sys::path::append(WinSDKInjection, "module.modulemap");
+    llvm::sys::path::append(WinSDKInjection, "Include",
+                            WindowsSDK.IncludeVersion);
 
-    AuxiliaryFile =
-        GetPlatformAuxiliaryFile("windows", "winsdk.modulemap", SearchPathOpts);
+    llvm::SmallString<261> path{WinSDKInjection};
+
+    llvm::sys::path::append(path, "module.modulemap");
+    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "winsdk.modulemap",
+                                             VFS, SearchPathOpts);
     if (!AuxiliaryFile.empty())
-      fileMapping.redirectedFiles.emplace_back(std::string(WinSDKInjection),
-                                               AuxiliaryFile);
+      fileMapping.redirectedFiles.emplace_back(path.str(), AuxiliaryFile);
+
+    path.assign(WinSDKInjection);
+    llvm::sys::path::append(path, "um.modulemap");
+
+    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "um.modulemap", VFS,
+                                             SearchPathOpts);
+    if (!AuxiliaryFile.empty())
+      fileMapping.redirectedFiles.emplace_back(path.str(), AuxiliaryFile);
+
+    path.assign(WinSDKInjection);
+    llvm::sys::path::append(path, "WinSDK.apinotes");
+    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "WinSDK.apinotes",
+                                             VFS, SearchPathOpts);
+    if (!AuxiliaryFile.empty())
+      fileMapping.redirectedFiles.emplace_back(path.str(), AuxiliaryFile);
+
+    path.assign(WinSDKInjection);
+    llvm::sys::path::append(path, "shared.modulemap");
+    AuxiliaryFile =
+        GetPlatformAuxiliaryFile("windows", "shared.modulemap", VFS,
+                                 SearchPathOpts);
+    if (!AuxiliaryFile.empty())
+      fileMapping.redirectedFiles.emplace_back(path.str(), AuxiliaryFile);
+
+    path.assign(WinSDKInjection);
+    llvm::sys::path::append(path, "winrt", "module.modulemap");
+    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "winrt.modulemap", VFS,
+                                             SearchPathOpts);
+    if (!AuxiliaryFile.empty())
+      fileMapping.redirectedFiles.emplace_back(path.str(), AuxiliaryFile);
+
+    path.assign(WinSDKInjection);
+    llvm::sys::path::append(path, "winrt", "SwiftWinRT.h");
+    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "SwiftWinRT.h", VFS,
+                                             SearchPathOpts);
+    if (!AuxiliaryFile.empty())
+      fileMapping.redirectedFiles.emplace_back(path.str(), AuxiliaryFile);
   }
 
+  llvm::SmallString<261> UCRTInclude;
   struct {
     std::string Path;
     std::string Version;
@@ -506,26 +653,24 @@ void GetWindowsFileMappings(
     llvm::sys::path::append(UCRTInjection, "Include", UCRTSDK.Version, "ucrt");
     llvm::sys::path::append(UCRTInjection, "module.modulemap");
 
-    AuxiliaryFile =
-        GetPlatformAuxiliaryFile("windows", "ucrt.modulemap", SearchPathOpts);
-    if (!AuxiliaryFile.empty()) {
-      // The ucrt module map has the C standard library headers all together.
-      // That leads to module cycles with the clang _Builtin_ modules. e.g.
-      // <fenv.h> on ucrt includes <float.h>. The clang builtin <float.h>
-      // include-nexts <float.h>. When both of those UCRT headers are in the
-      // ucrt module, there's a module cycle ucrt -> _Builtin_float -> ucrt
-      // (i.e. fenv.h (ucrt) -> float.h (builtin) -> float.h (ucrt)). Until the
-      // ucrt module map is updated, the builtin headers need to join the system
-      // modules. i.e. when the builtin float.h is in the ucrt module too, the
-      // cycle goes away. Note that -fbuiltin-headers-in-system-modules does
-      // nothing to fix the same problem with C++ headers, and is generally
-      // fragile.
+    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "ucrt.modulemap", VFS,
+                                             SearchPathOpts);
+    if (!AuxiliaryFile.empty())
       fileMapping.redirectedFiles.emplace_back(std::string(UCRTInjection),
                                                AuxiliaryFile);
-      requiresBuiltinHeadersInSystemModules = true;
-    }
+
+    UCRTInclude.assign(UCRTInjection);
+    llvm::sys::path::remove_filename(UCRTInclude);
+    llvm::SmallString<261> SwiftUCRT{UCRTInclude};
+    llvm::sys::path::append(SwiftUCRT, "SwiftUCRT.h");
+    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "SwiftUCRT.h", VFS,
+                                             SearchPathOpts);
+    if (!AuxiliaryFile.empty())
+      fileMapping.redirectedFiles.emplace_back(std::string(SwiftUCRT),
+                                               AuxiliaryFile);
   }
 
+  llvm::SmallString<261> VCToolsInclude;
   struct {
     std::string Path;
     llvm::ToolsetLayout Layout;
@@ -534,62 +679,94 @@ void GetWindowsFileMappings(
                                           SearchPathOpts.getVCToolsVersion(),
                                           {}, VCTools.Path, VCTools.Layout) ||
       llvm::findVCToolChainViaEnvironment(VFS, VCTools.Path, VCTools.Layout) ||
-      llvm::findVCToolChainViaSetupConfig(VFS,
-                                          SearchPathOpts.getVCToolsVersion(),
-                                          VCTools.Path, VCTools.Layout)) {
+      [&] {
+        // FIXME: The Visual Studio installation should be discovered once by
+        // the dependency scanner and passed to the compilation with
+        // -visualc-tools-root and -visualc-tools-version, instead of being
+        // searched for by every compilation.
+        // Like the Clang driver, which is not sandboxed, this reads the
+        // default tools version of the Visual Studio installation from disk.
+        auto BypassSandbox = llvm::sys::sandbox::scopedDisable();
+        return llvm::findVCToolChainViaSetupConfig(
+            VFS, SearchPathOpts.getVCToolsVersion(), VCTools.Path,
+            VCTools.Layout);
+      }()) {
     assert(VCTools.Layout == llvm::ToolsetLayout::VS2017OrNewer &&
            "unsupported toolset layout (VS2017+ required)");
 
-    llvm::SmallString<261> VCToolsInjection{VCTools.Path};
-    llvm::sys::path::append(VCToolsInjection, "include");
+    VCToolsInclude.assign(VCTools.Path);
+    llvm::sys::path::append(VCToolsInclude, "include");
 
+    llvm::SmallString<261> VCToolsInjection{VCToolsInclude};
     llvm::sys::path::append(VCToolsInjection, "module.modulemap");
-    AuxiliaryFile =
-        GetPlatformAuxiliaryFile("windows", "vcruntime.modulemap",
-                                 SearchPathOpts);
+    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "vcruntime.modulemap",
+                                             VFS, SearchPathOpts);
     if (!AuxiliaryFile.empty())
       fileMapping.redirectedFiles.emplace_back(std::string(VCToolsInjection),
                                                AuxiliaryFile);
 
     llvm::sys::path::remove_filename(VCToolsInjection);
     llvm::sys::path::append(VCToolsInjection, "vcruntime.apinotes");
-    AuxiliaryFile =
-        GetPlatformAuxiliaryFile("windows", "vcruntime.apinotes",
-                                 SearchPathOpts);
+    AuxiliaryFile = GetPlatformAuxiliaryFile("windows", "vcruntime.apinotes",
+                                             VFS, SearchPathOpts);
     if (!AuxiliaryFile.empty())
       fileMapping.redirectedFiles.emplace_back(std::string(VCToolsInjection),
                                                AuxiliaryFile);
+  }
 
-    // Because we wish to be backwards compatible with older Visual Studio
-    // releases, we inject empty headers which allow us to have definitions for
-    // modules referencing headers which may not exist. We stub out the headers
-    // with empty files to allow a single module definition to work across
-    // different MSVC STL releases.
-    //
-    // __msvc_bit_utils.hpp was introduced in VS 2022 STL release 17.8.
-    // __msvc_string_view.hpp was introduced in VS 2022 STL release 17.11.
-    static const char * const kInjectedHeaders[] = {
-      "__msvc_bit_utils.hpp",
-      "__msvc_string_view.hpp",
-    };
+  // Inject empty headers for APIs introduced after the oldest supported SDK
+  // and toolset releases, allowing one module definition to cover all of them.
+  // Once an older release is no longer supported, its entries can be removed.
+  enum class HeaderRoot { UCRT, VCTools };
+  static constexpr struct {
+    HeaderRoot Root;
+    StringLiteral Header;
+  } kInjectedHeaders[] = {
+      {HeaderRoot::UCRT, "stdalign.h"},                                 // Windows SDK 10.0.20348
+      {HeaderRoot::UCRT, "stdnoreturn.h"},                              // Windows SDK 10.0.20348
+      {HeaderRoot::VCTools, "__msvc_bit_utils.hpp"},                    // VS 2022 17.8
+      {HeaderRoot::VCTools, "__msvc_chrono.hpp"},                       // VS 2022 17.3
+      {HeaderRoot::VCTools, "__msvc_cxx_stdatomic.hpp"},                // VS 2022 17.5
+      {HeaderRoot::VCTools, "__msvc_filebuf.hpp"},                      // VS 2022 17.7
+      {HeaderRoot::VCTools, "__msvc_format_ucd_tables.hpp"},            // VS 2022 17.3
+      {HeaderRoot::VCTools, "__msvc_formatter.hpp"},                    // VS 2022 17.10
+      {HeaderRoot::VCTools, "__msvc_heap_algorithms.hpp"},              // VS 2022 17.12
+      {HeaderRoot::VCTools, "__msvc_int128.hpp"},                       // VS 2022 17.2
+      {HeaderRoot::VCTools, "__msvc_iter_core.hpp"},                    // VS 2022 17.4
+      {HeaderRoot::VCTools, "__msvc_minmax.hpp"},                       // VS 2022 17.10
+      {HeaderRoot::VCTools, "__msvc_ostream.hpp"},                      // VS 2022 17.13
+      {HeaderRoot::VCTools, "__msvc_print.hpp"},                        // VS 2022 17.7
+      {HeaderRoot::VCTools, "__msvc_ranges_to.hpp"},                    // VS 2022 17.12
+      {HeaderRoot::VCTools, "__msvc_ranges_tuple_formatter.hpp"},       // VS 2022 17.13
+      {HeaderRoot::VCTools, "__msvc_sanitizer_annotate_container.hpp"}, // VS 2022 17.6
+      {HeaderRoot::VCTools, "__msvc_string_view.hpp"},                  // VS 2022 17.11
+      {HeaderRoot::VCTools, "__msvc_system_error_abi.hpp"},             // VS 2019 16.6
+      {HeaderRoot::VCTools, "__msvc_threads_core.hpp"},                 // VS 2022 17.11
+      {HeaderRoot::VCTools, "__msvc_tzdb.hpp"},                         // VS 2019 16.10
+      {HeaderRoot::VCTools, "__msvc_xlocinfo_types.hpp"},               // VS 2022 17.0
+  };
 
-    for (const char * const header : kInjectedHeaders) {
-      llvm::sys::path::remove_filename(VCToolsInjection);
-      llvm::sys::path::append(VCToolsInjection, header);
-      if (!llvm::sys::fs::exists(VCToolsInjection))
-        fileMapping.overridenFiles.emplace_back(std::string{VCToolsInjection},
-                                                "");
-    }
+  for (const auto &[Root, Header] : kInjectedHeaders) {
+    StringRef IncludeRoot =
+        Root == HeaderRoot::UCRT ? UCRTInclude : VCToolsInclude;
+    if (IncludeRoot.empty())
+      continue;
+
+    llvm::SmallString<261> InjectedHeader{IncludeRoot};
+    llvm::sys::path::append(InjectedHeader, Header);
+    if (!VFS.exists(InjectedHeader))
+      fileMapping.overridenFiles.emplace_back(
+          llvm::MemoryBuffer::getMemBufferCopy("", InjectedHeader));
   }
 }
 } // namespace
 
 ClangInvocationFileMapping swift::getClangInvocationFileMapping(
-  const ASTContext &ctx, llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs,
-  bool suppressDiagnostic) {
+    const ASTContext &ctx, llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs,
+    bool suppressDiagnostic) {
   ClangInvocationFileMapping result;
   if (!vfs)
-    vfs = llvm::vfs::getRealFileSystem();
+    vfs = llvm::vfs::createPhysicalFileSystem();
 
   const llvm::Triple &triple = ctx.LangOpts.Target;
   llvm::SmallString<256> sysroot;
@@ -621,6 +798,14 @@ ClangInvocationFileMapping swift::getClangInvocationFileMapping(
 
     // WASI's module map needs fixing
     result.requiresBuiltinHeadersInSystemModules = true;
+  } else if (triple.isOSEmscripten()) {
+    // Emscripten Mappings
+    libcFileMapping =
+      getLibcFileMapping(ctx, "emscripten-libc.modulemap", std::nullopt, vfs,
+                         suppressDiagnostic);
+
+    // Emscripten's module map needs fixing
+    result.requiresBuiltinHeadersInSystemModules = true;
   } else if (triple.isMusl()) {
     libcFileMapping =
       getLibcFileMapping(ctx, "musl.modulemap", StringRef("SwiftMusl.h"), vfs,
@@ -651,56 +836,23 @@ ClangInvocationFileMapping swift::getClangInvocationFileMapping(
   if (ctx.LangOpts.EnableCXXInterop)
     getLibStdCxxFileMapping(result, ctx, vfs, suppressDiagnostic);
 
-  GetWindowsFileMappings(result, ctx, vfs,
-                         result.requiresBuiltinHeadersInSystemModules);
+  GetWindowsFileMappings(result, ctx, vfs);
+
+  // push the redirect files into a YAML vfs overlay file.
+  if (!result.redirectedFiles.empty()) {
+    // Create a vfs overlay map for all redirects.
+    llvm::vfs::YAMLVFSWriter vfsWriter;
+    vfsWriter.setUseExternalNames(true);
+    for (const auto &mapping : result.redirectedFiles)
+      vfsWriter.addFileMapping(mapping.first, mapping.second);
+
+    std::string vfsYAML;
+    llvm::raw_string_ostream os(vfsYAML);
+    vfsWriter.write(os);
+
+    result.overridenFiles.emplace_back(llvm::MemoryBuffer::getMemBufferCopy(
+        vfsYAML, ClangImporter::getClangSystemOverlayFile(ctx.SearchPathOpts)));
+  }
+
   return result;
-}
-
-ClangInvocationFileMapping swift::applyClangInvocationMapping(const ASTContext &ctx,
-                                        llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> baseVFS,
-                                        llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &fileSystem,
-                                        bool suppressDiagnostics) {
-  if (ctx.CASOpts.HasImmutableFileSystem)
-    return ClangInvocationFileMapping();
-
-  ClangInvocationFileMapping fileMapping =
-    getClangInvocationFileMapping(ctx, baseVFS, suppressDiagnostics);
-
-  auto importerOpts = ctx.ClangImporterOpts;
-  // Wrap Swift's FS to allow Clang to override the working directory
-  fileSystem = llvm::vfs::RedirectingFileSystem::create(
-      fileMapping.redirectedFiles, true, *fileSystem);
-  if (importerOpts.DumpClangDiagnostics) {
-    llvm::errs() << "clang importer redirected file mappings:\n";
-    for (const auto &mapping : fileMapping.redirectedFiles) {
-      llvm::errs() << "   mapping real file '" << mapping.second
-                   << "' to virtual file '" << mapping.first << "'\n";
-    }
-    llvm::errs() << "\n";
-  }
-
-  if (!fileMapping.overridenFiles.empty()) {
-    llvm::IntrusiveRefCntPtr<llvm::vfs::InMemoryFileSystem> overridenVFS =
-        new llvm::vfs::InMemoryFileSystem();
-    for (const auto &file : fileMapping.overridenFiles) {
-      if (importerOpts.DumpClangDiagnostics) {
-        llvm::errs() << "clang importer overriding file '" << file.first
-                     << "' with the following contents:\n";
-        llvm::errs() << file.second << "\n";
-      }
-      auto contents = ctx.Allocate<char>(file.second.size() + 1);
-      std::copy(file.second.begin(), file.second.end(), contents.begin());
-      // null terminate the buffer.
-      contents[contents.size() - 1] = '\0';
-      overridenVFS->addFile(file.first, 0,
-                            llvm::MemoryBuffer::getMemBuffer(StringRef(
-                                contents.begin(), contents.size() - 1)));
-    }
-    llvm::IntrusiveRefCntPtr<llvm::vfs::OverlayFileSystem> overlayVFS =
-        new llvm::vfs::OverlayFileSystem(fileSystem);
-    fileSystem = overlayVFS;
-    overlayVFS->pushOverlay(overridenVFS);
-  }
-
-  return fileMapping;
 }

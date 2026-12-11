@@ -20,6 +20,7 @@ target_compile_options(swiftSwiftOnoneSupport PRIVATE
   # See also caa3dd4d291ec93c1a59f1db62604e703bff8468
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -validate-tbd-against-ir=none>"
 
+  "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -enable-sil-opaque-values>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -check-onone-completeness>"
   "$<$<COMPILE_LANGUAGE:Swift>:SHELL:-Xfrontend -disable-access-control>")
 
@@ -29,7 +30,8 @@ target_compile_definitions(swiftSwiftOnoneSupport PRIVATE
 target_link_libraries(swiftSwiftOnoneSupport
   PRIVATE
     swiftShims
-    swiftCore)
+    swiftCore
+    $<$<BOOL:${SwiftSwiftDirectRuntime_FOUND}>:swiftSwiftDirectRuntime>)
 
 install(TARGETS swiftSwiftOnoneSupport
     EXPORT SwiftCoreTargets
@@ -41,4 +43,5 @@ emit_swift_interface(swiftSwiftOnoneSupport)
 install_swift_interface(swiftSwiftOnoneSupport)
 
 # Configure plist creation for Darwin platforms.
-generate_plist("${CMAKE_PROJECT_NAME}" "${CMAKE_PROJECT_VERSION}" swiftSwiftOnoneSupport)
+generate_plist(swiftSwiftOnoneSupport "${CMAKE_PROJECT_VERSION}" swiftSwiftOnoneSupport)
+embed_manifest(swiftSwiftOnoneSupport)

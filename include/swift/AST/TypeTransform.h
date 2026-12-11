@@ -21,6 +21,8 @@
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/SILLayout.h"
 #include "swift/AST/LifetimeDependence.h"
+#include "swift/AST/SubstitutionMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace swift {
 
@@ -109,38 +111,45 @@ case TypeKind::Id:
 #define TYPE(Id, Parent)
 #include "swift/AST/TypeNodes.def"
     case TypeKind::Error:
-    case TypeKind::Unresolved:
     case TypeKind::TypeVariable:
     case TypeKind::Placeholder:
+    case TypeKind::Hole:
     case TypeKind::SILToken:
     case TypeKind::Module:
     case TypeKind::BuiltinTuple:
     case TypeKind::Integer:
       return t;
 
+    // TODO: Transform the parent and rebuild the type to support hidden
+    // generic types.
+    case TypeKind::Hidden:
+      return t;
+
+    case TypeKind::Join:
+    case TypeKind::Meet:
+      return t;
+
+    // BuiltinGenericType subclasses
+    case TypeKind::BuiltinBorrow:
     case TypeKind::BuiltinFixedArray: {
-      auto bfaTy = cast<BuiltinFixedArrayType>(base);
-      
-      Type transSize = doIt(bfaTy->getSize(),
-                            TypePosition::Invariant);
-      if (!transSize) {
-        return Type();
+      auto bgaTy = cast<BuiltinGenericType>(base);
+
+      llvm::SmallVector<Type, 2> transReplacements;
+
+      for (auto t : bgaTy->getSubstitutions().getReplacementTypes()) {
+        Type transTy = doIt(t, TypePosition::Invariant);
+        if (!transTy) {
+          return Type();
+        }
+        transReplacements.push_back(transTy);
       }
-      
-      Type transElement = doIt(bfaTy->getElementType(),
-                               TypePosition::Invariant);
-      if (!transElement) {
-        return Type();
-      }
-      
-      CanType canTransSize = transSize->getCanonicalType();
-      CanType canTransElement = transElement->getCanonicalType();
-      if (canTransSize != bfaTy->getSize()
-          || canTransElement != bfaTy->getElementType()) {
-        return BuiltinFixedArrayType::get(canTransSize, canTransElement);
-      }
-      
-      return bfaTy;
+
+      // TODO: translate conformances. No builtin types yet have conformance
+      // requirements in their generic signatures.
+      auto transSubs = SubstitutionMap::get(bgaTy->getGenericSignature(),
+                                            transReplacements,
+                                            ArrayRef<ProtocolConformanceRef>{});
+      return bgaTy->getWithSubstitutions(transSubs);
     }
 
     case TypeKind::PrimaryArchetype:
@@ -176,7 +185,7 @@ case TypeKind::Id:
       auto genericSig = env->getGenericSignature();
       auto existentialTy = env->getOpenedExistentialType();
       auto subMap = env->getOuterSubstitutions();
-      auto uuid = env->getOpenedExistentialUUID();
+      auto id = env->getOpenedExistentialID();
 
       auto newSubMap = asDerived().transformSubstitutionMap(subMap);
       if (newSubMap == subMap)
@@ -185,8 +194,8 @@ case TypeKind::Id:
         return Type();
 
       auto *newEnv = GenericEnvironment::forOpenedExistential(
-          genericSig, existentialTy, newSubMap, uuid);
-      return newEnv->mapTypeIntoContext(local->getInterfaceType());
+          genericSig, existentialTy, newSubMap, id);
+      return newEnv->mapTypeIntoEnvironment(local->getInterfaceType());
     }
 
     case TypeKind::ElementArchetype: {
@@ -207,16 +216,52 @@ case TypeKind::Id:
     case TypeKind::Class:
     case TypeKind::Protocol: {
       auto nominalTy = cast<NominalType>(base);
+      SmallVector<Type, 4> substArgs;
+      bool anyChanged = false;
+      Type substParentTy;
+
       if (auto parentTy = nominalTy->getParent()) {
-        parentTy = doIt(parentTy, pos);
-        if (!parentTy)
+        substParentTy = doIt(parentTy, pos);
+        if (!substParentTy)
           return Type();
 
-        if (parentTy.getPointer() == nominalTy->getParent().getPointer())
-          return t;
-
-        return NominalType::get(nominalTy->getDecl(), parentTy, ctx);
+        if (substParentTy.getPointer() != parentTy.getPointer())
+          anyChanged = true;
       }
+
+      const auto transformGenArg = [&](Type arg, TypePosition p) -> bool {
+        Type substArg = doIt(arg, p);
+        if (!substArg)
+          return true;
+        substArgs.push_back(substArg);
+        if (substArg.getPointer() != arg.getPointer())
+          anyChanged = true;
+
+        return false;
+      };
+
+      if (nominalTy->isArray() || nominalTy->isOptional()) {
+        // Swift.Array preserves variance in its 'Element' type.
+        // Swift.Optional preserves variance in its 'Wrapped' type.
+        if (transformGenArg(nominalTy->getGenericArgs().front(), pos))
+          return Type();
+      } else if (nominalTy->isDictionary()) {
+        // Swift.Dictionary preserves variance in its 'Value' type,
+        // but not its 'Key' type.
+        if (transformGenArg(nominalTy->getGenericArgs().front(),
+                            TypePosition::Invariant) ||
+            transformGenArg(nominalTy->getGenericArgs().back(), pos))
+          return Type();
+      } else {
+        for (auto arg : nominalTy->getGenericArgs()) {
+          if (transformGenArg(arg, TypePosition::Invariant))
+            return Type();
+        }
+      }
+
+      if (anyChanged)
+        return NominalType::get(nominalTy->getDecl(), substParentTy,
+                                substArgs, ctx, nominalTy->getScopeArgs());
 
       return t;
     }
@@ -413,57 +458,6 @@ case TypeKind::Id:
       return t;
     }
 
-    case TypeKind::BoundGenericClass:
-    case TypeKind::BoundGenericEnum:
-    case TypeKind::BoundGenericStruct: {
-      auto bound = cast<BoundGenericType>(base);
-      SmallVector<Type, 4> substArgs;
-      bool anyChanged = false;
-      Type substParentTy;
-      if (auto parentTy = bound->getParent()) {
-        substParentTy = doIt(parentTy, pos);
-        if (!substParentTy)
-          return Type();
-
-        if (substParentTy.getPointer() != parentTy.getPointer())
-          anyChanged = true;
-      }
-
-      const auto transformGenArg = [&](Type arg, TypePosition p) -> bool {
-        Type substArg = doIt(arg, p);
-        if (!substArg)
-          return true;
-        substArgs.push_back(substArg);
-        if (substArg.getPointer() != arg.getPointer())
-          anyChanged = true;
-
-        return false;
-      };
-
-      if (bound->isArray() || bound->isOptional()) {
-        // Swift.Array preserves variance in its 'Value' type.
-        // Swift.Optional preserves variance in its 'Wrapped' type.
-        if (transformGenArg(bound->getGenericArgs().front(), pos))
-          return Type();
-      } else if (bound->isDictionary()) {
-        // Swift.Dictionary preserves variance in its 'Element' type.
-        if (transformGenArg(bound->getGenericArgs().front(),
-                            TypePosition::Invariant) ||
-            transformGenArg(bound->getGenericArgs().back(), pos))
-          return Type();
-      } else {
-        for (auto arg : bound->getGenericArgs()) {
-          if (transformGenArg(arg, TypePosition::Invariant))
-            return Type();
-        }
-      }
-
-      if (!anyChanged)
-        return t;
-
-      return BoundGenericType::get(bound->getDecl(), substParentTy, substArgs);
-    }
-
     case TypeKind::ExistentialMetatype: {
       auto meta = cast<ExistentialMetatypeType>(base);
       auto instanceTy = doIt(meta->getInstanceType(), pos);
@@ -518,7 +512,7 @@ case TypeKind::Id:
         if (!newParentType) return newUnderlyingTy;
       }
 
-      if (newParentType && newParentType->isExistentialType())
+      if (newParentType && !TypeAliasType::isValidParent(newParentType))
         return newUnderlyingTy;
 
       RecursiveTypeProperties substProps;
@@ -763,16 +757,17 @@ case TypeKind::Id:
       if (!anyChanged)
         return t;
 
-      if (asDerived().shouldUnwrapVanishingTuples()) {
-        // Handle vanishing tuples -- If the transform would yield a singleton
-        // tuple, and we didn't start with one, flatten to produce the
-        // element type.
-        if (elements.size() == 1 &&
-            !elements[0].getType()->is<PackExpansionType>() &&
-            !(tuple->getNumElements() == 1 &&
-              !tuple->getElementType(0)->is<PackExpansionType>())) {
-          return elements[0].getType();
-        }
+      // Handle vanishing tuples -- If the transform would yield a singleton
+      // tuple, and we didn't start with one, flatten to produce the
+      // element type. Avoid flattening if we have a type variable singeton,
+      // since it could be subtituted with a pack, TypeSimplifier handles the
+      // flattening in this case.
+      if (elements.size() == 1 &&
+          !elements[0].getType()->is<PackExpansionType>() &&
+          !elements[0].getType()->is<TypeVariableType>() &&
+          !(tuple->getNumElements() == 1 &&
+            !tuple->getElementType(0)->is<PackExpansionType>())) {
+        return elements[0].getType();
       }
 
       return TupleType::get(elements, ctx);
@@ -797,6 +792,7 @@ case TypeKind::Id:
         auto label = param.getLabel();
         auto flags = param.getParameterFlags();
         auto internalLabel = param.getInternalLabel();
+        auto accessScope = param.getAccessScope();
 
         TypePosition paramPos = pos.flipped();
         if (param.isInOut())
@@ -824,15 +820,44 @@ case TypeKind::Id:
           for (auto substEltType : substPack->getElementTypes()) {
             if (first) {
               substParams.emplace_back(substEltType, label, flags,
-                                       internalLabel);
+                                       internalLabel, accessScope);
               first = false;
             } else {
               substParams.emplace_back(substEltType, Identifier(), flags,
-                                       Identifier());
+                                       Identifier(), accessScope);
             }
           }
         } else {
-          substParams.emplace_back(substType, label, flags, internalLabel);
+          substParams.emplace_back(substType, label, flags, internalLabel,
+                                   accessScope);
+        }
+      }
+
+      // Transform function yield types.
+      SmallVector<AnyFunctionType::Yield, 8> substYields;
+      for (auto yield : function->getYields()) {
+        auto type = yield.getType();
+        auto flags = yield.getFlags();
+
+        Type substType = doIt(type, pos);
+        if (!substType)
+          return Type();
+
+        if (type.getPointer() != substType.getPointer())
+          isUnchanged = false;
+
+        // TODO: Verify logic here
+        if (substType->is<InOutType>()) {
+          substType = substType->getInOutObjectType();
+          flags = flags.withInOut(true);
+        }
+
+        if (auto substPack = getTransformedPack(substType)) {
+          for (auto substEltType : substPack->getElementTypes()) {
+            substYields.emplace_back(substEltType, flags);
+          }
+        } else {
+          substYields.emplace_back(substType, flags);
         }
       }
 
@@ -886,6 +911,19 @@ case TypeKind::Id:
 
           extInfo = extInfo->withGlobalActor(globalActorType);
         }
+
+        // Transform the types that properties of the function depend on.
+        for (auto dependentType : origExtInfo.getTypeDependencies()) {
+          auto kind = dependentType.getInt();
+          auto builder = extInfo->intoBuilder();
+          Type newDependentType = asDerived().transformTypeDependency(
+              kind, dependentType.getPointer(), builder);
+          if (newDependentType.getPointer() == dependentType.getPointer())
+            continue;
+
+          extInfo = builder.withTypeDependency(kind, newDependentType).build();
+          isUnchanged = false;
+        }
       }
 
       if (auto genericFnType = dyn_cast<GenericFunctionType>(base)) {
@@ -901,8 +939,8 @@ case TypeKind::Id:
         if (isUnchanged) return t;
 
         auto genericSig = genericFnType->getGenericSignature();
-        return GenericFunctionType::get(
-            genericSig, substParams, resultTy, extInfo);
+        return GenericFunctionType::get(genericSig, substParams, substYields,
+                                        resultTy, extInfo);
       }
       
       if (isUnchanged) {
@@ -945,7 +983,7 @@ case TypeKind::Id:
         }
       }
 
-      return FunctionType::get(substParams, resultTy, extInfo);
+      return FunctionType::get(substParams, substYields, resultTy, extInfo);
     }
 
     case TypeKind::ArraySlice: {
@@ -1140,9 +1178,15 @@ case TypeKind::Id:
     return SubstitutionMap::get(sig, newSubs, LookUpConformanceInModule());
   }
 
-  bool shouldUnwrapVanishingTuples() const { return true; }
-
   bool shouldDesugarTypeAliases() const { return false; }
+
+  /// Transforms the type that \p kind of a function type depends on. Returns
+  /// the new dependent type, or a null type if the dependence is resolved, in
+  /// which case the property it determines must be set in \p extInfo.
+  Type transformTypeDependency(TypeDependenceKind kind, Type ty,
+                               ASTExtInfoBuilder &extInfo) {
+    return ty;
+  }
 
   CanType transformSILField(CanType fieldTy, TypePosition pos) {
     return doIt(fieldTy, pos)->getCanonicalType();

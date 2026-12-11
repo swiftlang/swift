@@ -224,21 +224,21 @@ private:
   template <typename T>
   T *getNodeAs(ASTNodeTy Node) const {
     using base = typename base_type<T>::type*;
-    return dyn_cast_or_null<T>(Node.getPointer().dyn_cast<base>());
+    return dyn_cast_or_null<T>(dyn_cast_if_present<base>(Node.getPointer()));
   }
 
   template <typename T>
   bool isNode(ASTNodeTy Node) const {
     assert(isASTNode());
     ASTNodeTy primaryNd = getPrimaryASTNode();
-    if (primaryNd.getPointer().is<typename base_type<T>::type*>())
-      return isa<T>(Node.getPointer().get<typename base_type<T>::type*>());
+    if (isa<typename base_type<T>::type *>(primaryNd.getPointer()))
+      return isa<T>(cast<typename base_type<T>::type *>(Node.getPointer()));
     return false;
   }
 
   template <typename T>
   T *castNodeTo(ASTNodeTy Node) const {
-    return cast<T>(Node.getPointer().get<typename base_type<T>::type*>());
+    return cast<T>(cast<typename base_type<T>::type *>(Node.getPointer()));
   }
 
   SourceLoc getSourceLoc(ASTNodeTy N) const;
@@ -438,13 +438,13 @@ public:
     // remove the bit stolen by ASTNodeTy from the underlying ASTNode pointer.
     auto primaryNode = getPrimaryASTNode().getPointer();
 
-    if (auto *stmt = primaryNode.dyn_cast<Stmt *>())
+    if (auto *stmt = dyn_cast_if_present<Stmt *>(primaryNode))
       return {stmt};
-    if (auto *expr = primaryNode.dyn_cast<Expr *>())
+    if (auto *expr = dyn_cast_if_present<Expr *>(primaryNode))
       return {expr};
-    if (auto *decl = primaryNode.dyn_cast<Decl *>())
+    if (auto *decl = dyn_cast_if_present<Decl *>(primaryNode))
       return {decl};
-    if (auto *pattern = primaryNode.dyn_cast<Pattern *>())
+    if (auto *pattern = dyn_cast_if_present<Pattern *>(primaryNode))
       return {pattern};
 
     return ASTNode();
@@ -502,6 +502,8 @@ public:
       return false;
 
     if (isFilenameAndLocation()) {
+      if (R.isNull())
+        return false;
       assert(R.isFilenameAndLocation());
       return *getFilenameAndLocation() == *R.getFilenameAndLocation();
     }

@@ -16,6 +16,8 @@
 
 #include "swift/AST/SwiftNameTranslation.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/Attr.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/LazyResolver.h"
@@ -23,11 +25,11 @@
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/StringExtras.h"
 
 #include "clang/AST/DeclObjC.h"
-#include "llvm/ADT/SmallString.h"
+#include "clang/Basic/Module.h"
+#include "llvm/ADT/STLExtras.h"
 #include <optional>
 
 using namespace swift;
@@ -37,9 +39,8 @@ getNameForObjC(const ValueDecl *VD, CustomNamesOnly_t customNamesOnly) {
   assert(isa<ClassDecl>(VD) || isa<ProtocolDecl>(VD) || isa<StructDecl>(VD) ||
          isa<EnumDecl>(VD) || isa<EnumElementDecl>(VD) ||
          isa<TypeAliasDecl>(VD));
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getNameForObjC(abiRole.getCounterpart(), customNamesOnly);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return getNameForObjC(api, customNamesOnly);
 
   if (auto objc = VD->getAttrs().getAttribute<ObjCAttr>()) {
     if (auto name = objc->getName()) {
@@ -48,15 +49,25 @@ getNameForObjC(const ValueDecl *VD, CustomNamesOnly_t customNamesOnly) {
     }
   }
 
+  if (auto cdeclAttr = VD->getAttrs().getAttribute<CDeclAttr>())
+    if (!customNamesOnly || !cdeclAttr->Name.empty())
+      return VD->getCDeclName();
+
   if (customNamesOnly)
     return StringRef();
 
   if (auto clangDecl = dyn_cast_or_null<clang::NamedDecl>(VD->getClangDecl())) {
     if (const clang::IdentifierInfo *II = clangDecl->getIdentifier())
       return II->getName();
-    if (auto *anonDecl = dyn_cast<clang::TagDecl>(clangDecl))
+    if (auto *anonDecl = dyn_cast<clang::TagDecl>(clangDecl)) {
       if (auto *anonTypedef = anonDecl->getTypedefNameForAnonDecl())
         return anonTypedef->getIdentifier()->getName();
+      if (auto *cfOptionsTy =
+              VD->getASTContext()
+                  .getClangModuleLoader()
+                  ->getTypeDefForCXXCFOptionsDefinition(anonDecl))
+        return cfOptionsTy->getDecl()->getName();
+    }
   }
 
   return VD->getBaseIdentifier().str();
@@ -67,9 +78,8 @@ getErrorDomainStringForObjC(const EnumDecl *ED) {
   // Should have already been diagnosed as diag::objc_enum_generic.
   assert(!ED->isGenericContext() && "Trying to bridge generic enum error to Obj-C");
 
-  auto abiRole = ABIRoleInfo(ED);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getErrorDomainStringForObjC(abiRole.getCounterpart());
+  if (auto *api = ABIRoleInfo(ED).getAPICounterpart())
+    return getErrorDomainStringForObjC(api);
 
   SmallVector<const NominalTypeDecl *, 4> outerTypes;
   for (const NominalTypeDecl * D = ED;
@@ -94,10 +104,8 @@ getErrorDomainStringForObjC(const EnumDecl *ED) {
 bool swift::objc_translation::
 printSwiftEnumElemNameInObjC(const EnumElementDecl *EL, llvm::raw_ostream &OS,
                              Identifier PreferredName) {
-  auto abiRole = ABIRoleInfo(EL);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return printSwiftEnumElemNameInObjC(abiRole.getCounterpart(), OS,
-                                        PreferredName);
+  if (auto *api = ABIRoleInfo(EL).getAPICounterpart())
+    return printSwiftEnumElemNameInObjC(api, OS, PreferredName);
 
   StringRef ElemName = getNameForObjC(EL, CustomNamesOnly);
   if (!ElemName.empty()) {
@@ -117,9 +125,8 @@ printSwiftEnumElemNameInObjC(const EnumElementDecl *EL, llvm::raw_ostream &OS,
 
 std::pair<Identifier, ObjCSelector> swift::objc_translation::
 getObjCNameForSwiftDecl(const ValueDecl *VD, DeclName PreferredName){
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getObjCNameForSwiftDecl(abiRole.getCounterpart(), PreferredName);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return getObjCNameForSwiftDecl(api, PreferredName);
 
   ASTContext &Ctx = VD->getASTContext();
   Identifier BaseName;
@@ -174,9 +181,8 @@ isVisibleToObjC(const ValueDecl *VD, AccessLevel minRequiredAccess,
 StringRef
 swift::cxx_translation::getNameForCxx(const ValueDecl *VD,
                                       CustomNamesOnly_t customNamesOnly) {
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getNameForCxx(abiRole.getCounterpart(), customNamesOnly);
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return getNameForCxx(api, customNamesOnly);
 
   ASTContext& ctx = VD->getASTContext();
 
@@ -192,7 +198,25 @@ swift::cxx_translation::getNameForCxx(const ValueDecl *VD,
     return "init";
 
   if (VD->isOperator()) {
-    std::string name = ("operator" + VD->getBaseIdentifier().str()).str();
+    auto funcDecl = cast<FuncDecl>(VD);
+    // Swift allows custom operator spelling, but C++ doesn't. Make sure the
+    // operator we are emitting is valid in C++.
+    StringRef swiftSpelling = funcDecl->getBaseIdentifier().str();
+    bool swiftUnaryOperator = funcDecl->isUnaryOperator();
+    bool swiftBinaryOperator = funcDecl->isBinaryOperator();
+
+    bool isValidCxxOperator = llvm::StringSwitch<bool>(swiftSpelling)
+#define OVERLOADED_OPERATOR(Name, Spelling, Token, Unary, Binary, MemberOnly)  \
+      .Case(Spelling,                                                          \
+            (Unary && swiftUnaryOperator || Binary && swiftBinaryOperator))
+#include "clang/Basic/OperatorKinds.def"
+#undef OVERLOADED_OPERATOR
+      .Default(false);
+
+    if (!isValidCxxOperator)
+      return StringRef();
+
+    std::string name = ("operator" + swiftSpelling).str();
     return ctx.getIdentifier(name).str();
   }
 
@@ -220,33 +244,98 @@ swift::cxx_translation::getNameForCxx(const ValueDecl *VD,
       auto r = ctx.getIdentifier(os.str());
       return r.str();
     }
-
-    // FIXME: String.Index should be exposed as String::Index, not
-    // _String_Index.
-    if (VD->getBaseIdentifier().str() == "Index") {
-      return "String_Index";
-    }
   }
 
   return VD->getBaseIdentifier().str();
 }
 
+namespace {
+struct ObjCTypeWalker : TypeWalker {
+  bool hadObjCType = false;
+  const ASTContext &ctx;
+  ObjCTypeWalker(const ASTContext &ctx) : ctx(ctx) {}
+  Action walkToTypePre(Type ty) override {
+    if (auto *nominal = ty->getNominalDecl()) {
+      if (auto clangDecl = nominal->getClangDecl()) {
+        if (cxx_translation::isObjCxxOnly(clangDecl, ctx)) {
+          hadObjCType = true;
+          return Action::Stop;
+        }
+      }
+    }
+    return Action::Continue;
+  }
+};
+} // namespace
+
+bool swift::cxx_translation::isObjCxxOnly(const ValueDecl *VD) {
+  ObjCTypeWalker walker{VD->getASTContext()};
+  VD->getInterfaceType().walk(walker);
+  return walker.hadObjCType;
+}
+
+bool swift::cxx_translation::isObjCxxOnly(const clang::Decl *D,
+                                          const ASTContext &ctx) {
+  // Check if this is decl can only be referred to from Objective-C.
+  if (isa<clang::ObjCInterfaceDecl>(D))
+    return true;
+
+  // By default, we import all modules in Obj-C++ mode, so there is no robust
+  // way to tell if something is coming from an Obj-C module. Use the
+  // requirements and the language options to check if we should actually
+  // consider the module to have ObjC constructs.
+  const auto &langOpts = D->getASTContext().getLangOpts();
+  // TODO: have a reasonable guess for headers specified via
+  // `-import-objc-header`.
+  if (!D->hasOwningModule())
+    return false;
+  auto clangModule = D->getOwningModule()->getTopLevelModule();
+  bool requiresObjC = false;
+  for (auto req : clangModule->Requirements)
+    if (req.RequiredState && req.FeatureName == "objc")
+      requiresObjC = true;
+  return langOpts.ObjC &&
+         (requiresObjC ||
+          llvm::any_of(ctx.LangOpts.ModulesRequiringObjC,
+                       [clangModule](StringRef moduleName) {
+                         return clangModule->getFullModuleName() == moduleName;
+                       }));
+}
+
+bool swift::cxx_translation::isNoncopyableValueTypeExposableToCxx(
+    const NominalTypeDecl *typeDecl) {
+  // A noncopyable type imported from C/C++ is exposed back as itself.
+  if (typeDecl->hasClangNode())
+    return false;
+  if (!typeDecl->getASTContext().LangOpts.hasFeature(
+          Feature::GenerateBindingsForNoncopyableTypesInCXX))
+    return false;
+  if (!isa<StructDecl>(typeDecl) && !isa<EnumDecl>(typeDecl))
+    return false;
+  // A conditionally copyable type would need its C++ copy operations deleted
+  // per specialization, so only an always-noncopyable type qualifies.
+  if (typeDecl->canBeCopyable() != TypeDecl::CanBeInvertible::Never)
+    return false;
+  return !typeDecl->isGenericContext();
+}
+
+bool swift::cxx_translation::isNoncopyableValueTypeExposableToCxx(Type type) {
+  const auto *nominal = type->getNominalDecl();
+  return nominal && isNoncopyableValueTypeExposableToCxx(nominal);
+}
+
 swift::cxx_translation::DeclRepresentation
 swift::cxx_translation::getDeclRepresentation(
-    const ValueDecl *VD,
-    std::optional<std::function<bool(const NominalTypeDecl *)>> isZeroSized) {
-  auto abiRole = ABIRoleInfo(VD);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart())
-    return getDeclRepresentation(abiRole.getCounterpart(), isZeroSized);
+    const ValueDecl *VD, NominalTypeLayoutQueries *layoutQueries) {
+  if (auto *api = ABIRoleInfo(VD).getAPICounterpart())
+    return getDeclRepresentation(api, layoutQueries);
 
   if (getActorIsolation(const_cast<ValueDecl *>(VD)).isActorIsolated())
     return {Unsupported, UnrepresentableIsolatedInActor};
   if (isa<MacroDecl>(VD))
     return {Unsupported, UnrepresentableMacro};
-  GenericSignature genericSignature;
-  // Don't expose @_alwaysEmitIntoClient decls as they require their
-  // bodies to be emitted into client.
-  if (VD->getAttrs().hasAttribute<AlwaysEmitIntoClientAttr>())
+  // Don't expose decls with definitions that are emitted into the client.
+  if (VD->isAlwaysEmittedIntoClient())
     return {Unsupported, UnrepresentableRequiresClientEmission};
   if (auto *AFD = dyn_cast<AbstractFunctionDecl>(VD)) {
     if (AFD->hasAsync())
@@ -255,8 +344,6 @@ swift::cxx_translation::getDeclRepresentation(
         !AFD->getASTContext().LangOpts.hasFeature(
             Feature::GenerateBindingsForThrowingFunctionsInCXX))
       return {Unsupported, UnrepresentableThrows};
-    if (AFD->isGeneric())
-      genericSignature = AFD->getGenericSignature();
   }
   if (const auto *typeDecl = dyn_cast<NominalTypeDecl>(VD)) {
     if (isa<ProtocolDecl>(typeDecl)) {
@@ -264,17 +351,26 @@ swift::cxx_translation::getDeclRepresentation(
         return {ObjCxxOnly, std::nullopt};
       return {Unsupported, UnrepresentableProtocol};
     }
-    // Swift's consume semantics are not yet supported in C++.
-    if (!typeDecl->canBeCopyable())
+    // A noncopyable type is exposed as a move-only C++ class. One imported from
+    // C/C++ is exposed back as itself, as C++ already knows how to handle it.
+    if (!typeDecl->canBeCopyable() && !typeDecl->hasClangNode() &&
+        !isNoncopyableValueTypeExposableToCxx(typeDecl))
       return {Unsupported, UnrepresentableMoveOnly};
     if (isa<ClassDecl>(VD) && VD->isObjC())
       return {Unsupported, UnrepresentableObjC};
-    if (typeDecl->isGeneric()) {
-      if (isa<ClassDecl>(VD))
-        return {Unsupported, UnrepresentableGeneric};
-      genericSignature = typeDecl->getGenericSignature();
+    if (isa<ClassDecl>(VD) && typeDecl->isGenericContext())
+      return {Unsupported, UnrepresentableGeneric};
+    // The C++ class for a Swift class derives from the C++ class of its
+    // superclass, which can't be emitted if the superclass is generic.
+    if (const auto classDecl = dyn_cast<ClassDecl>(typeDecl)) {
+      for (auto base = classDecl->getSuperclassDecl(); base;
+           base = base->getSuperclassDecl()) {
+        if (!base->hasClangNode() && base->isGenericContext())
+          return {Unsupported, UnrepresentableGenericSuperclass};
+      }
     }
-    if (!isa<ClassDecl>(typeDecl) && isZeroSized && (*isZeroSized)(typeDecl))
+    if (!isa<ClassDecl>(typeDecl) && layoutQueries &&
+        layoutQueries->isZeroSized(typeDecl))
       return {Unsupported, UnrepresentableZeroSizedValueType};
   }
   if (const auto *varDecl = dyn_cast<VarDecl>(VD)) {
@@ -302,7 +398,7 @@ swift::cxx_translation::getDeclRepresentation(
           for (const auto *param : *params) {
             auto paramType = param->getInterfaceType();
             if (!paramType->is<GenericTypeParamType>()) {
-              auto *nominal = paramType->getNominalOrBoundGenericNominal();
+              auto *nominal = paramType->getNominalDecl();
               if (!nominal || isa<ProtocolDecl>(nominal))
                 return {Unsupported, UnrepresentableEnumCaseType};
             }
@@ -312,10 +408,16 @@ swift::cxx_translation::getDeclRepresentation(
     }
   }
 
-  // Generic requirements are not yet supported in C++.
-  if (!isExposableToCxx(genericSignature)) {
+  // Generic requirements are not yet supported in C++. This includes the
+  // requirements of the context, e.g. a contextual `where` clause or a
+  // constrained extension, not just those of the decl's own parameters.
+  if (!isExposableToCxx(
+          VD->getInnermostDeclContext()->getGenericSignatureOfContext())) {
     return {Unsupported, UnrepresentableGenericRequirements};
   }
+
+  if (isObjCxxOnly(VD))
+    return {ObjCxxOnly, std::nullopt};
 
   return {Representable, std::nullopt};
 }
@@ -339,10 +441,57 @@ bool swift::cxx_translation::isVisibleToCxx(const ValueDecl *VD,
   return false;
 }
 
+swift::cxx_translation::CxxExposure
+swift::cxx_translation::getCxxExposure(const ValueDecl *VD) {
+  auto exposure = CxxExposure::Unannotated;
+  for (; VD; VD = VD->getDeclContext()->getSelfNominalTypeDecl()) {
+    for (const auto *attr : VD->getAttrs().getAttributes<ExposeAttr>()) {
+      switch (attr->getExposureKind()) {
+      case ExposureKind::Cxx:
+        exposure = CxxExposure::Exposed;
+        break;
+      case ExposureKind::NotCxx:
+        return CxxExposure::NotExposed;
+      case ExposureKind::Wasm:
+        break;
+      }
+    }
+  }
+  return exposure;
+}
+
+bool swift::cxx_translation::mayBePrintedInCxxHeader(
+    const ValueDecl *VD, AccessLevel minRequiredAccess,
+    bool requiresExposeAttr) {
+  // Accessors are printed together with their storage.
+  if (auto *accessor = dyn_cast<AccessorDecl>(VD))
+    VD = accessor->getStorage();
+
+  auto exposure = getCxxExposure(VD);
+  if (exposure == CxxExposure::NotExposed)
+    return false;
+  if (requiresExposeAttr && exposure != CxxExposure::Exposed)
+    return false;
+
+  // A member is only printed as part of its enclosing type.
+  for (; VD; VD = VD->getDeclContext()->getSelfNominalTypeDecl()) {
+    if (!isVisibleToCxx(VD, minRequiredAccess) ||
+        !isExposableToCxx(VD, /*layoutQueries=*/nullptr))
+      return false;
+  }
+  return true;
+}
+
 bool swift::cxx_translation::isExposableToCxx(GenericSignature genericSig) {
   // If there's no generic signature, it's fine.
   if (!genericSig)
     return true;
+
+  // Parameter packs and value generic parameters have no requirements, but
+  // are not supported yet either.
+  for (auto *param : genericSig.getGenericParams())
+    if (param->isParameterPack() || param->isValue())
+      return false;
 
   // FIXME: This should use getRequirements() and actually
   // support arbitrary requirements. We don't really want
@@ -376,6 +525,9 @@ bool swift::cxx_translation::isExposableToCxx(GenericSignature genericSig) {
 
     case InvertibleProtocolKind::Escapable:
       continue;
+
+    case InvertibleProtocolKind::Deinitable:
+      break;
     }
 
     return false;
@@ -398,6 +550,8 @@ swift::cxx_translation::diagnoseRepresenationError(RepresentationError error,
     return Diagnostic(diag::expose_unsupported_client_emission_to_cxx, vd);
   case UnrepresentableGeneric:
     return Diagnostic(diag::expose_generic_decl_to_cxx, vd);
+  case UnrepresentableGenericSuperclass:
+    return Diagnostic(diag::expose_generic_superclass_to_cxx, vd);
   case UnrepresentableGenericRequirements:
     return Diagnostic(diag::expose_generic_requirement_to_cxx, vd);
   case UnrepresentableThrows:
@@ -417,4 +571,5 @@ swift::cxx_translation::diagnoseRepresenationError(RepresentationError error,
   case UnrepresentableZeroSizedValueType:
     return Diagnostic(diag::expose_zero_size_to_cxx, vd);
   }
+  llvm_unreachable("covered switch");
 }

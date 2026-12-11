@@ -28,15 +28,13 @@
 #include "clang/Serialization/ModuleFileExtension.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/TinyPtrVector.h"
-#include "llvm/Support/Compiler.h"
-#include <functional>
 #include <optional>
 #include <utility>
+#include "llvm/ADT/TinyPtrVector.h"
 
 namespace llvm {
 class BitstreamWriter;
-}
+} // namespace llvm
 
 namespace clang {
 class NamedDecl;
@@ -45,7 +43,7 @@ class MacroInfo;
 class ModuleMacro;
 class ObjCCategoryDecl;
 class TypedefNameDecl;
-}
+} // namespace clang
 
 namespace swift {
 
@@ -105,9 +103,8 @@ struct SerializedSwiftName {
     if (Kind == DeclBaseName::Kind::Normal) {
       assert(RHS.Kind == DeclBaseName::Kind::Normal);
       return Name == RHS.Name;
-    } else {
-      return true;
     }
+    return true;
   }
 };
 
@@ -120,18 +117,11 @@ using swift::SerializedSwiftName;
 // Inherit the DenseMapInfo from StringRef but add a few special cases for
 // special names
 template<> struct DenseMapInfo<SerializedSwiftName> {
-  static SerializedSwiftName getEmptyKey() {
-    return SerializedSwiftName(DenseMapInfo<StringRef>::getEmptyKey());
-  }
-  static SerializedSwiftName getTombstoneKey() {
-    return SerializedSwiftName(DenseMapInfo<StringRef>::getTombstoneKey());
-  }
   static unsigned getHashValue(SerializedSwiftName Val) {
     if (Val.Kind == swift::DeclBaseName::Kind::Normal) {
       return DenseMapInfo<StringRef>::getHashValue(Val.Name);
-    } else {
-      return (unsigned)Val.Kind;
     }
+    return (unsigned)Val.Kind;
   }
   static bool isEqual(SerializedSwiftName LHS, SerializedSwiftName RHS) {
     if (LHS.Kind != RHS.Kind)
@@ -140,9 +130,8 @@ template<> struct DenseMapInfo<SerializedSwiftName> {
     if (LHS.Kind == swift::DeclBaseName::Kind::Normal) {
       assert(RHS.Kind == swift::DeclBaseName::Kind::Normal);
       return DenseMapInfo<StringRef>::isEqual(LHS.Name, RHS.Name);
-    } else {
-      return LHS.Kind == RHS.Kind;
     }
+    return true;
   }
 };
 
@@ -283,7 +272,7 @@ const uint16_t SWIFT_LOOKUP_TABLE_VERSION_MAJOR = 1;
 /// Lookup table minor version number.
 ///
 /// When the format changes IN ANY WAY, this number should be incremented.
-const uint16_t SWIFT_LOOKUP_TABLE_VERSION_MINOR = 20; // 64-bit clang serialization IDs
+const uint16_t SWIFT_LOOKUP_TABLE_VERSION_MINOR = 27; // swift_name on function templates
 
 /// A lookup table that maps Swift names to the set of Clang
 /// declarations with that particular name.
@@ -317,13 +306,12 @@ public:
   static bool contextRequiresName(ContextKind kind);
 
   /// A single entry referencing either a named declaration or a macro.
-  typedef llvm::PointerUnion<clang::NamedDecl *, clang::MacroInfo *,
-                             clang::ModuleMacro *>
-    SingleEntry;
+  using SingleEntry = llvm::PointerUnion<clang::NamedDecl *, clang::MacroInfo *,
+                                         clang::ModuleMacro *>;
 
   /// A stored version of the context of an entity, which is Clang
   /// ASTContext-independent.
-  typedef std::pair<ContextKind, StringRef> StoredContext;
+  using StoredContext = std::pair<ContextKind, StringRef>;
 
   /// Much like \c SingleEntry , this type references either a named
   /// declaration or a macro. However, it may reference it by either a direct
@@ -497,6 +485,9 @@ private:
   /// The reader responsible for lazily loading the contents of this table.
   SwiftLookupTableReader *Reader;
 
+  /// Owns the stats reporter used for build/lookup instrumentation.
+  ASTContext &SwiftCtx;
+
   /// Entries whose effective contexts could not be resolved, and
   /// therefore will need to be added later.
   SmallVector<std::tuple<DeclName, SingleEntry, EffectiveClangContext>, 4>
@@ -519,11 +510,24 @@ private:
                      SmallVectorImpl<StoredSingleEntry> &entries);
 
 public:
-  explicit SwiftLookupTable(SwiftLookupTableReader *reader) : Reader(reader) { }
+  explicit SwiftLookupTable(SwiftLookupTableReader *reader,
+                            ASTContext &swiftCtx)
+      : Reader(reader), SwiftCtx(swiftCtx) {}
 
   /// Maps a stored declaration entry to an actual Clang declaration.
-  clang::NamedDecl *mapStoredDecl(StoredSingleEntry &entry);
+  clang::NamedDecl *mapStoredDecl(StoredSingleEntry &entry) {
+    assert(entry.isDeclEntry() && "Not a declaration entry");
+    if (entry.isASTNodeEntry())
+      return static_cast<clang::NamedDecl *>(entry.getASTNode());
+    return resolveStoredDecl(entry);
+  }
 
+private:
+  /// Deserializes the declaration for a serialization-ID entry, and updates
+  /// the entry to point at it.
+  clang::NamedDecl *resolveStoredDecl(StoredSingleEntry &entry);
+
+public:
   /// Maps a stored macro entry to an actual Clang macro.
   SingleEntry mapStoredMacro(StoredSingleEntry &entry,
                              bool assumeModule = false);
@@ -654,8 +658,12 @@ class NameImporter;
 
 /// Add the given named declaration as an entry to the given Swift name
 /// lookup table, including any of its child entries.
+///
+/// If \p includeNamespaceMembers is false and \p named is a namespace, only
+/// the namespace itself is added; its members are not walked.
 void addEntryToLookupTable(SwiftLookupTable &table, clang::NamedDecl *named,
-                           NameImporter &);
+                           NameImporter &,
+                           bool includeNamespaceMembers = true);
 
 /// Add the macros from the given Clang preprocessor to the given
 /// Swift name lookup table.
@@ -665,13 +673,13 @@ void addMacrosToLookupTable(SwiftLookupTable &table, NameImporter &);
 /// and emitting diagnostics if necessary.
 void finalizeLookupTable(SwiftLookupTable &table, NameImporter &,
                          ClangSourceBufferImporter &buffersForDiagnostics);
-}
-}
+} // namespace importer
+} // namespace swift
 
 namespace llvm {
 
 template <> struct DenseMapInfo<swift::SwiftLookupTable::ContextKind> {
-  typedef swift::SwiftLookupTable::ContextKind ContextKind;
+  using ContextKind = swift::SwiftLookupTable::ContextKind;
   static ContextKind getEmptyKey() {
     return static_cast<ContextKind>(0);
   }
@@ -686,6 +694,6 @@ template <> struct DenseMapInfo<swift::SwiftLookupTable::ContextKind> {
   }
 };
 
-}
+} // namespace llvm
 
 #endif // SWIFT_CLANGIMPORTER_SWIFTLOOKUPTABLE_H

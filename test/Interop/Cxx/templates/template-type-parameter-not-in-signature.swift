@@ -13,14 +13,19 @@ TemplateNotInSignatureTestSuite.test("Function with defaulted template type para
   let x: Int = multiTemplateTypeParamOneUsedInSignature(1, T: Int.self)
   expectEqual(x, 1)
   multiTemplateTypeParamNotUsedInSignatureWithUnrelatedParams(1, 1, T: Int32.self, U: Int.self)
+  expectEqual(multiTemplateTypeParamNotUsedInSignatureWithUnnamedParams(1, 1, T: Int32.self, U: Int.self), 7)
   let y: Int = templateTypeParamUsedInReturnType(10)
   expectEqual(y, 10)
 }
 
 TemplateNotInSignatureTestSuite.test("Instantiate the same function template twice.") {
   // Intentionally test the same thing twice.
-  templateTypeParamNotUsedInSignature(T: Int.self)
-  templateTypeParamNotUsedInSignature(T: Int.self)
+  let res1 = templateTypeParamNotUsedInSignature(T: Int.self)
+  expectFalse(res1)
+  let res2 = templateTypeParamNotUsedInSignature(T: Int.self)
+  expectFalse(res2)
+  let res3 = templateTypeParamNotUsedInSignature(T: Bool.self)
+  expectTrue(res3)
 }
 
 TemplateNotInSignatureTestSuite.test("Pointer types") {
@@ -32,6 +37,7 @@ TemplateNotInSignatureTestSuite.test("Pointer types") {
 TemplateNotInSignatureTestSuite.test("Member function templates") {
   let s = Struct()
   s.templateTypeParamNotUsedInSignature(T: Int.self)
+  expectEqual(s.templateTypeParamNotUsedInSignatureWithUnnamedParam(1, T: Int.self), 8)
   let x: Int = templateTypeParamUsedInReturnType(42)
   expectEqual(x, 42)
 }

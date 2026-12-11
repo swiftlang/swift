@@ -1,12 +1,5 @@
 // RUN: %empty-directory(%t)
-// RUN: %target-build-swift -no-emit-module-separately -emit-module-interface-path %t/Lib.swiftinterface -emit-module -o %t/unused.swiftmodule -enable-library-evolution -Xfrontend -enable-objc-interop -Xfrontend -disable-objc-attr-requires-foundation-module -swift-version 5 %S/Inputs/enums-layout-helper.swift -module-name Lib
-// RUN: %FileCheck -check-prefix CHECK -check-prefix CHECK-MULTI-FILE %S/Inputs/enums-layout-helper.swift < %t/Lib.swiftinterface
-// RUN: %target-swift-frontend -enable-objc-interop -compile-module-from-interface %t/Lib.swiftinterface -o  %t/compiled-from-interface.swiftmodule -module-name Lib
-// RUN: %target-swift-frontend -enable-objc-interop -O -emit-ir -primary-file %s -I %t -Xllvm -swiftmergefunc-threshold=0 | %FileCheck %s
-
-// Try again using a single-frontend build.
-// RUN: %empty-directory(%t)
-// RUN: %target-build-swift -whole-module-optimization -emit-module-interface-path %t/Lib.swiftinterface -emit-module -o %t/unused.swiftmodule -enable-library-evolution -Xfrontend -enable-objc-interop -Xfrontend -disable-objc-attr-requires-foundation-module -swift-version 5 %S/Inputs/enums-layout-helper.swift -module-name Lib
+// RUN: %target-build-swift -whole-module-optimization -emit-module-interface-path %t/Lib.swiftinterface -emit-module -o %t/unused.swiftmodule -enable-library-evolution -Xfrontend -enable-objc-interop -Xfrontend -disable-objc-attr-requires-foundation-module %S/Inputs/enums-layout-helper.swift -module-name Lib
 // RUN: %FileCheck -check-prefix CHECK -check-prefix CHECK-SINGLE-FRONTEND %S/Inputs/enums-layout-helper.swift < %t/Lib.swiftinterface
 // RUN: %target-swift-frontend -enable-objc-interop -compile-module-from-interface %t/Lib.swiftinterface -o  %t/compiled-from-interface.swiftmodule -module-name Lib
 // RUN: %target-swift-frontend -enable-objc-interop -O -emit-ir -primary-file %s -I %t -Xllvm -swiftmergefunc-threshold=0 | %FileCheck %s
@@ -68,7 +61,7 @@ func testFutureproofIndirectEnum() -> FutureproofIndirectEnum {
 func testFrozenIndirectEnum() -> FrozenIndirectEnum {
   // Whether this is "1" or "2" depends on whether the reserved ObjC tagged
   // pointer bit is the top or bottom bit on this platform.
-  // CHECK: ret i{{32|64}} {{1|2}}
+  // CHECK: ret ptr inttoptr (i{{32|64}} {{1|2}} to ptr)
   return .c
 }
 
@@ -86,6 +79,6 @@ func testFutureproofIndirectCaseEnum() -> FutureproofIndirectCaseEnum {
 func testFrozenIndirectCaseEnum() -> FrozenIndirectCaseEnum {
   // Whether this is "1" or "2" depends on whether the reserved ObjC tagged
   // pointer bit is the top or bottom bit on this platform.
-  // CHECK: ret i{{32|64}} {{1|2}}
+  // CHECK: ret ptr inttoptr (i{{32|64}} {{1|2}} to ptr)
   return .c
 }

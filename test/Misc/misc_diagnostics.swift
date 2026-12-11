@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -solver-enable-type-var-joins
 
 // REQUIRES: objc_interop
 
@@ -8,7 +8,7 @@ import CoreGraphics
 var roomName : String?
 
 if let realRoomName = roomName as! NSString { // expected-warning{{forced cast from 'String?' to 'NSString' only unwraps and bridges; did you mean to use '!' with 'as'?}}
-  // expected-error@-1{{initializer for conditional binding must have Optional type, not 'NSString'}}
+  // expected-warning@-1{{initializer for conditional binding has non-optional type 'NSString'}}
   // expected-warning@-2{{treating a forced downcast to 'NSString' as optional will never produce 'nil'}}
   // expected-note@-3{{add parentheses around the cast to silence this warning}}
   // expected-note@-4{{use 'as?' to perform a conditional downcast to 'NSString'}}
@@ -19,7 +19,7 @@ var pi = 3.14159265358979
 var d: CGFloat = 2.0
 var dpi:CGFloat = d*pi // Ok (implicit conversion Double -> CGFloat)
 
-let ff: CGFloat = floorf(20.0) // expected-error{{cannot convert value of type 'Float' to specified type 'CGFloat'}}
+let ff: CGFloat = floorf(20.0) // expected-error{{cannot convert value of type 'CFloat' (aka 'Float') to specified type 'CGFloat'}}
 let _: CGFloat = floor(20.0) // Ok (Double -> CGFloat) conversion
 
 let total = 15.0
@@ -55,9 +55,13 @@ struct MyArray<Element> {} // expected-note {{'Element' declared as parameter to
 class A {
     var a: MyArray<Int>
     init() {
-        a = MyArray<Int // expected-error {{generic parameter 'Element' could not be inferred}} expected-note {{explicitly specify the generic arguments to fix this issue}}
-       // expected-error@-1 {{binary operator '<' cannot be applied to operands of type 'MyArray<_>.Type' and 'Int.Type'}}
-       // expected-error@-2 {{cannot assign value of type 'Bool' to type 'MyArray<Int>'}}
+        a = MyArray<Int
+        // expected-note@-1 {{only concrete types such as structs, enums and classes can conform to protocols}}
+        // expected-note@-2 {{required by referencing operator function '<' on 'Comparable' where 'Self' = 'any Any.Type'}}
+        // expected-error@-3 {{type 'any Any.Type' cannot conform to 'Comparable'}}
+        // expected-error@-4 {{generic parameter 'Element' could not be inferred}}
+        // expected-note@-5 {{explicitly specify the generic arguments to fix this issue}}
+        // expected-error@-6 {{cannot assign value of type 'Bool' to type 'MyArray<Int>'}}
     }
 }
 
@@ -109,6 +113,10 @@ func insertA<T>(array : inout [T], elt : T) {
   array.append(T); // expected-error {{cannot convert value of type 'T.Type' to expected argument type 'T'}}
 }
 
+extension Array {
+  fileprivate mutating func appendLocal(_ newElement: Element) {}
+}
+
 // <rdar://problem/17875634> can't append to array of tuples
 func test17875634() {
   var match: [(Int, Int)] = []
@@ -122,12 +130,12 @@ func test17875634() {
 
   match += coord // expected-error{{binary operator '+=' cannot be applied to operands of type '[(Int, Int)]' and '(Int, Int)'}}
 
-  match.append(row, col) // expected-error {{instance method 'append' expects a single parameter of type '(Int, Int)'}} {{16-16=(}} {{24-24=)}}
+  match.appendLocal(row, col) // expected-error {{instance method 'appendLocal' expects a single parameter of type '(Int, Int)'}} {{21-21=(}} {{29-29=)}}
 
-  match.append(1, 2) // expected-error {{instance method 'append' expects a single parameter of type '(Int, Int)'}} {{16-16=(}} {{20-20=)}}
+  match.appendLocal(1, 2) // expected-error {{instance method 'appendLocal' expects a single parameter of type '(Int, Int)'}} {{21-21=(}} {{25-25=)}}
 
-  match.append(coord)
-  match.append((1, 2))
+  match.appendLocal(coord)
+  match.appendLocal((1, 2))
 
   // Make sure the behavior matches the non-generic case.
   struct FakeNonGenericArray {

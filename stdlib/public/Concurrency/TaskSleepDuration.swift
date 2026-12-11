@@ -13,51 +13,53 @@
 import Swift
 
 #if !SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
-@available(StdlibDeploymentTarget 5.7, *)
+@_unavailableInEmbedded
+extension ContinuousClock {
+  func timestamp(for instant: Instant)
+    -> (clockID: _ClockID, seconds: Int64, nanoseconds: Int64)
+  {
+    let (seconds, nanoseconds) = instant._value._saturatedSecondsAndNanoseconds
+    return (clockID: .continuous, seconds: seconds, nanoseconds: nanoseconds)
+  }
+}
+
+@_unavailableInEmbedded
+extension SuspendingClock {
+  func timestamp(for instant: Instant)
+    -> (clockID: _ClockID, seconds: Int64, nanoseconds: Int64)
+  {
+    let (seconds, nanoseconds) = instant._value._saturatedSecondsAndNanoseconds
+    return (clockID: .suspending, seconds: seconds, nanoseconds: nanoseconds)
+  }
+}
+
 fileprivate func timestamp<C: Clock>(for instant: C.Instant, clock: C)
   -> (clockID: _ClockID, seconds: Int64, nanoseconds: Int64) {
-  var clockID: _ClockID
-  if #available(StdlibDeploymentTarget 6.2, *) {
-    if clock.traits.contains(.continuous) {
-      clockID = .continuous
-    } else {
-      clockID = .suspending
-    }
-  } else {
-    fatalError("we shouldn't get here; if we have, availability is broken")
+  #if !$Embedded
+  if let continuousClock = clock as? ContinuousClock {
+    return continuousClock.timestamp(for: instant as! ContinuousClock.Instant)
+  } else if let suspendingClock = clock as? SuspendingClock {
+    return suspendingClock.timestamp(for: instant as! SuspendingClock.Instant)
   }
+  #endif
+  fatalError("unknown clock in fallback path")
+}
 
-  var seconds: Int64 = 0
-  var nanoseconds: Int64 = 0
-  unsafe _getTime(seconds: &seconds,
-                  nanoseconds: &nanoseconds,
-                  clock: clockID.rawValue)
-
-  let delta: Swift.Duration
-  if #available(StdlibDeploymentTarget 6.2, *) {
-    delta = clock.convert(from: clock.now.duration(to: instant))!
-  } else {
-    fatalError("we shouldn't get here; if we have, availability is broken")
+fileprivate func durationComponents<C: Clock>(for duration: C.Duration, clock: C)
+  -> (seconds: Int64, nanoseconds: Int64) {
+  #if !$Embedded
+  if clock is ContinuousClock || clock is SuspendingClock {
+    return (duration as! Swift.Duration)._saturatedSecondsAndNanoseconds
   }
-
-  let (deltaSeconds, deltaAttoseconds) = delta.components
-  let deltaNanoseconds = deltaAttoseconds / 1_000_000_000
-  seconds += deltaSeconds
-  nanoseconds += deltaNanoseconds
-  if nanoseconds > 1_000_000_000 {
-    seconds += 1
-    nanoseconds -= 1_000_000_000
-  }
-
-  return (clockID: clockID,
-          seconds: Int64(seconds),
-          nanoseconds: Int64(nanoseconds))
+  #endif
+  fatalError("unknown clock in fallback path")
 }
 
 @available(StdlibDeploymentTarget 5.7, *)
 @_unavailableInEmbedded
 extension Task where Success == Never, Failure == Never {
   @available(StdlibDeploymentTarget 5.7, *)
+  @diagnose(UselessAvailabilityCheck, as: ignored)
   internal static func _sleep<C: Clock>(
     until instant: C.Instant,
     tolerance: C.Duration?,
@@ -97,9 +99,9 @@ extension Task where Success == Never, Failure == Never {
 
               let job = Builtin.convertTaskToJob(sleepTask)
 
-              if #available(StdlibDeploymentTarget 6.2, *) {
+              if #available(StdlibDeploymentTarget 6.3, *) {
                 #if !$Embedded
-                if let executor = Task.currentSchedulableExecutor {
+                if let executor = Task.currentSchedulingExecutor {
                   executor.enqueue(ExecutorJob(context: job),
                                    at: instant,
                                    tolerance: tolerance,
@@ -111,17 +113,16 @@ extension Task where Success == Never, Failure == Never {
                 fatalError("we shouldn't get here; if we have, availability is broken")
               }
 
-              // If there is no current schedulable executor, fall back to
+              // If there is no current scheduling executor, fall back to
               // calling _enqueueJobGlobalWithDeadline().
               let (clockID, seconds, nanoseconds) = timestamp(for: instant,
                                                               clock: clock)
               let toleranceSeconds: Int64
               let toleranceNanoseconds: Int64
-              if #available(StdlibDeploymentTarget 6.2, *) {
-                if let tolerance = tolerance,
-                   let components = clock.convert(from: tolerance)?.components {
-                  toleranceSeconds = components.seconds
-                  toleranceNanoseconds = components.attoseconds / 1_000_000_000
+              if #available(StdlibDeploymentTarget 6.3, *) {
+                if let tolerance = tolerance {
+                  (toleranceSeconds, toleranceNanoseconds)
+                    = durationComponents(for: tolerance, clock: clock)
                 } else {
                   toleranceSeconds = 0
                   toleranceNanoseconds = -1
@@ -209,7 +210,7 @@ extension Task where Success == Never, Failure == Never {
 
   /// Suspends the current task for the given duration.
   ///
-  /// If the task is cancelled before the time ends, this function throws
+  /// If the task is canceled before the time ends, this function throws
   /// `CancellationError`.
   ///
   /// This function doesn't block the underlying thread.
@@ -217,7 +218,7 @@ extension Task where Success == Never, Failure == Never {
   ///       try await Task.sleep(for: .seconds(3))
   ///
   @available(SwiftStdlib 5.7, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func sleep<C: Clock>(
     for duration: C.Instant.Duration,
     tolerance: C.Instant.Duration? = nil,
@@ -242,7 +243,7 @@ extension Task where Success == Never, Failure == Never {
   }
   @available(SwiftStdlib 5.7, *)
   @available(*, unavailable, message: "Unavailable in task-to-thread concurrency model")
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public static func sleep<C: Clock>(
     for duration: C.Instant.Duration,
     tolerance: C.Instant.Duration? = nil,

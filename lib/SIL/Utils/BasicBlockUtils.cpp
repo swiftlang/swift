@@ -11,9 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/SIL/BasicBlockUtils.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/Dominance.h"
 #include "swift/SIL/LoopInfo.h"
@@ -24,7 +21,7 @@
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/TerminatorUtils.h"
 #include "swift/SIL/Test.h"
-#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SCCIterator.h"
 
 using namespace swift;
 
@@ -33,12 +30,6 @@ static bool hasBranchArguments(TermInst *T, unsigned edgeIdx) {
     assert(edgeIdx == 0);
     return BI->getNumArgs() != 0;
   }
-  if (auto CBI = dyn_cast<CondBranchInst>(T)) {
-    assert(edgeIdx <= 1);
-    return edgeIdx == CondBranchInst::TrueIdx ? !CBI->getTrueArgs().empty()
-                                              : !CBI->getFalseArgs().empty();
-  }
-  // No other terminator have branch arguments.
   return false;
 }
 
@@ -73,21 +64,13 @@ void swift::changeBranchTarget(TermInst *T, unsigned edgeIdx,
     SILBasicBlock *trueDest = CBI->getTrueBB();
     SILBasicBlock *falseDest = CBI->getFalseBB();
 
-    SmallVector<SILValue, 8> trueArgs;
-    SmallVector<SILValue, 8> falseArgs;
-    if (edgeIdx == CondBranchInst::FalseIdx) {
+    if (edgeIdx == CondBranchInst::FalseIdx)
       falseDest = newDest;
-      for (auto arg : CBI->getTrueArgs())
-        trueArgs.push_back(arg);
-    } else {
+    else
       trueDest = newDest;
-      for (auto arg : CBI->getFalseArgs())
-        falseArgs.push_back(arg);
-    }
 
-    B.createCondBranch(CBI->getLoc(), CBI->getCondition(), trueDest, trueArgs,
-                       falseDest, falseArgs, CBI->getTrueBBCount(),
-                       CBI->getFalseBBCount());
+    B.createCondBranch(CBI->getLoc(), CBI->getCondition(), trueDest, falseDest,
+                       CBI->getTrueBBCount(), CBI->getFalseBBCount());
     CBI->dropAllReferences();
     CBI->eraseFromParent();
     return;
@@ -122,11 +105,8 @@ void swift::getEdgeArgs(TermInst *T, unsigned edgeIdx, SILBasicBlock *newEdgeBB,
   }
 
   case SILInstructionKind::CondBranchInst: {
-    auto CBI = cast<CondBranchInst>(T);
+    // A cond_br passes no branch arguments (SIL has no critical edges).
     assert(edgeIdx < 2);
-    auto OpdArgs = edgeIdx ? CBI->getFalseArgs() : CBI->getTrueArgs();
-    for (auto V : OpdArgs)
-      args.push_back(V);
     return;
   }
       
@@ -146,6 +126,9 @@ void swift::getEdgeArgs(TermInst *T, unsigned edgeIdx, SILBasicBlock *newEdgeBB,
         
     case 1: {
       assert(AACI->getErrorBB());
+      // A split continuation delivers the error into a buffer.
+      if (AACI->isSplitContinuation())
+        return;
       auto &C = AACI->getFunction()->getASTContext();
       auto errorTy = C.getErrorExistentialType();
       auto errorSILTy = SILType::getPrimitiveObjectType(errorTy);
@@ -234,6 +217,7 @@ void swift::getEdgeArgs(TermInst *T, unsigned edgeIdx, SILBasicBlock *newEdgeBB,
     return;
 
   case SILInstructionKind::ReturnInst:
+  case SILInstructionKind::ReturnBorrowInst:
   case SILInstructionKind::ThrowInst:
   case SILInstructionKind::ThrowAddrInst:
   case SILInstructionKind::UnwindInst:
@@ -362,7 +346,11 @@ void swift::mergeBasicBlockWithSingleSuccessor(SILBasicBlock *BB,
   // Move the instruction from the successor block to the current block.
   BB->spliceAtEnd(succBB);
 
+  bool needBreakInfiniteLoops = BB->getParent()->needBreakInfiniteLoops();
   succBB->eraseFromParent();
+  // Don't unnecessarily trigger infinite-loop breaking because we know that
+  // merging two basic blocks cannot create an infinite loop.
+  BB->getParent()->setNeedBreakInfiniteLoops(needBreakInfiniteLoops);
 }
 
 //===----------------------------------------------------------------------===//
@@ -459,6 +447,186 @@ static FunctionTest HasAnyDeadEndBlocksTest(
 } // end namespace swift::test
 
 //===----------------------------------------------------------------------===//
+//                               DeadEndEdges
+//===----------------------------------------------------------------------===//
+
+DeadEndEdges::DeadEndEdges(SILFunction *F,
+                           DeadEndBlocks *existingDeadEndBlocks) {
+  // Hilariously, C++ does not permit these to be written in
+  // the class definition.
+  static_assert(!isDeadEndRegion(UnreachableRegionData), "");
+  static_assert(!isDeadEndRegion(NonDeadEndRegionData), "");
+
+  std::optional<DeadEndBlocks> localDeadEndBlocks;
+  if (!existingDeadEndBlocks) {
+    localDeadEndBlocks.emplace(F);
+  }
+  DeadEndBlocks &deadEndBlocks =
+    (existingDeadEndBlocks ? *existingDeadEndBlocks : *localDeadEndBlocks);
+
+  // If there are no dead-end blocks, exit immediately, leaving
+  // regionDataForBlock empty.
+  if (deadEndBlocks.isEmpty()) {
+    numDeadEndRegions = 0;
+    return;
+  }
+
+  // Initialize regionDataForBlock to consider all blocks to be unreachable.
+  regionDataForBlock.emplace(F, [](SILBasicBlock *bb) {
+    return UnreachableRegionData;
+  });
+
+  unsigned nextDeadRegionIndex = 0;
+
+  // Iterate the strongly connected components of the CFG.
+  //
+  // We might be able to specialize the SCC algorithm to both (1) detect
+  // dead-end SCCs directly and (2) maybe even eagerly count the dead-end
+  // edges into each block. But that would require rewriting the algorithm,
+  // and this doesn't seem problematic.
+  //
+  // Note that only reachable blocks can be found by SCC iteration.
+  // So we're implicitly leaving regionDataForBlock filled with
+  // UnreachableRegionData for any unreachable blocks.
+  for (auto sccIt = scc_begin(F); !sccIt.isAtEnd(); ++sccIt) {
+    const auto &scc = *sccIt;
+
+    // If this SCC is not dead-end, just record that all of its blocks
+    // are reachable. We can check any block in the SCC for this: they
+    // can all reach each other by definition, so if any of them can
+    // reach an exit, they all can.
+    auto repBB = scc[0];
+    if (!deadEndBlocks.isDeadEnd(repBB)) {
+      for (auto *block : scc) {
+        (*regionDataForBlock)[block] = NonDeadEndRegionData;
+      }
+      continue;
+    }
+
+    // Allocate a new region index.
+    unsigned regionIndex = nextDeadRegionIndex++;
+
+    // Encode the region data.
+    unsigned regionData = (regionIndex + IndexOffset) << IndexShift;
+    if (sccIt.hasCycle()) {
+      regionData |= HasCycleMask;
+    }
+
+    assert(getIndexFromRegionData(regionData) == regionIndex);
+
+    // Assign the encoded region data to the every block in the region.
+    for (auto *block : scc) {
+      (*regionDataForBlock)[block] = regionData;
+    }
+  }
+
+  // The entry block can technically be a dead-end region if there are
+  // no reachable exits in the function, but we don't care about tracking
+  // it because we only care about edges *into* regions, and the entry
+  // region never has in-edges. So avoid the weird corner case of a region
+  // with no in-edges *and* save some space in VisitingSets by removing it.
+  auto &entryRegionData = (*regionDataForBlock).entry().data;
+  if (isDeadEndRegion(entryRegionData)) {
+    // SCC iteration is in reverse topological order, so the entry block
+    // is always the last region. It's also always the only block in
+    // its region, so it's really easy to retroactively erase from the
+    // records.
+    assert(getIndexFromRegionData(entryRegionData) == nextDeadRegionIndex - 1);
+    nextDeadRegionIndex--;
+    entryRegionData = NonDeadEndRegionData;
+  }
+
+  numDeadEndRegions = nextDeadRegionIndex;
+}
+
+DeadEndEdges::VisitingSet::VisitingSet(const DeadEndEdges &edges,
+                                       bool includeUnreachableEdges)
+    : edges(edges) {
+
+  // Skip all of this if there are no dead-end regions.
+  if (edges.numDeadEndRegions == 0)
+    return;
+
+  // Initialize all of the totals to 0.
+  remainingEdgesForRegion.resize(edges.numDeadEndRegions, 0);
+
+  // Simultaneously iterate the blocks of the function and the
+  // region data we have for each block.
+  for (auto blockAndData : *edges.regionDataForBlock) {
+    SILBasicBlock *bb = &blockAndData.block;
+    unsigned regionData = blockAndData.data;
+
+    // Ignore blocks in non-dead-end regions.
+    if (!isDeadEndRegion(regionData))
+      continue;
+
+    // Count the edges to the block that begin in other regions.
+    // But ignore edges from unreachable blocks unless requested.
+    unsigned numDeadEndEdgesToBlock = 0;
+    for (SILBasicBlock *pred : bb->getPredecessorBlocks()) {
+      auto predRegionData = (*edges.regionDataForBlock)[pred];
+      if (predRegionData != regionData &&
+          (predRegionData != UnreachableRegionData ||
+           includeUnreachableEdges)) {
+        numDeadEndEdgesToBlock++;
+      }
+    }
+
+    // Add that to the total for the block's region.
+    auto regionIndex = getIndexFromRegionData(regionData);
+    remainingEdgesForRegion[regionIndex] += numDeadEndEdgesToBlock;
+  }
+
+#ifndef NDEBUG
+  // We should have found at least one edge for every dead-end
+  // region, since they're all supposed to be reachable from the
+  // entry block. 
+  for (auto count : remainingEdgesForRegion) {
+    assert(count && "didn't find any edges to region?");
+  }
+#endif
+}
+
+namespace swift::test {
+// Arguments:
+// - none
+// Prints:
+// - a bunch of lines like
+//     %bb3 -> %bb6 (region 2; more edges remain)
+//     %bb5 -> %bb6 (region 2; last edge)
+// - either "Visited all edges" or "Did not visit all edges"
+static FunctionTest DeadEndEdgesTest("dead_end_edges", [](auto &function,
+                                                          auto &arguments,
+                                                          auto &test) {
+  DeadEndEdges edges(&function);
+  auto visitingSet = edges.createVisitingSet(/*includeUnreachable*/ true);
+
+  auto &out = llvm::outs();
+  SILPrintContext ctx(out);
+  for (auto &srcBB : function) {
+    for (auto *dstBB : srcBB.getSuccessorBlocks()) {
+      if (auto regionIndex = edges.entersDeadEndRegion(&srcBB, dstBB)) {
+        out << ctx.getID(&srcBB) << " -> " << ctx.getID(dstBB)
+            << " (region " << *regionIndex << "; ";
+        if (visitingSet.visitEdgeTo(dstBB)) {
+          out << "last edge)";
+        } else {
+          out << "more edges remain)";
+        }
+        out << "\n";
+      }
+    }
+  }
+  if (visitingSet.visitedAllEdges()) {
+    out << "visited all edges\n";
+  } else {
+    out << "did not visit all edges\n";
+  }
+});
+
+} // end namespace swift::test
+
+//===----------------------------------------------------------------------===//
 //                  Post Dominance Set Completion Utilities
 //===----------------------------------------------------------------------===//
 
@@ -542,11 +710,8 @@ void swift::findJointPostDominatingSet(
           if (!visitedBlocks.contains(succBlock) &&
               // For this purpose also the initial blocks count as "visited",
               // although they are not added to the visitedBlocks set.
-              !initialBlocks.contains(succBlock) &&
-              // Ignore blocks which end in an unreachable. This is a very
-              // simple check, but covers most of the cases, e.g. block which
-              // calls fatalError().
-              !DeadEndBlocks::triviallyEndsInUnreachable(succBlock)) {
+              !initialBlocks.contains(succBlock)
+            ) {
             assert(succBlock->getSinglePredecessorBlock() == predBlock &&
                    "CFG must not contain critical edge");
             // Note that since there are no critical edges in the CFG, we are
@@ -603,3 +768,39 @@ swift::checkDominates(SILBasicBlock *sourceBlock, SILBasicBlock *destBlock) {
   return reaches;
 }
 #endif
+
+//===----------------------------------------------------------------------===//
+//                             findLoopHeaders
+//===----------------------------------------------------------------------===//
+
+void swift::findLoopHeaders(
+    SILFunction &Fn,
+    llvm::SmallPtrSet<SILBasicBlock *, 32> &LoopHeaders) {
+  LoopHeaders.clear();
+  BasicBlockSet Visited(&Fn);
+  BasicBlockSet InDFSStack(&Fn);
+  SmallVector<std::pair<SILBasicBlock *, SILBasicBlock::succ_iterator>, 16>
+      DFSStack;
+
+  auto *EntryBB = &Fn.front();
+  DFSStack.push_back(std::make_pair(EntryBB, EntryBB->succ_begin()));
+  Visited.insert(EntryBB);
+  InDFSStack.insert(EntryBB);
+
+  while (!DFSStack.empty()) {
+    auto &D = DFSStack.back();
+    if (D.second == D.first->succ_end()) {
+      DFSStack.pop_back();
+      InDFSStack.erase(D.first);
+    } else {
+      SILBasicBlock *NextSucc = *(D.second);
+      ++D.second;
+      if (Visited.insert(NextSucc)) {
+        InDFSStack.insert(NextSucc);
+        DFSStack.push_back(std::make_pair(NextSucc, NextSucc->succ_begin()));
+      } else if (InDFSStack.contains(NextSucc)) {
+        LoopHeaders.insert(NextSucc);
+      }
+    }
+  }
+}

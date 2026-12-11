@@ -3,7 +3,6 @@
 // RUN: %target-swift-emit-ir -enable-experimental-feature Extern -enable-experimental-feature Embedded -wmo -Xllvm -link-embedded-runtime=0 %s -O     -assert-config Debug | %FileCheck %s --check-prefix=CHECK-MESSAGE
 // RUN: %target-swift-emit-ir -enable-experimental-feature Extern -enable-experimental-feature Embedded -wmo -Xllvm -link-embedded-runtime=0 %s -Osize -assert-config Debug | %FileCheck %s --check-prefix=CHECK-MESSAGE
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: optimized_stdlib
 // REQUIRES: OS=macosx || OS=linux-gnu
 // REQUIRES: swift_feature_Embedded
@@ -34,18 +33,16 @@ public func test(i: Int) {
 // CHECK-MESSAGE:   unreachable
 // CHECK-MESSAGE: }
 
-// "Production builds" - We expect 4 separate trap blocks in the IR.
+// "Production builds" - We expect 4 separate trap blocks in the IR, each with
+// the nomerge attribute to prevent LLVM from merging them.
 // CHECK-NOMESSAGE: define {{.*}}void @"$e4main4test1iySi_tF"(i64 %0) {{.*}}{
-// CHECK-NOMESSAGE:   tail call void asm sideeffect "", "n"(i32 0) #3
-// CHECK-NOMESSAGE:   tail call void @llvm.trap()
+// CHECK-NOMESSAGE:   tail call void @llvm.trap() [[NOMERGE:#[0-9]+]]
 // CHECK-NOMESSAGE:   unreachable
-// CHECK-NOMESSAGE:   tail call void asm sideeffect "", "n"(i32 1) #3
-// CHECK-NOMESSAGE:   tail call void @llvm.trap()
+// CHECK-NOMESSAGE:   tail call void @llvm.trap() [[NOMERGE]]
 // CHECK-NOMESSAGE:   unreachable
-// CHECK-NOMESSAGE:   tail call void asm sideeffect "", "n"(i32 2) #3
-// CHECK-NOMESSAGE:   tail call void @llvm.trap()
+// CHECK-NOMESSAGE:   tail call void @llvm.trap() [[NOMERGE]]
 // CHECK-NOMESSAGE:   unreachable
-// CHECK-NOMESSAGE:   tail call void asm sideeffect "", "n"(i32 3) #3
-// CHECK-NOMESSAGE:   tail call void @llvm.trap()
+// CHECK-NOMESSAGE:   tail call void @llvm.trap() [[NOMERGE]]
 // CHECK-NOMESSAGE:   unreachable
 // CHECK-NOMESSAGE: }
+// CHECK-NOMESSAGE: attributes [[NOMERGE]] = {{{.*}}nomerge{{.*}}}

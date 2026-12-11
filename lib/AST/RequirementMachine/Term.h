@@ -57,7 +57,11 @@ public:
   std::reverse_iterator<const Symbol *> rbegin() const;
   std::reverse_iterator<const Symbol *> rend() const;
 
+  Symbol front() const;
   Symbol back() const;
+
+  bool hasShape() const;
+  MutableTerm termWithoutShape() const;
 
   Symbol operator[](size_t index) const;
 
@@ -75,6 +79,8 @@ public:
   const ProtocolDecl *getRootProtocol() const {
     return begin()->getRootProtocol();
   }
+
+  bool isParameterPack() const;
 
   bool containsNameSymbols() const;
 
@@ -184,6 +190,9 @@ public:
     return Symbols.back();
   }
 
+  bool hasShape() const;
+  void removeShape();
+
   Symbol operator[](size_t index) const {
     return Symbols[index];
   }
@@ -220,14 +229,6 @@ public:
 
 namespace llvm {
   template<> struct DenseMapInfo<swift::rewriting::Term> {
-    static swift::rewriting::Term getEmptyKey() {
-      return swift::rewriting::Term::fromOpaquePointer(
-        llvm::DenseMapInfo<void *>::getEmptyKey());
-    }
-    static swift::rewriting::Term getTombstoneKey() {
-      return swift::rewriting::Term::fromOpaquePointer(
-        llvm::DenseMapInfo<void *>::getTombstoneKey());
-    }
     static unsigned getHashValue(swift::rewriting::Term Val) {
       return DenseMapInfo<void *>::getHashValue(Val.getOpaquePointer());
     }

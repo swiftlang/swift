@@ -27,6 +27,7 @@ set(SWIFTSYNTAX_EMIT_MODULE ON)
 
 file(TO_CMAKE_PATH "${SWIFT_PATH_TO_SWIFT_SYNTAX_SOURCE}" swift_syntax_path)
 FetchContent_Declare(SwiftSyntax SOURCE_DIR "${swift_syntax_path}")
+_swift_syntax_workaround_stale_outputs()
 FetchContent_MakeAvailable(SwiftSyntax)
 
 # FIXME: Use FetchContent_Declare's EXCLUDE_FROM_ALL after CMake 3.28
@@ -37,6 +38,7 @@ set_property(DIRECTORY "${binary_dir}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 set(SWIFT_SYNTAX_MODULES
   SwiftBasicFormat
   SwiftIfConfig
+  SwiftWarningControl
   SwiftParser
   SwiftParserDiagnostics
   SwiftDiagnostics
@@ -49,9 +51,26 @@ set(SWIFT_SYNTAX_MODULES
   # Support for LSP
   SwiftIDEUtils
   SwiftRefactor
+  SwiftLexicalLookup
   # For swift-plugin-server
   SwiftLibraryPluginProvider
 )
+
+foreach(module ${SWIFT_SYNTAX_MODULES})
+  _add_swift_caching_compile_options(${module})
+endforeach()
+
+# FIXME(https://github.com/swiftlang/swift/issues/90100): On Windows ARM64 the
+# MSVC linker 'link.exe' aborts with LNK1322 (Cortex-A53 erratum #843419
+# hazard) while linking SyntaxVisitor.swift.obj. Link swift-syntax with
+# lld-link, which emits the hazard workaround.
+if(SWIFT_HOST_VARIANT_SDK STREQUAL "WINDOWS" AND
+   SWIFT_HOST_VARIANT_ARCH STREQUAL "aarch64" AND
+   NOT LLVM_ENABLE_LTO)
+  foreach(module ${SWIFT_SYNTAX_MODULES})
+    target_link_options(${module} PRIVATE "-use-ld=lld-link")
+  endforeach()
+endif()
 
 # Install shared runtime libraries
 if(CMAKE_SYSTEM_NAME MATCHES Windows)

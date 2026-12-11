@@ -1,4 +1,7 @@
-// RUN: %target-swift-frontend -O -emit-sil %s | %FileCheck %s
+// RUN: %target-swift-frontend -O -emit-sil %s -solver-disable-enumerate-supertypes | %FileCheck %s
+// RUN: %target-swift-frontend -O -emit-sil -enable-sil-opaque-values %s -solver-disable-enumerate-supertypes | %FileCheck %s
+// RUN: %target-swift-frontend -O -emit-sil %s -solver-enable-enumerate-supertypes | %FileCheck %s
+// RUN: %target-swift-frontend -O -emit-sil -enable-sil-opaque-values %s -solver-enable-enumerate-supertypes | %FileCheck %s
 
 // REQUIRES: objc_interop
 
@@ -10,7 +13,7 @@ import Foundation
 public struct S {
   private let x: NSXPCConnection
 
-  subscript<T>(dynamicMember property: ReferenceWritableKeyPath<NSXPCConnection, T>) -> T {
+  public subscript<T>(dynamicMember property: ReferenceWritableKeyPath<NSXPCConnection, T>) -> T {
     get {
       x[keyPath: property]
     }

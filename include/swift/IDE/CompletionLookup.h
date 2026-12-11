@@ -18,13 +18,11 @@
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/ImportCache.h"
-#include "swift/AST/Initializer.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/IDE/CodeCompletionContext.h"
 #include "swift/IDE/CodeCompletionResult.h"
-#include "swift/IDE/CodeCompletionStringPrinter.h"
 #include "swift/IDE/PossibleParamInfo.h"
 #include "swift/Parse/IDEInspectionCallbacks.h"
 #include "swift/Sema/IDETypeChecking.h"
@@ -32,6 +30,8 @@
 
 namespace swift {
 namespace ide {
+
+class CodeCompletionResultBuilder;
 
 using DeclFilter =
     std::function<bool(ValueDecl *, DeclVisibilityKind, DynamicLookupInfo)>;
@@ -325,7 +325,7 @@ public:
 
   void addImportModuleNames();
 
-  void addUsingSpecifiers();
+  void addFileDefaultSpecifiers();
 
   SemanticContextKind getSemanticContext(const Decl *D,
                                          DeclVisibilityKind Reason,
@@ -354,12 +354,6 @@ public:
       GenericSignature genericSig = GenericSignature(),
       bool dynamicOrOptional = false);
 
-  /// For printing in code completion results, replace archetypes with
-  /// protocol compositions.
-  ///
-  /// FIXME: Perhaps this should be an option in PrintOptions instead.
-  Type eraseArchetypes(Type type, GenericSignature genericSig);
-
   Type getTypeOfMember(const ValueDecl *VD,
                        DynamicLookupInfo dynamicLookupInfo);
 
@@ -374,31 +368,7 @@ public:
   void addVarDeclRef(const VarDecl *VD, DeclVisibilityKind Reason,
                      DynamicLookupInfo dynamicLookupInfo);
 
-  static bool hasInterestingDefaultValue(const ParamDecl *param);
-
   bool shouldAddItemWithoutDefaultArgs(const AbstractFunctionDecl *func);
-
-  /// Build argument patterns for calling. Returns \c true if any content was
-  /// added to \p Builder. If \p declParams is non-empty, the size must match
-  /// with \p typeParams.
-  bool addCallArgumentPatterns(CodeCompletionResultBuilder &Builder,
-                               ArrayRef<AnyFunctionType::Param> typeParams,
-                               ArrayRef<const ParamDecl *> declParams,
-                               GenericSignature genericSig,
-                               bool includeDefaultArgs = true);
-
-  /// Build argument patterns for calling. Returns \c true if any content was
-  /// added to \p Builder. If \p Params is non-nullptr, \F
-  bool addCallArgumentPatterns(CodeCompletionResultBuilder &Builder,
-                               const AnyFunctionType *AFT,
-                               const ParameterList *Params,
-                               GenericSignature genericSig,
-                               bool includeDefaultArgs = true);
-
-  static void addEffectsSpecifiers(CodeCompletionResultBuilder &Builder,
-                                   const AnyFunctionType *AFT,
-                                   const AbstractFunctionDecl *AFD,
-                                   bool forceAsync = false);
 
   void addPoundAvailable(std::optional<StmtKind> ParentKind);
 
@@ -657,12 +627,6 @@ namespace llvm {
 using RequestedResultsTy = swift::ide::CompletionLookup::RequestedResultsTy;
 template <>
 struct DenseMapInfo<RequestedResultsTy> {
-  static inline RequestedResultsTy getEmptyKey() {
-    return {DenseMapInfo<swift::ModuleDecl *>::getEmptyKey(), {}, false};
-  }
-  static inline RequestedResultsTy getTombstoneKey() {
-    return {DenseMapInfo<swift::ModuleDecl *>::getTombstoneKey(), {}, false};
-  }
   static unsigned getHashValue(const RequestedResultsTy &Val) {
     return hash_combine(
         DenseMapInfo<swift::ModuleDecl *>::getHashValue(Val.TheModule),

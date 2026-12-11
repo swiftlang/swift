@@ -17,7 +17,6 @@
 #include "swift/AST/Pattern.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/Module.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -32,8 +31,16 @@ SILLocation::SILLocation(Stmt *S) : SILLocation(ASTNodeTy(S), RegularKind) {
 }
 
 SILLocation::SILLocation(Expr *E) : SILLocation(ASTNodeTy(E), RegularKind) {
-  if (E->isImplicit())
-    kindAndFlags.fields.implicit = true;
+  if (E->isImplicit()) {
+    if (auto *ICE = dyn_cast<ImplicitConversionExpr>(E)) {
+      if (ICE->getSyntacticSubExpr()->isImplicit()) {
+        // If this is just an implicit conversion of an explicit node, don't mark the location as implicit.
+        kindAndFlags.fields.implicit = true;
+      }
+    } else {
+      kindAndFlags.fields.implicit = true;
+    }
+  }
 }
 SILLocation::SILLocation(Decl *D) : SILLocation(ASTNodeTy(D), RegularKind) {
   if (D && D->isImplicit())
@@ -108,13 +115,13 @@ SourceLoc SILLocation::getSourceLoc(ASTNodeTy N) const {
   if (is<ReturnLocation>())
     return getStartSourceLoc(N);
 
-  if (auto *decl = P.dyn_cast<Decl*>())
+  if (auto *decl = dyn_cast<Decl *>(P))
     return decl->getLoc();
-  if (auto *expr = P.dyn_cast<Expr*>())
+  if (auto *expr = dyn_cast<Expr *>(P))
     return expr->getLoc();
-  if (auto *stmt = P.dyn_cast<Stmt*>())
+  if (auto *stmt = dyn_cast<Stmt *>(P))
     return stmt->getStartLoc();
-  if (auto *patt = P.dyn_cast<Pattern*>())
+  if (auto *patt = dyn_cast<Pattern *>(P))
     return patt->getStartLoc();
   llvm_unreachable("impossible SILLocation");
 }
@@ -144,13 +151,13 @@ SourceLoc SILLocation::getStartSourceLoc() const {
 
 SourceLoc SILLocation::getStartSourceLoc(ASTNodeTy N) {
   auto P = N.getPointer();
-  if (auto *decl = P.dyn_cast<Decl*>())
+  if (auto *decl = dyn_cast<Decl *>(P))
     return decl->getStartLoc();
-  if (auto *expr = P.dyn_cast<Expr*>())
+  if (auto *expr = dyn_cast<Expr *>(P))
     return expr->getStartLoc();
-  if (auto *stmt = P.dyn_cast<Stmt*>())
+  if (auto *stmt = dyn_cast<Stmt *>(P))
     return stmt->getStartLoc();
-  if (auto *patt = P.dyn_cast<Pattern*>())
+  if (auto *patt = dyn_cast<Pattern *>(P))
     return patt->getStartLoc();
   llvm_unreachable("impossible SILLocation");
 }
@@ -167,13 +174,13 @@ SourceLoc SILLocation::getEndSourceLoc() const {
 
 SourceLoc SILLocation::getEndSourceLoc(ASTNodeTy N) {
   auto P = N.getPointer();
-  if (auto decl = P.dyn_cast<Decl*>())
+  if (auto decl = dyn_cast<Decl *>(P))
     return decl->getEndLoc();
-  if (auto expr = P.dyn_cast<Expr*>())
+  if (auto expr = dyn_cast<Expr *>(P))
     return expr->getEndLoc();
-  if (auto stmt = P.dyn_cast<Stmt*>())
+  if (auto stmt = dyn_cast<Stmt *>(P))
     return stmt->getEndLoc();
-  if (auto patt = P.dyn_cast<Pattern*>())
+  if (auto patt = dyn_cast<Pattern *>(P))
     return patt->getEndLoc();
   llvm_unreachable("impossible SILLocation");
 }

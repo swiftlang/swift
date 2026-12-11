@@ -10,13 +10,13 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "ASTVisitor.h"
 #include "SILGen.h"
 #include "SILGenFunction.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILArgument.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 using namespace swift;
 using namespace Lowering;
@@ -33,29 +33,38 @@ void SILGenFunction::prepareEpilog(
     // emits unreachable if there is no source level return.
     NeedsReturn = !(*directResultType)->isEqual(TupleType::getEmpty(getASTContext()));
     if (NeedsReturn) {
-      for (auto directResult : fnConv.getDirectSILResults()) {
-        SILType resultType = F.getLoweredType(F.mapTypeIntoContext(
-            fnConv.getSILType(directResult, getTypeExpansionContext())));
-        // @out tuples do not get flattened in the function's return type, but
-        // the epilog block expects (recursively) flattened arguments. Flatten
-        // the type now.
-        SmallVector<SILType, 4> worklist;
-        worklist.push_back(resultType);
-        while (!worklist.empty()) {
-          auto ty = worklist.pop_back_val();
-          if (auto tupleType = ty.getASTType()->getAs<TupleType>()) {
-            assert(!fnConv.useLoweredAddresses() &&
-                   "expanding tuple in non-opaque-values exit block?!");
-            // Push tuple elements in reverse order (resulting in later tuple
-            // elements appearing earlier in worklist) so that as the worklist
-            // is drained by popping the back, arguments are created for the
-            // earlier types first.
-            for (auto index :
-                 llvm::reverse(indices(tupleType->getElementTypes()))) {
-              worklist.push_back(ty.getTupleElementType(index));
+      if (fnConv.hasAddressResult() || fnConv.hasGuaranteedResult()) {
+        // Do not explode tuples for borrow/mutate accessors
+        SILType resultType =
+            F.getLoweredType(F.mapTypeIntoEnvironment(*directResultType));
+        epilogBB->createPhiArgument(resultType, fnConv.hasGuaranteedResult()
+                                                    ? OwnershipKind::Guaranteed
+                                                    : OwnershipKind::None);
+      } else {
+        for (auto directResult : fnConv.getDirectSILResults()) {
+          SILType resultType = F.getLoweredType(F.mapTypeIntoEnvironment(
+              fnConv.getSILType(directResult, getTypeExpansionContext())));
+          // @out tuples do not get flattened in the function's return type, but
+          // the epilog block expects (recursively) flattened arguments. Flatten
+          // the type now.
+          SmallVector<SILType, 4> worklist;
+          worklist.push_back(resultType);
+          while (!worklist.empty()) {
+            auto ty = worklist.pop_back_val();
+            if (auto tupleType = ty.getASTType()->getAs<TupleType>()) {
+              assert(!fnConv.useLoweredAddresses() &&
+                     "expanding tuple in non-opaque-values exit block?!");
+              // Push tuple elements in reverse order (resulting in later tuple
+              // elements appearing earlier in worklist) so that as the worklist
+              // is drained by popping the back, arguments are created for the
+              // earlier types first.
+              for (auto index :
+                   llvm::reverse(indices(tupleType->getElementTypes()))) {
+                worklist.push_back(ty.getTupleElementType(index));
+              }
+            } else {
+              epilogBB->createPhiArgument(ty, OwnershipKind::Owned);
             }
-          } else {
-            epilogBB->createPhiArgument(ty, OwnershipKind::Owned);
           }
         }
       }
@@ -87,7 +96,7 @@ void SILGenFunction::prepareRethrowEpilog(
 
   SILBasicBlock *rethrowBB = createBasicBlock(FunctionSection::Postmatter);
   if (!IndirectErrorResult) {
-    auto errorTypeInContext = dc->mapTypeIntoContext(errorType);
+    auto errorTypeInContext = dc->mapTypeIntoEnvironment(errorType);
     SILType loweredErrorType = getLoweredType(origErrorType, errorTypeInContext);
     rethrowBB->createPhiArgument(loweredErrorType, OwnershipKind::Owned);
   }
@@ -101,40 +110,33 @@ void SILGenFunction::prepareCoroutineUnwindEpilog(CleanupLocation cleanupLoc) {
   CoroutineUnwindDest = JumpDest(unwindBB, getCleanupsDepth(), cleanupLoc);
 }
 
-/// View a given SILType as a type-tree under the operation of tupling and visit
-/// its nodes (tuple elements) in post-order.
-///
-/// For convenience, the index of the type in the flattened tuple is passed to
-/// the visitor.
-template <typename Visit>
-void visitTupleTypeTreeInPostOrder(SILType root, Visit visit) {
-  struct Node {
-    SILType ty;
-    unsigned index;
-  };
-  SmallVector<std::pair<Node, unsigned>, 32> stack;
-  auto tupleElementCount = [](SILType ty) -> unsigned {
-    if (auto tupleType = ty.getASTType()->getAs<TupleType>())
-      return tupleType->getNumElements();
-    return 0;
-  };
-  auto tupleElement = [](SILType ty, unsigned index) -> SILType {
-    return ty.getTupleElementType(index);
-  };
-  unsigned flattenedIndex = 0;
-  stack.push_back({{root, flattenedIndex}, 0});
-  while (!stack.empty()) {
-    while (stack.back().second != tupleElementCount(stack.back().first.ty)) {
-      auto index = stack.back().second;
-      stack.back().second++;
-      stack.push_back(
-          {{tupleElement(stack.back().first.ty, index), flattenedIndex}, 0});
-    }
-    auto node = stack.pop_back_val().first;
-    visit(node.ty, node.index);
-    if (!node.ty.getASTType()->template is<TupleType>())
-      flattenedIndex += 1;
+/// The result type of the function being emitted, lowered in its context.
+static SILType getReturnResultType(SILGenFunction &SGF) {
+  auto fnConv = SGF.F.getConventions();
+  return SGF.F.getLoweredType(SGF.F.mapTypeIntoEnvironment(
+      fnConv.getSILResultType(SGF.getTypeExpansionContext())));
+}
+
+/// Given a list of direct results and a tuple type result value, reconstruct
+/// the tuple value by walking its type left -> to -> right, consuming one
+/// direct result per non-tuple type leaf. An empty tuple consumes none.
+static SILValue
+rebuildTupleFromDirectResults(SILGenFunction &SGF, SILLocation loc,
+                              SILType type, ArrayRef<SILValue> &directResults) {
+  if (!type.isTuple()) {
+    ASSERT(!directResults.empty() && "fewer direct results than tuple leaves");
+    auto leaf = directResults.front();
+    directResults = directResults.drop_front();
+    return leaf;
   }
+
+  SmallVector<SILValue, 4> elements;
+  for (unsigned i = 0, count = type.getNumTupleElements(); i < count; ++i) {
+    elements.push_back(rebuildTupleFromDirectResults(
+        SGF, loc, type.getTupleElementType(i), directResults));
+  }
+
+  return SGF.B.createTuple(loc, type, elements);
 }
 
 /// Given a list of direct results, form the direct result value.
@@ -144,40 +146,29 @@ void visitTupleTypeTreeInPostOrder(SILType root, Visit visit) {
 /// preserved.
 static SILValue buildReturnValue(SILGenFunction &SGF, SILLocation loc,
                                  ArrayRef<SILValue> directResults) {
-  if (directResults.size() == 1)
-    return directResults[0];
-
   auto fnConv = SGF.F.getConventions();
+
   if (!fnConv.useLoweredAddresses()) {
     // In opaque-values code, nested @out tuples are not flattened.  Reconstruct
     // nested tuples.
-    auto resultType = SGF.F.getLoweredType(SGF.F.mapTypeIntoContext(
-        fnConv.getSILResultType(SGF.getTypeExpansionContext())));
-    SmallVector<std::optional<SILValue>, 4> mutableDirectResult;
-    for (auto result : directResults) {
-      mutableDirectResult.push_back({result});
-    }
-    visitTupleTypeTreeInPostOrder(resultType, [&](SILType ty, unsigned index) {
-      if (auto tupleTy = ty.getASTType()->getAs<TupleType>()) {
-        SmallVector<SILValue, 4> elements;
-        unsigned offset = 0;
-        auto elementCount = tupleTy->getNumElements();
-        while (elements.size() < elementCount) {
-          if (mutableDirectResult[index + offset].has_value()) {
-            auto val = mutableDirectResult[index + offset].value();
-            elements.push_back(val);
-            mutableDirectResult[index + offset].reset();
-          }
-          ++offset;
-        }
-        assert(!mutableDirectResult[index].has_value());
-        auto tuple = SGF.B.createTuple(loc, ty, elements);
-        mutableDirectResult[index] = tuple;
-      }
-    });
-    assert(mutableDirectResult[0].has_value());
-    return mutableDirectResult[0].value();
+    auto returnResultType = getReturnResultType(SGF);
+
+    // Exactly one direct result which is exactly the result type: there is
+    // nothing to rebuild.
+    if (directResults.size() == 1 &&
+        directResults[0]->getType().getObjectType() ==
+            returnResultType.getObjectType())
+      return directResults[0];
+
+    auto cursor = directResults;
+    auto result =
+        rebuildTupleFromDirectResults(SGF, loc, returnResultType, cursor);
+    ASSERT(cursor.empty());
+    return result;
   }
+
+  if (directResults.size() == 1)
+    return directResults[0];
 
   SmallVector<TupleTypeElt, 4> eltTypes;
   for (auto elt : directResults)
@@ -185,6 +176,49 @@ static SILValue buildReturnValue(SILGenFunction &SGF, SILLocation loc,
   auto resultType = SILType::getPrimitiveObjectType(
     CanType(TupleType::get(eltTypes, SGF.getASTContext())));
   return SGF.B.createTuple(loc, resultType, directResults);
+}
+
+/// Return the scope outside any macro expansion. The returned scope will
+/// be in the same function as the one being built.
+static const SILDebugScope *getScopeOutsideMacros(const SILDebugScope *scope) {
+  while (scope->InlinedCallSite)
+    scope = cast<const SILDebugScope *>(scope->InlinedCallSite->Parent);
+  return scope;
+}
+
+/// Return the innermost common scope of the given scopes. Both scopes must
+/// be in the same function.
+static const SILDebugScope *getCommonScope(const SILDebugScope *lhs,
+                                           const SILDebugScope *rhs) {
+  if (!lhs)
+    return rhs;
+  if (!rhs)
+    return lhs;
+
+  SmallPtrSet<const SILDebugScope *, 8> ancestors;
+  while (lhs) {
+    ancestors.insert(lhs);
+    lhs = dyn_cast<const SILDebugScope *>(lhs->Parent);
+  }
+  while (rhs) {
+    if (ancestors.count(rhs))
+      return rhs;
+    rhs = dyn_cast<const SILDebugScope *>(rhs->Parent);
+  }
+  ABORT("scopes of the same function must have a common ancestor");
+}
+
+/// Set up the builder's scope for building the epilog in \p BB. The scope is
+/// merged from the scopes of the predecessors of the block.
+static void setSharedBlockDebugScope(SILGenFunction &SGF, SILBasicBlock *BB) {
+  const SILDebugScope *sharedScope = nullptr;
+  for (SILBasicBlock *pred : BB->getPredecessorBlocks()) {
+    auto *predScope =
+        getScopeOutsideMacros(pred->getTerminator()->getDebugScope());
+    sharedScope = getCommonScope(sharedScope, predScope);
+  }
+  ASSERT(sharedScope && "epilog block must have predecessors");
+  SGF.B.setCurrentDebugScope(sharedScope);
 }
 
 static std::optional<SILLocation>
@@ -241,6 +275,9 @@ prepareForEpilogBlockEmission(SILGenFunction &SGF, SILLocation topLevel,
       returnLoc = implicitReturnFromTopLevel;
     }
 
+    // Use the only return's scope for the cleanup.
+    SGF.B.setCurrentDebugScope(predBranch->getDebugScope());
+
     // Kill the branch to the now-dead epilog BB.
     pred->erase(predBranch);
 
@@ -265,6 +302,9 @@ prepareForEpilogBlockEmission(SILGenFunction &SGF, SILLocation topLevel,
 
   // If we are falling through from the current block, the return is implicit.
   SGF.B.emitBlock(epilogBB, implicitReturnFromTopLevel);
+
+  // Set the debug scope for the epilog.
+  setSharedBlockDebugScope(SGF, epilogBB);
 
   // If the return location is known to be that of an already
   // processed return, use it. (This will get triggered when the
@@ -302,11 +342,16 @@ SILGenFunction::emitEpilogBB(SILLocation topLevel) {
   // results; this can happen for void functions, but also happens when
   // prepareEpilog was asked to not add result arguments to the epilog
   // block.
+  // In opaque values mode, a tuple of empty tuples has no leaves but is still
+  // built here. The result type is the one lowered in this function: an opaque
+  // result type that is revealed to `()` returns nothing.
   SILValue returnValue;
-  if (!directResults.empty()) {
+  auto fnConv = F.getConventions();
+  if (!directResults.empty() ||
+      (!fnConv.useLoweredAddresses() && NeedsReturn &&
+       !getReturnResultType(*this).getASTType()->isVoid())) {
     assert(directResults.size() ==
-           F.getConventions().getNumExpandedDirectSILResults(
-               getTypeExpansionContext()));
+           fnConv.getNumExpandedDirectSILResults(getTypeExpansionContext()));
     returnValue = buildReturnValue(*this, cleanupLoc, directResults);
   }
 
@@ -320,13 +365,15 @@ emitEpilog(SILLocation TopLevel, bool UsesCustomEpilog) {
   std::tie(maybeReturnValue, returnLoc) = emitEpilogBB(TopLevel);
 
   SILBasicBlock *ResultBB = nullptr;
-  
+  const SILDebugScope *ResultScope = nullptr;
+
   if (!maybeReturnValue) {
     // Nothing to do.
   } else if (UsesCustomEpilog) {
     // If the epilog is reachable, and the caller provided an epilog, just
     // remember the block so the caller can continue it.
     ResultBB = B.getInsertionBB();
+    ResultScope = B.getCurrentDebugScope();
     assert(ResultBB && "Didn't have an epilog block?");
     B.clearInsertionPoint();
   } else {
@@ -337,15 +384,36 @@ emitEpilog(SILLocation TopLevel, bool UsesCustomEpilog) {
     if (!returnValue)
       returnValue = emitEmptyTuple(CleanupLocation(TopLevel));
 
+    // A @c/@_extern(c) function is emitted directly as its C entry point, so
+    // bridge a native thick metatype result (e.g. AnyClass) to the ObjC 'Class'
+    // representation the foreign result type expects. No-op for other functions.
+    auto fnResultTy =
+        F.getConventions().getSILResultType(getTypeExpansionContext());
+    if (returnValue->getType() != fnResultTy) {
+      auto fromMeta =
+          dyn_cast<AnyMetatypeType>(returnValue->getType().getASTType());
+      auto toMeta = dyn_cast<AnyMetatypeType>(fnResultTy.getASTType());
+      if (fromMeta && toMeta && fromMeta->hasRepresentation() &&
+          toMeta->hasRepresentation() &&
+          fromMeta->getRepresentation() == MetatypeRepresentation::Thick &&
+          toMeta->getRepresentation() == MetatypeRepresentation::ObjC) {
+        returnValue = B.emitThickToObjCMetatype(
+            RegularLocation::getAutoGeneratedLocation(), returnValue,
+            fnResultTy);
+      }
+    }
+
     B.createReturn(returnLoc, returnValue);
   }
   
   emitRethrowEpilog(TopLevel);
   emitCoroutineUnwindEpilog(TopLevel);
   
-  if (ResultBB)
+  if (ResultBB) {
     B.setInsertionPoint(ResultBB);
-  
+    B.setCurrentDebugScope(ResultScope);
+  }
+
   return returnLoc;
 }
 
@@ -379,9 +447,10 @@ static bool prepareExtraEpilog(SILGenFunction &SGF, JumpDest &dest,
     if (auto branch = dyn_cast<BranchInst>(predBB->getTerminator())) {
       assert(branch->getArgs().size() == epilogBB->getNumArguments());
 
-      // Save the location and operand information from the branch,
+      // Save the location, scope and operand information from the branch,
       // then destroy it.
       loc = branch->getLoc();
+      SGF.B.setCurrentDebugScope(branch->getDebugScope());
       if (arg) *arg = branch->getArgs()[0];
       predBB->erase(branch);
 
@@ -395,6 +464,7 @@ static bool prepareExtraEpilog(SILGenFunction &SGF, JumpDest &dest,
   // Reposition the block to the end of the postmatter section
   // unless we're emitting into a single predecessor.
   if (reposition) {
+    setSharedBlockDebugScope(SGF, epilogBB);
     SGF.F.moveBlockBefore(epilogBB, SGF.F.end());
   }
 

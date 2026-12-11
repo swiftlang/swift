@@ -17,27 +17,20 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsSema.h"
-#include "swift/AST/FileSystem.h"
 #include "swift/AST/Module.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Frontend/Frontend.h"
 #include "swift/Frontend/ModuleInterfaceSupport.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/Serialization/SerializationOptions.h"
-#include "clang/Frontend/CompilerInstance.h"
 #include "clang/Lex/PreprocessorOptions.h"
-#include "llvm/ADT/Hashing.h"
 #include "llvm/Support/xxhash.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/CrashRecoveryContext.h"
 #include "llvm/Support/Path.h"
-#include "llvm/Support/Errc.h"
 #include "llvm/Support/Regex.h"
-#include "llvm/Support/StringSaver.h"
 #include "llvm/Support/LockFileManager.h"
-#include "llvm/ADT/STLExtras.h"
 
 using namespace swift;
 using FileDependency = SerializationOptions::FileDependency;
@@ -110,7 +103,7 @@ bool ExplicitModuleInterfaceBuilder::collectDepsForSerialization(
   // serializing resource dir inputs we need to check for
   // relative _and_ absolute prefixes.
   SmallString<128> AbsResourcePath(ResourcePath);
-  llvm::sys::fs::make_absolute(AbsResourcePath);
+  (void)fs.makeAbsolute(AbsResourcePath);
 
   auto DTDeps = Instance.getDependencyTracker()->getDependencies();
   SmallVector<std::string, 16> InitialDepNames(DTDeps.begin(), DTDeps.end());
@@ -184,7 +177,7 @@ bool ExplicitModuleInterfaceBuilder::collectDepsForSerialization(
       auto buf = getDepBuf();
       if (!buf)
         return true;
-      uint64_t hash = xxHash64(buf->getBuffer());
+      uint64_t hash = xxh3_64bits(buf->getBuffer());
       Deps.push_back(FileDependency::hashBased(DepNameToStore, IsSDKRelative,
                                                Status->getSize(), hash));
     } else {
@@ -203,6 +196,7 @@ std::error_code ExplicitModuleInterfaceBuilder::buildSwiftModuleFromInterface(
     ArrayRef<std::string> CompiledCandidates,
     StringRef CompilerVersion) {
   auto Invocation = Instance.getInvocation();
+
   // Try building forwarding module first. If succeed, return.
   if (Instance.getASTContext()
           .getModuleInterfaceChecker()
@@ -254,6 +248,9 @@ std::error_code ExplicitModuleInterfaceBuilder::buildSwiftModuleFromInterface(
                  builtByCompiler);
       }
     }
+
+    // If requested, dump debugging output before exiting.
+    Instance.emitEndOfPipelineDebuggingOutput();
   };
 
   Instance.performSema();
@@ -283,7 +280,8 @@ std::error_code ExplicitModuleInterfaceBuilder::buildSwiftModuleFromInterface(
   SerializationOpts.OutputPath = OutPathStr.c_str();
   SerializationOpts.ModuleLinkName = FEOpts.ModuleLinkName;
   SerializationOpts.AutolinkForceLoad =
-      !Invocation.getIRGenOptions().ForceLoadSymbolName.empty();
+      !Invocation.getIRGenOptions().ForceLoadSymbolName.empty() &&
+      !Invocation.getIRGenOptions().DisableForceLoadSymbols;
   SerializationOpts.PublicDependentLibraries =
       Invocation.getIRGenOptions().PublicLinkLibraries;
   SerializationOpts.UserModuleVersion = FEOpts.UserModuleVersion;
@@ -306,7 +304,6 @@ std::error_code ExplicitModuleInterfaceBuilder::buildSwiftModuleFromInterface(
       return std::make_error_code(std::errc::not_supported);
     SerializationOpts.Dependencies = Deps;
   }
-  SerializationOpts.IsOSSA = SILOpts.EnableOSSAModules;
 
   SILMod->setSerializeSILAction([&]() {
     // We don't want to serialize module docs in the cache -- they
@@ -414,7 +411,7 @@ bool ImplicitModuleInterfaceBuilder::buildSwiftModule(StringRef OutPath,
     // This process may have a different module output path. If the other
     // process doesn't build the interface to this output path, we should try
     // building ourselves.
-    auto bufferOrError = llvm::MemoryBuffer::getFile(OutPath);
+    auto bufferOrError = sourceMgr.getFileSystem()->getBufferForFile(OutPath);
     if (!bufferOrError)
       continue;
     if (ModuleBuffer)
@@ -432,7 +429,7 @@ bool ImplicitModuleInterfaceBuilder::buildSwiftModule(StringRef OutPath,
       diagnose(diag::interface_file_lock_timed_out, interfacePath);
     }
     // Clear the lock file so that future invocations can make progress.
-    Lock.unsafeMaybeUnlock();
+    Lock.unsafeUnlock();
     continue;
   }
   }

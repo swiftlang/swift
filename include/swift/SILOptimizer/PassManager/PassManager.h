@@ -18,12 +18,12 @@
 #include "swift/SILOptimizer/Analysis/Analysis.h"
 #include "swift/SILOptimizer/PassManager/PassPipeline.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
-#include "swift/SILOptimizer/Utils/SILSSAUpdater.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Chrono.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <array>
 #include <vector>
 #include <bitset>
 
@@ -52,66 +52,39 @@ void executePassPipelinePlan(SILModule *SM, const SILPassPipelinePlan &plan,
                              irgen::IRGenModule *IRMod = nullptr);
 
 /// Utility class to invoke Swift passes.
-class SwiftPassInvocation {
+class SwiftPassInvocation : public SILContext {
   /// Backlink to the pass manager.
   SILPassManager *passManager;
 
   /// The current transform.
   SILTransform *transform = nullptr;
 
-  /// The currently optimized function.
-  SILFunction *function = nullptr;
-
-  /// Non-null if this is an instruction pass, invoked from SILCombine.
+  /// Non-null if this is an instruction simplification, invoked from SILCombine.
   SILCombiner *silCombiner = nullptr;
-
-  /// Change notifications, collected during a pass run.
-  SILAnalysis::InvalidationKind changeNotifications =
-      SILAnalysis::InvalidationKind::Nothing;
-
-  bool functionTablesChanged = false;
-
-  /// All slabs, allocated by the pass.
-  SILModule::SlabList allocatedSlabs;
-
-  SILSSAUpdater *ssaUpdater = nullptr;
 
   SwiftPassInvocation *nestedSwiftPassInvocation = nullptr;
 
-  static constexpr int BlockSetCapacity = SILBasicBlock::numCustomBits;
-  char blockSetStorage[sizeof(BasicBlockSet) * BlockSetCapacity];
-  bool aliveBlockSets[BlockSetCapacity];
-  int numBlockSetsAllocated = 0;
-
-  static constexpr int NodeSetCapacity = SILNode::numCustomBits;
-  char nodeSetStorage[sizeof(NodeSet) * NodeSetCapacity];
-  bool aliveNodeSets[NodeSetCapacity];
-  int numNodeSetsAllocated = 0;
-
-  static constexpr int OperandSetCapacity = Operand::numCustomBits;
-  char operandSetStorage[sizeof(OperandSet) * OperandSetCapacity];
-  bool aliveOperandSets[OperandSetCapacity];
-  int numOperandSetsAllocated = 0;
-
-  int numClonersAllocated = 0;
-
   bool needFixStackNesting = false;
+
+  void verifyEverythingIsCleared();
 
   void endPass();
 
 public:
-  SwiftPassInvocation(SILPassManager *passManager, SILFunction *function,
-                         SILCombiner *silCombiner) :
-    passManager(passManager), function(function), silCombiner(silCombiner) {}
-
   SwiftPassInvocation(SILPassManager *passManager, SILTransform *transform,
                       SILFunction *function) :
-    passManager(passManager), transform(transform), function(function) {}
+    SILContext(function), passManager(passManager), transform(transform) {}
 
-  SwiftPassInvocation(SILPassManager *passManager) :
-    passManager(passManager) {}
+  SwiftPassInvocation(SILPassManager *passManager);
 
-  ~SwiftPassInvocation();
+  virtual ~SwiftPassInvocation();
+
+  /// Gets the innermost active pass-invocation.
+  /// Pass-invocations can be nested if a module pass creates an inner context
+  /// for a specific function to modify.
+  SwiftPassInvocation *getCurrent() {
+    return nestedSwiftPassInvocation ? nestedSwiftPassInvocation->getCurrent() : this;
+  }
 
   SILPassManager *getPassManager() const { return passManager; }
   
@@ -121,32 +94,23 @@ public:
 
   irgen::IRGenModule *getIRGenModule();
 
-  FixedSizeSlab *allocSlab(FixedSizeSlab *afterSlab);
-
-  FixedSizeSlab *freeSlab(FixedSizeSlab *slab);
-
-  BasicBlockSet *allocBlockSet();
-
-  void freeBlockSet(BasicBlockSet *set);
-
-  NodeSet *allocNodeSet();
-
-  void freeNodeSet(NodeSet *set);
-
-  OperandSet *allocOperandSet();
-
-  void freeOperandSet(OperandSet *set);
+  void injectSILCombiner(SILCombiner *combiner) {
+    silCombiner = combiner;
+  }
 
   /// The top-level API to erase an instruction, called from the Swift pass.
-  void eraseInstruction(SILInstruction *inst, bool salvageDebugInfo);
+  void eraseInstruction(SILInstruction *inst, bool salvageDebugInfo) override;
 
-  /// Called by the pass when changes are made to the SIL.
-  void notifyChanges(SILAnalysis::InvalidationKind invalidationKind);
+  SILFunction *createEmptyFunction(StringRef name, ArrayRef<SILParameterInfo> params,
+                                  bool hasSelfParam, SILFunction *fromFn) override;
 
-  void notifyFunctionTablesChanged();
+  void moveFunctionBody(SILFunction *sourceFn, SILFunction *destFn) override;
 
-  /// Called by the pass manager before the pass starts running.
-  void startModulePassRun(SILModuleTransform *transform);
+  SILFunction *lookupStdlibFunction(StringRef name) override;
+
+  /// Called by the pass manager before a multi-function pass (a module or
+  /// closure group pass) starts running.
+  void startMultiFunctionPassRun(SILTransform *transform);
 
   /// Called by the pass manager before the pass starts running.
   void startFunctionPassRun(SILFunctionTransform *transform);
@@ -154,49 +118,34 @@ public:
   /// Called by the SILCombiner before the instruction pass starts running.
   void startInstructionPassRun(SILInstruction *inst);
 
-  /// Called by the pass manager when the pass has finished.
-  void finishedModulePassRun();
+  /// Called by the pass manager when a multi-function pass has finished.
+  void finishedMultiFunctionPassRun();
 
   /// Called by the pass manager when the pass has finished.
   void finishedFunctionPassRun();
 
   /// Called by the SILCombiner when the instruction pass has finished.
   void finishedInstructionPassRun();
-  
-  void beginTransformFunction(SILFunction *function);
 
-  void endTransformFunction();
+  /// Updates all analysis.
+  /// This is useful if a pass needs an updated analysis after invalidating the SIL of a function.
+  void updateAnalysis();
 
-  void beginVerifyFunction(SILFunction *function);
-  void endVerifyFunction();
-
-  void notifyNewCloner() { numClonersAllocated++; }
-  void notifyClonerDestroyed() { numClonersAllocated--; }
+  SILFunction *beginVerifyFunction(SILFunction *function);
+  void endVerifyFunction(SILFunction *prevFunction);
 
   void setNeedFixStackNesting(bool newValue) { needFixStackNesting = newValue; }
   bool getNeedFixStackNesting() const { return needFixStackNesting; }
 
-  void initializeSSAUpdater(SILFunction *fn, SILType type,
-                            ValueOwnershipKind ownership) {
-    if (!ssaUpdater)
-      ssaUpdater = new SILSSAUpdater;
-    ssaUpdater->initialize(fn, type, ownership);
-  }
-
-  SILSSAUpdater *getSSAUpdater() const {
-    assert(ssaUpdater && "SSAUpdater not initialized");
-    return ssaUpdater;
-  }
-
   SwiftPassInvocation *initializeNestedSwiftPassInvocation(SILFunction *newFunction) {
-    assert(!nestedSwiftPassInvocation && "Nested Swift pass invocation already initialized");
+    ASSERT(!nestedSwiftPassInvocation && "Nested Swift pass invocation already initialized");
     nestedSwiftPassInvocation = new SwiftPassInvocation(passManager, transform, newFunction);
     return nestedSwiftPassInvocation;
   }
 
   void deinitializeNestedSwiftPassInvocation() {
-    assert(nestedSwiftPassInvocation && "Nested Swift pass invocation not initialized");
-    nestedSwiftPassInvocation->endTransformFunction();
+    ASSERT(nestedSwiftPassInvocation && "Nested Swift pass invocation not initialized");
+    nestedSwiftPassInvocation->finishedFunctionPassRun();
     delete nestedSwiftPassInvocation;
     nestedSwiftPassInvocation = nullptr;
   }
@@ -216,8 +165,8 @@ class SILPassManager {
   /// The list of transformations to run.
   llvm::SmallVector<SILTransform *, 16> Transformations;
 
-  /// A list of registered analysis.
-  llvm::SmallVector<SILAnalysis *, 16> Analyses;
+  /// All registered analysis, indexed by their SILAnalysis::Kind.
+  std::array<SILAnalysis *, (size_t)SILAnalysis::Kind::numKinds> Analyses;
 
   /// An entry in the FunctionWorkList.
   struct WorklistEntry {
@@ -287,6 +236,10 @@ class SILPassManager {
 
   std::chrono::nanoseconds totalPassRuntime = std::chrono::nanoseconds(0);
 
+  /// State of the running closure group block; null outside one.
+  struct ClosureGroupBlock;
+  ClosureGroupBlock *closureGroupBlock = nullptr;
+
 public:
   /// C'tor. It creates and registers all analysis passes, which are defined
   /// in Analysis.def.
@@ -294,24 +247,17 @@ public:
 
   const SILOptions &getOptions() const;
 
-  /// Searches for an analysis of type T in the list of registered
-  /// analysis. If the analysis is not found, the program terminates.
+  /// Returns the registered analysis of type T.
   template<typename T>
   T *getAnalysis() {
-    for (SILAnalysis *A : Analyses)
-      if (auto *R = llvm::dyn_cast<T>(A))
-        return R;
-
-    llvm_unreachable("Unable to find analysis for requested type.");
+    return static_cast<T *>(Analyses[(size_t)swift::getAnalysisKind<T>()]);
   }
 
+  /// Returns the function analysis info of type T for function \p f.
   template<typename T>
   T *getAnalysis(SILFunction *f) {
-    for (SILAnalysis *A : Analyses) {
-      if (A->getKind() == T::getAnalysisKind())
-        return static_cast<FunctionAnalysisBase<T> *>(A)->get(f);
-    }
-    llvm_unreachable("Unable to find analysis for requested type.");
+    SILAnalysis *A = Analyses[(size_t)swift::getAnalysisKind<T>()];
+    return static_cast<FunctionAnalysisBase<T> *>(A)->get(f);
   }
 
   /// \returns the module that the pass manager owns.
@@ -367,6 +313,10 @@ public:
   /// Broadcast the invalidation of the function to all analysis.
   void invalidateAnalysis(SILFunction *F,
                           SILAnalysis::InvalidationKind K) {
+    if (closureGroupBlock)
+      ASSERT(isInCurrentClosureGroup(F) &&
+             "closure group transform changed a function outside its group");
+
     // Invalidate the analysis (unless they are locked)
     for (auto AP : Analyses)
       if (!AP->isLocked())
@@ -391,8 +341,21 @@ public:
     CompletedPassesMap.clear();
   }
 
+  /// The running closure group transform's group: its definitions when the
+  /// transform started, in schedule order, then functions that joined it.
+  llvm::ArrayRef<SILFunction *> getCurrentClosureGroup() const;
+
+  /// True while a closure group transform runs.
+  bool isRunningClosureGroupTransform() const;
+
+  /// True if no closure group transform is running, or \p F is in its group.
+  /// So \p F may be read or changed when this returns true.
+  bool isInCurrentClosureGroup(SILFunction *F) const;
+
   /// Iterate over all analysis and notify them of a deleted function.
   void notifyWillDeleteFunction(SILFunction *F) {
+    if (closureGroupBlock)
+      noteClosureGroupFunctionDeleted(F);
     // Invalidate the analysis (unless they are locked)
     for (auto AP : Analyses)
       if (!AP->isLocked())
@@ -453,11 +416,39 @@ public:
   static bool isAnyPassDisabled();
   static bool disablePassesForFunction(SILFunction *function);
 
-  /// Runs the SIL verifier which is implemented in the SwiftCompilerSources.
-  void runSwiftFunctionVerification(SILFunction *f);
+  /// Returns the pass number of the currently running pass, or -1 if no pass
+  /// is running.
+  ///
+  /// This is intended to be called from a crash handler. The returned number
+  /// can be passed to `-sil-print-before=<n>` to print the SIL before the
+  /// crashing pass.
+  static int getRunningPassNumber();
 
-  /// Runs the SIL verifier which is implemented in the SwiftCompilerSources.
-  void runSwiftModuleVerification();
+  /// Returns true if the currently running pass (see `getRunningPassNumber`)
+  /// is a module pass.
+  static bool isRunningModulePass();
+
+  /// Runs the verification which is implemented in the SwiftCompilerSources
+  /// (Verification.swift). This includes ownership verification, i.e. checking
+  /// that all values with ownership have a linear lifetime.
+  ///
+  /// In contrast to the SILVerifier (SILFunction::verify), this verification
+  /// also runs in compilers built without assertions.
+  void runMandatoryVerification(SILFunction *f);
+
+  /// Runs runMandatoryVerification on all functions of the module.
+  void runMandatoryModuleVerification();
+
+  /// Runs the SILVerifier (SILFunction::verify) and runMandatoryVerification.
+  void runVerification(SILFunction *f);
+
+  /// Runs the SILVerifier on the module (SILModule::verify) and
+  /// runMandatoryModuleVerification.
+  void runModuleVerification();
+
+  /// Returns false if the mandatory verification is disabled for \p f, e.g.
+  /// with `-sil-verify-none` or `-disable-swift-verification`.
+  static bool isMandatoryVerificationEnabled(SILFunction *f);
 
 private:
   void parsePassesToRunCount(StringRef countsStr);
@@ -479,11 +470,59 @@ private:
   /// the module.
   void runModulePass(unsigned TransIdx);
 
+  /// Verifies the module, its analyses, and its Swift-side invariants.
+  void verifyModule();
+
+  /// Verifies \p F, then all analyses if \p allAnalyses or else \p F's, then
+  /// \p F's Swift-side invariants.
+  void verifyFunction(SILFunction *F, bool allAnalyses);
+
+  /// Prints the -sil-print-pass-time line for \p T, naming \p F if not null.
+  void printPassTime(SILTransform *T, std::chrono::nanoseconds duration,
+                     SILFunction *F);
+
+  /// If the running pass changed SIL, prints the -sil-print-pass-md5 line for
+  /// pass \p TransIdx: the MD5 of the SIL \p print writes, labeled with \p F.
+  void printPassMD5(unsigned TransIdx, SILFunction *F,
+                    llvm::function_ref<void(llvm::raw_ostream &)> print);
+
+  /// Handles the per-function print, break, and force-verify options before
+  /// pass \p TransIdx runs on \p F.
+  void beforePassOnFunction(unsigned TransIdx, SILFunction *F);
+
+  /// Handles the per-function force-verify and print options after pass
+  /// \p TransIdx ran on \p F.
+  void afterPassOnFunction(unsigned TransIdx, SILFunction *F);
+
+  /// Verifies \p Functions after transform \p T ran on them, as the verify
+  /// options require.
+  void verifyAfterPass(SILTransform *T,
+                       llvm::ArrayRef<SILFunction *> Functions);
+
+  /// Runs \p T, a module or closure group transform, through \p run as a
+  /// multi-function pass, then flushes the instructions it deleted. Returns
+  /// the run time.
+  std::chrono::nanoseconds runTransformBody(SILTransform *T,
+                                            llvm::function_ref<void()> run);
+
   /// Run the \p TransIdx'th pass on the function \p F.
   void runPassOnFunction(unsigned TransIdx, SILFunction *F);
 
   /// Run the passes in Transform from \p FromTransIdx to \p ToTransIdx.
   void runFunctionPasses(unsigned FromTransIdx, unsigned ToTransIdx);
+
+  /// Run the closure group transforms from \p FromTransIdx to \p ToTransIdx as
+  /// one block: all of them on one group before the next, callees first.
+  void runClosureGroupPasses(unsigned FromTransIdx, unsigned ToTransIdx);
+
+  /// Run closure group transform \p TransIdx once on the current group's
+  /// definitions: the schedule's members, then functions that joined the
+  /// group.
+  void runClosureGroupPass(unsigned TransIdx);
+
+  /// Asserts that \p F, deleted by the running closure group transform, is in
+  /// its group, then removes \p F from the group.
+  void noteClosureGroupFunctionDeleted(SILFunction *F);
 
   /// Helper function to check if the function pass should be run mandatorily
   /// All passes in mandatory pass pipeline and ownership model elimination are
@@ -495,18 +534,20 @@ private:
   bool continueTransforming();
 
   /// Break before running a pass.
-  bool breakBeforeRunning(StringRef fnName, SILFunctionTransform *SFT);
+  bool breakBeforeRunning(StringRef fnName, SILTransform *SFT);
 
   /// Return true if all analyses are unlocked.
   bool analysesUnlocked();
 
   /// Dumps information about the pass with index \p TransIdx to llvm::dbgs().
   void dumpPassInfo(const char *Title, SILTransform *Tr, SILFunction *F,
-                    int passIdx = -1);
+                    int passIdx = -1, bool skipNewline = false,
+                    llvm::raw_ostream &os = llvm::dbgs());
 
   /// Dumps information about the pass with index \p TransIdx to llvm::dbgs().
   void dumpPassInfo(const char *Title, unsigned TransIdx,
-                    SILFunction *F = nullptr);
+                    SILFunction *F = nullptr, bool skipNewline = false,
+                    llvm::raw_ostream &os = llvm::dbgs());
 
   /// Displays the call graph in an external dot-viewer.
   /// This function is meant for use from the debugger.
@@ -514,14 +555,8 @@ private:
   void viewCallGraph();
 };
 
-inline void SwiftPassInvocation::
-notifyChanges(SILAnalysis::InvalidationKind invalidationKind) {
-    changeNotifications = (SILAnalysis::InvalidationKind)
-        (changeNotifications | invalidationKind);
-}
-inline void SwiftPassInvocation::notifyFunctionTablesChanged() {
-  functionTablesChanged = true;
-}
+inline SwiftPassInvocation::SwiftPassInvocation(SILPassManager *passManager) :
+  SILContext(passManager->getModule()), passManager(passManager)  {}
 
 } // end namespace swift
 

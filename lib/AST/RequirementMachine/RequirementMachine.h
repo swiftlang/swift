@@ -64,6 +64,13 @@ class RequirementMachine final {
   bool Dump = false;
   bool Complete = false;
 
+  /// Whether completion failed, either for this rewrite system, or one of
+  /// its imported protocols. In this case, name lookup might find type
+  /// parameters that are not valid according to the rewrite system, because
+  /// not all conformance requirements will be present. This flag allows
+  /// us to skip certain verification checks in that case.
+  bool Failed = false;
+
   /// Parameters to prevent runaway completion and property map construction.
   unsigned MaxRuleCount;
   unsigned MaxRuleLength;
@@ -90,30 +97,30 @@ class RequirementMachine final {
   RequirementMachine &operator=(const RequirementMachine &) = delete;
   RequirementMachine &operator=(RequirementMachine &&) = delete;
 
-  void checkCompletionResult(CompletionResult result) const;
-
-  std::pair<CompletionResult, unsigned>
+  std::optional<CompletionError>
   initWithProtocolSignatureRequirements(
       ArrayRef<const ProtocolDecl *> protos);
 
-  std::pair<CompletionResult, unsigned>
+  std::optional<CompletionError>
   initWithGenericSignature(GenericSignature sig);
 
-  std::pair<CompletionResult, unsigned>
+  std::optional<CompletionError>
   initWithProtocolWrittenRequirements(
       ArrayRef<const ProtocolDecl *> component,
       const llvm::DenseMap<const ProtocolDecl *,
                            SmallVector<StructuralRequirement, 4>> protos);
 
-  std::pair<CompletionResult, unsigned>
+  std::optional<CompletionError>
   initWithWrittenRequirements(
       ArrayRef<GenericTypeParamType *> genericParams,
       ArrayRef<StructuralRequirement> requirements);
 
-  bool isComplete() const;
+  bool isComplete() const {
+    return Complete;
+  }
 
-  std::pair<CompletionResult, unsigned>
-  computeCompletion(RewriteSystem::ValidityPolicy policy);
+  std::optional<CompletionError>
+  performCompletion(RewriteSystem::ValidityPolicy policy);
 
   void freeze();
 
@@ -138,6 +145,10 @@ class RequirementMachine final {
 
 public:
   ~RequirementMachine();
+
+  bool isFailed() const {
+    return Failed;
+  }
 
   // Generic signature queries. Generally you shouldn't have to construct a
   // RequirementMachine instance; instead, call the corresponding methods on
@@ -180,8 +191,6 @@ public:
   computeMinimalGenericSignature(bool reconstituteSugar);
 
   ArrayRef<Rule> getLocalRules() const;
-
-  std::string getRuleAsStringForDiagnostics(unsigned ruleID) const;
 
   GenericSignatureErrors getErrors() const;
 

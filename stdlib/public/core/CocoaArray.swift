@@ -73,7 +73,7 @@ internal struct _CocoaArrayWrapper: RandomAccessCollection {
     }
 
     // Look for contiguous storage in the NSArray
-    let cocoaStorageBaseAddress = self.contiguousStorage(self.indices)
+    let cocoaStorageBaseAddress = unsafe self.contiguousStorage(self.indices)
 
     if let cocoaStorageBaseAddress = unsafe cocoaStorageBaseAddress {
       return unsafe _SliceBuffer(
@@ -113,13 +113,13 @@ internal struct _CocoaArrayWrapper: RandomAccessCollection {
   ) -> UnsafeMutablePointer<AnyObject>?
   {
     _internalInvariant(!subRange.isEmpty)
-    var enumerationState = _makeSwiftNSFastEnumerationState()
+    var enumerationState = unsafe _makeSwiftNSFastEnumerationState()
 
     // This function currently returns nil unless the first
     // subRange.upperBound items are stored contiguously.  This is an
     // acceptable conservative behavior, but could potentially be
     // optimized for other cases.
-    let contiguousCount = unsafe withUnsafeMutablePointer(to: &enumerationState) {
+    let contiguousCount = withUnsafeMutablePointer(to: &enumerationState) {
       unsafe core.countByEnumerating(with: $0, objects: nil, count: 0)
     }
 
@@ -153,7 +153,7 @@ internal struct _CocoaArrayWrapper: RandomAccessCollection {
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal __consuming func _copyContents(
     initializing buffer: UnsafeMutableBufferPointer<Element>
   ) -> (Iterator, UnsafeMutableBufferPointer<Element>.Index) {

@@ -28,7 +28,6 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/PrefixMapper.h"
-#include "llvm/Support/SaveAndRestore.h"
 #include <system_error>
 
 using namespace swift;
@@ -73,7 +72,8 @@ void SourceLoader::collectVisibleTopLevelModuleNames(
 
 bool SourceLoader::canImportModule(ImportPath::Module path, SourceLoc loc,
                                    ModuleVersionInfo *versionInfo,
-                                   bool isTestableDependencyLookup) {
+                                   bool isTestableDependencyLookup,
+                                   bool isSourceCanImport) {
   // FIXME: Swift submodules?
   if (path.hasSubmodule())
     return false;
@@ -139,17 +139,23 @@ ModuleDecl *SourceLoader::loadModule(SourceLoc importLoc,
     addFile(new (Ctx) SourceFile(*importMod, SourceFileKind::Library, bufferID,
                                  opts));
   });
-  if (EnableLibraryEvolution)
+  if (Ctx.LangOpts.hasFeature(Feature::LibraryEvolution))
     importMod->setResilienceStrategy(ResilienceStrategy::Resilient);
   Ctx.addLoadedModule(importMod);
+  Ctx.bumpGeneration();
+  ModulesToBindExtensions.push_back(importMod);
 
   performImportResolution(importMod);
-  bindExtensions(*importMod);
   return importMod;
 }
 
 void SourceLoader::loadExtensions(NominalTypeDecl *nominal,
                                   unsigned previousGeneration) {
-  // Type-checking the source automatically loads all extensions; there's
-  // nothing to do here.
+  // Given we do full extension binding per module, there's no benefit to
+  // tracking generations, we just bind extensions for any modules we haven't
+  // yet bound. We take the vector before iterating to avoid reentrancy.
+  std::vector<ModuleDecl *> modulesToBind;
+  std::swap(ModulesToBindExtensions, modulesToBind);
+  for (auto *M : modulesToBind)
+    bindExtensions(*M);
 }

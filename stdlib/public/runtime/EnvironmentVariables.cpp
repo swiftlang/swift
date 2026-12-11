@@ -16,10 +16,18 @@
 
 #include "swift/Runtime/Debug.h"
 #include "swift/Runtime/Paths.h"
+#include "swift/Runtime/Privilege.h"
 #include "swift/Runtime/EnvironmentVariables.h"
 
 #include <string.h>
 #include <inttypes.h>
+
+#if defined(_WIN32)
+#include <Windows.h>
+#include "swift/Runtime/Win32.h"
+
+#include <vector>
+#endif
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -28,12 +36,6 @@
 using namespace swift;
 
 namespace {
-
-// This is required to make the macro machinery work correctly; we can't
-// declare a VARIABLE(..., const char *, ...) because then the token-pasted
-// names won't work properly.  It *does* mean that if you want to use std::string
-// somewhere in this file, you'll have to fully qualify the name.
-typedef const char *string;
 
 // Require all environment variable names to start with SWIFT_
 static constexpr bool hasSwiftPrefix(const char *str) {
@@ -51,7 +53,8 @@ static constexpr bool hasSwiftPrefix(const char *str) {
 
 // Value parsers. Add new functions named parse_<type> to accommodate more
 // debug variable types.
-static bool parse_bool(const char *name, const char *value, bool defaultValue) {
+static bool parse_boolean(const char *name, const char *value,
+                          bool defaultValue) {
   if (!value)
     return defaultValue;
   switch (value[0]) {
@@ -75,17 +78,14 @@ static bool parse_bool(const char *name, const char *value, bool defaultValue) {
   }
 }
 
-static uint8_t parse_uint8_t(const char *name,
-                             const char *value,
-                             uint8_t defaultValue) {
+static std::optional<uint8_t>
+parse_optional_uint8(const char *name, const char *value,
+                     std::optional<uint8_t> defaultValue) {
   if (!value)
     return defaultValue;
   char *end;
   long n = strtol(value, &end, 0);
   if (*end != '\0') {
-    swift::warning(RuntimeErrorFlagNone,
-                   "Warning: cannot parse value %s=%s, defaulting to %u.\n",
-                   name, value, defaultValue);
     return defaultValue;
   }
 
@@ -105,9 +105,18 @@ static uint8_t parse_uint8_t(const char *name,
   return n;
 }
 
-static uint32_t parse_uint32_t(const char *name,
-                               const char *value,
-                               uint32_t defaultValue) {
+static uint8_t parse_uint8(const char *name, const char *value,
+                           uint8_t defaultValue) {
+  auto result = parse_optional_uint8(name, value, std::nullopt);
+  if (!result && value)
+    swift::warning(RuntimeErrorFlagNone,
+                   "Warning: cannot parse value %s=%s, defaulting to %u.\n",
+                   name, value, defaultValue);
+  return result.value_or(defaultValue);
+}
+
+static uint32_t parse_uint32(const char *name, const char *value,
+                             uint32_t defaultValue) {
   if (!value)
     return defaultValue;
   char *end;
@@ -135,9 +144,8 @@ static uint32_t parse_uint32_t(const char *name,
   return n;
 }
 
-static string parse_string(const char *name,
-                           const char *value,
-                           string defaultValue) {
+static const char *parse_string(const char *name, const char *value,
+                                const char *defaultValue) {
   if (!value || value[0] == 0)
     return strdup(defaultValue);
   return strdup(value);
@@ -166,7 +174,8 @@ void printHelp(const char *extra) {
 
 // Define backing variables.
 #define VARIABLE(name, type, defaultValue, help)                               \
-  type swift::runtime::environment::name##_variable = defaultValue;            \
+  swift::runtime::environment::types::type                                     \
+      swift::runtime::environment::name##_variable = defaultValue;             \
   bool swift::runtime::environment::name##_isSet_variable = false;
 #include "EnvironmentVariables.def"
 
@@ -178,19 +187,6 @@ swift::once_t swift::runtime::environment::initializeToken;
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)
 extern "C" char **environ;
 #define ENVIRON environ
-#elif defined(_WIN32)
-// `_environ` is DLL-imported unless we are linking against the static C runtime
-// (via `/MT` or `/MTd`).
-#if defined(_DLL)
-extern "C" __declspec(dllimport) char **_environ;
-#else
-extern "C" char **_environ;
-#endif
-// `_environ` is unavailable in the Windows Runtime environment.
-// https://docs.microsoft.com/en-us/cpp/c-runtime-library/environ-wenviron?view=msvc-160
-#if !defined(_WINRT_DLL)
-#define ENVIRON _environ
-#endif
 #endif
 
 #if defined(__ANDROID__)
@@ -221,6 +217,11 @@ static void platformInitialize(void *context) {
 
 #if defined(ENVIRON)
 void swift::runtime::environment::initialize(void *context) {
+  // Dno't allow the user executing this process to modify the environment if
+  // it's privileged (setuid/setgid).
+  if (_swift_isPrivilegedProcess())
+    return;
+
   // On platforms where we have an environment variable array available, scan it
   // directly. This optimizes for the common case where no variables are set,
   // since we only need to perform one scan to set all variables. It also allows
@@ -251,7 +252,7 @@ void swift::runtime::environment::initialize(void *context) {
   }
     // SWIFT_DEBUG_HELP is not in the variables list. Parse it like the other
     // variables.
-    VARIABLE(SWIFT_DEBUG_HELP, bool, false, )
+    VARIABLE(SWIFT_DEBUG_HELP, boolean, false, )
 #include "EnvironmentVariables.def"
 
     // Flag unknown SWIFT_DEBUG_ variables to catch misspellings. We don't flag
@@ -275,8 +276,67 @@ void swift::runtime::environment::initialize(void *context) {
   if (SWIFT_DEBUG_HELP_variable)
     printHelp(nullptr);
 }
+#elif defined(_WIN32)
+
+static char *copyEnvironmentVariable(const wchar_t *name) {
+  std::vector<wchar_t> buffer;
+  DWORD size = 0;
+  for (unsigned attempt = 0; attempt < 256; ++attempt) {
+    // If the buffer is too small, GetEnvironmentVariableW leaves its contents
+    // unspecified and returns the required size, including the terminator.
+    DWORD length = GetEnvironmentVariableW(name, buffer.data(), size);
+    if (length == 0 || length > (1 << 15))
+      return nullptr;
+    if (length < size) {
+      return _swift_win32_copyUTF8FromWide(buffer.data());
+    } else {
+      // length >= size, resize buffer and try again
+      size = length;
+      buffer.resize(size);
+    }
+  }
+  // ran out of tries, something odd happened, bail out
+  return nullptr;
+}
+
+void swift::runtime::environment::initialize(void *context) {
+  // Don't allow the user executing this process to modify the environment if
+  // it's privileged (setuid/setgid).
+  if (_swift_isPrivilegedProcess())
+    return;
+
+  bool SWIFT_DEBUG_HELP_variable = false;
+
+  // Placeholder variable, we never use the result but the macros want to write
+  // to it.
+  bool SWIFT_DEBUG_HELP_isSet_variable = false;
+  (void)SWIFT_DEBUG_HELP_isSet_variable; // Silence warnings about unused vars.
+
+#define VARIABLE(name, type, defaultValue, help)                               \
+  if (char *vEnv = copyEnvironmentVariable(L"" #name)) {                       \
+    name##_isSet_variable = true;                                              \
+    name##_variable = parse_##type(#name, vEnv, defaultValue);                 \
+    free(vEnv);                                                                \
+  }
+
+  // SWIFT_DEBUG_HELP is not in the variables list. Parse it like the other
+  // variables.
+  VARIABLE(SWIFT_DEBUG_HELP, boolean, false, )
+
+  #include "EnvironmentVariables.def"
+
+  platformInitialize(context);
+
+  if (SWIFT_DEBUG_HELP_variable)
+    printHelp(nullptr);
+}
 #else
 void swift::runtime::environment::initialize(void *context) {
+  // Dno't allow the user executing this process to modify the environment if
+  // it's privileged (setuid/setgid).
+  if (_swift_isPrivilegedProcess())
+    return;
+
   // Emit a getenv call for each variable. This is less efficient but works
   // everywhere.
 #define VARIABLE(name, type, defaultValue, help)                               \
@@ -291,7 +351,7 @@ void swift::runtime::environment::initialize(void *context) {
   platformInitialize(context);
 
   // Print help if requested.
-  if (parse_bool("SWIFT_DEBUG_HELP", getenv("SWIFT_DEBUG_HELP"), false))
+  if (parse_boolean("SWIFT_DEBUG_HELP", getenv("SWIFT_DEBUG_HELP"), false))
     printHelp("Using getenv to read variables. Unknown SWIFT_DEBUG_ variables "
               "will not be flagged.");
 }
@@ -312,10 +372,24 @@ SWIFT_RUNTIME_STDLIB_SPI bool concurrencyEnableCooperativeQueues() {
       SWIFT_DEBUG_CONCURRENCY_ENABLE_COOPERATIVE_QUEUES();
 }
 
+SWIFT_RUNTIME_STDLIB_SPI bool concurrencyEnableTaskRegistry() {
+  return runtime::environment::
+      SWIFT_DEBUG_ENABLE_TASK_REGISTRY();
+}
+
+
 SWIFT_RUNTIME_STDLIB_SPI bool concurrencyValidateUncheckedContinuations() {
   return runtime::environment::SWIFT_DEBUG_VALIDATE_UNCHECKED_CONTINUATIONS();
 }
 
 SWIFT_RUNTIME_STDLIB_SPI const char *concurrencyIsCurrentExecutorLegacyModeOverride() {
   return runtime::environment::SWIFT_IS_CURRENT_EXECUTOR_LEGACY_MODE_OVERRIDE();
+}
+
+SWIFT_RUNTIME_STDLIB_SPI bool concurrencyEnableTaskSlabAllocator() {
+  return runtime::environment::SWIFT_DEBUG_ENABLE_TASK_SLAB_ALLOCATOR();
+}
+
+SWIFT_RUNTIME_STDLIB_SPI const char *concurrencyTracingSubsystem() {
+  return runtime::environment::SWIFT_CONCURRENCY_TRACING_SUBSYSTEM();
 }

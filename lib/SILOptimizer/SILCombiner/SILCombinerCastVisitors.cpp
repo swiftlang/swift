@@ -14,22 +14,14 @@
 
 #include "SILCombiner.h"
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/PatternMatch.h"
 #include "swift/SIL/SILBuilder.h"
-#include "swift/SIL/SILVisitor.h"
 #include "swift/SILOptimizer/Analysis/ARCAnalysis.h"
-#include "swift/SILOptimizer/Analysis/AliasAnalysis.h"
-#include "swift/SILOptimizer/Analysis/ValueTracking.h"
-#include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "swift/SILOptimizer/Utils/DebugOptUtils.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/SmallVector.h"
 
 using namespace swift;
 using namespace swift::PatternMatch;
@@ -230,10 +222,15 @@ SILCombiner::visitUncheckedRefCastInst(UncheckedRefCastInst *urci) {
   // %1 = unchecked_ref_cast %x : $X->Z
   //
   // NOTE: For owned values, we only perform this optimization if we can
-  // guarantee that we can eliminate the initial unchecked_ref_cast.
+  // guarantee that we can eliminate the initial unchecked_ref_cast. It's the
+  // ownership of the bypassed cast which matters here - and not the ownership
+  // of its operand: a forwarding instruction can forward `owned` even if its
+  // operand has `none` ownership, e.g. the result of an `immortal`
+  // `raw_pointer_to_ref`. If such a cast would be bypassed it would lose its
+  // consuming use and therefore leak.
   if (auto *otherURCI = dyn_cast<UncheckedRefCastInst>(urci->getOperand())) {
     SILValue otherURCIOp = otherURCI->getOperand();
-    if (otherURCIOp->getOwnershipKind() != OwnershipKind::Owned) {
+    if (SILValue(otherURCI)->getOwnershipKind() != OwnershipKind::Owned) {
       return Builder.createUncheckedRefCast(urci->getLoc(), otherURCIOp,
                                             urci->getType());
     }
@@ -254,11 +251,12 @@ SILCombiner::visitUncheckedRefCastInst(UncheckedRefCastInst *urci) {
   // %1 = unchecked_ref_cast %x : $X->Z
   //
   // NOTE: For owned values, we only perform this optimization if we can
-  // guarantee that we can eliminate the upcast.
+  // guarantee that we can eliminate the upcast. Like above, the ownership of
+  // the bypassed upcast is checked and not the ownership of its operand.
   if (auto *ui = dyn_cast<UpcastInst>(urci->getOperand())) {
     SILValue uiOp = ui->getOperand();
 
-    if (uiOp->getOwnershipKind() != OwnershipKind::Owned) {
+    if (SILValue(ui)->getOwnershipKind() != OwnershipKind::Owned) {
       return Builder.createUncheckedRefCast(urci->getLoc(), uiOp,
                                             urci->getType());
     }
@@ -279,34 +277,6 @@ SILCombiner::visitUncheckedRefCastInst(UncheckedRefCastInst *urci) {
     return Builder.createUpcast(urci->getLoc(), urci->getOperand(),
                                 urci->getType());
 
-  // %0 = init_existential_ref %x : $X -> Existential
-  // %1 = open_existential_ref %0 : $Existential -> @opened() Existential
-  // %2 = unchecked_ref_cast %1
-  //
-  // ->
-  //
-  // %0 = init_existential_ref %x : $X -> Existential
-  // %1 = open_existential_ref %0 : $Existential -> @opened() Existential
-  // %2 = unchecked_ref_cast %x
-  //
-  // NOTE: When we have an owned value, we only perform this optimization if we
-  // can remove both the open_existential_ref and the init_existential_ref.
-  if (auto *oer = dyn_cast<OpenExistentialRefInst>(urci->getOperand())) {
-    if (auto *ier = dyn_cast<InitExistentialRefInst>(oer->getOperand())) {
-      if (ier->getForwardingOwnershipKind() != OwnershipKind::Owned) {
-        return Builder.createUncheckedRefCast(urci->getLoc(), ier->getOperand(),
-                                              urci->getType());
-      }
-
-      SingleBlockOwnedForwardingInstFolder folder(*this, urci);
-      if (folder.add(oer) && folder.add(ier)) {
-        auto *newValue = Builder.createUncheckedRefCast(
-            urci->getLoc(), ier->getOperand(), urci->getType());
-        return std::move(folder).optimizeWithReplacement(newValue);
-      }
-    }
-  }
-
   return nullptr;
 }
 
@@ -320,6 +290,8 @@ SILInstruction *SILCombiner::visitEndCOWMutationInst(EndCOWMutationInst *ECM) {
   if (!isa<UncheckedRefCastInst>(op) && !isa<UpcastInst>(op))
     return nullptr;
   if (!op->hasOneUse())
+    return nullptr;
+  if (op->getOwnershipKind() != OwnershipKind::Owned)
     return nullptr;
 
   SingleValueInstruction *refCast = cast<SingleValueInstruction>(op);
@@ -396,7 +368,9 @@ SILCombiner::visitUncheckedRefCastAddrInst(UncheckedRefCastAddrInst *urci) {
 template <class CastInst>
 static bool canBeUsedAsCastDestination(SILValue value, CastInst *castInst,
                                        DominanceAnalysis *DA) {
-  return value &&
+  // The optimization is only done in OSSA: without ownership we cannot easily
+  // end the lifetime of the copy on paths which don't reach the cast.
+  return value && castInst->getFunction()->hasOwnership() &&
          value->getType() == castInst->getTargetLoweredType().getObjectType() &&
          DA->get(castInst->getFunction())->properlyDominates(value, castInst);
 }
@@ -404,35 +378,8 @@ static bool canBeUsedAsCastDestination(SILValue value, CastInst *castInst,
 SILInstruction *SILCombiner::visitUnconditionalCheckedCastAddrInst(
     UnconditionalCheckedCastAddrInst *uccai) {
 
-  // Optimize the unconditional_checked_cast_addr in the following non-ossa/ossa
+  // Optimize the unconditional_checked_cast_addr in the following OSSA
   // pattern:
-  //
-  // Non-OSSA Pattern
-  //
-  //   %value = ...
-  //   ...
-  //   %box = alloc_existential_box $Error, $ConcreteError
-  //   %a = project_existential_box $ConcreteError in %b : $Error
-  //   store %value to %a : $*ConcreteError
-  //   %err = alloc_stack $Error
-  //   store %box to %err : $*Error
-  //   %dest = alloc_stack $ConcreteError
-  //   unconditional_checked_cast_addr Error in %err : $*Error to
-  //                                ConcreteError in %dest : $*ConcreteError
-  //
-  // to:
-  //
-  //   retain_value %value : $ConcreteError
-  //   ...
-  //   %box = alloc_existential_box $Error, $ConcreteError
-  //   %a = project_existential_box $ConcreteError in %b : $Error
-  //   store %value to %a : $*ConcreteError
-  //   %err = alloc_stack $Error
-  //   store %box to %err : $*Error
-  //   destroy_addr %err : $*Error
-  //   store %value to %dest $*ConcreteError
-  //
-  // OSSA Pattern:
   //
   //   %value = ...
   //   ...
@@ -455,36 +402,25 @@ SILInstruction *SILCombiner::visitUnconditionalCheckedCastAddrInst(
   //   %err = alloc_stack $Error
   //   store %box to [init] %err : $*Error
   //   destroy_addr %err : $*Error
-  //   store %value to %dest $*ConcreteError
+  //   store %value_copy to [init] %dest $*ConcreteError
   //
-  // In both cases, this lets the alloc_existential_box become dead and it can
+  // This lets the alloc_existential_box become dead and it can
   // be removed in other subsequent optimizations.
   SILValue val = getConcreteValueOfExistentialBoxAddr(uccai->getSrc(), uccai);
   while (auto *cvi = dyn_cast_or_null<CopyValueInst>(val))
     val = cvi->getOperand();
   if (canBeUsedAsCastDestination(val, uccai, DA)) {
-    // We need to copy the value at its insertion point.
-    {
-      auto *nextInsertPt = val->getNextInstruction();
-      if (!nextInsertPt)
-        return nullptr;
-      // If our value is defined by an instruction (not an argument), we want to
-      // insert the copy after that. Otherwise, we have an argument and we want
-      // to insert the copy right at the beginning of the block.
-      SILBuilderWithScope builder(nextInsertPt, Builder);
-      // We use an autogenerated location to ensure that if next is a
-      // terminator, we do not trip an assertion around mismatched debug info.
-      //
-      // FIXME: We should find a better way of solving this than losing location
-      // info!
-      auto loc = RegularLocation::getAutoGeneratedLocation();
-      val = builder.emitCopyValueOperation(loc, val);
-    }
+    // `val` may already be consumed by the store into the box. Therefore copy
+    // it at its definition. Not all paths from there need to reach the cast
+    // (e.g. an early exit in a catch block), so the copy must be destroyed on
+    // such paths.
+    val = makeCopiedValueAvailable(val, uccai->getParent());
 
     // Then we insert the destroy addr/store at the cast location.
     SILBuilderWithScope builder(uccai, Builder);
     SILLocation loc = uccai->getLoc();
-    builder.createDestroyAddr(loc, uccai->getSrc());
+    if (!uccai->isCopy())
+      builder.createDestroyAddr(loc, uccai->getSrc());
     builder.emitStoreValueOperation(loc, val, uccai->getDest(),
                                     StoreOwnershipQualifier::Init);
     return eraseInstFromFunction(*uccai);
@@ -527,7 +463,7 @@ legacyVisitUnconditionalCheckedCastInst(UnconditionalCheckedCastInst *UCCI) {
 }
 
 SILInstruction *
-SILCombiner::visitRawPointerToRefInst(RawPointerToRefInst *rawToRef) {
+SILCombiner::legacyVisitRawPointerToRefInst(RawPointerToRefInst *rawToRef) {
   // (raw_pointer_to_ref (ref_to_raw_pointer x X->Y) Y->Z)
   //   ->
   // (unchecked_ref_cast x X->Z)
@@ -595,7 +531,7 @@ visitUncheckedBitwiseCastInst(UncheckedBitwiseCastInst *UBCI) {
                                                 UBCI->getType());
     }
 
-    OwnershipRAUWHelper helper(ownershipFixupContext, UBCI, Oper);
+    OwnershipRAUWHelper helper(ownershipFixupContext, UBCI, Oper, /*respectLexicalFlags=*/ false);
     if (helper) {
       auto replacement = helper.prepareReplacement();
       auto *transformedOper = Builder.createUncheckedBitwiseCast(
@@ -611,6 +547,12 @@ visitUncheckedBitwiseCastInst(UncheckedBitwiseCastInst *UBCI) {
         UBCI->getLoc(), UBCI->getOperand(), UBCI->getType());
   }
 
+  // In ownership converting an unowned bitwise cast to a "real" ownership
+  // forwarding instruction can cause various troubles.
+  // Let's don't go into this business.
+  if (Builder.hasOwnership())
+    return nullptr;
+
   if (!SILType::canRefCast(UBCI->getOperand()->getType(), UBCI->getType(),
                            Builder.getModule()))
     return nullptr;
@@ -623,12 +565,6 @@ visitUncheckedBitwiseCastInst(UncheckedBitwiseCastInst *UBCI) {
   // an extra copy in the case that UBCI->getOperand() is Owned.
   auto *refCast = Builder.createUncheckedRefCast(
       UBCI->getLoc(), UBCI->getOperand(), UBCI->getType());
-  if (Builder.hasOwnership()) {
-    // A bitwise cast is always unowned, so we can safely force the reference
-    // cast to forward as unowned and no ownership adjustment is needed.
-    assert(UBCI->getOwnershipKind() == OwnershipKind::Unowned);
-    refCast->setForwardingOwnershipKind(OwnershipKind::Unowned);
-  }
   return refCast;
 }
 
@@ -679,7 +615,7 @@ SILCombiner::visitObjCToThickMetatypeInst(ObjCToThickMetatypeInst *OCTTMI) {
 }
 
 SILInstruction *
-SILCombiner::visitCheckedCastBranchInst(CheckedCastBranchInst *CBI) {
+SILCombiner::legacyVisitCheckedCastBranchInst(CheckedCastBranchInst *CBI) {
   if (CastOpt.optimizeCheckedCastBranchInst(CBI))
     MadeChange = true;
 
@@ -693,18 +629,18 @@ visitCheckedCastAddrBranchInst(CheckedCastAddrBranchInst *CCABI) {
   //
   //   %box = alloc_existential_box $Error, $ConcreteError
   //   %a = project_existential_box $ConcreteError in %b : $Error
-  //   store %value to %a : $*ConcreteError
+  //   store %value to [init] %a : $*ConcreteError
   //   %err = alloc_stack $Error
-  //   store %box to %err : $*Error
+  //   store %box to [init] %err : $*Error
   //   %dest = alloc_stack $ConcreteError
   //   checked_cast_addr_br <consumption-kind> Error in %err : $*Error to
   //        ConcreteError in %dest : $*ConcreteError, success_bb, failing_bb
   //
   // to:
+  //   %value_copy = copy_value %value
   //   ...
-  //   retain_value %value : $ConcreteError
   //   destroy_addr %err : $*Error           // if consumption-kind is take
-  //   store %value to %dest $*ConcreteError
+  //   store %value_copy to [init] %dest $*ConcreteError
   //   br success_bb
   //
   // This lets the alloc_existential_box become dead and it can be removed in
@@ -714,17 +650,14 @@ visitCheckedCastAddrBranchInst(CheckedCastAddrBranchInst *CCABI) {
   SILValue val = getConcreteValueOfExistentialBoxAddr(CCABI->getSrc(), CCABI);
   while (auto *cvi = dyn_cast_or_null<CopyValueInst>(val))
     val = cvi->getOperand();
-  if (canBeUsedAsCastDestination(val, CCABI, DA)) {
-    // We need to insert the copy after the defining instruction of val or at
-    // the top of the block if val is an argument.
-    {
-      auto *nextInsertPt = val->getNextInstruction();
-      if (!nextInsertPt)
-        return nullptr;
-      SILBuilderWithScope builder(nextInsertPt, Builder);
-      auto loc = RegularLocation::getAutoGeneratedLocation();
-      val = builder.emitCopyValueOperation(loc, val);
-    }
+  // A test_only cast has no destination to fold the value into; the rewrite
+  // below would have nowhere to store and would leak the copy it makes.
+  if (CCABI->hasDest() && canBeUsedAsCastDestination(val, CCABI, DA)) {
+    // `val` may already be consumed by the store into the box. Therefore copy
+    // it at its definition. Not all paths from there need to reach the cast
+    // (e.g. an early exit in a catch block), so the copy must be destroyed on
+    // such paths.
+    val = makeCopiedValueAvailable(val, CCABI->getParent());
 
     SILBuilderWithScope builder(CCABI, Builder);
     SILLocation loc = CCABI->getLoc();
@@ -737,6 +670,8 @@ visitCheckedCastAddrBranchInst(CheckedCastAddrBranchInst *CCABI) {
         break;
       case CastConsumptionKind::BorrowAlways:
         llvm_unreachable("BorrowAlways is not supported on addresses");
+      case CastConsumptionKind::TestOnly:
+        llvm_unreachable("test_only is rejected above");
     }
     builder.emitStoreValueOperation(loc, val, CCABI->getDest(),
                                     StoreOwnershipQualifier::Init);
@@ -776,13 +711,24 @@ SILInstruction *SILCombiner::visitConvertEscapeToNoEscapeInst(
     if (hasOneNonDebugUse(CFI)) {
       if (auto *TTTFI = dyn_cast<ThinToThickFunctionInst>(CFI->getOperand())) {
         if (TTTFI->getSingleUse()) {
+          // A thin function has no execution semantics. The new
+          // `thin_to_thick_function` adds them instead.
           auto convertedThickType = CFI->getType().castTo<SILFunctionType>();
-          auto convertedThinType = convertedThickType->getWithRepresentation(
-            SILFunctionTypeRepresentation::Thin);
+          auto convertedThinType = convertedThickType->getWithExtInfo(
+              convertedThickType->getExtInfo()
+                  .intoBuilder()
+                  .withRepresentation(SILFunctionTypeRepresentation::Thin)
+                  .withExecutionSemantics(std::nullopt)
+                  .build());
+          // A thin function has no context to deinit, so a conversion without
+          // actually deiniting it is an ordinary conversion.
+          auto conversionKind = CFI->withoutActuallyDeiniting()
+                                    ? ConvertFunctionInst::Kind::Ordinary
+                                    : CFI->getConversionKind();
           auto *newCFI = Builder.createConvertFunction(
               CFI->getLoc(), TTTFI->getOperand(),
               SILType::getPrimitiveObjectType(convertedThinType),
-              CFI->withoutActuallyEscaping());
+              conversionKind);
           auto *newTTTFI = Builder.createThinToThickFunction(
             TTTFI->getLoc(), newCFI, CFI->getType());
           replaceInstUsesWith(*CFI, newTTTFI);
@@ -906,7 +852,7 @@ SILCombiner::visitConvertFunctionInst(ConvertFunctionInst *cfi) {
         // may be a value with a different lifetime from our original value
         // beyond the initial base value.
         OwnershipReplaceSingleUseHelper helper(ownershipFixupContext, use,
-                                               newValue);
+                                               newValue, /*respectLexicalFlags=*/ false);
         if (!helper)
           continue;
         helper.perform();
@@ -926,19 +872,20 @@ SILCombiner::visitConvertFunctionInst(ConvertFunctionInst *cfi) {
         SmallVector<SILValue, 4> args(pa->getArguments().begin(),
                                       pa->getArguments().end());
 
+        // FIXME: should this be preserving escapingness and nestedness?
         auto newPA = Builder.createPartialApply(
             pa->getLoc(), cfi->getOperand(), pa->getSubstitutionMap(), args,
             pa->getFunctionType()->getCalleeConvention(),
             pa->getResultIsolation());
-        auto newConvert = Builder.createConvertFunction(pa->getLoc(), newPA,
-                                                        partialApplyTy, false);
+        auto newConvert =
+            Builder.createConvertFunction(pa->getLoc(), newPA, partialApplyTy);
         replaceInstUsesWith(*pa, newConvert);
         eraseInstFromFunction(*pa);
         continue;
       }
 
       OwnershipRAUWHelper checkRAUW(ownershipFixupContext, pa,
-                                    cfi->getOperand());
+                                    cfi->getOperand(), /*respectLexicalFlags=*/ false);
       if (!checkRAUW)
         continue;
 
@@ -948,6 +895,7 @@ SILCombiner::visitConvertFunctionInst(ConvertFunctionInst *cfi) {
           makeCopiedValueAvailable(cfi->getOperand(), pa->getParent());
 
       SILBuilderWithScope localBuilder(std::next(pa->getIterator()), Builder);
+      // FIXME: should this be preserving escapingness and nestedness?
       auto *newPA = localBuilder.createPartialApply(
           pa->getLoc(), newValue, pa->getSubstitutionMap(), args,
           pa->getFunctionType()->getCalleeConvention(),
@@ -955,8 +903,8 @@ SILCombiner::visitConvertFunctionInst(ConvertFunctionInst *cfi) {
       if (!use->isLifetimeEnding()) {
         localBuilder.emitDestroyValueOperation(pa->getLoc(), newValue);
       }
-      auto *newConvert = localBuilder.createConvertFunction(
-          pa->getLoc(), newPA, partialApplyTy, false);
+      auto *newConvert = localBuilder.createConvertFunction(pa->getLoc(), newPA,
+                                                            partialApplyTy);
       // We need to end the lifetime of the convert_function/partial_apply since
       // the helper assumes that ossa is correct upon input.
       localBuilder.emitDestroyValueOperation(pa->getLoc(), newConvert);
@@ -965,12 +913,17 @@ SILCombiner::visitConvertFunctionInst(ConvertFunctionInst *cfi) {
       // validity depends on the ownership kind. Reinstantiate
       // OwnershipRAUWHelper to verify that it is still valid
       // (a very fast check in this case).
-      OwnershipRAUWHelper(ownershipFixupContext, pa, newConvert).perform();
+      OwnershipRAUWHelper(ownershipFixupContext, pa, newConvert,
+                          /*respectLexicalFlags=*/ false).perform();
     }
   }
 
   // (convert_function (convert_function x)) => (convert_function x)
-  if (auto *subCFI = dyn_cast<ConvertFunctionInst>(cfi->getOperand())) {
+  //
+  // Don't bypass a conversion that discards. The converted value's execution
+  // semantics would no longer be a valid conversion of x without the flag.
+  if (auto *subCFI = dyn_cast<ConvertFunctionInst>(cfi->getOperand());
+      subCFI && !subCFI->withoutActuallyDeiniting()) {
     // We handle the case of an identity conversion in inst simplify, so if we
     // see this pattern then we know that we don't have a round trip and thus
     // should just bypass the intermediate conversion.
@@ -1019,9 +972,11 @@ SILCombiner::visitConvertFunctionInst(ConvertFunctionInst *cfi) {
                 extractee, Builder.getModule());
         auto convertedComponentType =
         SILType::getPrimitiveObjectType(convertedComponentFnType);
-        return Builder.createConvertFunction(
-            operand.getLoc(), operand, convertedComponentType,
-            cfi->withoutActuallyEscaping())->getResult(0);
+        return Builder
+            .createConvertFunction(operand.getLoc(), operand,
+                                   convertedComponentType,
+                                   cfi->getConversionKind())
+            ->getResult(0);
       };
       SILValue convertedOriginal = createConvertFunctionOfComponent(
           NormalDifferentiableFunctionTypeComponent::Original);

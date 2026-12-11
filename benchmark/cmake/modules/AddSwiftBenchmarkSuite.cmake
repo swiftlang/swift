@@ -108,12 +108,12 @@ macro(configure_sdks_darwin)
   set(macosx_arch "x86_64" "arm64")
   set(iphoneos_arch "arm64" "arm64e")
   set(appletvos_arch "arm64")
-  set(watchos_arch "armv7k" "arm64_32")
+  set(watchos_arch "arm64_32" "arm64")
 
   set(macosx_ver "13.0")
   set(iphoneos_ver "16.0")
   set(appletvos_ver "16.0")
-  set(watchos_ver "6.0")
+  set(watchos_ver "9.0")
 
   set(macosx_vendor "apple")
   set(iphoneos_vendor "apple")
@@ -363,6 +363,10 @@ function (swift_benchmark_compile_archopts)
     list(APPEND common_options "-g")
   endif()
 
+  if("${optflag}" STREQUAL "Onone")
+    list(APPEND common_options "-DDEBUG")
+  endif()
+
   if (is_darwin)
     list(APPEND common_options
       "-I" "${srcdir}/utils/ObjectiveCTests"
@@ -373,7 +377,8 @@ function (swift_benchmark_compile_archopts)
 
     # If we are not compiling at -Onone and are performing WMO, always emit
     # optimization-records.
-    if(NOT ${optflag} STREQUAL "Onone" AND "${bench_flags}" MATCHES "-whole-module.*")
+    if(NOT ${optflag} STREQUAL "Onone" AND "${bench_flags}" MATCHES "-whole-module.*" AND
+       NOT SWIFT_CACHING_BUILD)
       list(APPEND common_options "-save-optimization-record=bitstream")
     endif()
   endif()
@@ -399,6 +404,10 @@ function (swift_benchmark_compile_archopts)
       "-c"
       "-target" "${target}"
       "-${driver_opt}")
+
+  if(${optflag} STREQUAL "Onone")
+    list(APPEND common_options_driver "-DDEBUG")
+  endif()
 
   if(SWIFT_BENCHMARK_GENERATE_DEBUG_INFO)
     list(APPEND common_options_driver "-g")

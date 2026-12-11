@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2020 Apple Inc. and the Swift project authors
+// Copyright (c) 2020 - 2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -16,19 +16,15 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/OptionSet.h"
 #include "swift/Demangling/Demangler.h"
 #include "swift/Frontend/DiagnosticVerifier.h"
 #include "swift/Parse/Lexer.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
-#include "llvm/Support/FormatVariadic.h"
 
 using namespace swift;
 
@@ -179,14 +175,6 @@ struct Obligation {
 
   public:
     struct Info {
-      static inline Obligation::Key getEmptyKey() {
-        return Obligation::Key{llvm::DenseMapInfo<StringRef>::getEmptyKey(),
-                               static_cast<Expectation::Kind>(~0)};
-      }
-      static inline Obligation::Key getTombstoneKey() {
-        return Obligation::Key{llvm::DenseMapInfo<StringRef>::getTombstoneKey(),
-                               static_cast<Expectation::Kind>(~0U - 1)};
-      }
       static unsigned getHashValue(const Obligation::Key &Val) {
         return llvm::hash_combine(Val.Name, Val.Kind);
       }
@@ -316,7 +304,7 @@ private:
   InFlightDiagnostic
   diagnose(DiagnosticEngine &Diags, const char *LocPtr, Diag<ArgTypes...> ID,
            typename detail::PassArgument<ArgTypes>::type... Args) const {
-    auto Loc = SourceLoc(llvm::SMLoc::getFromPointer(LocPtr));
+    auto Loc = SourceLoc::getFromPointer(LocPtr);
     return Diags.diagnose(Loc, ID, std::move(Args)...);
   }
 };
@@ -486,7 +474,7 @@ bool DependencyVerifier::diagnoseUnfulfilledObligations(
     // HACK: Diagnosing the end of the buffer will print a carat pointing
     // at the file path, but not print any of the buffer's contents, which
     // might be misleading.
-    auto Loc = SourceLoc(llvm::SMLoc::getFromPointer(InputFile.end()));
+    auto Loc = SourceLoc::getFromPointer(InputFile.end());
     switch (p.getKind()) {
     case Expectation::Kind::Negative:
       llvm_unreachable("Obligations may not be negative; only Expectations!");

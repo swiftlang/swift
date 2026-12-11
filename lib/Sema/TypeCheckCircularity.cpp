@@ -15,7 +15,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "TypeChecker.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Debug.h"
 
 using namespace swift;
@@ -232,6 +231,14 @@ bool CircularityChecker::expandTuple(CanTupleType tupleType, unsigned depth) {
 /// Visit a nominal type and try to expand it one level.
 bool CircularityChecker::expandNominal(CanType type, NominalTypeDecl *D,
                                        unsigned depth) {
+  if (D->isResilient(OriginalDecl->getParentModule(),
+                     ResilienceExpansion::Maximal)) {
+    LLVM_DEBUG(llvm::dbgs() << std::string(depth, ' ')
+                            << "skipping resilient nominal "
+                            << type << "\n";);
+    return false;
+  }
+
   LLVM_DEBUG(llvm::dbgs() << std::string(depth, ' ') << "expanding nominal "
                           << type << "\n";);
   if (auto S = dyn_cast<StructDecl>(D)) {
@@ -305,10 +312,10 @@ bool CircularityChecker::addMember(CanType parentType, ValueDecl *member,
 
   if (isa<TupleType>(memberType)) {
     // Ok, visit tuples.
-  } else if (memberType.getStructOrBoundGenericStruct()) {
+  } else if (memberType.getStructDecl()) {
     // Ok, visit structs.
     // TODO: skip non-generic types in different modules?
-  } else if (auto E = memberType.getEnumOrBoundGenericEnum()) {
+  } else if (auto E = memberType.getEnumDecl()) {
     // Ok, visit non-indirect enums.
     if (E->isIndirect()) return false;
     // TODO: skip non-generic types in different modules?

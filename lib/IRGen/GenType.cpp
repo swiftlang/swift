@@ -15,23 +15,29 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/ABI/MetadataValues.h"
+#include "swift/AST/AbstractLayout.h"
 #include "swift/AST/CanTypeVisitor.h"
 #include "swift/AST/Decl.h"
+#include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/GenericEnvironment.h"
-#include "swift/AST/LazyResolver.h"
 #include "swift/AST/IRGenOptions.h"
+#include "swift/AST/LazyResolver.h"
+#include "swift/AST/Module.h"
 #include "swift/AST/PrettyStackTrace.h"
+#include "swift/AST/SearchPathOptions.h"
+#include "swift/AST/SerializableHiddenTypeInfoRepresentation.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Platform.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/IRGen/Linking.h"
 #include "swift/SIL/SILModule.h"
-#include "llvm/IR/DerivedTypes.h"
+#include "clang/CodeGen/SwiftCallingConv.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/IR/DerivedTypes.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Path.h"
-#include "clang/CodeGen/SwiftCallingConv.h"
 
 #include "BitPatternBuilder.h"
 #include "CallEmission.h"
@@ -42,6 +48,7 @@
 #include "GenMeta.h"
 #include "GenPoly.h"
 #include "GenProto.h"
+#include "GenStruct.h"
 #include "GenType.h"
 #include "IRGenFunction.h"
 #include "IRGenModule.h"
@@ -60,6 +67,146 @@
 
 using namespace swift;
 using namespace irgen;
+
+using SerializableLLVMType = SerializableLLVMTypeRepresentation;
+
+static std::unique_ptr<SerializableLLVMType> serializeLLVMTypeImpl(
+    llvm::Type *type, llvm::SmallPtrSetImpl<llvm::Type *> &activeTypes) {
+  auto create = [](llvm::Type::TypeID kind, uint64_t payload = 0) {
+    auto result = std::make_unique<SerializableLLVMType>(kind);
+    result->payload = payload;
+    return result;
+  };
+
+  switch (type->getTypeID()) {
+  case llvm::Type::HalfTyID:
+  case llvm::Type::BFloatTyID:
+  case llvm::Type::FloatTyID:
+  case llvm::Type::DoubleTyID:
+  case llvm::Type::X86_FP80TyID:
+  case llvm::Type::FP128TyID:
+  case llvm::Type::PPC_FP128TyID:
+    return create(type->getTypeID());
+  case llvm::Type::IntegerTyID:
+    return create(type->getTypeID(),
+                  cast<llvm::IntegerType>(type)->getBitWidth());
+  case llvm::Type::PointerTyID:
+    return create(type->getTypeID(),
+                  cast<llvm::PointerType>(type)->getAddressSpace());
+  case llvm::Type::ArrayTyID: {
+    auto *arrayType = cast<llvm::ArrayType>(type);
+    auto result = create(type->getTypeID(), arrayType->getNumElements());
+    result->children.push_back(serializeLLVMTypeImpl(
+        arrayType->getElementType(), activeTypes));
+    return result;
+  }
+  case llvm::Type::FixedVectorTyID: {
+    auto *vectorType = cast<llvm::FixedVectorType>(type);
+    auto result = create(type->getTypeID(), vectorType->getNumElements());
+    result->children.push_back(serializeLLVMTypeImpl(
+        vectorType->getElementType(), activeTypes));
+    return result;
+  }
+  case llvm::Type::StructTyID: {
+    auto *structType = cast<llvm::StructType>(type);
+    if (structType->isOpaque())
+      llvm::report_fatal_error("cannot serialize an opaque LLVM storage type");
+    if (!activeTypes.insert(type).second)
+      llvm::report_fatal_error("cannot serialize a cyclic LLVM storage type");
+
+    auto result = create(type->getTypeID());
+    result->packed = structType->isPacked();
+    result->children.reserve(structType->getNumElements());
+    for (auto *elementType : structType->elements())
+      result->children.push_back(
+          serializeLLVMTypeImpl(elementType, activeTypes));
+
+    activeTypes.erase(type);
+    return result;
+  }
+  case llvm::Type::VoidTyID:
+  case llvm::Type::LabelTyID:
+  case llvm::Type::MetadataTyID:
+  case llvm::Type::X86_AMXTyID:
+  case llvm::Type::TokenTyID:
+  case llvm::Type::FunctionTyID:
+  case llvm::Type::ScalableVectorTyID:
+  case llvm::Type::TypedPointerTyID:
+  case llvm::Type::TargetExtTyID:
+  case llvm::Type::ByteTyID:
+    llvm::report_fatal_error("unsupported LLVM storage type");
+  }
+
+  llvm_unreachable("unhandled LLVM storage type");
+}
+
+std::unique_ptr<SerializableLLVMType>
+swift::irgen::serializeLLVMType(llvm::Type *type) {
+  llvm::SmallPtrSet<llvm::Type *, 4> activeTypes;
+  return serializeLLVMTypeImpl(type, activeTypes);
+}
+
+static llvm::Type *
+deserializeLLVMTypeImpl(llvm::LLVMContext &ctx,
+                        const SerializableLLVMType &representation) {
+  switch (representation.kind) {
+  case llvm::Type::HalfTyID:
+    return llvm::Type::getHalfTy(ctx);
+  case llvm::Type::BFloatTyID:
+    return llvm::Type::getBFloatTy(ctx);
+  case llvm::Type::FloatTyID:
+    return llvm::Type::getFloatTy(ctx);
+  case llvm::Type::DoubleTyID:
+    return llvm::Type::getDoubleTy(ctx);
+  case llvm::Type::X86_FP80TyID:
+    return llvm::Type::getX86_FP80Ty(ctx);
+  case llvm::Type::FP128TyID:
+    return llvm::Type::getFP128Ty(ctx);
+  case llvm::Type::PPC_FP128TyID:
+    return llvm::Type::getPPC_FP128Ty(ctx);
+  case llvm::Type::IntegerTyID:
+    return llvm::IntegerType::get(ctx, representation.payload);
+  case llvm::Type::PointerTyID:
+    return llvm::PointerType::get(ctx, representation.payload);
+  case llvm::Type::ArrayTyID:
+    assert(representation.children.size() == 1);
+    return llvm::ArrayType::get(
+        deserializeLLVMTypeImpl(ctx, *representation.children.front()),
+        representation.payload);
+  case llvm::Type::FixedVectorTyID:
+    assert(representation.children.size() == 1);
+    return llvm::FixedVectorType::get(
+        deserializeLLVMTypeImpl(ctx, *representation.children.front()),
+        representation.payload);
+  case llvm::Type::StructTyID: {
+    llvm::SmallVector<llvm::Type *, 8> elementTypes;
+    for (auto &element : representation.children)
+      elementTypes.push_back(deserializeLLVMTypeImpl(ctx, *element));
+    return llvm::StructType::get(ctx, elementTypes, representation.packed);
+  }
+  case llvm::Type::VoidTyID:
+  case llvm::Type::LabelTyID:
+  case llvm::Type::MetadataTyID:
+  case llvm::Type::X86_AMXTyID:
+  case llvm::Type::TokenTyID:
+  case llvm::Type::FunctionTyID:
+  case llvm::Type::ScalableVectorTyID:
+  case llvm::Type::TypedPointerTyID:
+  case llvm::Type::TargetExtTyID:
+  case llvm::Type::ByteTyID:
+    llvm::report_fatal_error("unsupported serialized LLVM storage type");
+  }
+
+  llvm_unreachable("unhandled serialized LLVM storage type");
+}
+
+llvm::Type *swift::irgen::deserializeLLVMType(
+    IRGenModule &IGM,
+    const std::unique_ptr<SerializableLLVMType> &representation) {
+  if (!representation)
+    llvm::report_fatal_error("serialized TypeInfo has no LLVM storage type");
+  return deserializeLLVMTypeImpl(IGM.getLLVMContext(), *representation);
+}
 
 Alignment IRGenModule::getCappedAlignment(Alignment align) {
   return std::min(align, Alignment(MaximumAlignment));
@@ -115,12 +262,242 @@ TypeInfo::~TypeInfo() {
     delete nativeParameterSchema;
 }
 
+static StringRef getSpecialTypeInfoKindName(SpecialTypeInfoKind kind) {
+  switch (kind) {
+  case SpecialTypeInfoKind::Unimplemented:
+    return "unimplemented";
+  case SpecialTypeInfoKind::None:
+    return "none";
+  case SpecialTypeInfoKind::Fixed:
+    return "fixed";
+  case SpecialTypeInfoKind::Weak:
+    return "weak";
+  case SpecialTypeInfoKind::Loadable:
+    return "loadable";
+  case SpecialTypeInfoKind::Reference:
+    return "reference";
+  }
+  llvm_unreachable("unhandled special TypeInfo kind");
+}
+
+static StringRef getReferenceCountingName(ReferenceCounting kind) {
+  switch (kind) {
+  case ReferenceCounting::Native:
+    return "native";
+  case ReferenceCounting::ObjC:
+    return "objc";
+  case ReferenceCounting::None:
+    return "none";
+  case ReferenceCounting::Custom:
+    return "custom";
+  case ReferenceCounting::Block:
+    return "block";
+  case ReferenceCounting::Unknown:
+    return "unknown";
+  case ReferenceCounting::Bridge:
+    return "bridge";
+  case ReferenceCounting::Error:
+    return "error";
+  }
+  llvm_unreachable("unhandled reference-counting kind");
+}
+
+static void printLLVMType(llvm::raw_ostream &OS, llvm::Type *type) {
+  type->print(OS, /*IsForDebug=*/false, /*NoDetails=*/false);
+}
+
+static void printExplosionSchema(llvm::raw_ostream &OS,
+                                 const ExplosionSchema &schema,
+                                 unsigned indentation) {
+  OS.indent(indentation) << "explosionSchema:\n";
+  for (const auto &[index, element] : llvm::enumerate(schema)) {
+    OS.indent(indentation + 2) << "- index: " << index << "\n";
+    OS.indent(indentation + 4)
+        << "kind: " << (element.isScalar() ? "scalar" : "aggregate") << "\n";
+    OS.indent(indentation + 4) << "type: ";
+    printLLVMType(OS, element.isScalar() ? element.getScalarType()
+                                         : element.getAggregateType());
+    OS << "\n";
+    if (element.isAggregate())
+      OS.indent(indentation + 4)
+          << "alignment: " << element.getAggregateAlignment().getValue()
+          << "\n";
+  }
+}
+
+static void printNativeConventionSchema(llvm::raw_ostream &OS, StringRef name,
+                                        const NativeConventionSchema &schema,
+                                        unsigned indentation) {
+  OS.indent(indentation) << name << ":\n";
+  OS.indent(indentation + 2)
+      << "requiresIndirect: "
+      << (schema.requiresIndirect() ? "true" : "false") << "\n";
+  OS.indent(indentation + 2) << "components:\n";
+  unsigned index = 0;
+  schema.enumerateComponents(
+      [&](clang::CharUnits begin, clang::CharUnits end, llvm::Type *type) {
+        OS.indent(indentation + 4) << "- index: " << index++ << "\n";
+        OS.indent(indentation + 6) << "begin: " << begin.getQuantity() << "\n";
+        OS.indent(indentation + 6) << "end: " << end.getQuantity() << "\n";
+        OS.indent(indentation + 6) << "type: ";
+        printLLVMType(OS, type);
+        OS << "\n";
+      });
+}
+
+void TypeInfo::printForAbstractTypeLayoutInfoBaseImpl(
+    IRGenModule &IGM, llvm::raw_ostream &OS, unsigned indentation,
+    StringRef concreteTypeName) const {
+  auto printFlag = [&](StringRef name, bool value) {
+    OS.indent(indentation + 2)
+        << name << ": " << (value ? "true" : "false") << "\n";
+  };
+
+  OS.indent(indentation) << "TypeInfo:\n";
+  OS.indent(indentation + 2) << "class: " << concreteTypeName << "\n";
+  OS.indent(indentation + 2) << "storageType: ";
+  printLLVMType(OS, getStorageType());
+  OS << "\n";
+  OS.indent(indentation + 2)
+      << "kind: " << getSpecialTypeInfoKindName(getSpecialTypeInfoKind())
+      << "\n";
+  OS.indent(indentation + 2)
+      << "bestKnownAlignment: " << getBestKnownAlignment().getValue() << "\n";
+  printFlag("abiAccessible", isABIAccessible() == IsABIAccessible);
+  printFlag("triviallyDestroyable",
+            isTriviallyDestroyable(ResilienceExpansion::Maximal) ==
+                IsTriviallyDestroyable);
+  printFlag("copyable", isCopyable(ResilienceExpansion::Maximal) == IsCopyable);
+  printFlag("bitwiseTakable",
+            isBitwiseTakable(ResilienceExpansion::Maximal));
+  printFlag("bitwiseBorrowable",
+            isBitwiseBorrowable(ResilienceExpansion::Maximal));
+  printFlag("fixedSizeMinimal",
+            isFixedSize(ResilienceExpansion::Minimal) == IsFixedSize);
+  printFlag("fixedSizeMaximal",
+            isFixedSize(ResilienceExpansion::Maximal) == IsFixedSize);
+  printFlag("loadable", isLoadable() == IsLoadable);
+
+  ReferenceCounting referenceCounting;
+  bool singleRetainablePointer = isSingleRetainablePointer(
+      ResilienceExpansion::Maximal, &referenceCounting);
+  printFlag("singleRetainablePointer", singleRetainablePointer);
+  if (singleRetainablePointer)
+    OS.indent(indentation + 2)
+        << "referenceCounting: " << getReferenceCountingName(referenceCounting)
+        << "\n";
+
+  if (auto *fixed = dyn_cast<FixedTypeInfo>(this)) {
+    OS.indent(indentation + 2)
+        << "fixedSize: " << fixed->getFixedSize().getValue() << "\n";
+    OS.indent(indentation + 2)
+        << "fixedAlignment: " << fixed->getFixedAlignment().getValue() << "\n";
+    OS.indent(indentation + 2)
+        << "fixedStride: " << fixed->getFixedStride().getValue() << "\n";
+    auto spareBits = fixed->getSpareBits().asAPInt();
+    OS.indent(indentation + 2) << "spareBits: ";
+    spareBits.print(OS, /*isSigned=*/false);
+    OS << "\n";
+    OS.indent(indentation + 2)
+        << "extraInhabitantCount: "
+        << fixed->getFixedExtraInhabitantCount(IGM) << "\n";
+    OS.indent(indentation + 2) << "extraInhabitantMask: ";
+    fixed->getFixedExtraInhabitantMask(IGM).print(OS, /*isSigned=*/false);
+    OS << "\n";
+  }
+
+  printExplosionSchema(OS, getSchema(), indentation + 2);
+  printNativeConventionSchema(OS, "nativeParameterSchema",
+                              nativeParameterValueSchema(IGM), indentation + 2);
+  printNativeConventionSchema(OS, "nativeReturnSchema",
+                              nativeReturnValueSchema(IGM), indentation + 2);
+}
+
+TypeInfo::TypeInfo(
+    IRGenModule &IGM,
+    const SerializableHiddenTypeInfoRepresentation &representation)
+    : CreatedFromSerializableHiddenTypeInfoRepresentation(true),
+      StorageType(deserializeLLVMType(IGM, representation.storageType)) {
+  Bits = representation.bits;
+}
+
+void TypeInfo::assertNotDeserialized(const char *operation) const {
+  if (CreatedFromSerializableHiddenTypeInfoRepresentation)
+    llvm::report_fatal_error(
+        llvm::Twine(operation) +
+        " requires AST information unavailable to a reconstructed TypeInfo");
+}
+
+void TypeInfo::unsupportedSerializableHiddenTypeInfoRepresentation() const {
+  llvm::report_fatal_error(
+      "serializing this TypeInfo is not implemented yet");
+}
+
+void TypeInfo::populateSerializableHiddenTypeInfoRepresentation(
+    IRGenModule &IGM,
+    SerializableHiddenTypeInfoRepresentation &representation) const {
+  representation.storageType = serializeLLVMType(getStorageType());
+  representation.bits = Bits;
+}
+
+FixedTypeInfo::FixedTypeInfo(
+    IRGenModule &IGM,
+    const SerializableFixedTypeInfoRepresentation &representation)
+    : TypeInfo(IGM, representation),
+      SpareBits(representation.spareBits) {
+  setSpecialTypeInfoKind(SpecialTypeInfoKind::Fixed);
+  assert(SpareBits.size() == getFixedSize().getValue() * uint32_t(8));
+}
+
+void FixedTypeInfo::populateSerializableHiddenTypeInfoRepresentation(
+    IRGenModule &IGM,
+    SerializableFixedTypeInfoRepresentation &representation) const {
+  TypeInfo::populateSerializableHiddenTypeInfoRepresentation(IGM,
+                                                              representation);
+  representation.spareBits = getSpareBits();
+}
+
+LoadableTypeInfo::LoadableTypeInfo(
+    IRGenModule &IGM,
+    const SerializableLoadableTypeInfoRepresentation &representation)
+    : FixedTypeInfo(IGM, representation) {
+  setSpecialTypeInfoKind(SpecialTypeInfoKind::Loadable);
+  // All currently implemented LoadableTypeInfo are bitwise loadable and takable,
+  // so assert we haven't introduced a method to create one which is not
+  // via deserialization.
+  assert(isBitwiseTakable(ResilienceExpansion::Maximal));
+  assert(isBitwiseBorrowable(ResilienceExpansion::Maximal));
+  assert(isLoadable());
+}
+
+void LoadableTypeInfo::populateSerializableHiddenTypeInfoRepresentation(
+    IRGenModule &IGM,
+    SerializableLoadableTypeInfoRepresentation &representation) const {
+  FixedTypeInfo::populateSerializableHiddenTypeInfoRepresentation(
+      IGM, representation);
+  ExplosionSchema schema;
+  getSchema(schema);
+  representation.schema.clear();
+  for (const auto &element : schema) {
+    SerializableExplosionSchemaElement serializedElement;
+    if (element.isScalar()) {
+      serializedElement.type = serializeLLVMType(element.getScalarType());
+    } else {
+      serializedElement.type = serializeLLVMType(element.getAggregateType());
+      serializedElement.aggregateAlignment =
+          element.getAggregateAlignment().getValue();
+    }
+    representation.schema.push_back(std::move(serializedElement));
+  }
+}
+
 Address TypeInfo::getAddressForPointer(llvm::Value *ptr) const {
   return Address(ptr, getStorageType(), getBestKnownAlignment());
 }
 
 Address TypeInfo::getUndefAddress() const {
-  return Address(llvm::UndefValue::get(getStorageType()->getPointerTo(0)),
+  return Address(llvm::UndefValue::get(llvm::PointerType::getUnqual(
+                     getStorageType()->getContext())),
                  getStorageType(), getBestKnownAlignment());
 }
 
@@ -237,6 +614,17 @@ llvm::Value *FixedTypeInfo::getIsTriviallyDestroyable(IRGenFunction &IGF, SILTyp
 llvm::Value *FixedTypeInfo::getIsBitwiseTakable(IRGenFunction &IGF, SILType T) const {
   return llvm::ConstantInt::get(IGF.IGM.Int1Ty,
       getBitwiseTakable(ResilienceExpansion::Maximal) >= IsBitwiseTakableOnly);
+}
+llvm::Value *FixedTypeInfo::getIsBitwiseBorrowable(IRGenFunction &IGF, SILType T) const {
+  return llvm::ConstantInt::get(IGF.IGM.Int1Ty,
+      getBitwiseTakable(ResilienceExpansion::Maximal) == IsBitwiseTakableAndBorrowable);
+}
+llvm::Value *FixedTypeInfo::getIsAddressableForDependencies(IRGenFunction &IGF, SILType T) const {
+
+  bool isAFD = T.isAddressableForDeps(IGF.IGM.getSILModule(),
+                                      TypeExpansionContext::minimal());
+  
+  return llvm::ConstantInt::get(IGF.IGM.Int1Ty, isAFD);
 }
 llvm::Constant *FixedTypeInfo::getStaticStride(IRGenModule &IGM) const {
   return IGM.getSize(getFixedStride());
@@ -372,7 +760,7 @@ FixedTypeInfo::getSpareBitExtraInhabitantIndex(IRGenFunction &IGF,
   
   // If we had a valid value, return -1. Otherwise, return the index.
   auto phi = IGF.Builder.CreatePHI(IGF.IGM.Int32Ty, 2);
-  phi->addIncoming(llvm::ConstantInt::get(IGF.IGM.Int32Ty, -1), origBB);
+  phi->addIncoming(llvm::ConstantInt::getAllOnesValue(IGF.IGM.Int32Ty), origBB);
   phi->addIncoming(idx, spareBB);
   
   return phi;
@@ -424,6 +812,8 @@ static llvm::Value *computeExtraTagBytes(IRGenFunction &IGF, IRBuilder &Builder,
   numTags = Builder.CreateLShr(numTags, bits);
   numTags = Builder.CreateAdd(numTags, one);
 
+  // Deliberately `< 256` / `< 65536`; see getEnumTagBytesForTagCount in
+  // swift/ABI/Enum.h.
   auto *notLT256BB = llvm::BasicBlock::Create(Ctx);
   auto *isLT256 =
       Builder.CreateICmpULT(numTags, llvm::ConstantInt::get(int32Ty, 256U));
@@ -608,12 +998,10 @@ llvm::Value *FixedTypeInfo::getEnumTagSinglePayload(IRGenFunction &IGF,
                                           T, isOutlined);
 }
 
-llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
-                                                     const FixedTypeInfo &ti,
-                                                     llvm::Value *numEmptyCases,
-                                                     Address enumAddr,
-                                                     SILType T,
-                                                     bool isOutlined) {
+llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(
+    IRGenFunction &IGF, const FixedTypeInfo &ti, llvm::Value *numEmptyCases,
+    Address enumAddr, SILType T, bool isOutlined,
+    std::optional<unsigned> extraTagByteCount) {
   auto *size = ti.getSize(IGF, T);
   Size fixedSize = ti.getFixedSize();
   auto fixedExtraInhabitantCount = ti.getFixedExtraInhabitantCount(IGF.IGM);
@@ -623,14 +1011,24 @@ llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
       [&](Address addr) -> llvm::Value * {
         return ti.getExtraInhabitantIndex(IGF, addr, T, false);
       },
-      isOutlined);
+      isOutlined, extraTagByteCount);
+}
+
+/// Check an extra tag byte count passed to getFixedTypeEnumTagSinglePayload or
+/// storeFixedTypeEnumTagSinglePayload. emitGetTag and emitSetTag only handle
+/// the sizes the runtime uses.
+static void checkExtraTagByteCount(std::optional<unsigned> extraTagByteCount) {
+  ASSERT((!extraTagByteCount || *extraTagByteCount == 1 ||
+          *extraTagByteCount == 2 || *extraTagByteCount == 4) &&
+         "extra tag byte count must be 1, 2, or 4");
 }
 
 llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(
     IRGenFunction &IGF, llvm::Value *numEmptyCases, Address enumAddr,
     llvm::Value *size, Size fixedSize, unsigned fixedExtraInhabitantCount,
     llvm::function_ref<llvm::Value *(Address)> getExtraInhabitantIndex,
-    bool isOutlined) {
+    bool isOutlined, std::optional<unsigned> extraTagByteCount) {
+  checkExtraTagByteCount(extraTagByteCount);
 
   auto &IGM = IGF.IGM;
   auto &Ctx = IGF.IGM.getLLVMContext();
@@ -665,7 +1063,9 @@ llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(
   // Compute the number of extra tag bytes.
   auto *emptyCases = Builder.CreateSub(numEmptyCases, numExtraInhabitants);
   auto *numExtraTagBytes =
-      computeExtraTagBytes(IGF, Builder, fixedSize, emptyCases);
+      extraTagByteCount
+          ? IGM.getInt32(*extraTagByteCount)
+          : computeExtraTagBytes(IGF, Builder, fixedSize, emptyCases);
 
   // Read the value stored in the extra tag bytes.
   auto *valueAddr =
@@ -701,16 +1101,14 @@ llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(
       // The size of the chunk does not have to be a power of 2.
       auto *caseIndexType =
           llvm::IntegerType::get(Ctx, fixedSize.getValueInBits());
-      auto *caseIndexAddr =
-          Builder.CreateBitCast(valueAddr, caseIndexType->getPointerTo());
+      auto *caseIndexAddr = Builder.CreateBitCast(valueAddr, IGM.PtrTy);
       caseIndexFromValue = Builder.CreateZExtOrTrunc(
           Builder.CreateLoad(
               Address(caseIndexAddr, caseIndexType, Alignment(1))),
           IGM.Int32Ty);
     } else {
       auto *caseIndexType = llvm::IntegerType::get(Ctx, 32);
-      auto *caseIndexAddr =
-          Builder.CreateBitCast(valueAddr, caseIndexType->getPointerTo());
+      auto *caseIndexAddr = Builder.CreateBitCast(valueAddr, IGM.PtrTy);
       caseIndexFromValue = Builder.CreateZExtOrTrunc(
           Builder.CreateLoad(
               Address(caseIndexAddr, caseIndexType, Alignment(1))),
@@ -732,13 +1130,14 @@ llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(
     result0 = getExtraInhabitantIndex(enumAddr);
     noExtraTagBitsBB = Builder.GetInsertBlock();
   } else {
-    result0 = llvm::ConstantInt::getSigned(IGM.Int32Ty, -1);
+    result0 = llvm::ConstantInt::getAllOnesValue(IGM.Int32Ty);
   }
   Builder.CreateBr(resultBB);
 
   Builder.emitBlock(singleCaseEnumBB);
   // Otherwise, we have a valid payload.
-  auto *result2 = llvm::ConstantInt::getSigned(IGM.Int32Ty, -1);
+
+  auto *result2 = llvm::ConstantInt::getAllOnesValue(IGM.Int32Ty);
   Builder.CreateBr(resultBB);
 
   Builder.emitBlock(resultBB);
@@ -747,7 +1146,7 @@ llvm::Value *irgen::getFixedTypeEnumTagSinglePayload(
   result->addIncoming(result1, extraTagBitsBB);
   result->addIncoming(result2, singleCaseEnumBB);
 
-  return Builder.CreateAdd(result, llvm::ConstantInt::get(IGM.Int32Ty, 1));
+  return Builder.CreateAdd(result, Builder.getInt32(1));
 }
 
 void FixedTypeInfo::storeEnumTagSinglePayload(IRGenFunction &IGF,
@@ -760,13 +1159,10 @@ void FixedTypeInfo::storeEnumTagSinglePayload(IRGenFunction &IGF,
                                      enumAddr, T, isOutlined);
 }
 
-void irgen::storeFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
-                                               const FixedTypeInfo &ti,
-                                               llvm::Value *whichCase,
-                                               llvm::Value *numEmptyCases,
-                                               Address enumAddr,
-                                               SILType T,
-                                               bool isOutlined) {
+void irgen::storeFixedTypeEnumTagSinglePayload(
+    IRGenFunction &IGF, const FixedTypeInfo &ti, llvm::Value *whichCase,
+    llvm::Value *numEmptyCases, Address enumAddr, SILType T, bool isOutlined,
+    std::optional<unsigned> extraTagByteCount) {
   auto fixedSize = ti.getFixedSize();
   auto *size = ti.getSize(IGF, T);
   auto fixedExtraInhabitantCount = ti.getFixedExtraInhabitantCount(IGF.IGM);
@@ -777,7 +1173,7 @@ void irgen::storeFixedTypeEnumTagSinglePayload(IRGenFunction &IGF,
         ti.storeExtraInhabitant(IGF, nonPayloadElementIndex, enumAddr, T,
                                 /*outlined*/ false);
       },
-      isOutlined);
+      isOutlined, extraTagByteCount);
 }
 
 void irgen::storeFixedTypeEnumTagSinglePayload(
@@ -785,7 +1181,8 @@ void irgen::storeFixedTypeEnumTagSinglePayload(
     Address enumAddr, llvm::Value *size, Size fixedSize,
     unsigned fixedExtraInhabitantCount,
     llvm::function_ref<void(llvm::Value *, Address)> storeExtraInhabitant,
-    bool isOutlined) {
+    bool isOutlined, std::optional<unsigned> extraTagByteCount) {
+  checkExtraTagByteCount(extraTagByteCount);
 
   auto &IGM = IGF.IGM;
   auto &Ctx = IGF.IGM.getLLVMContext();
@@ -817,7 +1214,9 @@ void irgen::storeFixedTypeEnumTagSinglePayload(
   // Compute the number of extra tag bytes.
   auto *emptyCases = Builder.CreateSub(numEmptyCases, numExtraInhabitants);
   auto *numExtraTagBytes0 =
-      computeExtraTagBytes(IGF, Builder, fixedSize, emptyCases);
+      extraTagByteCount
+          ? IGM.getInt32(*extraTagByteCount)
+          : computeExtraTagBytes(IGF, Builder, fixedSize, emptyCases);
   computeExtraTagBytesBB = Builder.GetInsertBlock();
   Builder.CreateBr(continueBB);
 
@@ -887,7 +1286,9 @@ void irgen::storeFixedTypeEnumTagSinglePayload(
   payloadIndex->addIncoming(payloadIndex0, payloadLT4BB);
 
   if (fixedSize > Size(0)) {
-    if (fixedSize.getValueInBits() <= llvm::IntegerType::MAX_INT_BITS / 4) {
+    // TODO: Setting the threshold at PointerSize causes stack clobbering in
+    // Windows validation tests. Investigate this before lowering the value further.
+    if (fixedSize <= IGM.getPointerSize() * 2) {
       // Write the value to the payload as a zero extended integer.
       auto *intType = Builder.getIntNTy(fixedSize.getValueInBits());
       Builder.CreateStore(Builder.CreateZExtOrTrunc(payloadIndex, intType),
@@ -971,6 +1372,19 @@ namespace {
                        IsTriviallyDestroyable,
                        IsCopyable,
                        IsFixedSize, IsABIAccessible) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     unsigned getExplosionSize() const override { return 0; }
     void getSchema(ExplosionSchema &schema) const override {}
     void addToAggLowering(IRGenModule &IGM, SwiftAggLowering &lowering,
@@ -1015,6 +1429,33 @@ namespace {
                       SpareBitVector &&spareBits,
                       Alignment align)
       : PODSingleScalarTypeInfo(storage, size, std::move(spareBits), align) {}
+
+    PrimitiveTypeInfo(
+        IRGenModule &IGM,
+        const SerializablePrimitiveTypeInfoRepresentation &representation)
+        : PODSingleScalarTypeInfo(IGM, representation) {
+      if (representation.schema.size() != 1 ||
+          representation.schema.front().aggregateAlignment != 0 ||
+          deserializeLLVMType(IGM, representation.schema.front().type) !=
+              getStorageType())
+        llvm::report_fatal_error(
+            "serialized PrimitiveTypeInfo has an invalid explosion schema");
+    }
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &IGM) const override {
+      auto representation =
+          std::make_unique<SerializablePrimitiveTypeInfoRepresentation>();
+      populateSerializableHiddenTypeInfoRepresentation(IGM, *representation);
+      return representation;
+    }
   };
 
   /// A TypeInfo implementation for pointers that are:
@@ -1034,6 +1475,18 @@ namespace {
                               Alignment align, Alignment pointeeAlign)
       : PODSingleScalarTypeInfo(storage, size, std::move(spareBits), align),
         PointeeAlign(pointeeAlign) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
 
     bool mayHaveExtraInhabitants(IRGenModule &IGM) const override {
       return true;
@@ -1083,6 +1536,18 @@ namespace {
           storage, size,
           SpareBitVector::getConstant(size.getValueInBits(), false),
           align) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
 
     bool mayHaveExtraInhabitants(IRGenModule &IGM) const override {
       return true;
@@ -1142,6 +1607,39 @@ namespace {
                        IsABIAccessible),
         ScalarTypes(std::move(scalarTypes))
     {}
+
+    OpaqueStorageTypeInfo(
+        IRGenModule &IGM,
+        const SerializableOpaqueStorageTypeInfoRepresentation &representation)
+        : ScalarTypeInfo(IGM, representation) {
+      ScalarTypes.reserve(representation.schema.size());
+      for (const auto &element : representation.schema) {
+        if (element.aggregateAlignment != 0)
+          llvm::report_fatal_error(
+              "cannot reconstruct an aggregate explosion element");
+        auto *scalarType = dyn_cast<llvm::IntegerType>(
+            deserializeLLVMType(IGM, element.type));
+        if (!scalarType)
+          llvm::report_fatal_error(
+              "opaque storage explosion element is not an integer");
+        ScalarTypes.push_back(scalarType);
+      }
+    }
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &IGM) const override {
+      auto representation =
+          std::make_unique<SerializableOpaqueStorageTypeInfoRepresentation>();
+      populateSerializableHiddenTypeInfoRepresentation(IGM, *representation);
+      return representation;
+    }
     
     llvm::ArrayType *getStorageType() const {
       return cast<llvm::ArrayType>(ScalarTypeInfo::getStorageType());
@@ -1331,6 +1829,18 @@ namespace {
                               IsNotBitwiseTakable,
                               IsNotCopyable,
                               IsFixedSize, IsABIAccessible) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
   };
 
   /// A TypeInfo implementation for address-only types which can never
@@ -1345,6 +1855,18 @@ namespace {
                               IsNotFixedSize,
                               IsNotABIAccessible,
                               SpecialTypeInfoKind::None) {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
 
     llvm::Value *getSize(IRGenFunction &IGF, SILType T) const override {
       llvm_unreachable("should not call on an immovable opaque type");
@@ -1361,6 +1883,12 @@ namespace {
     llvm::Value *getIsBitwiseTakable(IRGenFunction &IGF, SILType T) const override {
       llvm_unreachable("should not call on an immovable opaque type");
     }
+    llvm::Value *getIsBitwiseBorrowable(IRGenFunction &IGF, SILType T) const override {
+      llvm_unreachable("should not call on an immovable opaque type");
+    }
+    llvm::Value *getIsAddressableForDependencies(IRGenFunction &IGF, SILType T) const override {
+      llvm_unreachable("should not call on an immovable opaque type");
+    }
     llvm::Value *isDynamicallyPackedInline(IRGenFunction &IGF,
                                           SILType T) const override {
       llvm_unreachable("should not call on an immovable opaque type");
@@ -1374,8 +1902,9 @@ namespace {
     llvm::Constant *getStaticStride(IRGenModule &IGM) const override {
       return nullptr;
     }
-    StackAddress allocateStack(IRGenFunction &IGF, SILType T,
-                               const llvm::Twine &name) const override {
+    StackAddress
+    allocateStack(IRGenFunction &IGF, SILType T, const llvm::Twine &name,
+                  StackAllocationIsNested_t isNested) const override {
       llvm_unreachable("should not call on an immovable opaque type");
     }
     void deallocateStack(IRGenFunction &IGF, StackAddress addr,
@@ -1410,7 +1939,62 @@ namespace {
       llvm_unreachable("should not call on an immovable opaque type");
     }
   };
+
 } // end anonymous namespace
+
+static std::unique_ptr<TypeInfo>
+createPrimitiveTypeInfoFromSerializableRepresentation(
+    IRGenModule &IGM,
+    const SerializablePrimitiveTypeInfoRepresentation &representation) {
+  return std::make_unique<PrimitiveTypeInfo>(IGM, representation);
+}
+
+static std::unique_ptr<TypeInfo>
+createOpaqueStorageTypeInfoFromSerializableRepresentation(
+    IRGenModule &IGM,
+    const SerializableOpaqueStorageTypeInfoRepresentation &representation) {
+  return std::make_unique<OpaqueStorageTypeInfo>(IGM, representation);
+}
+
+std::unique_ptr<TypeInfo>
+swift::irgen::createTypeInfoFromSerializableRepresentation(
+    IRGenModule &IGM,
+    const SerializableHiddenTypeInfoRepresentation &representation) {
+  switch (representation.getKind()) {
+  case SerializableHiddenTypeInfoKind::Primitive:
+    return createPrimitiveTypeInfoFromSerializableRepresentation(
+        IGM,
+        static_cast<const SerializablePrimitiveTypeInfoRepresentation &>(
+            representation));
+
+  case SerializableHiddenTypeInfoKind::OpaqueStorage:
+    return createOpaqueStorageTypeInfoFromSerializableRepresentation(
+        IGM,
+        static_cast<const SerializableOpaqueStorageTypeInfoRepresentation &>(
+            representation));
+
+  case SerializableHiddenTypeInfoKind::LoadableStruct:
+    return createLoadableStructTypeInfoFromSerializableRepresentation(
+        IGM,
+        static_cast<const SerializableLoadableStructTypeInfoRepresentation &>(
+            representation));
+
+  case SerializableHiddenTypeInfoKind::LoadableClangRecord:
+    return createLoadableClangRecordTypeInfoFromSerializableRepresentation(
+        IGM,
+        static_cast<
+            const SerializableLoadableClangRecordTypeInfoRepresentation &>(
+            representation));
+
+  case SerializableHiddenTypeInfoKind::TypeInfo:
+  case SerializableHiddenTypeInfoKind::Fixed:
+  case SerializableHiddenTypeInfoKind::Loadable:
+  case SerializableHiddenTypeInfoKind::LoadableRecord:
+    llvm::report_fatal_error(
+        "unsupported serialized hidden TypeInfo representation");
+  }
+  llvm_unreachable("invalid serialized hidden TypeInfo kind");
+}
 
 /// Constructs a type info which performs simple loads and stores of
 /// the given IR type.
@@ -1598,6 +2182,21 @@ TypeConverter::~TypeConverter() {
     I = Cur->NextConverted;
     delete Cur;
   }
+}
+
+const TypeInfo &
+TypeConverter::adoptTypeInfo(std::unique_ptr<TypeInfo> typeInfo) {
+  assert(typeInfo && "cannot adopt a null TypeInfo");
+  assert(!typeInfo->NextConverted && "TypeInfo is already owned");
+  auto *result = typeInfo.release();
+  result->NextConverted = FirstType;
+  FirstType = result;
+  return *result;
+}
+
+const TypeInfo &
+IRGenModule::adoptTypeInfo(std::unique_ptr<TypeInfo> typeInfo) {
+  return Types.adoptTypeInfo(std::move(typeInfo));
 }
 
 void TypeConverter::setGenericContext(CanGenericSignature signature) {
@@ -1902,22 +2501,27 @@ const Lowering::TypeLowering &IRGenModule::getTypeLowering(SILType type) const {
       type, TypeExpansionContext::maximalResilienceExpansionOnly());
 }
 
+SILTypeProperties IRGenModule::getTypeProperties(SILType type) const {
+  return getTypeProperties(type,
+             TypeExpansionContext::maximalResilienceExpansionOnly());
+}
+
+SILTypeProperties
+IRGenModule::getTypeProperties(SILType type,
+                               TypeExpansionContext forExpansion) const {
+  return getSILTypes().getTypeProperties(type, forExpansion);
+}
+
+SILTypeProperties
+IRGenModule::getTypeProperties(AbstractionPattern origType,
+                               Type substType,
+                               TypeExpansionContext forExpansion) const {
+  return getSILTypes().getTypeProperties(origType, substType, forExpansion);
+}
+
 bool IRGenModule::isTypeABIAccessible(SILType type) const {
   return getSILModule().isTypeABIAccessible(
       type, TypeExpansionContext::maximalResilienceExpansionOnly());
-}
-
-/// Get a pointer to the storage type for the given type.  Note that,
-/// unlike fetching the type info and asking it for the storage type,
-/// this operation will succeed for forward-declarations.
-llvm::PointerType *IRGenModule::getStoragePointerType(SILType T) {
-  return getStoragePointerTypeForLowered(T.getASTType());
-}
-llvm::PointerType *IRGenModule::getStoragePointerTypeForUnlowered(Type T) {
-  return getStorageTypeForUnlowered(T)->getPointerTo();
-}
-llvm::PointerType *IRGenModule::getStoragePointerTypeForLowered(CanType T) {
-  return getStorageTypeForLowered(T)->getPointerTo();
 }
 
 llvm::Type *IRGenModule::getStorageTypeForUnlowered(Type subst) {
@@ -1966,6 +2570,36 @@ const TypeInfo &IRGenModule::getTypeInfoForLowered(CanType T) {
   return Types.getCompleteTypeInfo(T);
 }
 
+void IRGenModule::dumpAbstractTypeLayoutInfo(CanType type,
+                                             StringRef mangledName,
+                                             StringRef origin) {
+  auto dumpKind = getOptions().DumpAbstractTypeLayoutInfo;
+  auto shouldDump =
+      [dumpKind](IRGenOptions::AbstractTypeLayoutInfoDumpKind kind) {
+        return dumpKind ==
+                   IRGenOptions::AbstractTypeLayoutInfoDumpKind::All ||
+               dumpKind == kind;
+      };
+
+  auto &OS = llvm::outs();
+  OS << "=== Abstract type layout information ===\n"
+     << "mangledName: " << mangledName << "\n"
+     << "origin: " << origin << "\n";
+
+  auto &minimalLowering = getSILTypes().getTypeLowering(
+      AbstractionPattern(type), type, TypeExpansionContext::minimal());
+  if (shouldDump(
+          IRGenOptions::AbstractTypeLayoutInfoDumpKind::TypeLowering))
+    minimalLowering.printForAbstractTypeLayoutInfo(getSILTypes(), OS);
+
+  auto loweredType = minimalLowering.getLoweredType();
+  if (shouldDump(IRGenOptions::AbstractTypeLayoutInfoDumpKind::SILType))
+    loweredType.printForAbstractTypeLayoutInfo(
+        OS, getSILModule(), minimalLowering.getExpansionContext());
+  if (shouldDump(IRGenOptions::AbstractTypeLayoutInfoDumpKind::TypeInfo))
+    getTypeInfo(loweredType).printForAbstractTypeLayoutInfo(*this, OS);
+}
+
 /// 
 const TypeInfo &TypeConverter::getCompleteTypeInfo(CanType T) {
   return *getTypeEntry(T);
@@ -1989,7 +2623,7 @@ ArchetypeType *TypeConverter::getExemplarArchetype(ArchetypeType *t) {
   // Map the archetype out of its own generic environment and into the
   // canonical generic environment.
   auto interfaceType = t->getInterfaceType();
-  auto exemplar = canGenericEnv->mapTypeIntoContext(interfaceType)
+  auto exemplar = canGenericEnv->mapTypeIntoEnvironment(interfaceType)
                     ->castTo<ArchetypeType>();
   assert(isExemplarArchetype(exemplar));
   return exemplar;
@@ -2010,7 +2644,7 @@ CanType TypeConverter::getExemplarType(CanType contextTy) {
           return getExemplarArchetype(arch);
         return type;
       },
-      MakeAbstractConformanceForGenericType(),
+      LookUpConformanceInModule(),
       SubstFlags::PreservePackExpansionLevel |
       SubstFlags::SubstitutePrimaryArchetypes);
     return CanType(exemplified);
@@ -2047,7 +2681,7 @@ const TypeInfo *TypeConverter::getTypeEntry(CanType canonicalTy) {
   auto contextTy = canonicalTy;
   if (contextTy->hasTypeParameter()) {
     // The type we got should be lowered, so lower it like a SILType.
-    contextTy = getGenericEnvironment()->mapTypeIntoContext(
+    contextTy = getGenericEnvironment()->mapTypeIntoEnvironment(
                   IGM.getSILModule(),
                   SILType::getPrimitiveAddressType(contextTy)).getASTType();
   }
@@ -2251,6 +2885,8 @@ const TypeInfo *TypeConverter::convertType(CanType ty) {
   }
   case TypeKind::BuiltinNativeObject:
     return &getNativeObjectTypeInfo();
+  case TypeKind::BuiltinImplicitActor:
+    return &getImplicitActorTypeInfo();
   case TypeKind::BuiltinBridgeObject:
     return &getBridgeObjectTypeInfo();
   case TypeKind::BuiltinUnsafeValueBuffer:
@@ -2315,6 +2951,10 @@ const TypeInfo *TypeConverter::convertType(CanType ty) {
     return convertBuiltinFixedArrayType(cast<BuiltinFixedArrayType>(ty));
   }
 
+  case TypeKind::BuiltinBorrow: {
+    return convertBuiltinBorrowType(cast<BuiltinBorrowType>(ty));
+  }
+
   case TypeKind::PrimaryArchetype:
   case TypeKind::ExistentialArchetype:
   case TypeKind::OpaqueTypeArchetype:
@@ -2324,10 +2964,6 @@ const TypeInfo *TypeConverter::convertType(CanType ty) {
   case TypeKind::Enum:
   case TypeKind::Struct:
     return convertAnyNominalType(ty, cast<NominalType>(ty)->getDecl());
-  case TypeKind::BoundGenericClass:
-  case TypeKind::BoundGenericEnum:
-  case TypeKind::BoundGenericStruct:
-    return convertAnyNominalType(ty, cast<BoundGenericType>(ty)->getDecl());
   case TypeKind::SILMoveOnlyWrapped:
     llvm_unreachable("implement this");
   case TypeKind::InOut:
@@ -2371,6 +3007,16 @@ const TypeInfo *TypeConverter::convertType(CanType ty) {
     llvm_unreachable("should not be asking for representation of a SILToken");
   case TypeKind::Integer:
     llvm_unreachable("should not be asking for the type info an IntegerType");
+  case TypeKind::Hidden: {
+    auto hidden = cast<HiddenType>(ty);
+    auto *layoutInfo = hidden->getLayoutInfoDecl();
+    assert(layoutInfo && layoutInfo->Layout &&
+           layoutInfo->Layout->typeInfoRepresentation &&
+           "HiddenType must carry a serialized TypeInfo representation");
+    return createTypeInfoFromSerializableRepresentation(
+               IGM, *layoutInfo->Layout->typeInfoRepresentation)
+        .release();
+  }
   }
   }
   llvm_unreachable("bad type kind");
@@ -2378,9 +3024,8 @@ const TypeInfo *TypeConverter::convertType(CanType ty) {
 
 /// Convert an inout type.  This is always just a bare pointer.
 const TypeInfo *TypeConverter::convertInOutType(InOutType *T) {
-  auto referenceType =
-    IGM.getStoragePointerTypeForUnlowered(CanType(T->getObjectType()));
-  
+  auto *referenceType = IGM.PtrTy;
+
   // Just use the reference type as a primitive pointer.
   return createPrimitive(referenceType, IGM.getPointerSize(),
                          IGM.getPointerAlignment());
@@ -2394,19 +3039,23 @@ const TypeInfo *TypeConverter::convertPackType(SILPackType *pack) {
 
 /// Convert a reference storage type. The implementation here depends on the
 /// underlying reference type. The type may be optional.
-#define REF_STORAGE(Name, ...) \
-const TypeInfo * \
-TypeConverter::convert##Name##StorageType(Name##StorageType *refType) { \
-  CanType referent(refType->getReferentType()); \
-  bool isOptional = false; \
-  if (auto referentObj = referent.getOptionalObjectType()) { \
-    referent = referentObj; \
-    isOptional = true; \
-  } \
-  assert(referent->allowsOwnership()); \
-  auto &referentTI = cast<ReferenceTypeInfo>(getCompleteTypeInfo(referent)); \
-  return referentTI.create##Name##StorageType(*this, isOptional); \
-}
+#define REF_STORAGE(Name, ...)                                                 \
+  const TypeInfo *TypeConverter::convert##Name##StorageType(                   \
+      Name##StorageType *refType) {                                            \
+    CanType referent(refType->getReferentType());                              \
+    bool isOptional = false;                                                   \
+    if (auto referentObj = referent.getOptionalObjectType()) {                 \
+      referent = referentObj;                                                  \
+      isOptional = true;                                                       \
+    }                                                                          \
+    if (refType->getOwnership() == ReferenceOwnership::Unmanaged &&            \
+        referent.isCOMExistentialType())                                       \
+      return createUnmanagedStorageType(IGM.Int8PtrTy,                         \
+                                        ReferenceCounting::None, isOptional);  \
+    assert(referent->allowsOwnership());                                       \
+    auto &referentTI = cast<ReferenceTypeInfo>(getCompleteTypeInfo(referent)); \
+    return referentTI.create##Name##StorageType(*this, isOptional);            \
+  }
 #include "swift/AST/ReferenceStorage.def"
 
 static void overwriteForwardDecl(llvm::DenseMap<TypeBase *, const TypeInfo *> &cache,
@@ -2422,7 +3071,8 @@ namespace {
   /// type mismatch) if an aggregate type containing a value of this
   /// type is generated generically rather than independently for
   /// different specializations?
-  class IsIRTypeDependent : public CanTypeVisitor<IsIRTypeDependent, bool> {
+  class IsIRTypeDependent :
+      public CanTypeVisitor_AnyNominal<IsIRTypeDependent, bool> {
     IRGenModule &IGM;
   public:
     IsIRTypeDependent(IRGenModule &IGM) : IGM(IGM) {}
@@ -2436,11 +3086,8 @@ namespace {
 
     // Dependent struct types need their own implementation if any
     // field type might need its own implementation.
-    bool visitStructType(CanStructType type) {
-      return visitStructDecl(type->getDecl());
-    }
-    bool visitBoundGenericStructType(CanBoundGenericStructType type) {
-      return visitStructDecl(type->getDecl());
+    bool visitAnyStructType(CanType type, StructDecl *decl) {
+      return visitStructDecl(decl);
     }
     bool visitStructDecl(StructDecl *decl) {
       if (IGM.isResilient(decl, ResilienceExpansion::Maximal))
@@ -2469,11 +3116,8 @@ namespace {
 
     // Dependent enum types need their own implementation if any
     // element payload type might need its own implementation.
-    bool visitEnumType(CanEnumType type) {
-      return visitEnumDecl(type->getDecl());
-    }
-    bool visitBoundGenericEnumType(CanBoundGenericEnumType type) {
-      return visitEnumDecl(type->getDecl());
+    bool visitAnyEnumType(CanType type, EnumDecl *decl) {
+      return visitEnumDecl(decl);
     }
     bool visitEnumDecl(EnumDecl *decl) {
       if (IGM.isResilient(decl, ResilienceExpansion::Maximal))
@@ -2492,11 +3136,8 @@ namespace {
     }
 
     // Conservatively assume classes need unique implementations.
-    bool visitClassType(CanClassType type) {
-      return visitClassDecl(type->getDecl());
-     }
-    bool visitBoundGenericClassType(CanBoundGenericClassType type) {
-      return visitClassDecl(type->getDecl());
+    bool visitAnyClassType(CanType type, ClassDecl *theClass) {
+      return visitClassDecl(theClass);
     }
     bool visitClassDecl(ClassDecl *theClass) {
       return true;
@@ -2551,6 +3192,18 @@ public:
                     IsFixedSize /* irrelevant */,
                     IsABIAccessible),
       NumExtraInhabitants(node.NumExtraInhabitants) {}
+
+  void printForAbstractTypeLayoutInfo(
+      IRGenModule &IGM, llvm::raw_ostream &OS,
+      unsigned indentation) const override {
+    printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+  }
+
+  std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+  createSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &) const override {
+    unsupportedSerializableHiddenTypeInfoRepresentation();
+  }
 
   TypeLayoutEntry
   *buildTypeLayoutEntry(IRGenModule &IGM,
@@ -2737,14 +3390,14 @@ TypeConverter::getMetatypeTypeInfo(MetatypeRepresentation representation) {
 
 /// createNominalType - Create a new nominal type.
 llvm::StructType *IRGenModule::createNominalType(CanType type) {
-  assert(type.getNominalOrBoundGenericNominal());
+  assert(type.getNominalDecl());
 
   // We share type infos for different instantiations of a generic type
   // when the archetypes have the same exemplars.  We cannot mangle
   // archetypes, and the mangling does not have to be unique, so we just
   // mangle the unbound generic form of the type.
   if (type->hasArchetype())
-    type = type.getNominalOrBoundGenericNominal()->getDeclaredType()
+    type = type.getNominalDecl()->getDeclaredType()
                                                  ->getCanonicalType();
 
   IRGenMangler Mangler(Context);
@@ -2811,7 +3464,7 @@ void IRGenFunction::setDynamicSelfMetadata(CanType selfClass,
                                            IRGenFunction::DynamicSelfKind kind) {
   assert(!SelfValue && "already have local self metadata");
   SelfValue = value;
-  assert(selfClass->getClassOrBoundGenericClass()
+  assert(selfClass->getClassDecl()
          && "self type not a class?");
   SelfTypeIsExact = isExactSelfClass;
   SelfType = selfClass;
@@ -2842,7 +3495,7 @@ SILType irgen::getSingletonAggregateFieldType(IRGenModule &IGM, SILType t,
     if (tuple->getNumElements() == 1)
       return t.getTupleElementType(0);
 
-  if (auto structDecl = t.getStructOrBoundGenericStruct()) {
+  if (auto structDecl = t.getStructDecl()) {
     // If the struct has to be accessed resiliently from this resilience domain,
     // we can't assume anything about its layout.
     if (IGM.isResilient(structDecl, expansion))
@@ -2878,7 +3531,7 @@ SILType irgen::getSingletonAggregateFieldType(IRGenModule &IGM, SILType t,
     return SILType();
   }
 
-  if (auto enumDecl = t.getEnumOrBoundGenericEnum()) {
+  if (auto enumDecl = t.getEnumDecl()) {
     // If the enum has to be accessed resiliently from this resilience domain,
     // we can't assume anything about its layout.
     if (IGM.isResilient(enumDecl, expansion))
@@ -2919,16 +3572,20 @@ static bool tryEmitDeinitCall(IRGenFunction &IGF,
   auto nominal = ty->getAnyNominal();
 
   // We are only concerned with move-only type deinits here.
-  if (!nominal || !nominal->getValueTypeDestructor()) {
+  if (!nominal || !nominal->hasValueTypeDestructor()) {
     return false;
   }
 
-  auto deinitTable = IGF.getSILModule().lookUpMoveOnlyDeinit(
-      nominal, false /*deserialize lazily*/);
+  auto deinitTable = IGF.getSILModule().lookUpMoveOnlyDeinitForType(
+      T, false /*deserialize lazily*/);
 
   // If we do not have a deinit table already deserialized, call the value
   // witness instead.
   if (!deinitTable) {
+    // In embedded Swift calling the value witness would recurse infinitely,
+    // therefore it's required to have the deinitTable.
+    ASSERT(!IGF.IGM.Context.LangOpts.hasFeature(Feature::Embedded) &&
+           "no deinit available for non-copyable type in embedded Swift");
     irgen::emitDestroyCall(IGF, T, indirect());
     indirectCleanup();
     return true;
@@ -2946,7 +3603,11 @@ static bool tryEmitDeinitCall(IRGenFunction &IGF,
          && !deinitTy->hasError()
          && "deinit should have only one parameter");
 
-  auto substitutions = ty->getContextSubstitutionMap();
+  // A specialized deinit is non-generic: it already has the concrete type
+  // baked in, so it needs no substitutions (and takes no metadata arguments).
+  auto substitutions = deinitTable->isSpecialized()
+                           ? SubstitutionMap()
+                           : ty->getContextSubstitutionMap();
                                                      
   CalleeInfo info(deinitTy,
                   deinitTy->substGenericArgs(IGF.getSILModule(),
@@ -3051,19 +3712,9 @@ IsABIAccessible_t irgen::isTypeABIAccessibleIfFixedSize(IRGenModule &IGM,
                                                         CanType ty) {
 
   // Copyable types currently are always ABI-accessible if they're fixed size.
-  if (!ty->isNoncopyable())
+  if (ty->isCopyable())
     return IsABIAccessible;
 
-  // Check for a deinit. If this type does not define a deinit it is ABI
-  // accessible because we can just project onto its sub elements.
-  auto nom = ty->getAnyNominal();
-  if (!nom || !nom->getValueTypeDestructor())
-    return IsABIAccessible;
-
-  if (IGM.getSILModule().isTypeMetadataAccessible(ty) ||
-      IGM.getSILModule().lookUpMoveOnlyDeinit(nom,
-                                              false /*deserialize lazily*/))
-    return IsABIAccessible;
-
-  return IsNotABIAccessible;
+  return IsABIAccessible_t(
+      IGM.isTypeABIAccessible(SILType::getPrimitiveObjectType(ty)));
 }

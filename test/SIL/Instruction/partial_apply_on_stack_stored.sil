@@ -1,0 +1,27 @@
+// RUN: %empty-directory(%t)
+// RUN: not --crash %target-sil-opt -enable-sil-verify-all %s 2> %t/err.txt
+// RUN: %FileCheck %s < %t/err.txt
+
+// The lifetime of an on-stack closure can only be followed through its SSA
+// uses, so it can't be stored to memory.
+
+import Builtin
+
+sil_stage canonical
+
+class C {}
+
+sil @closure : $@convention(thin) (@guaranteed C) -> ()
+
+// CHECK: partial_apply [on_stack] cannot be stored to memory
+sil [ossa] @stored_on_stack_closure : $@convention(thin) (@guaranteed C) -> () {
+bb0(%0 : @guaranteed $C):
+  %f = function_ref @closure : $@convention(thin) (@guaranteed C) -> ()
+  %pa = partial_apply [callee_guaranteed] [on_stack] %f(%0) : $@convention(thin) (@guaranteed C) -> ()
+  %slot = alloc_stack $@noescape @callee_guaranteed () -> ()
+  store %pa to [init] %slot : $*@noescape @callee_guaranteed () -> ()
+  destroy_addr %slot : $*@noescape @callee_guaranteed () -> ()
+  dealloc_stack %slot : $*@noescape @callee_guaranteed () -> ()
+  %r = tuple ()
+  return %r : $()
+}

@@ -7,6 +7,7 @@
 // RUN:     -parse-as-library -emit-library                                    \
 // RUN:     -emit-module-path %t/FakeDistributedActorSystems.swiftmodule       \
 // RUN:     -module-name FakeDistributedActorSystems                           \
+// RUN:     -plugin-path %swift-plugin-dir                                     \
 // RUN:      %S/../Inputs/FakeDistributedActorSystems.swift                    \
 // RUN:     -enable-library-evolution                                          \
 // RUN:     -Xfrontend -validate-tbd-against-ir=all                            \
@@ -66,10 +67,83 @@
 // RUN: %target-codesign %t/%target-library-name(ResilientImplLib)
 
 // Run and verify output
-// RUN: %env-SWIFT_DUMP_ACCESSIBLE_FUNCTIONS=true %target-run %t/a.out                                                   \
+// RUN: env %env-SWIFT_DUMP_ACCESSIBLE_FUNCTIONS=true %target-run %t/a.out                                                   \
 // RUN:     %t/%target-library-name(FakeDistributedActorSystems)               \
 // RUN:     %t/%target-library-name(ResilientAPILib)                           \
 // RUN:     %t/%target-library-name(ResilientImplLib)                          \
+// RUN:     2>&1                                                               \
+// RUN:     | %FileCheck %s --color --dump-input=always
+
+/// Build and run everything again with opaque values
+// RUN: %empty-directory(%t/opaque-values)
+// RUN: %target-build-swift                                                    \
+// RUN:     -Xfrontend -enable-sil-opaque-values                               \
+// RUN:     -target %target-swift-6.0-abi-triple                               \
+// RUN:     -parse-as-library -emit-library                                    \
+// RUN:     -emit-module-path %t/opaque-values/FakeDistributedActorSystems.swiftmodule \
+// RUN:     -module-name FakeDistributedActorSystems                           \
+// RUN:     -plugin-path %swift-plugin-dir                                     \
+// RUN:      %S/../Inputs/FakeDistributedActorSystems.swift                    \
+// RUN:     -enable-library-evolution                                          \
+// RUN:     -Xfrontend -validate-tbd-against-ir=all                            \
+// RUN:     -o %t/opaque-values/%target-library-name(FakeDistributedActorSystems)
+
+// RUN: %target-build-swift                                                    \
+// RUN:     -Xfrontend -enable-sil-opaque-values                               \
+// RUN:     -target %target-swift-6.0-abi-triple                               \
+// RUN:     -parse-as-library -emit-library                                    \
+// RUN:     -emit-module-path %t/opaque-values/ResilientAPILib.swiftmodule     \
+// RUN:     -module-name ResilientAPILib                                       \
+// RUN:     -I %t/opaque-values                                                \
+// RUN:     -L %t/opaque-values                                                \
+// RUN:     -plugin-path %swift-plugin-dir                                     \
+// RUN:     %t/src/ResilientAPILib.swift                                       \
+// RUN:     -lFakeDistributedActorSystems                                      \
+// RUN:     -enable-library-evolution                                          \
+// RUN:     -Xfrontend -validate-tbd-against-ir=all                            \
+// RUN:     -o %t/opaque-values/%target-library-name(ResilientAPILib)
+
+// RUN: %target-build-swift                                                    \
+// RUN:     -Xfrontend -enable-sil-opaque-values                               \
+// RUN:     -target %target-swift-6.0-abi-triple                               \
+// RUN:     -parse-as-library -emit-library                                    \
+// RUN:     -emit-module-path %t/opaque-values/ResilientImplLib.swiftmodule    \
+// RUN:     -module-name ResilientImplLib                                      \
+// RUN:     -I %t/opaque-values                                                \
+// RUN:     -L %t/opaque-values                                                \
+// RUN:     -plugin-path %swift-plugin-dir                                     \
+// RUN:     %t/src/ResilientImplLib.swift                                      \
+// RUN:     -lFakeDistributedActorSystems                                      \
+// RUN:     -lResilientAPILib                                                  \
+// RUN:     -enable-library-evolution                                          \
+// RUN:     -Xfrontend -validate-tbd-against-ir=all                            \
+// RUN:     -o %t/opaque-values/%target-library-name(ResilientImplLib)
+
+// RUN: %target-build-swift                                                    \
+// RUN:     -Xfrontend -enable-sil-opaque-values                               \
+// RUN:     -target %target-swift-6.0-abi-triple                               \
+// RUN:     -parse-as-library                                                  \
+// RUN:     -lFakeDistributedActorSystems                                      \
+// RUN:     -lResilientAPILib                                                  \
+// RUN:     -lResilientImplLib                                                 \
+// RUN:     -module-name main                                                  \
+// RUN:     -I %t/opaque-values                                                \
+// RUN:     -L %t/opaque-values                                                \
+// RUN:     -plugin-path %swift-plugin-dir                                     \
+// RUN:     %s                                                                 \
+// RUN:     -enable-library-evolution                                          \
+// RUN:     -Xfrontend -validate-tbd-against-ir=all                            \
+// RUN:     -o %t/opaque-values/a.out
+
+// RUN: %target-codesign %t/opaque-values/a.out
+// RUN: %target-codesign %t/opaque-values/%target-library-name(FakeDistributedActorSystems)
+// RUN: %target-codesign %t/opaque-values/%target-library-name(ResilientAPILib)
+// RUN: %target-codesign %t/opaque-values/%target-library-name(ResilientImplLib)
+
+// RUN: env %env-SWIFT_DUMP_ACCESSIBLE_FUNCTIONS=true %target-run %t/opaque-values/a.out                                     \
+// RUN:     %t/opaque-values/%target-library-name(FakeDistributedActorSystems) \
+// RUN:     %t/opaque-values/%target-library-name(ResilientAPILib)             \
+// RUN:     %t/opaque-values/%target-library-name(ResilientImplLib)            \
 // RUN:     2>&1                                                               \
 // RUN:     | %FileCheck %s --color --dump-input=always
 
@@ -79,7 +153,7 @@
 
 // Locating the built libraries failed on Linux (construction of test case),
 // but we primarily care about macOS in this test
-// UNSUPPORTED: OS=linux-gnu
+// UNSUPPORTED: OS=linux-gnu || OS=freebsd
 
 // %env does not seem to work on Windows
 // UNSUPPORTED: OS=windows-msvc

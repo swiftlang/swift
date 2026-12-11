@@ -84,23 +84,27 @@ func testTryApply(_ x: Float) -> Float {
   return x
 }
 
-// expected-error @+1 {{function is not differentiable}}
 @differentiable(reverse)
-// expected-note @+1 {{when differentiating this function definition}}
 func withoutDerivative<T : Differentiable, R: Differentiable>(
   at x: T, in body: (T) throws -> R
 ) rethrows -> R {
-  // expected-note @+1 {{expression is not differentiable}}
+  // expected-error @+2 {{expression is not differentiable}}
+  // expected-note @+1 {{opaque non-'@differentiable' function is not differentiable}}
   try body(x)
 }
 
 // Tests active `try_apply`.
+@differentiable(reverse)
+func testNilCoalescing(_ maybeX: Float?) -> Float {
+  return maybeX ?? 10
+}
+
 // expected-error @+1 {{function is not differentiable}}
 @differentiable(reverse)
 // expected-note @+1 {{when differentiating this function definition}}
-func testNilCoalescing(_ maybeX: Float?) -> Float {
-  // expected-note @+1 {{expression is not differentiable}}
-  return maybeX ?? 10
+func testNilCoalescingActive(_ maybeX: Float?, y: Float) -> Float {
+  // expected-note @+1 {{cannot differentiate through a non-differentiable argument; do you want to use 'withoutDerivative(at:)'?}}
+  return maybeX ?? y
 }
 
 // Test unsupported differentiation of active enum values.
@@ -129,12 +133,7 @@ enum Tree : Differentiable & AdditiveArithmetic {
   typealias TangentVector = Self
   static var zero: Self { .leaf(0) }
 
-  // expected-error @+1 {{function is not differentiable}}
   @differentiable(reverse)
-  // TODO(TF-956): Improve location of active enum non-differentiability errors
-  // so that they are closer to the source of the non-differentiability.
-  // expected-note @+2 {{when differentiating this function definition}}
-  // expected-note @+1 {{differentiating enum values is not yet supported}}
   static func +(_ lhs: Self, _ rhs: Self) -> Self {
     switch (lhs, rhs) {
     case let (.leaf(x), .leaf(y)):
@@ -146,12 +145,7 @@ enum Tree : Differentiable & AdditiveArithmetic {
     }
   }
 
-  // expected-error @+1 {{function is not differentiable}}
   @differentiable(reverse)
-  // TODO(TF-956): Improve location of active enum non-differentiability errors
-  // so that they are closer to the source of the non-differentiability.
-  // expected-note @+2 {{when differentiating this function definition}}
-  // expected-note @+1 {{differentiating enum values is not yet supported}}
   static func -(_ lhs: Self, _ rhs: Self) -> Self {
     switch (lhs, rhs) {
     case let (.leaf(x), .leaf(y)):

@@ -15,6 +15,15 @@
 // We only use this so we can implement print on our type erased errors.
 #include "swift/SILOptimizer/Analysis/RegionAnalysis.h"
 #include "swift/SILOptimizer/Utils/VariableNameUtils.h"
+#include "llvm/ADT/Statistic.h"
+
+#define DEBUG_TYPE "region-isolation"
+
+STATISTIC(NumPartitionMerge, "# of calls to Partition::merge");
+STATISTIC(NumHorizontalUpdate, "# of calls to Partition::horizontalUpdate");
+STATISTIC(NumHorizontalUpdateScans,
+          "# of element-region pairs scanned inside horizontalUpdate loops");
+STATISTIC(NumPartitionJoin, "# of calls to Partition::join");
 
 using namespace swift;
 using namespace swift::PartitionPrimitives;
@@ -46,7 +55,7 @@ void PartitionOpError::SentNeverSendableError::print(
      << "        ID:  %%" << sentElement << "\n"
      << "        Rep: " << *info.getRepresentative(sentElement)
      << "        Dynamic Isolation Region: ";
-  isolationRegionInfo.printForOneLineLogging(os);
+  isolationRegionInfo.printForOneLineLogging(info.getFunction(), os);
   os << '\n';
   if (auto isolatedValue = isolationRegionInfo->maybeGetIsolatedValue()) {
     os << "        Isolated Value: " << isolatedValue;
@@ -90,7 +99,7 @@ void PartitionOpError::InOutSendingNotDisconnectedAtExitError::print(
      << "        ID:  %%" << inoutSendingElement << "\n"
      << "        Rep: " << valueMap.getRepresentativeValue(inoutSendingElement)
      << "        Dynamic Isolation Region: ";
-  isolationInfo.printForOneLineLogging(os);
+  isolationInfo.printForOneLineLogging(valueMap.getFunction(), os);
   os << '\n';
 }
 
@@ -102,6 +111,61 @@ void PartitionOpError::NonSendableIsolationCrossingResultError::print(
      << '\n';
 }
 
+void PartitionOpError::InOutSendingReturnedError::print(
+    llvm::raw_ostream &os, RegionAnalysisValueMap &valueMap) const {
+  os << "    Emitting Error. Kind: InOutSendingReturnedError!\n"
+     << "        ID:  %%" << inoutSendingElement << '\n'
+     << "        Rep: " << valueMap.getRepresentativeValue(inoutSendingElement)
+     << "        Returned Value ID:  %%" << returnedValue << '\n'
+     << "        Rep: " << valueMap.getRepresentativeValue(returnedValue);
+}
+
+void PartitionOpError::InOutSendingParametersInSameRegionError::print(
+    llvm::raw_ostream &os, RegionAnalysisValueMap &valueMap) const {
+  os << "    Emitting Error. Kind: InOutSendingParametersInSameRegion!\n"
+     << "        First ID:  %%" << firstInoutSendingParam
+     << "        First Rep: "
+     << valueMap.getRepresentativeValue(firstInoutSendingParam);
+  for (auto other : otherInOutSendingParams) {
+    os << "        Other ID:  %%" << other
+       << "        Other Rep: " << valueMap.getRepresentativeValue(other);
+  }
+}
+
+void PartitionOpError::IncompatibleRegionMergeError::print(
+    llvm::raw_ostream &os, RegionAnalysisValueMap &valueMap) const {
+  os << "    Emitting Error. Kind: IncompatibleRegionMergeError!\n"
+     << "        Src ID:  %%" << srcRegionElt
+     << "        Src Rep: " << valueMap.getRepresentativeValue(srcRegionElt)
+     << "        Dst ID:  %%" << dstRegionElt
+     << "        Dst Rep: " << valueMap.getRepresentativeValue(dstRegionElt)
+     << "        Reason: ";
+  switch (reason) {
+  case Reason::Unknown:
+    os << "unknown\n";
+    return;
+  case Reason::Assign:
+    os << "assign\n";
+    return;
+  case Reason::ActorIntroducingInst:
+    os << "isolated_function\n";
+    return;
+  case Reason::NonisolatedClosure:
+    os << "nonisolated_closure\n";
+    return;
+  case Reason::Builtin:
+    os << "builtin\n";
+    return;
+  case Reason::NonisolatedFunction:
+    os << "nonisolated_function\n";
+    return;
+  case Reason::Cast:
+    os << "cast\n";
+    return;
+  }
+  llvm_unreachable("Unhandled case");
+}
+
 //===----------------------------------------------------------------------===//
 //                             MARK: PartitionOp
 //===----------------------------------------------------------------------===//
@@ -109,11 +173,19 @@ void PartitionOpError::NonSendableIsolationCrossingResultError::print(
 void PartitionOp::print(llvm::raw_ostream &os, bool extraSpace) const {
   constexpr static char extraSpaceLiteral[10] = "     ";
   switch (opKind) {
-  case PartitionOpKind::Assign: {
-    os << "assign ";
+  case PartitionOpKind::AssignDirect: {
+    os << "assign_direct ";
     if (extraSpace)
       os << extraSpaceLiteral;
     os << "%%" << getOpArg1() << " = %%" << getOpArg2();
+    break;
+  }
+  case PartitionOpKind::AssignIndirect: {
+    os << "assign_indirect ";
+    if (extraSpace)
+      os << extraSpaceLiteral;
+    os << "%%" << getOpArg1() << " = %%" << getOpArg2()
+       << ". Overwritten Value: " << getOpArg3();
     break;
   }
   case PartitionOpKind::AssignFresh:
@@ -121,6 +193,8 @@ void PartitionOp::print(llvm::raw_ostream &os, bool extraSpace) const {
     break;
   case PartitionOpKind::Send: {
     os << "send ";
+    if (getOptions().contains(PartitionOp::Flag::SendDespiteMatchingIsolation))
+      os << "[despite_matching_isolation] ";
     if (extraSpace)
       os << extraSpaceLiteral;
     os << "%%" << getOpArg1();
@@ -183,51 +257,58 @@ void PartitionOp::print(llvm::raw_ostream &os, bool extraSpace) const {
 Partition Partition::singleRegion(SILLocation loc, ArrayRef<Element> indices,
                                   IsolationHistory inputHistory) {
   Partition p(inputHistory);
-  if (!indices.empty()) {
-    // Lowest element is our region representative and the value that our
-    // region takes.
-    Element repElement = *std::min_element(indices.begin(), indices.end());
+  if (indices.empty()) {
+    assert(p.is_canonical_correct());
+    return p;
+  }
+  
+    // Callers must pass distinct elements: pushing AddNewRegionForElement /
+    // merge nodes for the same element more than once is unrecoverable in
+    // popHistory (the second pop's removeElement asserts because the first pop
+    // already extracted the element), so a duplicate is a caller bug we trap
+    // here rather than silently absorb.
+#ifndef NDEBUG
+    SmallVector<Element, 8> sortedIndices(indices.begin(), indices.end());
+    llvm::sort(sortedIndices);
+    auto dup = std::adjacent_find(sortedIndices.begin(), sortedIndices.end());
+    if (dup != sortedIndices.end()) {
+      llvm::errs() << "Partition::singleRegion does not support duplicate "
+                      "indices, but element "
+                   << unsigned(*dup) << " appears more than once in {";
+      llvm::interleaveComma(indices, llvm::errs(),
+                            [](Element e) { llvm::errs() << unsigned(e); });
+      llvm::errs() << "}\n";
+      llvm_unreachable("Partition::singleRegion given duplicate indices");
+    }
+#endif
+
+    // The lowest element is our region representative and the value that our
+    // region takes. Canonicality requires the region label to be <= every
+    // element in the region (see is_canonical_correct), so we must use the
+    // minimum element here rather than indices[0]: callers are not required to
+    // pass indices in sorted order.
+    Element repElement = *llvm::min_element(indices);
     Region repElementRegion = Region(repElement);
-    p.freshLabel = Region(repElementRegion + 1);
+    p.nextAvailableRegionNum = Region(repElementRegion + 1);
 
     // Place all of the operations until end of scope into one history
     // sequence.
     p.pushHistorySequenceBoundary(loc);
 
-    // First create a region for repElement. We are going to merge all other
-    // regions into its region.
+    // First create a region for repElement. We are going to merge each other
+    // element into its region one at a time.
     p.pushNewElementRegion(repElement);
-    llvm::SmallVector<Element, 32> nonRepElts;
     for (Element index : indices) {
+      // Map every element (including repElement) into the region;
+      // pushNewElementRegion only records history, it does not populate
+      // elementToRegionMap.
       p.elementToRegionMap.insert_or_assign(index, repElementRegion);
-      if (index != repElement) {
-        p.pushNewElementRegion(index);
-        nonRepElts.push_back(index);
-      }
-      p.pushMergeElementRegions(repElement, nonRepElts);
+      if (index == repElement)
+        continue;
+      p.pushNewElementRegion(index);
+      p.pushMergeElementRegions(repElement, index);
     }
-  }
 
-  assert(p.is_canonical_correct());
-  return p;
-}
-
-Partition Partition::separateRegions(SILLocation loc, ArrayRef<Element> indices,
-                                     IsolationHistory inputHistory) {
-  Partition p(inputHistory);
-  if (indices.empty())
-    return p;
-
-  // Place all operations in one history sequence.
-  p.pushHistorySequenceBoundary(loc);
-
-  auto maxIndex = Element(0);
-  for (Element index : indices) {
-    p.elementToRegionMap.insert_or_assign(index, Region(index));
-    p.pushNewElementRegion(index);
-    maxIndex = Element(std::max(maxIndex, index));
-  }
-  p.freshLabel = Region(maxIndex + 1);
   assert(p.is_canonical_correct());
   return p;
 }
@@ -236,13 +317,16 @@ void Partition::markSent(Element val, SendingOperandSet *sendingOperandSet) {
   // First see if our val is tracked. If it is not tracked, insert it and mark
   // its new region as sent.
   if (!isTrackingElement(val)) {
-    elementToRegionMap.insert_or_assign(val, freshLabel);
+    elementToRegionMap.insert_or_assign(val, nextAvailableRegionNum);
     pushNewElementRegion(val);
-    regionToSendingOpMap.insert({freshLabel, sendingOperandSet});
-    freshLabel = Region(freshLabel + 1);
+    regionToSendingOpMap.insert({nextAvailableRegionNum, sendingOperandSet});
+    nextAvailableRegionNum = Region(nextAvailableRegionNum + 1);
     canonical = false;
     return;
   }
+
+  // Canonicalize so that our elementToRegionMap.
+  canonicalize();
 
   // Otherwise, we already have this value in the map. Try to insert it.
   auto iter1 = elementToRegionMap.find(val);
@@ -258,11 +342,13 @@ void Partition::markSent(Element val, SendingOperandSet *sendingOperandSet) {
 }
 
 bool Partition::undoSend(Element val) {
+  canonicalize();
+
   // First see if our val is tracked. If it is not tracked, insert it.
   if (!isTrackingElement(val)) {
-    elementToRegionMap.insert_or_assign(val, freshLabel);
+    elementToRegionMap.insert_or_assign(val, nextAvailableRegionNum);
     pushNewElementRegion(val);
-    freshLabel = Region(freshLabel + 1);
+    nextAvailableRegionNum = Region(nextAvailableRegionNum + 1);
     canonical = false;
     return true;
   }
@@ -278,7 +364,7 @@ void Partition::trackNewElement(Element newElt, bool updateHistory) {
   SWIFT_DEFER { validateRegionToSendingOpMapRegions(); };
 
   // First try to emplace newElt with fresh_label.
-  auto iter = elementToRegionMap.try_emplace(newElt, freshLabel);
+  auto iter = elementToRegionMap.try_emplace(newElt, nextAvailableRegionNum);
 
   // If we did insert, then we know that the value is completely new. We can
   // just update the fresh_label, set canonical to false, and return.
@@ -289,7 +375,7 @@ void Partition::trackNewElement(Element newElt, bool updateHistory) {
       pushNewElementRegion(newElt);
 
     // Increment the fresh label so it remains fresh.
-    freshLabel = Region(freshLabel + 1);
+    nextAvailableRegionNum = Region(nextAvailableRegionNum + 1);
     canonical = false;
     return;
   }
@@ -305,7 +391,7 @@ void Partition::trackNewElement(Element newElt, bool updateHistory) {
   // This is important to ensure that every region in the sendingOpMap is
   // also in elementToRegionMap.
   auto oldRegion = iter.first->second;
-  iter.first->second = freshLabel;
+  iter.first->second = nextAvailableRegionNum;
 
   auto getValueFromOtherRegion = [&]() -> std::optional<Element> {
     for (auto pair : elementToRegionMap) {
@@ -316,19 +402,20 @@ void Partition::trackNewElement(Element newElt, bool updateHistory) {
   };
 
   if (auto matchingElt = getValueFromOtherRegion()) {
-    if (updateHistory)
+    if (updateHistory) {
       pushRemoveElementFromRegion(*matchingElt, newElt);
+      pushNewElementRegion(newElt);
+    }
   } else {
     regionToSendingOpMap.erase(oldRegion);
-    if (updateHistory)
+    if (updateHistory) {
       pushRemoveLastElementFromRegion(newElt);
+      pushNewElementRegion(newElt);
+    }
   }
 
-  if (updateHistory)
-    pushNewElementRegion(newElt);
-
   // Increment the fresh label so it remains fresh.
-  freshLabel = Region(freshLabel + 1);
+  nextAvailableRegionNum = Region(nextAvailableRegionNum + 1);
   canonical = false;
 }
 
@@ -380,23 +467,26 @@ void Partition::assignElement(Element oldElt, Element newElt,
   };
 
   if (auto otherElt = getValueFromOtherRegion()) {
-    if (updateHistory)
+    if (updateHistory) {
       pushRemoveElementFromRegion(*otherElt, oldElt);
+      pushNewElementRegion(oldElt);
+      pushMergeElementRegions(newElt, oldElt);
+    }
   } else {
     regionToSendingOpMap.erase(oldRegion);
-    if (updateHistory)
+    if (updateHistory) {
       pushRemoveLastElementFromRegion(oldElt);
-  }
-
-  if (updateHistory) {
-    pushNewElementRegion(oldElt);
-    pushMergeElementRegions(newElt, oldElt);
+      pushNewElementRegion(oldElt);
+      pushMergeElementRegions(newElt, oldElt);
+    }
   }
 
   canonical = false;
 }
 
-Partition Partition::join(const Partition &fst, Partition &mutableSnd) {
+Partition Partition::join(const Partition &fst, Partition &mutableSnd,
+                          SILBasicBlock *sndBlock) {
+  ++NumPartitionJoin;
   // READ THIS! Remember, we cannot touch mutableSnd after this point. We just
   // use it to canonicalize to avoid having to copy snd. After this point,
   // please use the const reference snd to keep each other honest.
@@ -408,9 +498,10 @@ Partition Partition::join(const Partition &fst, Partition &mutableSnd) {
   Partition result = fst;
   result.canonicalize();
 
-  // Push a history join so when processing, we know the next element to
-  // process.
-  result.pushCFGHistoryJoin(snd.history);
+  // Push a history join recording the predecessor block whose exit partition
+  // (snd) we are merging in, so the join can later be rewound by recovering
+  // that block's exit partition.
+  result.pushCFGHistoryJoin(sndBlock);
 
   // For each (sndEltNumber, sndRegionNumber) in snd_reduced...
   for (auto pair : snd.elementToRegionMap) {
@@ -469,11 +560,21 @@ Partition Partition::join(const Partition &fst, Partition &mutableSnd) {
       auto iter = result.elementToRegionMap.find(Element(sndRegionNumber));
       if (iter != result.elementToRegionMap.end()) {
         result.elementToRegionMap.insert({sndEltNumber, iter->second});
-        result.pushMergeElementRegions(sndEltNumber, Element(sndRegionNumber));
+        // Record sndEltNumber as a brand-new element first, then merge it
+        // into its rep's region. This mirrors how Partition::assignElement
+        // records "new element added to existing region" —
+        // pushNewElementRegion(newElt) followed by
+        // pushMergeElementRegions(existingRep, [newElt]). Crucially, the
+        // merge primary is the *existing* rep, not the new element: pop
+        // then extracts the new element back into a fresh region (on its
+        // own, satisfying the AddNew undo's "should have been last" assert)
+        // while leaving the existing region's other members untouched.
+        result.pushNewElementRegion(sndEltNumber);
+        result.pushMergeElementRegions(Element(sndRegionNumber), sndEltNumber);
         // We want fresh_label to always be one element larger than our
         // maximum element.
-        if (result.freshLabel <= Region(sndEltNumber))
-          result.freshLabel = Region(sndEltNumber + 1);
+        if (result.nextAvailableRegionNum <= Region(sndEltNumber))
+          result.nextAvailableRegionNum = Region(sndEltNumber + 1);
         continue;
       }
     }
@@ -493,8 +594,8 @@ Partition Partition::join(const Partition &fst, Partition &mutableSnd) {
       if (!fstIter.second)
         fstIter.first->second = fstIter.first->second->merge(sndIter->second);
     }
-    if (result.freshLabel <= sndRegionNumber)
-      result.freshLabel = Region(sndEltNumber + 1);
+    if (result.nextAvailableRegionNum <= sndRegionNumber)
+      result.nextAvailableRegionNum = Region(sndEltNumber + 1);
   }
 
   // We should have preserved canonicality during the computation above. It
@@ -505,30 +606,17 @@ Partition Partition::join(const Partition &fst, Partition &mutableSnd) {
   return result;
 }
 
-bool Partition::popHistory(
-    SmallVectorImpl<IsolationHistory> &foundJoinedHistories) {
-  // We only allow for history rewinding if we are not tracking any
-  // sending operands. This is because the history rewinding does not
-  // care about sending. One can either construct a new Partition from
-  // the current Partition using Partition::removeSendingOperandSet or clear
-  // the sending information using Partition::clearSendingOperandState().
-  assert(regionToSendingOpMap.empty() &&
-         "Can only rewind history if not tracking any sending operands");
+void Partition::print(llvm::raw_ostream &os,
+                      std::function<bool(llvm::raw_ostream &, Region)>
+                          printRegionIsolation) const {
+  // Group by region, so the region numbers have to be the canonical ones or the
+  // grouping is against labels that happen to be stale. Canonicalizing is safe
+  // from a const printer: it relabels regions without changing which elements
+  // share one, so it does not change what this partition means.
+  //
+  // Use dump_labels() to see the labels as they stand instead.
+  canonicalize();
 
-  if (!history.getHead())
-    return false;
-
-  // Just put in a continue here to ensure that clang-format doesn't do weird
-  // things with the semicolon.
-  while (popHistoryOnce(foundJoinedHistories))
-    continue;
-
-  // Return if our history head is non-null so our user knows if there are more
-  // things to pop.
-  return history.getHead();
-}
-
-void Partition::print(llvm::raw_ostream &os) const {
   SmallFrozenMultiMap<Region, Element, 8> multimap;
 
   for (auto [eltNo, regionNo] : elementToRegionMap)
@@ -546,6 +634,10 @@ void Partition::print(llvm::raw_ostream &os) const {
       os << '(';
     }
 
+    if (printRegionIsolation && printRegionIsolation(os, regionNo)) {
+      os << ": ";
+    }
+
     int j = 0;
     for (Element i : elementNumbers) {
       os << (j++ ? " " : "") << i;
@@ -560,6 +652,9 @@ void Partition::print(llvm::raw_ostream &os) const {
 }
 
 void Partition::printVerbose(llvm::raw_ostream &os) const {
+  // Canonical region numbers, for the same reason as print.
+  canonicalize();
+
   SmallFrozenMultiMap<Region, Element, 8> multimap;
 
   for (auto [eltNo, regionNo] : elementToRegionMap)
@@ -620,7 +715,7 @@ void Partition::printHistory(llvm::raw_ostream &os) const {
       auto extraArgs = head->getAdditionalElementArgs();
       if (extraArgs.empty())
         break;
-      llvm::interleave(extraArgs, os, ", ");
+      llvm::interleaveComma(extraArgs, os);
       break;
     }
     case IsolationHistory::Node::MergeElementRegions: {
@@ -629,7 +724,7 @@ void Partition::printHistory(llvm::raw_ostream &os) const {
       if (extraArgs.empty())
         break;
       os << ", ";
-      llvm::interleave(extraArgs, os, ", ");
+      llvm::interleaveComma(extraArgs, os);
       break;
     }
     case IsolationHistory::Node::CFGHistoryJoin:
@@ -641,10 +736,10 @@ void Partition::printHistory(llvm::raw_ostream &os) const {
     }
     os << "\n";
 
-  } while ((head = head->getParent()));
+  } while ((head = head->getNext()));
 }
 
-bool Partition::is_canonical_correct() const {
+bool Partition::is_canonical_correct() {
 #ifdef NDEBUG
   return true;
 #else
@@ -659,7 +754,7 @@ bool Partition::is_canonical_correct() const {
 
   for (auto &[eltNo, regionNo] : elementToRegionMap) {
     // Labels should not exceed fresh_label.
-    if (regionNo >= freshLabel)
+    if (regionNo >= nextAvailableRegionNum)
       return fail(eltNo, 0);
 
     // The label of a region should be at most as large as each index in it.
@@ -683,6 +778,9 @@ bool Partition::is_canonical_correct() const {
 }
 
 Region Partition::merge(Element fst, Element snd, bool updateHistory) {
+  ++NumPartitionMerge;
+  canonicalize();
+
   assert(elementToRegionMap.count(fst) && elementToRegionMap.count(snd));
 
   // Remember: fstRegion and sndRegion are actually elements in
@@ -718,36 +816,60 @@ Region Partition::merge(Element fst, Element snd, bool updateHistory) {
   assert(elementToRegionMap.at(fst) == elementToRegionMap.at(snd));
 
   // Now that we are correct/canonicalized, add the merge to our history.
+  //
+  // horizontalUpdate moved snd's *entire* region into fstRegion, so the
+  // elements it carried along have to be recorded too: popHistoryOnce reverses
+  // a merge by extracting the recorded elements, and an unrecorded passenger is
+  // left stranded in fstRegion for the rest of the rewind.
   if (updateHistory)
-    pushMergeElementRegions(fst, mergedElements);
+    pushMergeElementRegions(fst, snd, mergedElements);
   return result;
 }
 
-void Partition::canonicalize() {
+void Partition::canonicalize() const {
+  // Canonicalization is a lazy normalization of the region labels, so running it
+  // from a const query does not change what the partition means. See the
+  // declaration.
+  const_cast<Partition *>(this)->canonicalizeImpl();
+}
+
+void Partition::canonicalizeImpl() {
   if (canonical)
     return;
   canonical = true;
 
   validateRegionToSendingOpMapRegions();
-  std::map<Region, Region> oldRegionToRelabeledMap;
+  SmallVector<std::pair<Region, Region>, 8> oldRegionToRelabeledRegionMap;
 
-  // We rely on in-order traversal of labels to ensure that we always take the
-  // lowest eltNumber.
+  // Walk over elementToRegionMap, mapping regionNo to region(eltNo). Since we
+  // are walking linearly in order, we know that lower eltNo should be before
+  // earlier.
   for (auto &[eltNo, regionNo] : elementToRegionMap) {
-    if (!oldRegionToRelabeledMap.count(regionNo)) {
-      // if this is the first time encountering this region label,
-      // then this region label should be relabelled to this index,
-      // so enter that into the map
-      oldRegionToRelabeledMap.insert_or_assign(regionNo, Region(eltNo));
-    }
+    oldRegionToRelabeledRegionMap.emplace_back(regionNo, Region(eltNo));
 
-    // Update this label with either its own index, or a prior index that
-    // shared a region with it.
-    regionNo = oldRegionToRelabeledMap.at(regionNo);
+    // After canonicalization, all region labels are element numbers, so the
+    // max region label in use is at most maxEltNo. Setting this to eltNo + 1
+    // (which after the loop equals maxEltNo + 1) is sufficient.
+    nextAvailableRegionNum = Region(eltNo + 1);
+  }
 
-    // The maximum index iterated over will be used here to appropriately
-    // set fresh_label.
-    freshLabel = Region(eltNo + 1);
+  // Sort the array by (oldRegion, newRegion). This ensures that for each
+  // oldRegion, the smallest newRegion (i.e., the smallest element) comes first.
+  llvm::sort(oldRegionToRelabeledRegionMap);
+
+  // Now walk our map again and update the eltRegionNo with the new element.
+  // Since we sorted by (oldRegion, newRegion), lower_bound finds the first
+  // entry for each oldRegion, which has the smallest newRegion.
+  for (auto &[eltNo, eltRegionNo] : elementToRegionMap) {
+    auto iter =
+        std::lower_bound(oldRegionToRelabeledRegionMap.begin(),
+                         oldRegionToRelabeledRegionMap.end(), eltRegionNo,
+                         [](const std::pair<Region, Region> &lhs, Region rhs) {
+                           return lhs.first < rhs;
+                         });
+    assert(iter != oldRegionToRelabeledRegionMap.end() &&
+           iter->first == eltRegionNo);
+    eltRegionNo = iter->second;
   }
 
   // Then relabel our regionToSendingOpMap map if we need to by swapping out the
@@ -757,8 +879,12 @@ void Partition::canonicalize() {
   // re-sort and not have to deal with potential allocations.
   decltype(regionToSendingOpMap) oldMap = std::move(regionToSendingOpMap);
   for (auto &[oldReg, op] : oldMap) {
-    auto iter = oldRegionToRelabeledMap.find(oldReg);
-    assert(iter != oldRegionToRelabeledMap.end());
+    auto iter = std::lower_bound(oldRegionToRelabeledRegionMap.begin(),
+                                 oldRegionToRelabeledRegionMap.end(), oldReg,
+                                 [](const std::pair<Region, Region> &lhs,
+                                    Region rhs) { return lhs.first < rhs; });
+    assert(iter != oldRegionToRelabeledRegionMap.end() &&
+           iter->first == oldReg);
     regionToSendingOpMap[iter->second] = op;
   }
 
@@ -766,10 +892,11 @@ void Partition::canonicalize() {
 }
 
 void Partition::horizontalUpdate(
-    Element targetElement, Region newRegion,
+    Element elementInOldRegion, Region newRegion,
     llvm::SmallVectorImpl<Element> &mergedElements) {
+  ++NumHorizontalUpdate;
   // It is on our caller to make sure a value is in elementToRegionMap.
-  Region oldRegion = elementToRegionMap.at(targetElement);
+  Region oldRegion = elementToRegionMap.at(elementInOldRegion);
 
   // If our old region is the same as our new region, we do not have anything
   // to do.
@@ -777,25 +904,38 @@ void Partition::horizontalUpdate(
     return;
 
   for (auto [element, region] : elementToRegionMap) {
+    ++NumHorizontalUpdateScans;
     if (region == oldRegion) {
       elementToRegionMap.insert_or_assign(element, newRegion);
+      if (elementInOldRegion == element)
+        continue;
       mergedElements.push_back(element);
     }
   }
 }
 
-bool Partition::popHistoryOnce(
-    SmallVectorImpl<IsolationHistory> &foundJoinedHistoryNodes) {
+const IsolationHistory::Node *
+Partition::popHistoryOnce(SmallVectorImpl<SILBasicBlock *> &foundJoinedBlocks) {
+  // Rewinding a history that was never recorded silently finds nothing, which
+  // would read as "this value was never merged" rather than as a missing
+  // feature. Recording is gated on swift::shouldEmitIsolationHistoryFor and so
+  // is the only client that rewinds, so the two agreeing is an invariant, not a
+  // thing to handle.
+  assert(history.isEnabled() &&
+         "Rewinding an isolation history that was never recorded. The Factory "
+         "was built with recording off, but something is walking the history "
+         "anyway -- the recording gate and the consumer gate have drifted.");
+
   const auto *head = history.pop();
   if (!head)
-    return false;
+    return nullptr;
 
   // When popping, we /always/ want to canonicalize.
   canonicalize();
 
   switch (head->getKind()) {
   case IsolationHistory::Node::SequenceBoundary:
-    return false;
+    break;
 
   case IsolationHistory::Node::AddNewRegionForElement: {
     // We added an element to its own region... so we should remove it and it
@@ -810,20 +950,22 @@ bool Partition::popHistoryOnce(
                            return pair.second == oldRegion;
                          }) &&
            "Should have been last element?!");
-    return true;
+    break;
   }
   case IsolationHistory::Node::RemoveLastElementFromRegion:
     // We removed an element from a region and it was the last element. Just
     // add new.
     trackNewElement(head->getFirstArgAsElement(), false /*update history*/);
-    return true;
+    break;
   case IsolationHistory::Node::RemoveElementFromRegion:
     // We removed an element from a specific region. So, we need to add it
-    // back.
+    // back. pushRemoveElementFromRegion stores the surviving sibling at
+    // additionalElementArgs[0] (the only additional arg), so reverse the
+    // remove by re-assigning the popped element to that sibling's region.
     assignElement(head->getFirstArgAsElement(),
-                  head->getAdditionalElementArgs()[1],
+                  head->getAdditionalElementArgs()[0],
                   false /*update history*/);
-    return true;
+    break;
 
   case IsolationHistory::Node::MergeElementRegions: {
     // We merged two regions together. We need to remove all elements from the
@@ -843,17 +985,18 @@ bool Partition::popHistoryOnce(
       merge(e, elementsToExtract[0], false /*update history*/);
     }
 
-    return true;
+    break;
   }
   case IsolationHistory::Node::CFGHistoryJoin:
-    // When we have a CFG History Merge, we cannot simply pop. Instead, we need
-    // to signal to the user that they need to visit each history node in turn
-    // by returning it in the out parameter.
-    auto newHistory = IsolationHistory(history.factory);
-    newHistory.head = head->getFirstArgAsNode();
-    foundJoinedHistoryNodes.push_back(newHistory);
-    return true;
+    // When we have a CFG history join, we cannot simply pop: the joined branch
+    // lives in a predecessor block's exit partition, not in this linear
+    // history. Signal the predecessor block to the caller so it can recover
+    // that exit partition and keep rewinding.
+    foundJoinedBlocks.push_back(head->getFirstArgAsBlock());
+    break;
   }
+
+  return head;
 }
 
 //===----------------------------------------------------------------------===//
@@ -864,6 +1007,9 @@ bool Partition::popHistoryOnce(
 // independent region.
 IsolationHistory::Node *
 IsolationHistory::pushNewElementRegion(Element element) {
+  if (!isEnabled())
+    return nullptr;
+
   unsigned size = Node::totalSizeToAlloc<Element>(0);
   void *mem = factory->allocator.Allocate(size, alignof(Node));
   head = new (mem) Node(Node::AddNewRegionForElement, head, element);
@@ -871,16 +1017,23 @@ IsolationHistory::pushNewElementRegion(Element element) {
 }
 
 IsolationHistory::Node *
-IsolationHistory::pushHistorySequenceBoundary(SILLocation loc) {
+IsolationHistory::pushHistorySequenceBoundary(SILLocation loc,
+                                              SILInstruction *inst) {
+  if (!isEnabled())
+    return nullptr;
+
   unsigned size = Node::totalSizeToAlloc<Element>(0);
   void *mem = factory->allocator.Allocate(size, alignof(Node));
-  head = new (mem) Node(Node::SequenceBoundary, head, loc);
+  head = new (mem) Node(Node::SequenceBoundary, head, loc, inst);
   return getHead();
 }
 
 // Push onto the history that \p value should be removed from any region that it
 // is apart of and placed within its own separate region.
 void IsolationHistory::pushRemoveLastElementFromRegion(Element element) {
+  if (!isEnabled())
+    return;
+
   unsigned size = Node::totalSizeToAlloc<Element>(0);
   void *mem = factory->allocator.Allocate(size, alignof(Node));
   head = new (mem) Node(Node::RemoveLastElementFromRegion, head, element);
@@ -888,40 +1041,46 @@ void IsolationHistory::pushRemoveLastElementFromRegion(Element element) {
 
 void IsolationHistory::pushRemoveElementFromRegion(
     Element otherElementInOldRegion, Element element) {
+  if (!isEnabled())
+    return;
+
   unsigned size = Node::totalSizeToAlloc<Element>(1);
   void *mem = factory->allocator.Allocate(size, alignof(Node));
   head = new (mem) Node(Node::RemoveElementFromRegion, head, element,
                         {otherElementInOldRegion});
 }
 
-void IsolationHistory::pushMergeElementRegions(Element elementToMergeInto,
+void IsolationHistory::pushMergeElementRegions(Element elementInNewRegion,
+                                               Element elementInOldRegion,
                                                ArrayRef<Element> eltsToMerge) {
-  assert(llvm::none_of(eltsToMerge,
-                       [&](Element elt) { return elt == elementToMergeInto; }));
-  unsigned size = Node::totalSizeToAlloc<Element>(eltsToMerge.size());
+  if (!isEnabled())
+    return;
+
+  assert(elementInNewRegion != elementInOldRegion);
+  assert(llvm::none_of(eltsToMerge, [&](Element elt) {
+    return elt == elementInNewRegion || elt == elementInOldRegion;
+  }));
+  unsigned size = Node::totalSizeToAlloc<Element>(1 + eltsToMerge.size());
   void *mem = factory->allocator.Allocate(size, alignof(Node));
-  head = new (mem)
-      Node(Node::MergeElementRegions, head, elementToMergeInto, eltsToMerge);
+  head = new (mem) Node(Node::MergeElementRegions, head, elementInNewRegion,
+                        elementInOldRegion, eltsToMerge);
 }
 
-// Push that \p other should be merged into this region.
-void IsolationHistory::pushCFGHistoryJoin(Node *otherNode) {
-  // If otherNode is nullptr or represents our same history, do not merge.
-  if (!otherNode || otherNode == head)
+// Record that \p predBlock's exit partition was merged into this history at a
+// control-flow merge point. The joined history is not copied in; it is
+// recovered on demand as predBlock's exit-partition isolation history.
+void IsolationHistory::pushCFGHistoryJoin(SILBasicBlock *predBlock) {
+  if (!isEnabled())
     return;
 
-  // If we do not have any history, just take on the history of otherNode. We
-  // are going to merge our contents.
-  if (!head) {
-    head = otherNode;
+  // Without a predecessor block there is nothing to recover the joined history
+  // from later, so there is nothing to record.
+  if (!predBlock)
     return;
-  }
 
-  // Otherwise, create a node that joins our true head and other node as a side
-  // path we can follow.
   unsigned size = Node::totalSizeToAlloc<Element>(0);
   void *mem = factory->allocator.Allocate(size, alignof(Node));
-  head = new (mem) Node(Node(Node::CFGHistoryJoin, head, otherNode));
+  head = new (mem) Node(Node::CFGHistoryJoin, head, predBlock);
 }
 
 IsolationHistory::Node *IsolationHistory::pop() {
@@ -929,6 +1088,112 @@ IsolationHistory::Node *IsolationHistory::pop() {
     return nullptr;
 
   auto *result = head;
-  head = head->parent;
+  head = head->next;
   return result;
+}
+
+void IsolationHistory::print(ASTContext &ctx, llvm::raw_ostream &os) const {
+  os << "IsolationHistory Dump!\n";
+  if (!head) {
+    os << "Empty!\n";
+    return;
+  }
+
+  unsigned eltNo = 1;
+  for (auto *iter = head; iter; iter = iter->getNext()) {
+    os << "Node Number: " << eltNo++ << '\n';
+    iter->print(ctx, os);
+    os << '\n';
+  }
+}
+
+void IsolationHistory::Node::print(ASTContext &ctx, llvm::raw_ostream &os,
+                                   unsigned whitespacePrefix) const {
+  llvm::SmallString<64> prefix;
+  for (unsigned i = 0; i < whitespacePrefix; ++i)
+    prefix.append(" ");
+
+  os << "IsolationHistory::Node.\n"
+     << prefix << "Next: " << getNext() << '\n'
+     << prefix << "Kind: ";
+  switch (getKind()) {
+  case AddNewRegionForElement:
+    os << "AddNewRegionForElement\n"
+       << prefix << "Element: " << getFirstArgAsElement() << '\n';
+    break;
+  case RemoveLastElementFromRegion:
+    os << "RemoveLastElementFromRegion\n"
+       << prefix << "Element: " << getFirstArgAsElement() << '\n';
+    break;
+  case RemoveElementFromRegion:
+    os << "RemoveElementFromRegion\n"
+       << prefix << "Old Region Element: " << getFirstArgAsElement() << '\n'
+       << prefix << "Element To Remove: " << getAdditionalElementArgs()[0]
+       << '\n';
+    break;
+  case MergeElementRegions:
+    os << "MergeElementRegions\n"
+       << prefix
+       << "Element in Region To Merge Into: " << getFirstArgAsElement() << '\n'
+       << prefix << "Element To Merge: " << getAdditionalElementArgs()[0]
+       << '\n';
+    break;
+  case CFGHistoryJoin: {
+    auto *predBlock = getFirstArgAsBlock();
+    os << "CFGHistoryJoin\n" << prefix << "Pred Block: ";
+    if (predBlock)
+      os << "bb" << predBlock->getDebugID() << '\n';
+    else
+      os << "<none>\n";
+    break;
+  }
+  case SequenceBoundary:
+    os << "SequenceBoundary\n" << prefix << "Value: ";
+    getHistoryBoundaryLoc()->print(os);
+    break;
+  }
+}
+
+void IsolationHistory::Node::printOneLine(
+    llvm::raw_ostream &os, const SourceManager &sourceMgr) const {
+  switch (getKind()) {
+  case AddNewRegionForElement:
+    os << "AddNewRegionForElement: %%" << getFirstArgAsElement();
+    return;
+  case RemoveLastElementFromRegion:
+    os << "RemoveLastElementFromRegion: %%" << getFirstArgAsElement();
+    return;
+  case RemoveElementFromRegion:
+    os << "RemoveElementFromRegion: %%" << getAdditionalElementArgs()[0]
+       << " from region of %%" << getFirstArgAsElement();
+    return;
+  case MergeElementRegions: {
+    os << "MergeElementRegions: into region of %%" << getFirstArgAsElement()
+       << " merged [";
+    bool isFirst = true;
+    for (Element e : getAdditionalElementArgs()) {
+      if (!isFirst)
+        os << ", ";
+      isFirst = false;
+      os << "%%" << e;
+    }
+    os << ']';
+    return;
+  }
+  case CFGHistoryJoin:
+    os << "CFGHistoryJoin: pred ";
+    if (auto *predBlock = getFirstArgAsBlock())
+      os << "bb" << predBlock->getDebugID();
+    else
+      os << "<none>";
+    return;
+  case SequenceBoundary:
+    os << "SequenceBoundary: ";
+    if (auto loc = getHistoryBoundaryLoc())
+      loc->print(os, sourceMgr);
+    else
+      os << "<no loc>";
+    return;
+  }
+  llvm_unreachable("Covered switch isn't covered?!");
 }

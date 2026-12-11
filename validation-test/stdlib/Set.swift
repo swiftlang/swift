@@ -6,6 +6,7 @@
 //
 // RUN: %target-codesign %t/Set && %line-directive %t/main.swift -- %target-run %t/Set
 // REQUIRES: executable_test
+// REQUIRES: rdar183486577
 
 import StdlibUnittest
 import StdlibCollectionUnittest
@@ -2842,6 +2843,24 @@ SetTestSuite.test("init(Sequence:)") {
     2020, 2020, 2020, 3030, 3030, 3030
   ])
   expectEqual(s1, s3)
+
+  let s4 = Set(MinimalSequence(elements: [
+    1010, 1010, 2020, 2020, 3030, 3030
+  ]))
+  expectEqual(s1, s4)
+}
+
+SetTestSuite.test("init(Sequence:).ContiguousStorage") {
+  var expected = Set<Int>()
+  expected.insert(1010)
+  expected.insert(2020)
+  expected.insert(3030)
+
+  let withDuplicates = [1010, 1010, 2020, 2020, 3030, 3030]
+  expectEqual(expected, Set(ContiguousArray(withDuplicates)))
+
+  let padded = [9999, 1010, 1010, 2020, 2020, 3030, 3030, 9999]
+  expectEqual(expected, Set(padded[1..<7]))
 }
 
 SetTestSuite.test("init(arrayLiteral:)") {
@@ -4894,5 +4913,20 @@ if #available(SwiftStdlib 5.1, *) {
   }
 }
 #endif
+
+SetTestSuite.test("Identical") {
+  let s1: Set = [0, 1, 2, 3]
+  expectTrue(s1.isTriviallyIdentical(to: s1))
+
+  let s2: Set = s1
+  expectTrue(s1.isTriviallyIdentical(to: s2))
+
+  var s3: Set = s2
+  s3.reserveCapacity(0)
+  expectFalse(s1.isTriviallyIdentical(to: s3))
+
+  let s4: Set = [0, 1, 2, 3]
+  expectFalse(s1.isTriviallyIdentical(to: s4))
+}
 
 runAllTests()

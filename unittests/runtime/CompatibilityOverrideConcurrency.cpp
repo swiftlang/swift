@@ -112,16 +112,6 @@ static void swift_task_enqueueMainExecutor_override(
   Ran = true;
 }
 
-SWIFT_CC(swift)
-static void swift_task_startOnMainActor_override(AsyncTask* task) {
-  Ran = true;
-}
-
-SWIFT_CC(swift)
-static void swift_task_immediate_override(AsyncTask* task, SerialExecutorRef targetExecutor) {
-  Ran = true;
-}
-
 #ifdef RUN_ASYNC_MAIN_DRAIN_QUEUE_TEST
 [[noreturn]] SWIFT_CC(swift)
 static void swift_task_asyncMainDrainQueue_override_fn(
@@ -246,18 +236,6 @@ TEST_F(CompatibilityOverrideConcurrencyTest,
 TEST_F(CompatibilityOverrideConcurrencyTest,
        test_swift_continuation_throwingResumeWithError) {
   swift_continuation_throwingResumeWithError(nullptr, nullptr);
-}
-
-TEST_F(CompatibilityOverrideConcurrencyTest, test_swift_asyncLet_wait) {
-  swift_asyncLet_wait(nullptr, nullptr, nullptr, nullptr, nullptr);
-}
-
-TEST_F(CompatibilityOverrideConcurrencyTest, test_swift_asyncLet_wait_throwing) {
-  swift_asyncLet_wait(nullptr, nullptr, nullptr, nullptr, nullptr);
-}
-
-TEST_F(CompatibilityOverrideConcurrencyTest, test_swift_asyncLet_end) {
-  swift_asyncLet_end(nullptr);
 }
 
 TEST_F(CompatibilityOverrideConcurrencyTest, test_swift_taskGroup_initialize) {

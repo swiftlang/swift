@@ -22,7 +22,6 @@
 #include "TypeCheckObjC.h"
 #include "TypeCheckType.h"
 #include "TypeChecker.h"
-#include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/AvailabilityInference.h"
 #include "swift/AST/ConformanceLookup.h"
@@ -36,7 +35,6 @@
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/Sema/ConstraintSystem.h"
 #include "llvm/ADT/SmallString.h"
@@ -250,16 +248,15 @@ static ParamDecl *createMemberwiseInitParameter(DeclContext *DC,
         varInterfaceType->lookThroughAllOptionalTypes()->is<AnyFunctionType>();
     if (!isStructuralFunctionType) {
       auto extInfo = ASTExtInfoBuilder().withNoEscape().build();
-      varInterfaceType = FunctionType::get({}, varInterfaceType, extInfo);
+      varInterfaceType = FunctionType::get({}, {}, varInterfaceType, extInfo);
     }
   }
 
   // Create the parameter.
-  auto *arg = new (ctx) ParamDecl(SourceLoc(), paramLoc, var->getName(),
-                                  paramLoc, var->getName(), DC);
-  arg->setSpecifier(ParamSpecifier::Default);
-  arg->setInterfaceType(varInterfaceType);
-  arg->setImplicit();
+  ParamDecl *arg =
+      ParamDecl::createImplicit(ctx, /*specifierLoc=*/SourceLoc(), paramLoc,
+                                var->getName(), paramLoc, var->getName(),
+                                varInterfaceType, DC, ParamSpecifier::Default);
   arg->setAutoClosure(isAutoClosure);
 
   // Don't allow the parameter to accept temporary pointer conversions.
@@ -268,14 +265,28 @@ static ParamDecl *createMemberwiseInitParameter(DeclContext *DC,
   // Attach a result builder attribute if needed.
   if (resultBuilderType) {
     auto typeExpr = TypeExpr::createImplicit(resultBuilderType, ctx);
-    auto attr =
-        CustomAttr::create(ctx, SourceLoc(), typeExpr, /*implicit=*/true);
-    arg->getAttrs().add(attr);
+    auto attr = CustomAttr::create(ctx, SourceLoc(), typeExpr, /*owner*/ arg,
+                                   /*implicit=*/true);
+    arg->addAttribute(attr);
   }
 
   maybeAddMemberwiseDefaultArg(arg, var, ctx);
 
   return arg;
+}
+
+/// Whether this is a Swift class that subclasses a C++ foreign reference type.
+///
+/// Such a class does not inherit the constructors of its superclass.
+static bool isSwiftSubclassOfForeignReferenceType(const ClassDecl *decl) {
+  if (decl->hasClangNode())
+    return false;
+
+  if (!decl->getASTContext().LangOpts.hasFeature(
+      Feature::ForeignReferenceTypeSubclassing))
+    return false;
+
+  return decl->getForeignReferenceSuperclassOrSelf() != nullptr;
 }
 
 /// Create an implicit struct or class constructor.
@@ -285,9 +296,11 @@ static ParamDecl *createMemberwiseInitParameter(DeclContext *DC,
 ///
 /// \returns The newly-created constructor, which has already been type-checked
 /// (but has not been added to the containing struct or class).
-static ConstructorDecl *createImplicitConstructor(NominalTypeDecl *decl,
-                                                  ImplicitConstructorKind ICK,
-                                                  ASTContext &ctx) {
+static ConstructorDecl *
+createImplicitConstructor(NominalTypeDecl *decl, ImplicitConstructorKind ICK,
+                          std::optional<MemberwiseInitKind> memberwiseKind,
+                          ASTContext &ctx) {
+  ASSERT(ICK != ImplicitConstructorKind::Memberwise || memberwiseKind);
   assert(!decl->hasClangNode());
 
   SourceLoc Loc = decl->getLoc();
@@ -299,7 +312,7 @@ static ConstructorDecl *createImplicitConstructor(NominalTypeDecl *decl,
   if (ICK == ImplicitConstructorKind::Memberwise) {
     assert(isa<StructDecl>(decl) && "Only struct have memberwise constructor");
 
-    for (auto var : decl->getMemberwiseInitProperties()) {
+    for (auto var : decl->getMemberwiseInitProperties(memberwiseKind.value())) {
       accessLevel = std::min(accessLevel, var->getFormalAccess());
       params.push_back(createMemberwiseInitParameter(decl, Loc, var));
     }
@@ -315,11 +328,10 @@ static ConstructorDecl *createImplicitConstructor(NominalTypeDecl *decl,
       auto systemTy = getDistributedActorSystemType(classDecl);
 
       // Create the parameter. API name is actorSystem, local name is system
-      auto *arg = new (ctx) ParamDecl(SourceLoc(), Loc, ctx.Id_actorSystem, Loc,
-                                      ctx.Id_system, decl);
-      arg->setSpecifier(ParamSpecifier::Default);
-      arg->setInterfaceType(systemTy);
-      arg->setImplicit();
+      ParamDecl *arg =
+          ParamDecl::createImplicit(ctx, /*specifierLoc=*/SourceLoc(), Loc,
+                                    ctx.Id_actorSystem, Loc, ctx.Id_system,
+                                    systemTy, decl, ParamSpecifier::Default);
 
       params.push_back(arg);
     }
@@ -391,7 +403,21 @@ static ConstructorDecl *createImplicitConstructor(NominalTypeDecl *decl,
           initIsolation = var->getInitializerIsolation();
         }
 
-        auto type = var->getTypeInContext();
+        auto type = var->getInterfaceType();
+
+        // If a property has a property wrapper, the memberwise initializer
+        // could use a wrapped type instead of a backing storage type depending
+        // on a property wrapper capabilities. Sendable check has to be
+        // performed on the type that would be used by the initializer.
+        if (ICK == ImplicitConstructorKind::Memberwise) {
+          if (auto *property = var->getOriginalVarForBackingStorage()) {
+            if (property->isPropertyMemberwiseInitializedWithWrappedType())
+              type = property->getPropertyWrapperInitValueInterfaceType();
+          }
+        }
+
+        type = decl->mapTypeIntoEnvironment(type);
+
         auto isolation = getActorIsolation(var);
         if (isolation.isGlobalActor()) {
           if (!type->isSendableType() ||
@@ -399,11 +425,13 @@ static ConstructorDecl *createImplicitConstructor(NominalTypeDecl *decl,
             // If different isolated stored properties require different
             // global actors, it is impossible to initialize this type.
             if (existingIsolation != isolation) {
-              ctx.Diags.diagnose(decl->getLoc(),
-                  diag::conflicting_stored_property_isolation,
-                  ICK == ImplicitConstructorKind::Memberwise,
-                  decl->getDeclaredType(), existingIsolation, isolation)
-                .warnUntilSwiftVersion(6);
+              ctx.Diags
+                  .diagnose(decl->getLoc(),
+                            diag::conflicting_stored_property_isolation,
+                            ICK == ImplicitConstructorKind::Memberwise,
+                            decl->getDeclaredType(), existingIsolation,
+                            isolation)
+                  .warnUntilLanguageMode(LanguageMode::v6);
               if (previousVar) {
                 previousVar->diagnose(diag::property_requires_actor,
                                       previousVar, existingIsolation);
@@ -430,7 +458,7 @@ static ConstructorDecl *createImplicitConstructor(NominalTypeDecl *decl,
   }
 
   if (ICK == ImplicitConstructorKind::Memberwise) {
-    ctor->setIsMemberwiseInitializer();
+    ctor->setIsMemberwiseInitializer(memberwiseKind.value());
 
     if (!ctx.LangOpts.hasFeature(Feature::IsolatedDefaultValues)) {
       addNonIsolatedToSynthesized(decl, ctor);
@@ -440,9 +468,12 @@ static ConstructorDecl *createImplicitConstructor(NominalTypeDecl *decl,
   // If we are defining a default initializer for a class that has a superclass,
   // it overrides the default initializer of its superclass. Add an implicit
   // 'override' attribute.
+  // A C++ foreign reference type has no initializer to override. Its subclass
+  // chains to one of the imported constructors instead.
   if (auto classDecl = dyn_cast<ClassDecl>(decl)) {
-    if (classDecl->getSuperclass())
-      ctor->getAttrs().add(new (ctx) OverrideAttr(/*IsImplicit=*/true));
+    if (classDecl->getSuperclass() &&
+        !isSwiftSubclassOfForeignReferenceType(classDecl))
+      ctor->addAttribute(new (ctx) OverrideAttr(/*IsImplicit=*/true));
   }
 
   return ctor;
@@ -568,6 +599,30 @@ static bool isInMainBody(ValueDecl *member, NominalTypeDecl *ty) {
               ty->getImplementationContext()->getAsGenericContext();
 }
 
+static bool hasNoArgumentConstructor(ClassDecl *decl) {
+  for (auto member : decl->lookupDirect(DeclBaseName::createConstructor())) {
+    if (!isInMainBody(member, decl))
+      continue;
+
+    auto ctor = dyn_cast<ConstructorDecl>(member);
+    if (!ctor || ctor->isInvalid() || ctor->isUnavailable())
+      continue;
+
+    // Only an initializer imported from a C++ constructor can construct the
+    // base subobject of a subclass of a C++ foreign reference type.
+    if (decl->isForeignReferenceType() &&
+        !decl->getASTContext()
+             .getClangModuleLoader()
+             ->getOriginalForeignReferenceConstructor(ctor))
+      continue;
+
+    if (ctor->getParameters()->size() == 0)
+      return true;
+  }
+
+  return false;
+}
+
 static void
 configureInheritedDesignatedInitAttributes(ClassDecl *classDecl,
                                            ConstructorDecl *ctor,
@@ -589,25 +644,32 @@ configureInheritedDesignatedInitAttributes(ClassDecl *classDecl,
     if (superclassCtor->getAttrs().hasAttribute<InlinableAttr>()) {
       // Inherit the @inlinable attribute.
       auto *clonedAttr = new (ctx) InlinableAttr(/*implicit=*/true);
-      ctor->getAttrs().add(clonedAttr);
-
+      ctor->addAttribute(clonedAttr);
+    } else if (superclassCtor->getAttrs().hasAttribute<InlineAttr>() &&
+               superclassCtor->getAttrs().getAttribute<InlineAttr>()->getKind()
+               == InlineKind::Always) {
+      // Inherit the @inline(always) attribute.
+      auto *clonedAttr = new (ctx) InlineAttr(SourceLoc(), SourceRange(),
+                                              InlineKind::Always,
+                                              /*implicit=*/true);
+      ctor->addAttribute(clonedAttr);
     } else if (access == AccessLevel::Internal && !superclassCtor->isDynamic()){
       // Inherit the @usableFromInline attribute.
       auto *clonedAttr = new (ctx) UsableFromInlineAttr(/*implicit=*/true);
-      ctor->getAttrs().add(clonedAttr);
+      ctor->addAttribute(clonedAttr);
     }
   }
 
   // Inherit the @discardableResult attribute.
   if (superclassCtor->getAttrs().hasAttribute<DiscardableResultAttr>()) {
     auto *clonedAttr = new (ctx) DiscardableResultAttr(/*implicit=*/true);
-    ctor->getAttrs().add(clonedAttr);
+    ctor->addAttribute(clonedAttr);
   }
 
   // Inherit the rethrows attribute.
   if (superclassCtor->getAttrs().hasAttribute<RethrowsAttr>()) {
     auto *clonedAttr = new (ctx) RethrowsAttr(/*implicit=*/true);
-    ctor->getAttrs().add(clonedAttr);
+    ctor->addAttribute(clonedAttr);
   }
 
   // If the superclass has its own availability, make sure the synthesized
@@ -630,9 +692,9 @@ configureInheritedDesignatedInitAttributes(ClassDecl *classDecl,
   ctor->setOverriddenDecl(superclassCtor);
 
   if (superclassCtor->isRequired())
-    ctor->getAttrs().add(new (ctx) RequiredAttr(/*IsImplicit=*/false));
+    ctor->addAttribute(new (ctx) RequiredAttr(/*IsImplicit=*/false));
   else
-    ctor->getAttrs().add(new (ctx) OverrideAttr(/*IsImplicit=*/false));
+    ctor->addAttribute(new (ctx) OverrideAttr(/*IsImplicit=*/false));
 
   // If the superclass constructor is @objc but the subclass constructor is
   // not representable in Objective-C, add @nonobjc implicitly.
@@ -641,7 +703,7 @@ configureInheritedDesignatedInitAttributes(ClassDecl *classDecl,
   if (superclassCtor->isObjC() &&
       !isRepresentableInLanguage(ctor, ObjCReason::MemberOfObjCSubclass,
                                  asyncConvention, errorConvention))
-    ctor->getAttrs().add(new (ctx) NonObjCAttr(/*isImplicit=*/true));
+    ctor->addAttribute(new (ctx) NonObjCAttr(/*isImplicit=*/true));
 }
 
 static std::pair<BraceStmt *, bool>
@@ -685,7 +747,7 @@ synthesizeDesignatedInitOverride(AbstractFunctionDecl *fn, void *context) {
     type = funcTy->getResult();
   superclassCallExpr->setType(type);
   if (auto thrownInterfaceType = ctor->getEffectiveThrownErrorType()) {
-    Type superThrownType = ctor->mapTypeIntoContext(*thrownInterfaceType);
+    Type superThrownType = ctor->mapTypeIntoEnvironment(*thrownInterfaceType);
     superclassCallExpr->setThrows(
         ThrownErrorDestination::forMatchingContextType(superThrownType));
   } else {
@@ -779,7 +841,7 @@ createDesignatedInitOverride(ClassDecl *classDecl,
         superclassCtorSig.getRequirements(),
         [&](Type type) -> Type {
           auto substType = type.subst(subMap);
-          return GenericEnvironment::mapTypeIntoContext(genericEnv, substType);
+          return GenericEnvironment::mapTypeIntoEnvironment(genericEnv, substType);
         });
     if (checkResult != CheckRequirementsResult::Success)
       return nullptr;
@@ -937,11 +999,12 @@ static void diagnoseMissingRequiredInitializer(
   }
 
   // Complain.
-  ctx.Diags.diagnose(insertionLoc, diag::required_initializer_missing,
-                     superInitializer->getName(),
-                     superInitializer->getDeclContext()->getDeclaredInterfaceType())
-    .warnUntilSwiftVersionIf(downgradeToWarning, 6)
-    .fixItInsert(insertionLoc, initializerText);
+  ctx.Diags
+      .diagnose(insertionLoc, diag::required_initializer_missing,
+                superInitializer->getName(),
+                superInitializer->getDeclContext()->getDeclaredInterfaceType())
+      .warnUntilLanguageModeIf(downgradeToWarning, LanguageMode::v6)
+      .fixItInsert(insertionLoc, initializerText);
 
   ctx.Diags.diagnose(findNonImplicitRequiredInit(superInitializer),
                      diag::required_initializer_here);
@@ -965,20 +1028,25 @@ static void diagnoseMissingRequiredInitializer(
 /// at least once.
 static bool enumerateCurrentPropertiesAndAuxiliaryVars(
     NominalTypeDecl *typeDecl, llvm::function_ref<bool(VarDecl *)> callback) {
+  bool hadErrors = false;
+
+  std::function<void(Decl *)> visitMember;
+  visitMember = [&](Decl *member) {
+    if (hadErrors)
+      return;
+
+    if (auto *var = dyn_cast<VarDecl>(member)) {
+      if (!callback(var)) {
+        hadErrors = true;
+        return;
+      }
+    }
+    member->visitAuxiliaryDecls(visitMember);
+  };
+
   for (auto *member :
        typeDecl->getImplementationContext()->getCurrentMembers()) {
-    if (auto *var = dyn_cast<VarDecl>(member)) {
-      if (!callback(var))
-        return true;
-    }
-
-    bool hadErrors = false;
-    member->visitAuxiliaryDecls([&](Decl *auxDecl) {
-      if (auto *auxVar = dyn_cast<VarDecl>(auxDecl)) {
-        hadErrors |= !callback(auxVar);
-      }
-    });
-
+    visitMember(member);
     if (hadErrors)
       return true;
   }
@@ -1150,8 +1218,9 @@ static void collectNonOveriddenSuperclassInits(
   superclassDecl->synthesizeSemanticMembersIfNeeded(
     DeclBaseName::createConstructor());
 
-  NLOptions subOptions =
-      (NL_QualifiedDefault | NL_IgnoreAccessControl | NL_IgnoreMissingImports);
+  NLOptions subOptions = {NLFlags::QualifiedDefault,
+                          NLFlags::IgnoreAccessControl,
+                          NLFlags::IgnoreMissingImports};
   SmallVector<ValueDecl *, 4> lookupResults;
   subclass->lookupQualified(
       superclassDecl, DeclNameRef::createConstructor(),
@@ -1256,17 +1325,27 @@ static void addImplicitInheritedConstructorsToClass(ClassDecl *decl) {
       continue;
 
     bool alreadyDeclared = false;
+    bool interfaceMarksInitUnavailable = false;
+    auto superSelector = superclassCtor->getObjCRuntimeName();
 
     auto results = decl->lookupDirect(DeclBaseName::createConstructor());
     for (auto *member : results) {
-      if (!isInMainBody(member, decl))
-        continue;
-
       auto *ctor = cast<ConstructorDecl>(member);
 
       // Skip any invalid constructors.
       if (ctor->isInvalid())
         continue;
+
+      // Detect an init from the imported Objective-C interface (not the
+      // extension's main body) that marks the superclass selector unavailable,
+      // e.g. 'NS_UNAVAILABLE'.
+      if (!isInMainBody(member, decl)) {
+        if (ctor->hasClangNode() && superSelector &&
+            ctor->getObjCRuntimeName() == superSelector &&
+            ctor->isUnavailable())
+          interfaceMarksInitUnavailable = true;
+        continue;
+      }
 
       auto type = swift::getMemberTypeForComparison(ctor, nullptr);
       if (isOverrideBasedOnType(ctor, type, superclassCtor)) {
@@ -1287,7 +1366,23 @@ static void addImplicitInheritedConstructorsToClass(ClassDecl *decl) {
 
     if (auto ctor = createDesignatedInitOverride(
                       decl, superclassCtor, kind, ctx)) {
-      decl->getImplementationContext()->addMember(ctor);
+      auto *implCtx = decl->getImplementationContext();
+
+      // In an '@objc @implementation' class a stub initializer is still
+      // reachable from Objective-C (e.g. '[Class new]') and traps at runtime if
+      // it's invoked, so warn the author to implement it. (Non-required
+      // designated inits; required ones are handled by
+      // diagnoseMissingRequiredInitializer above.) Skip the warning when the
+      // interface marks that initializer unavailable (e.g. 'NS_UNAVAILABLE'):
+      // its stub is unreachable from Objective-C.
+      if (kind == DesignatedInitKind::Stub &&
+          implCtx->getDecl()->isObjCImplementation() &&
+          !interfaceMarksInitUnavailable)
+        ctx.Diags.diagnose(implCtx->getDecl(),
+                           diag::objc_implementation_missing_inherited_init,
+                           superclassCtor);
+
+      implCtx->addMember(ctor);
     }
   }
 }
@@ -1299,8 +1394,17 @@ InheritsSuperclassInitializersRequest::evaluate(Evaluator &eval,
   if (decl->getAttrs().hasAttribute<InheritsConvenienceInitializersAttr>())
     return true;
 
+  // A Swift class that subclasses a C++ foreign reference type does not inherit
+  // the base's constructors.
+  if (isSwiftSubclassOfForeignReferenceType(decl))
+    return false;
+
   auto superclassDecl = decl->getSuperclassDecl();
   assert(superclassDecl);
+
+  // An imported C++ class does not inherit the initializers of its base either.
+  if (decl->hasClangNode() && superclassDecl->isForeignReferenceType())
+    return false;
 
   // If the superclass has known-missing designated initializers, inheriting
   // is unsafe.
@@ -1358,7 +1462,8 @@ void TypeChecker::addImplicitConstructors(NominalTypeDecl *decl) {
 
   // Force the memberwise and default initializers if the type has them.
   // FIXME: We need to be more lazy about synthesizing constructors.
-  (void)decl->getMemberwiseInitializer();
+  (void)decl->getMemberwiseInitializer(MemberwiseInitKind::Regular);
+  (void)decl->getMemberwiseInitializer(MemberwiseInitKind::Compatibility);
   (void)decl->getDefaultInitializer();
 }
 
@@ -1442,29 +1547,14 @@ ResolveImplicitMemberRequest::evaluate(Evaluator &evaluator,
     TypeChecker::addImplicitConstructors(target);
     auto *decodableProto = Context.getProtocol(KnownProtocolKind::Decodable);
     (void)evaluateTargetConformanceTo(decodableProto);
-  }
-    break;
-  case ImplicitMemberAction::ResolveDistributedActor:
-  case ImplicitMemberAction::ResolveDistributedActorSystem:
-  case ImplicitMemberAction::ResolveDistributedActorID: {
-    // init(transport:) and init(resolve:using:) may be synthesized as part of
-    // derived conformance to the DistributedActor protocol.
-    // If the target should conform to the DistributedActor protocol, check the
-    // conformance here to attempt synthesis.
-    // FIXME(distributed): invoke the requirement adding explicitly here
-     TypeChecker::addImplicitConstructors(target);
-    auto *distributedActorProto =
-        Context.getProtocol(KnownProtocolKind::DistributedActor);
-    (void)evaluateTargetConformanceTo(distributedActorProto);
     break;
   }
   }
   return std::make_tuple<>();
 }
 
-bool
-HasMemberwiseInitRequest::evaluate(Evaluator &evaluator,
-                                   StructDecl *decl) const {
+bool HasMemberwiseInitRequest::evaluate(Evaluator &evaluator, StructDecl *decl,
+                                        MemberwiseInitKind initKind) const {
   if (!shouldAttemptInitializerSynthesis(decl))
     return false;
 
@@ -1473,11 +1563,43 @@ HasMemberwiseInitRequest::evaluate(Evaluator &evaluator,
   if (hasUserDefinedDesignatedInit(evaluator, decl))
     return false;
 
+  auto &ctx = decl->getASTContext();
+  if (initKind == MemberwiseInitKind::Compatibility) {
+    // In the next language mode we should stop creating the compatibility
+    // initializer if 'DeprecateCompatMemberwiseInit' is enabled.
+    if (ctx.LangOpts.hasFeature(Feature::DeprecateCompatMemberwiseInit) &&
+        ctx.isLanguageModeAtLeast(LanguageMode::future)) {
+      return false;
+    }
+
+    // If there are no extra properties present for the compatibility
+    // initializer we don't need to synthesize it. The compatibility initializer
+    // is guaranteed to be a superset of the regular initializer so we can just
+    // compare sizes.
+    using Kind = MemberwiseInitKind;
+    auto regularProps = decl->getMemberwiseInitProperties(Kind::Regular);
+    auto compatProps = decl->getMemberwiseInitProperties(Kind::Compatibility);
+    ASSERT(regularProps.size() <= compatProps.size() && "Must be superset");
+    if (regularProps.size() == compatProps.size())
+      return false;
+  }
+
   std::multimap<VarDecl *, VarDecl *> initializedViaAccessor;
   decl->collectPropertiesInitializableByInitAccessors(initializedViaAccessor);
 
   llvm::SmallPtrSet<VarDecl *, 4> initializedProperties;
   llvm::SmallVector<std::pair<VarDecl *, Identifier>> invalidOrderings;
+
+  llvm::SmallVector<std::pair<VarDecl *, AvailabilityRestriction>>
+      availabilityRestrictions;
+
+  // Synthesized memberwise intializers are available at the intersection of the
+  // availability of the struct containing the initializer and the deployment
+  // target (since they have at most 'internal' accessibility and therefore
+  // cannot be invoked by module clients).
+  auto structAvailability = AvailabilityContext::forDeclSignature(decl);
+  structAvailability.constrainWithContext(
+      AvailabilityContext::forDeploymentTarget(ctx), ctx);
 
   if (enumerateCurrentPropertiesAndAuxiliaryVars(decl, [&](VarDecl *var) {
         if (var->isStatic())
@@ -1486,12 +1608,18 @@ HasMemberwiseInitRequest::evaluate(Evaluator &evaluator,
         if (var->getOriginalWrappedProperty())
           return true;
 
-        if (!var->isMemberwiseInitialized(/*preferDeclaredProperties=*/true))
+        if (!var->isMemberwiseInitialized(initKind, /*preferDeclared=*/true))
           return true;
 
-        // Check whether use of init accessors results in access to
-        // uninitialized properties.
         if (auto *initAccessor = var->getAccessor(AccessorKind::Init)) {
+          // Check whether the property has stronger availability restrictions
+          // than the initializer.
+          if (auto restriction =
+              structAvailability.unsatisfiedRestrictionForDecl(var)) {
+            availabilityRestrictions.push_back({var, *restriction});
+            return true;
+          }
+
           // Make sure that all properties accessed by init accessor
           // are previously initialized.
           for (auto *property : initAccessor->getAccessedProperties()) {
@@ -1526,33 +1654,51 @@ HasMemberwiseInitRequest::evaluate(Evaluator &evaluator,
       }))
     return false;
 
-  if (invalidOrderings.empty())
-    return !initializedProperties.empty();
-
-  {
-    auto &diags = decl->getASTContext().Diags;
-
-    diags.diagnose(
-        decl, diag::cannot_synthesize_memberwise_due_to_property_init_order);
+  if (!invalidOrderings.empty()) {
+    ctx.Diags.diagnose(decl, diag::cannot_synthesize_memberwise_init, decl);
 
     for (const auto &invalid : invalidOrderings) {
       auto *accessor = invalid.first->getAccessor(AccessorKind::Init);
-      diags.diagnose(accessor->getLoc(),
-                     diag::out_of_order_access_in_init_accessor,
-                     invalid.first->getName(), invalid.second);
+      ctx.Diags.diagnose(accessor->getLoc(),
+                         diag::out_of_order_access_in_init_accessor,
+                         invalid.first->getName(), invalid.second);
     }
+
+    return false;
   }
 
-  return false;
+  if (!availabilityRestrictions.empty()) {
+    ctx.Diags.diagnose(decl, diag::cannot_synthesize_memberwise_init, decl);
+
+    for (const auto &[var, restriction] : availabilityRestrictions) {
+      ctx.Diags.diagnose(
+          var->getLoc(),
+          diag::unavailable_init_accessor_prevent_memberwise_init_synthesis,
+          restriction.isUnavailable(), var);
+    }
+
+    return false;
+  }
+
+  return !initializedProperties.empty();
 }
 
 ConstructorDecl *
 SynthesizeMemberwiseInitRequest::evaluate(Evaluator &evaluator,
-                                          NominalTypeDecl *decl) const {
+                                          NominalTypeDecl *decl,
+                                          MemberwiseInitKind initKind) const {
+  ASSERT(decl->hasMemberwiseInitializer(initKind));
+
   // Create the implicit memberwise constructor.
   auto &ctx = decl->getASTContext();
-  auto ctor =
-      createImplicitConstructor(decl, ImplicitConstructorKind::Memberwise, ctx);
+  auto ctor = createImplicitConstructor(
+      decl, ImplicitConstructorKind::Memberwise, initKind, ctx);
+
+  // The diagnostic for the compatibility memberwise initializer assumes it's
+  // fileprivate at most, make sure that's true.
+  ASSERT(initKind != MemberwiseInitKind::Compatibility ||
+         ctor->getFormalAccess() <= AccessLevel::FilePrivate);
+
   decl->addMember(ctor);
   return ctor;
 }
@@ -1560,6 +1706,12 @@ SynthesizeMemberwiseInitRequest::evaluate(Evaluator &evaluator,
 ConstructorDecl *
 ResolveEffectiveMemberwiseInitRequest::evaluate(Evaluator &evaluator,
                                                 NominalTypeDecl *decl) const {
+  // For now, use the compatibility memberwise initializer that includes all
+  // private properties.
+  // FIXME: Can we switch to the regular?
+  auto &ctx = decl->getASTContext();
+  auto initKind = MemberwiseInitKind::Compatibility;
+
   // Compute the access level for the memberwise initializer. The minimum of:
   // - Public, by default. This enables public nominal types to have public
   //   memberwise initializers.
@@ -1569,19 +1721,42 @@ ResolveEffectiveMemberwiseInitRequest::evaluate(Evaluator &evaluator,
   //     memberwise initializer causes a redeclaration error.
   // - The minimum access level of memberwise-initialized properties in the
   //   nominal type declaration.
+  // FIXME: This doesn't correctly handle init accessors.
   auto accessLevel = AccessLevel::Public;
   for (auto *member : decl->getMembers()) {
     auto *var = dyn_cast<VarDecl>(member);
-    if (!var || !var->isMemberwiseInitialized(/*preferDeclaredProperties=*/true))
+    if (!var)
       continue;
+    if (!var->isMemberwiseInitialized(initKind, /*preferDeclared=*/true))
+      continue;
+
     accessLevel = std::min(accessLevel, var->getFormalAccess());
   }
-  auto &ctx = decl->getASTContext();
 
   // If a memberwise initializer exists, set its access level and return it.
-  if (auto *initDecl = decl->getMemberwiseInitializer()) {
-    initDecl->overwriteAccess(accessLevel);
-    return initDecl;
+  // First try the compatibility initializer, then the regular if it contains
+  // all the necessary properties.
+  {
+    auto *initDecl = [&]() -> ConstructorDecl * {
+      using Kind = MemberwiseInitKind;
+
+      // Always use the compat init if present.
+      if (auto *init = decl->getMemberwiseInitializer(Kind::Compatibility))
+        return init;
+
+      // If there is no compatibility init, check to see if the regular init
+      // has all the necessary properties.
+      auto regularProps = decl->getMemberwiseInitProperties(Kind::Regular);
+      auto compatProps = decl->getMemberwiseInitProperties(Kind::Compatibility);
+      if (regularProps.size() != compatProps.size())
+        return nullptr;
+
+      return decl->getMemberwiseInitializer(Kind::Regular);
+    }();
+    if (initDecl) {
+      initDecl->overwriteAccess(accessLevel);
+      return initDecl;
+    }
   }
 
   auto isEffectiveMemberwiseInitializer = [&](ConstructorDecl *initDecl) {
@@ -1632,7 +1807,7 @@ ResolveEffectiveMemberwiseInitRequest::evaluate(Evaluator &evaluator,
   // return it.
   if (!memberwiseInitDecl) {
     memberwiseInitDecl = createImplicitConstructor(
-        decl, ImplicitConstructorKind::Memberwise, ctx);
+        decl, ImplicitConstructorKind::Memberwise, initKind, ctx);
     memberwiseInitDecl->overwriteAccess(accessLevel);
     decl->addMember(memberwiseInitDecl);
   }
@@ -1655,9 +1830,14 @@ HasDefaultInitRequest::evaluate(Evaluator &evaluator,
 
   // Don't synthesize a default for a subclass, it will attempt to inherit its
   // initializers from its superclass.
+  // A subclass of a C++ foreign reference type doesn't inherit any
+  // initializers, so it does need a default one, as long as it can call the
+  // base's no-argument constructor.
   if (auto *cd = dyn_cast<ClassDecl>(decl))
     if (cd->getSuperclassDecl())
-      return false;
+      if (!isSwiftSubclassOfForeignReferenceType(cd) ||
+          !hasNoArgumentConstructor(cd->getSuperclassDecl()))
+        return false;
 
   // If the user has already defined a designated initializer, then don't
   // synthesize a default init.
@@ -1686,6 +1866,15 @@ synthesizeSingleReturnFunctionBody(AbstractFunctionDecl *afd, void *) {
            /*isTypeChecked=*/true };
 }
 
+/// Synthesizer callback for an empty function body that still needs to be
+/// type-checked.
+static std::pair<BraceStmt *, bool>
+synthesizeUncheckedEmptyFunctionBody(AbstractFunctionDecl *afd, void *) {
+  ASTContext &ctx = afd->getASTContext();
+  return { BraceStmt::create(ctx, afd->getLoc(), {}, afd->getLoc(), true),
+           /*isTypeChecked=*/false };
+}
+
 ConstructorDecl *
 SynthesizeDefaultInitRequest::evaluate(Evaluator &evaluator,
                                        NominalTypeDecl *decl) const {
@@ -1695,12 +1884,23 @@ SynthesizeDefaultInitRequest::evaluate(Evaluator &evaluator,
   auto ctorKind = decl->isDistributedActor() ?
       ImplicitConstructorKind::DefaultDistributedActor :
       ImplicitConstructorKind::Default;
-  if (auto ctor = createImplicitConstructor(decl, ctorKind, ctx)) {
+  if (auto ctor = createImplicitConstructor(
+          decl, ctorKind, /*memberwiseKind*/ std::nullopt, ctx)) {
     // Add the constructor.
     decl->addMember(ctor);
 
     // Lazily synthesize an empty body for the default constructor.
-    ctor->setBodySynthesizer(synthesizeSingleReturnFunctionBody);
+    auto classDecl = dyn_cast<ClassDecl>(decl);
+    if (classDecl && isSwiftSubclassOfForeignReferenceType(classDecl)) {
+      // A synthesized default initializer of an FRT-derived class still needs
+      // the implicit 'super.init()' that constructs the C++ base subobject.
+      //
+      // Return an *unchecked* body so it reaches checkClassConstructorBody,
+      // which inserts that call.
+      ctor->setBodySynthesizer(synthesizeUncheckedEmptyFunctionBody);
+    } else {
+      ctor->setBodySynthesizer(synthesizeSingleReturnFunctionBody);
+    }
     return ctor;
   }
 
@@ -1783,7 +1983,7 @@ bool swift::addNonIsolatedToSynthesized(NominalTypeDecl *nominal,
     return false;
 
   ASTContext &ctx = nominal->getASTContext();
-  value->getAttrs().add(NonisolatedAttr::createImplicit(ctx));
+  value->addAttribute(NonisolatedAttr::createImplicit(ctx));
   return true;
 }
 
@@ -1796,5 +1996,5 @@ void swift::applyInferredSPIAccessControlAttr(Decl *decl,
 
   auto spiAttr =
       SPIAccessControlAttr::create(ctx, SourceLoc(), SourceRange(), spiGroups);
-  decl->getAttrs().add(spiAttr);
+  decl->addAttribute(spiAttr);
 }

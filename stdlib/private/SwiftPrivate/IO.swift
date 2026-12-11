@@ -27,6 +27,8 @@ import Musl
 import Android
 #elseif canImport(WASILibc)
 import WASILibc
+#elseif canImport(EmscriptenLibc)
+import EmscriptenLibc
 #endif
 let (platform_read, platform_write, platform_close) = (read, write, close)
 #endif 
@@ -65,18 +67,16 @@ public struct _FDInputStream {
   }
 
   public mutating func read() {
-    var space = _buffer.count - _offset
-    if space < 128 {
-      let capacity = _buffer.count + (128 - space)
-      _buffer.reserveCapacity(capacity)
-      for _ in _buffer.count..<capacity {
-        _buffer.append(0)
-      }
-      space = 128
+    let minFree = 128
+    var bufferFree = _buffer.count - _offset
+    if bufferFree < minFree {
+      let toAdd = minFree - bufferFree
+      _buffer.append(contentsOf: repeatElement(0, count: toAdd))
+      bufferFree = minFree
     }
     let read: Int = _buffer.withUnsafeMutableBufferPointer { buffer in
       var read: DWORD = 0
-      ReadFile(handle, buffer.baseAddress! + _offset, DWORD(space), &read, nil)
+      ReadFile(handle, buffer.baseAddress! + _offset, DWORD(bufferFree), &read, nil)
       return Int(read)
     }
     if read == 0 {
@@ -125,11 +125,9 @@ public struct _FDInputStream {
     let minFree = 128
     var bufferFree = _buffer.count - _bufferUsed
     if bufferFree < minFree {
-      _buffer.reserveCapacity(minFree - bufferFree)
-      while bufferFree < minFree {
-        _buffer.append(0)
-        bufferFree += 1
-      }
+      let toAdd = minFree - bufferFree
+      _buffer.append(contentsOf: repeatElement(0, count: toAdd))
+      bufferFree = minFree
     }
     let fd = self.fd
     let readResult: Int = _buffer.withUnsafeMutableBufferPointer {

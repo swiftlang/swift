@@ -14,28 +14,23 @@
 //
 //===----------------------------------------------------------------------===//
 #include "ImporterImpl.h"
-#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ModuleDependencies.h"
-#include "swift/Basic/SourceManager.h"
+#include "swift/AST/SILOptions.h"
+#include "swift/Basic/CASOptions.h"
 #include "swift/ClangImporter/ClangImporter.h"
-#include "swift/Basic/Assertions.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/CAS/CASOptions.h"
 #include "clang/Frontend/CompilerInvocation.h"
 #include "clang/Frontend/FrontendOptions.h"
-#include "clang/Tooling/DependencyScanning/DependencyScanningService.h"
-#include "clang/Tooling/DependencyScanning/DependencyScanningTool.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Allocator.h"
-#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Signals.h"
-#include "llvm/Support/Path.h"
 #include "llvm/Support/StringSaver.h"
 
 using namespace swift;
 
 using namespace clang::tooling;
-using namespace clang::tooling::dependencies;
+using namespace clang::dependencies;
 
 static void addScannerPrefixMapperInvocationArguments(
     std::vector<std::string> &invocationArgStrs, ASTContext &ctx) {
@@ -55,9 +50,8 @@ std::vector<std::string> ClangImporter::getClangDepScanningInvocationArguments(
   // HACK! Drop the -fmodule-format= argument and the one that
   // precedes it.
   {
-    auto moduleFormatPos = std::find_if(commandLineArgs.begin(),
-                                        commandLineArgs.end(),
-                                        [](StringRef arg) {
+    auto moduleFormatPos = llvm::find_if(commandLineArgs,
+                                         [](StringRef arg) {
       return arg.starts_with("-fmodule-format=");
     });
     assert(moduleFormatPos != commandLineArgs.end());
@@ -66,8 +60,7 @@ std::vector<std::string> ClangImporter::getClangDepScanningInvocationArguments(
   }
 
   // Use `-fsyntax-only` to do dependency scanning and assert if not there.
-  assert(std::find(commandLineArgs.begin(), commandLineArgs.end(),
-                   "-fsyntax-only") != commandLineArgs.end() &&
+  assert(llvm::is_contained(commandLineArgs, "-fsyntax-only") &&
          "missing -fsyntax-only option");
 
   // The Clang modules produced by ClangImporter are always embedded in an
@@ -82,131 +75,9 @@ std::vector<std::string> ClangImporter::getClangDepScanningInvocationArguments(
   return commandLineArgs;
 }
 
-ModuleDependencyVector ClangImporter::bridgeClangModuleDependencies(
-    const ASTContext &ctx,
-    clang::tooling::dependencies::DependencyScanningTool &clangScanningTool,
-    clang::tooling::dependencies::ModuleDepsGraph &clangDependencies,
-    LookupModuleOutputCallback lookupModuleOutput,
-    RemapPathCallback callback) {
-  ModuleDependencyVector result;
-
-  auto remapPath = [&](StringRef path) {
-    if (callback)
-      return callback(path);
-    return path.str();
-  };
-
-  for (auto &clangModuleDep : clangDependencies) {
-    // File dependencies for this module.
-    std::vector<std::string> fileDeps;
-    clangModuleDep.forEachFileDep(
-        [&fileDeps](StringRef fileDep) { fileDeps.emplace_back(fileDep); });
-
-    std::vector<std::string> swiftArgs;
-    auto addClangArg = [&](Twine arg) {
-      swiftArgs.push_back("-Xcc");
-      swiftArgs.push_back(arg.str());
-    };
-
-    // We are using Swift frontend mode.
-    swiftArgs.push_back("-frontend");
-
-    // Swift frontend action: -emit-pcm
-    swiftArgs.push_back("-emit-pcm");
-    swiftArgs.push_back("-module-name");
-    swiftArgs.push_back(clangModuleDep.ID.ModuleName);
-
-    auto pcmPath = lookupModuleOutput(clangModuleDep,
-                                      ModuleOutputKind::ModuleFile);
-    swiftArgs.push_back("-o");
-    swiftArgs.push_back(pcmPath);
-
-    // Ensure that the resulting PCM build invocation uses Clang frontend
-    // directly
-    swiftArgs.push_back("-direct-clang-cc1-module-build");
-
-    // Swift frontend option for input file path (Foo.modulemap).
-    swiftArgs.push_back(remapPath(clangModuleDep.ClangModuleMapFile));
-
-    auto invocation = clangModuleDep.getUnderlyingCompilerInvocation();
-    // Clear some options from clang scanner.
-    invocation.getMutFrontendOpts().ModuleCacheKeys.clear();
-    invocation.getMutFrontendOpts().PathPrefixMappings.clear();
-    invocation.getMutFrontendOpts().OutputFile.clear();
-
-    // Reset CASOptions since that should be coming from swift.
-    invocation.getMutCASOpts() = clang::CASOptions();
-    invocation.getMutFrontendOpts().CASIncludeTreeID.clear();
-
-    // FIXME: workaround for rdar://105684525: find the -ivfsoverlay option
-    // from clang scanner and pass to swift.
-    if (!ctx.CASOpts.EnableCaching) {
-      auto &overlayFiles = invocation.getMutHeaderSearchOpts().VFSOverlayFiles;
-      for (auto overlay : overlayFiles) {
-        swiftArgs.push_back("-vfsoverlay");
-        swiftArgs.push_back(overlay);
-      }
-      // Clear overlay files since they are forwarded from swift to clang.
-      overlayFiles.clear();
-    }
-
-    // Add args reported by the scanner.
-    auto clangArgs = invocation.getCC1CommandLine();
-    llvm::for_each(clangArgs, addClangArg);
-
-    // CASFileSystemRootID.
-    std::string RootID = clangModuleDep.CASFileSystemRootID
-                             ? clangModuleDep.CASFileSystemRootID->toString()
-                             : "";
-
-    std::string IncludeTree =
-        clangModuleDep.IncludeTreeID ? *clangModuleDep.IncludeTreeID : "";
-
-    ctx.CASOpts.enumerateCASConfigurationFlags(
-        [&](StringRef Arg) { swiftArgs.push_back(Arg.str()); });
-
-    if (!IncludeTree.empty()) {
-      swiftArgs.push_back("-clang-include-tree-root");
-      swiftArgs.push_back(IncludeTree);
-    }
-    std::string mappedPCMPath = remapPath(pcmPath);
-
-    std::vector<LinkLibrary> LinkLibraries;
-    for (const auto &ll : clangModuleDep.LinkLibraries)
-      LinkLibraries.emplace_back(
-          ll.Library,
-          ll.IsFramework ? LibraryKind::Framework : LibraryKind::Library,
-          /*static=*/false);
-
-    // Module-level dependencies.
-    llvm::StringSet<> alreadyAddedModules;
-    auto dependencies = ModuleDependencyInfo::forClangModule(
-        pcmPath, mappedPCMPath, clangModuleDep.ClangModuleMapFile,
-        clangModuleDep.ID.ContextHash, swiftArgs, fileDeps,
-        LinkLibraries, RootID, IncludeTree, /*module-cache-key*/ "",
-        clangModuleDep.IsSystem);
-
-    std::vector<ModuleDependencyID> directDependencyIDs;
-    for (const auto &moduleName : clangModuleDep.ClangModuleDeps) {
-      // FIXME: This assumes, conservatively, that all Clang module imports
-      // are exported. We need to fix this once the clang scanner gains the appropriate
-      // API to query this.
-      dependencies.addModuleImport(moduleName.ModuleName, /* isExported */ true,
-                                   AccessLevel::Public, &alreadyAddedModules);
-      // It is safe to assume that all dependencies of a Clang module are Clang modules.
-      directDependencyIDs.push_back({moduleName.ModuleName, ModuleDependencyKind::Clang});
-    }
-    dependencies.setImportedClangDependencies(directDependencyIDs);
-    result.push_back(std::make_pair(ModuleDependencyID{clangModuleDep.ID.ModuleName,
-                                                       ModuleDependencyKind::Clang},
-                                    dependencies));
-  }
-  return result;
-}
-
 void ClangImporter::getBridgingHeaderOptions(
     const ASTContext &ctx,
-    const clang::tooling::dependencies::TranslationUnitDeps &deps,
+    const clang::dependencies::TranslationUnitDeps &deps,
     std::vector<std::string> &swiftArgs) {
   auto addClangArg = [&](Twine arg) {
     swiftArgs.push_back("-Xcc");
@@ -223,13 +94,51 @@ void ClangImporter::getBridgingHeaderOptions(
   // directly
   swiftArgs.push_back("-direct-clang-cc1-module-build");
 
+  // `ClangImporter::create` overwrites the
+  // `clang::CodeGenOptions::OptimizationLevel` setting based on
+  // `swift::IRGenOptions::OptMode`. Respect the swift optimisation mode here
+  // so that the bridging header PCH, which is emitted using these options, is
+  // emitted and later consumed using the same clang optimisation level.
+  // Otherwise, the mismatch will be caught and reported as an error when
+  // reading the PCH.
+  switch (ctx.SILOpts.OptMode) {
+  case OptimizationMode::NotSet:
+    break;
+  case OptimizationMode::NoOptimization:
+    swiftArgs.push_back("-Onone");
+    break;
+  case OptimizationMode::ForSpeed:
+    swiftArgs.push_back("-O");
+    break;
+  case OptimizationMode::ForSize:
+    swiftArgs.push_back("-Osize");
+    break;
+  }
+
+  // If the main compilation specifies '-clang-target', forward it so the
+  // bridging header PCH is emitted through the same `ClangImporter::create`
+  // configuration path (and therefore the same `clang::CodeGenOptions`) as the
+  // compilations that later consume the PCH.
+  if (ctx.LangOpts.ClangTarget.has_value()) {
+    swiftArgs.push_back("-target");
+    swiftArgs.push_back(ctx.LangOpts.Target.str());
+    swiftArgs.push_back("-clang-target");
+    swiftArgs.push_back(ctx.LangOpts.ClangTarget->str());
+  }
+
+  // Inherit Embedded Swift.
+  if (ctx.LangOpts.hasFeature(Feature::Embedded)) {
+    swiftArgs.push_back("-enable-experimental-feature");
+    swiftArgs.push_back("Embedded");
+  }
+
   // Add args reported by the scanner.
 
   // Round-trip clang args to canonicalize and clear the options that swift
   // compiler doesn't need.
   clang::CompilerInvocation depsInvocation;
-  clang::DiagnosticsEngine clangDiags(new clang::DiagnosticIDs(),
-                                      new clang::DiagnosticOptions(),
+  clang::DiagnosticOptions diagOpts;
+  clang::DiagnosticsEngine clangDiags(new clang::DiagnosticIDs(), diagOpts,
                                       new clang::IgnoringDiagConsumer());
 
   llvm::SmallVector<const char *> clangArgs;
@@ -249,6 +158,11 @@ void ClangImporter::getBridgingHeaderOptions(
   depsInvocation.getFrontendOpts().ModuleCacheKeys.clear();
   depsInvocation.getFrontendOpts().PathPrefixMappings.clear();
   depsInvocation.getFrontendOpts().OutputFile.clear();
+
+  // Reset CASOptions since that should be coming from swift. The include tree
+  // is passed via `-clang-include-tree-root`.
+  depsInvocation.getCASOpts() = clang::CASOptions();
+  depsInvocation.getFrontendOpts().CASIncludeTreeID.clear();
 
   llvm::BumpPtrAllocator allocator;
   llvm::StringSaver saver(allocator);

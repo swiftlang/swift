@@ -68,6 +68,37 @@ enum {
   /// The number of words in an AsyncLet (flags + child task context & allocation)
   NumWords_AsyncLet = 80, // 640 bytes ought to be enough for anyone
 
+  /// The number of words in a task deadline record.
+  NumWords_TaskDeadline = 16,
+
+  /// The number of words in the storage of a split continuation, which the
+  /// compiler allocates in the frame of the function that creates it. The
+  /// storage needs 18 words on 64-bit platforms today. We leave a bit more room
+  /// to grow for the future.
+  NumWords_SplitContinuation = 24,
+
+  /// The number of words in the record of a cancellation handler, which the
+  /// compiler allocates in the frame of the function that installs it.
+  NumWords_TaskCancellationHandler = 8,
+
+  /// The number of words in the record of a priority escalation handler, which
+  /// the compiler allocates in the frame of the function that installs it.
+  NumWords_TaskEscalationHandler = 8,
+
+  /// The words of the record of a cancellation handler at which the compiler
+  /// stores the handler's function and context before a split continuation
+  /// await. The function is signed with the address of its word and
+  /// SpecialPointerAuthDiscriminators::CancellationNotificationWithReasonFunction.
+  WordOffset_TaskCancellationHandlerFunction = 2,
+  WordOffset_TaskCancellationHandlerContext = 3,
+
+  /// The words of the record of a priority escalation handler at which the
+  /// compiler stores the handler's function and context before a split
+  /// continuation await. The function is signed with the address of its word
+  /// and SpecialPointerAuthDiscriminators::EscalationNotificationFunction.
+  WordOffset_TaskEscalationHandlerFunction = 2,
+  WordOffset_TaskEscalationHandlerContext = 3,
+
   /// The size of a unique hash.
   NumBytes_UniqueHash = 16,
 
@@ -156,6 +187,36 @@ const size_t Alignment_TaskGroup = MaximumAlignment;
 /// The alignment of an AsyncLet.
 const size_t Alignment_AsyncLet = MaximumAlignment;
 
+/// The alignment of a TaskDeadline record slot.
+const size_t Alignment_TaskDeadline = MaximumAlignment;
+
+/// The alignment of the storage of a split continuation.
+const size_t Alignment_SplitContinuation = MaximumAlignment;
+
+/// A continuation expects an unboxed error if the error type word of its
+/// context is at least this value, and the error slot then points at the buffer
+/// for the error. Older runtimes store flags in that word, which are all below
+/// this value.
+const uintptr_t ContinuationUnboxedErrorTypeMinimum = 2048;
+
+/// Set in the type word of a continuation with an unboxed error once it threw.
+/// Metadata is pointer-aligned, so the bit is otherwise clear.
+const uintptr_t ContinuationUnboxedErrorThrew = 1;
+
+/// The type word of a continuation with an unboxed error on a platform where no
+/// code compiled before typed errors can resume the continuation, so the
+/// runtime never has to unbox an error.
+const uintptr_t ContinuationUnboxedErrorUnknownType = 4096;
+static_assert(ContinuationUnboxedErrorUnknownType >=
+                  ContinuationUnboxedErrorTypeMinimum,
+              "the unknown error type must mark an unboxed error");
+
+/// The alignment of the record of a cancellation handler.
+const size_t Alignment_TaskCancellationHandler = MaximumAlignment;
+
+/// The alignment of the record of a priority escalation handler.
+const size_t Alignment_TaskEscalationHandler = MaximumAlignment;
+
 /// Flags stored in the value-witness table.
 template <typename int_type>
 class TargetValueWitnessFlags {
@@ -165,18 +226,19 @@ public:
   // flags for the struct. (The "non-inline" and "has-extra-inhabitants" bits
   // still require additional fixup.)
   enum : uint32_t {
-    AlignmentMask =          0x000000FF,
-    // unused                0x0000FF00,
-    IsNonPOD =               0x00010000,
-    IsNonInline =            0x00020000,
-    // unused                0x00040000,
-    HasSpareBits =           0x00080000,
-    IsNonBitwiseTakable =    0x00100000,
-    HasEnumWitnesses =       0x00200000,
-    Incomplete =             0x00400000,
-    IsNonCopyable =          0x00800000,
-    IsNonBitwiseBorrowable = 0x01000000,
-    // unused                0xFE000000,
+    AlignmentMask =                0x000000FF,
+    // unused                      0x0000FF00,
+    IsNonPOD =                     0x00010000,
+    IsNonInline =                  0x00020000,
+    // unused                      0x00040000,
+    HasSpareBits =                 0x00080000,
+    IsNonBitwiseTakable =          0x00100000,
+    HasEnumWitnesses =             0x00200000,
+    Incomplete =                   0x00400000,
+    IsNonCopyable =                0x00800000,
+    IsNonBitwiseBorrowable =       0x01000000,
+    IsAddressableForDependencies = 0x02000000,
+    // unused                      0xFC000000,
   };
 
   static constexpr const uint32_t MaxNumExtraInhabitants = 0x7FFFFFFF;
@@ -240,7 +302,7 @@ public:
     return TargetValueWitnessFlags((Data & ~IsNonBitwiseTakable) |
                                    (isBT ? 0 : IsNonBitwiseTakable));
   }
-  
+
   /// True if values of this type can be passed by value when borrowed.
   /// If this bit is true, then borrows of the value are independent of the
   /// value's address, so a value can be passed in registers or memcpy'd
@@ -261,13 +323,28 @@ public:
     return TargetValueWitnessFlags((Data & ~IsNonBitwiseBorrowable) |
                                    (isBB ? 0 : IsNonBitwiseBorrowable));
   }
-  
+
   /// True if values of this type can be copied.
+  /// NOTE: This is NOT accurate for types that are conditionally Copyable.
+  /// You may need to use `checkInvertibleRequirements`.
   bool isCopyable() const { return !(Data & IsNonCopyable); }
   constexpr TargetValueWitnessFlags withCopyable(bool isCopyable) const {
     return TargetValueWitnessFlags((Data & ~IsNonCopyable) |
                                    (isCopyable ? 0 : IsNonCopyable));
   }
+
+  /// True if values of this type are addressable-for-dependencies, meaning
+  /// that values of this type should be passed indirectly to functions that
+  /// produce lifetime-dependent values that could possibly contain pointers
+  /// to the inline storage of this type.
+  bool isAddressableForDependencies() const {
+    return Data & IsAddressableForDependencies;
+  }
+  constexpr TargetValueWitnessFlags withAddressableForDependencies(bool afd) const {
+    return TargetValueWitnessFlags((Data & ~IsAddressableForDependencies) |
+                                   (afd ? IsAddressableForDependencies : 0));
+  }
+
 
   /// True if this type's binary representation is that of an enum, and the
   /// enum value witness table entries are available in this type's value
@@ -518,6 +595,8 @@ enum class SpecialProtocol: uint8_t {
   None = 0,
   /// The Error protocol.
   Error = 1,
+  /// A COM interface protocol.
+  COM = 2,
 };
 
 /// Flags for protocol descriptors.
@@ -811,7 +890,7 @@ public:
                                  ? IsConformanceOfProtocolMask
                                  : 0));
   }
-  
+
   ConformanceFlags withHasGlobalActorIsolation(
                                            bool hasGlobalActorIsolation) const {
     return ConformanceFlags((Value & ~HasGlobalActorIsolation)
@@ -1135,6 +1214,14 @@ struct TargetFunctionMetadataDifferentiabilityKind {
 using FunctionMetadataDifferentiabilityKind =
     TargetFunctionMetadataDifferentiabilityKind<size_t>;
 
+/// Execution semantics for function type metadata.
+/// Duplicates `ExecutionSemantics` in AST/AttrKind.h, plus `None`.
+enum class FunctionMetadataExecutionSemantics : uint8_t {
+  None = 0,
+  AtMostOnce = 1,
+  Once = 2,
+};
+
 /// Flags in a function type metadata record.
 template <typename int_type>
 class TargetFunctionTypeFlags {
@@ -1274,17 +1361,20 @@ using FunctionTypeFlags = TargetFunctionTypeFlags<size_t>;
 template <typename int_type>
 class TargetExtendedFunctionTypeFlags {
   enum : int_type {
-    TypedThrowsMask        = 0x00000001U,
-    IsolationMask          = 0x0000000EU, // three bits
+    TypedThrowsMask = 0x00000001U,
+    IsolationMask = 0x0000000EU, // three bits
 
     // Values for the enumerated isolation kinds
-    IsolatedAny            = 0x00000002U,
-    NonIsolatedCaller      = 0x00000004U,
+    IsolatedAny = 0x00000002U,
+    NonIsolatedNonsending = 0x00000004U,
 
     // Values if we have a sending result.
-    HasSendingResult  = 0x00000010U,
+    HasSendingResult = 0x00000010U,
 
-    /// A InvertibleProtocolSet in the high bits.
+    // Values for the enumerated execution semantics.
+    ExecutionSemanticsMask = 0x000000E0U, // three bits
+    ExecutionSemanticsShift = 5,
+
     InvertedProtocolshift = 16,
     InvertedProtocolMask = 0xFFFFU << InvertedProtocolshift,
   };
@@ -1314,7 +1404,7 @@ public:
   const TargetExtendedFunctionTypeFlags<int_type>
   withNonIsolatedCaller() const {
     return TargetExtendedFunctionTypeFlags<int_type>((Data & ~IsolationMask) |
-                                                     NonIsolatedCaller);
+                                                     NonIsolatedNonsending);
   }
 
   const TargetExtendedFunctionTypeFlags<int_type>
@@ -1325,20 +1415,27 @@ public:
   }
 
   const TargetExtendedFunctionTypeFlags<int_type>
+  withExecutionSemantics(FunctionMetadataExecutionSemantics semantics) const {
+    return TargetExtendedFunctionTypeFlags<int_type>(
+        (Data & ~ExecutionSemanticsMask) |
+        (int_type(semantics) << ExecutionSemanticsShift));
+  }
+
+  const TargetExtendedFunctionTypeFlags<int_type>
   withInvertedProtocols(InvertibleProtocolSet inverted) const {
     return TargetExtendedFunctionTypeFlags<int_type>(
         (Data & ~InvertedProtocolMask) |
         (inverted.rawBits() << InvertedProtocolshift));
   }
-  
+
   bool isTypedThrows() const { return bool(Data & TypedThrowsMask); }
 
   bool isIsolatedAny() const {
     return (Data & IsolationMask) == IsolatedAny;
   }
 
-  bool isNonIsolatedCaller() const {
-    return (Data & IsolationMask) == NonIsolatedCaller;
+  bool isNonisolatedNonsending() const {
+    return (Data & IsolationMask) == NonIsolatedNonsending;
   }
 
   bool hasSendingResult() const {
@@ -1347,6 +1444,11 @@ public:
 
   int_type getIntValue() const {
     return Data;
+  }
+
+  FunctionMetadataExecutionSemantics getExecutionSemantics() const {
+    return FunctionMetadataExecutionSemantics((Data & ExecutionSemanticsMask) >>
+                                              ExecutionSemanticsShift);
   }
 
   InvertibleProtocolSet getInvertedProtocols() const {
@@ -1626,12 +1728,16 @@ enum class RawLayoutFlags : uintptr_t {
 
   /// Whether or not this raw layout type was declared 'movesAsLike'.
   MovesAsLike = 0x2,
-  
+
   /// Whether this raw layout type is bitwise borrowable.
   ///
   /// No raw layout types are yet, but should we change our mind about that in the future,
   /// this flag is here.
   BitwiseBorrowable = 0x4,
+
+  /// Whether the given raw layout type is considered "plain old data". This can
+  /// occur when the like type is concretely something like an 'Int'.
+  IsNonPOD = 0x8
 };
 static inline RawLayoutFlags operator|(RawLayoutFlags lhs,
                                        RawLayoutFlags rhs) {
@@ -1649,6 +1755,9 @@ static inline bool shouldRawLayoutMoveAsLike(RawLayoutFlags flags) {
 }
 static inline bool isRawLayoutBitwiseBorrowable(RawLayoutFlags flags) {
   return uintptr_t(flags) & uintptr_t(RawLayoutFlags::BitwiseBorrowable);
+}
+static inline bool isRawLayoutPOD(RawLayoutFlags flags) {
+  return (uintptr_t(flags) & uintptr_t(RawLayoutFlags::IsNonPOD)) == 0;
 }
 
 namespace SpecialPointerAuthDiscriminators {
@@ -1669,6 +1778,34 @@ namespace SpecialPointerAuthDiscriminators {
   const uint16_t ProtocolConformanceDescriptor = 0xc6eb;
 
   const uint16_t ProtocolDescriptor = 0xe909; // = 59657
+
+  /// Protocol witness table pointers in the runtime's conformance cache.
+  ///
+  /// Computed with ptrauth_string_discriminator("protocol_witness_table").
+  const uint16_t ProtocolWitnessTable = 0x22d0; // = 8912
+
+  /// The combined pointer/tag words stored in the two swift::SignedPointerUnion
+  /// fields of the runtime conformance cache's entries. Each field has its own
+  /// discriminator so a signed word from one cannot be substituted into the
+  /// other.
+  ///
+  /// Computed with
+  /// ptrauth_string_discriminator("conformance_cache_type_or_descriptor") and
+  /// ptrauth_string_discriminator("conformance_cache_proto_or_storage").
+  const uint16_t ConformanceCacheTypeOrDescriptor = 0xbe9b; // = 48795
+  const uint16_t ConformanceCacheProtoOrStorage = 0x06a2; // = 1698
+
+  /// The individual pointer fields of a conformance cache entry's extended
+  /// storage (used for global-actor-isolated conformances). Each field is
+  /// signed with its own discriminator.
+  ///
+  /// Computed with
+  /// ptrauth_string_discriminator("conformance_cache_storage_protocol"),
+  /// ptrauth_string_discriminator("conformance_cache_storage_global_actor_type")
+  /// and ptrauth_string_discriminator("conformance_cache_storage_next").
+  const uint16_t ConformanceCacheStorageProtocol = 0x2465; // = 9317
+  const uint16_t ConformanceCacheStorageGlobalActorType = 0x31dc; // = 12764
+  const uint16_t ConformanceCacheStorageNext = 0x5664; // = 22116
 
   // Type descriptors as arguments.
   const uint16_t OpaqueTypeDescriptor = 0xbdd1; // = 48593
@@ -1746,12 +1883,41 @@ namespace SpecialPointerAuthDiscriminators {
   const uint16_t AsyncContextResume = 0xd707; // = 55047
   const uint16_t AsyncContextYield = 0xe207; // = 57863
   const uint16_t CancellationNotificationFunction = 0x0f08; // = 3848
+  const uint16_t CancellationNotificationWithReasonFunction = 0xf59d; // = 62877
   const uint16_t EscalationNotificationFunction = 0x7861; // = 30817
   const uint16_t AsyncThinNullaryFunction = 0x0f08; // = 3848
   const uint16_t AsyncFutureFunction = 0x720f; // = 29199
 
+  /// Task pointers in a future's wait queue: the queue head in the future
+  /// fragment, and the link to the next waiter in a task dependency record.
+  const uint16_t TaskFutureWaitQueue = 0xb144; // = 45380
+  const uint16_t TaskNextWaitingTask = 0xc489; // = 50313
+
+  /// The task to resume in a NullaryContinuationJob.
+  const uint16_t NullaryContinuationJobContinuation = 0xc898; // = 51352
+
+  /// The executor identity and witness table stored in a task executor
+  /// preference status record.
+  const uint16_t TaskExecutorPreferenceIdentity = 0xc69e; // = 50846
+  const uint16_t TaskExecutorPreferenceImplementation = 0x3dac; // = 15788
+
+  /// The task waiting on a task group. It's address-diversified.
+  const uint16_t TaskGroupWaitQueue = 0x69ea; // = 27114
+
+  /// Job pointers in a default actor's job queues: the first job in the
+  /// actor's status word, and the links between jobs and the priority queue's
+  /// head and tails. Address-diversified.
+  const uint16_t ActorStatusFirstJob = 0x0d12; // = 3346
+  const uint16_t ActorJobQueueLink = 0xcc5c;   // = 52316
+
+  /// Result type metadata stored in a future task or task group.
+  const uint16_t TaskResultTypeMetadata = 0xe89e; // = 59550
+
   /// Swift async context parameter stored in the extended frame info.
   const uint16_t SwiftAsyncContextExtendedFrameEntry = 0xc31a; // = 49946
+
+  /// AsyncTask pointer in the AsyncLetImpl record.
+  const uint16_t AsyncLetTaskPointer = 0x6451; // = 25681
 
   // C type TaskContinuationFunction* descriminator.
   const uint16_t ClangTypeTaskContinuationFunction = 0x2abe; // = 10942
@@ -1761,6 +1927,12 @@ namespace SpecialPointerAuthDiscriminators {
 
   /// Functions accessible at runtime (i.e. distributed method accessors).
   const uint16_t AccessibleFunctionRecord = 0x438c; // = 17292
+
+  /// The bounds of a metadata record section the runtime scans: protocol
+  /// conformances, type metadata records, and protocol records.
+  const uint16_t ConformanceSection = 0xc467;  // = 50279
+  const uint16_t TypeMetadataSection = 0xe1f3; // = 57843
+  const uint16_t ProtocolSection = 0x5fb6;     // = 24502
 
   /// C type GetExtraInhabitantTag function descriminator
   const uint16_t GetExtraInhabitantTagFunction = 0x392e; // = 14638
@@ -1776,9 +1948,34 @@ namespace SpecialPointerAuthDiscriminators {
   /// Isolated deinit body function pointer
   const uint16_t DeinitWorkFunction = 0x8438; // = 33848
 
+  /// The object passed to an isolated deinit body.
+  const uint16_t IsolatedDeinitJobObject = 0xe281; // = 57985
+
+  /// The synchronous & discarding task's operation `() -> ()`
+  const uint16_t SynchronousTaskOperation = 0x0f08; // = 3848
+
   /// IsCurrentGlobalActor function used between the Swift runtime and
   /// concurrency runtime.
   const uint16_t IsCurrentGlobalActorFunction = 0xd1b8; // = 53688
+
+  /// Concurrency hook variables. They are address-diversified, so one
+  /// discriminator covers all of them.
+  const uint16_t ConcurrencyHook = 0xc0a1; // = 49313
+
+  /// ThreadSanitizer interop hook variables (_swift_tsan_acquire,
+  /// _swift_tsan_release). Address-diversified, so one discriminator
+  /// covers both.
+  const uint16_t ThreadSanitizerHook = 0x8f52; // = 36690
+
+  /// Function pointers stored in the coro allocator struct.
+  const uint16_t CoroAllocationFunction = 0x5f95;   // = 24469
+  const uint16_t CoroDeallocationFunction = 0x9faf; // = 40879
+  const uint16_t CoroFrameAllocationFunction = 0xd251;   // = 53841
+  const uint16_t CoroFrameDeallocationFunction = 0x5ba8; // = 23464
+
+  /// The compatibility-override cache in each hooked runtime entry point.
+  /// The slot is address-diversified, so one discriminator covers all of them.
+  const uint16_t CompatibilityOverride = 0xf50b; // = 62731
 }
 
 /// The number of arguments that will be passed directly to a generic
@@ -1941,7 +2138,12 @@ class TypeContextDescriptorFlags : public FlagSet<uint16_t> {
     /// Set if the metadata contains a pointer to a layout string
     HasLayoutString = 4,
 
-    /// WARNING: 5 is the last bit!
+    /// Set if a class descriptor is followed by a versioned instance-prefix
+    /// descriptor. The template is copied immediately before the
+    /// native heap-object address point.
+    ///
+    /// Only meaningful for class descriptors.
+    Class_HasInstancePrefix = 5,
 
     // Type-specific flags:
 
@@ -2055,6 +2257,9 @@ public:
   FLAGSET_DEFINE_FLAG_ACCESSORS(Class_HasDefaultOverrideTable,
                                 class_hasDefaultOverrideTable,
                                 class_setHasDefaultOverrideTable)
+  FLAGSET_DEFINE_FLAG_ACCESSORS(Class_HasInstancePrefix,
+                                class_hasInstancePrefix,
+                                class_setHasInstancePrefix)
 
   FLAGSET_DEFINE_FIELD_ACCESSORS(Class_ResilientSuperclassReferenceKind,
                                  Class_ResilientSuperclassReferenceKind_width,
@@ -2062,6 +2267,9 @@ public:
                                  class_getResilientSuperclassReferenceKind,
                                  class_setResilientSuperclassReferenceKind)
 };
+
+/// Version of the optional trailing class instance-prefix descriptor.
+static constexpr uint16_t ClassInstancePrefixDescriptorVersion = 0;
 
 /// Extra flags for resilient classes, since we need more than 16 bits of
 /// flags there.
@@ -2672,6 +2880,7 @@ enum class JobKind : size_t {
   DefaultActorOverride,
   NullaryContinuation,
   IsolatedDeinit,
+  TaskStealer,
 };
 
 /// The priority of a job.  Higher priorities are larger values.
@@ -2747,6 +2956,14 @@ public:
     /// Supported starting in Swift 6.1.
     Task_IsTaskFunctionConsumed                   = 15,
     Task_IsImmediateTask                          = 16,
+    /// The task's operation is synchronous and does not throw.
+    /// The task function is a plain Swift function pointer
+    /// instead of an async function pointer.
+    ///
+    /// A synchronous operation which throws would need its own flag.
+    ///
+    /// Supported starting in Swift 6.5.
+    Task_HasSynchronousOperation                  = 17,
   };
 
   explicit constexpr TaskCreateFlags(size_t bits) : FlagSet(bits) {}
@@ -2782,6 +2999,9 @@ public:
   FLAGSET_DEFINE_FLAG_ACCESSORS(Task_IsImmediateTask,
                                 isImmediateTask,
                                 setIsImmediateTask)
+  FLAGSET_DEFINE_FLAG_ACCESSORS(Task_HasSynchronousOperation,
+                                hasSynchronousOperation,
+                                setHasSynchronousOperation)
 };
 
 /// Flags for schedulable jobs.
@@ -2802,10 +3022,12 @@ public:
     Task_IsChildTask                      = 24,
     Task_IsFuture                         = 25,
     Task_IsGroupChildTask                 = 26,
-    // 27 is currently unused
+    Task_HasSynchronousOperation          = 27,
     Task_IsAsyncLetTask                   = 28,
     Task_HasInitialTaskExecutorPreference = 29,
     Task_HasInitialTaskName               = 30,
+    // 31 is currently unused. It is the last free task flag,
+    // if we need add any more flags, overflow to a flags fragment.
   };
   // clang-format on
 
@@ -2845,6 +3067,9 @@ public:
   FLAGSET_DEFINE_FLAG_ACCESSORS(Task_HasInitialTaskName,
                                 task_hasInitialTaskName,
                                 task_setHasInitialTaskName)
+  FLAGSET_DEFINE_FLAG_ACCESSORS(Task_HasSynchronousOperation,
+                                task_hasSynchronousOperation,
+                                task_setHasSynchronousOperation)
 };
 
 /// Kinds of task status record.
@@ -2874,8 +3099,30 @@ enum class TaskStatusRecordKind : uint8_t {
   /// enqueued on.
   TaskExecutorPreference = 5,
 
-  /// A human-readable task name.
-  TaskName = 6,
+  /// Deprecated: A human-readable task name, replaced by `NameFragment`.
+  // DEPRECATED: TaskName = 6,
+
+  /// A TaskDeadlineStatusRecord, which represents a point in time at which
+  /// the deadline scope should trigger scope cancellation.
+  ///
+  /// Introduced in Swift 6.5
+  Deadline = 7,
+
+  /// A TaskCancellationScopeRecord, which represents a scoped cancellation
+  /// domain that is independent of whole-task cancellation. Not public API.
+  ///
+  /// Introduced in Swift 6.5
+  TaskCancellationScope = 8,
+
+  /// A TaskCancellationShieldRecord, present iff a cancellation shield is
+  /// currently active.
+  ///
+  /// This was introduced after the initial task cancellation shield
+  /// introduction, / because task cancellation scope nesting necessitates
+  /// tracking nesting of shields and scopes.
+  ///
+  /// Introduced in Swift 6.5
+  CancellationShield = 9,
 
   // Kinds >= 192 are private to the implementation.
   First_Reserved = 192,
@@ -2890,9 +3137,9 @@ enum class TaskOptionRecordKind : uint8_t {
   InitialSerialExecutor = 0,
   /// Request a child task to be part of a specific task group.
   TaskGroup = 1,
-  /// DEPRECATED. AsyncLetWithBuffer is used instead.
+  /// UNUSED. AsyncLetWithBuffer is used instead.
   /// Request a child task for an 'async let'.
-  AsyncLet = 2,
+  // AsyncLet = 2,
   /// Request a child task for an 'async let'.
   AsyncLetWithBuffer = 3,
   /// Information about the result type of the task, used in embedded Swift.
@@ -3033,13 +3280,21 @@ public:
   enum {
     /// Whether this is a "distributed" actor function.
     Distributed = 0,
+    /// Whether the accessor this record points at has a leading `isolated (any Actor)?`.
+    HasLeadingImplicitActorIsolationParameter = 1,
   };
 
   explicit AccessibleFunctionFlags(uint32_t bits) : FlagSet(bits) {}
   constexpr AccessibleFunctionFlags() {}
 
   /// Whether the this is a "distributed" actor function.
-  FLAGSET_DEFINE_FLAG_ACCESSORS(Distributed, isDistributed, setDistributed)
+  FLAGSET_DEFINE_FLAG_ACCESSORS(Distributed,
+    isDistributed, setDistributed)
+
+  /// Whether the target function has a leading implicit actor isolation parameter.
+  FLAGSET_DEFINE_FLAG_ACCESSORS(HasLeadingImplicitActorIsolationParameter,
+    hasLeadingImplicitActorIsolationParameter,
+    setHasLeadingImplicitActorIsolationParameter)
 };
 
 } // end namespace swift

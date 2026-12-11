@@ -10,26 +10,24 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "ArgumentSource.h"
-#include "Conversion.h"
 #include "ExecutorBreadcrumb.h"
 #include "Initialization.h"
 #include "LValue.h"
 #include "RValue.h"
 #include "SILGenFunction.h"
-#include "SILGenFunctionBuilder.h"
 #include "Scope.h"
 #include "swift/AST/ASTMangler.h"
+#include "swift/AST/AvailabilityDomain.h"
+#include "swift/AST/AvailabilityQuery.h"
+#include "swift/AST/AvailabilityRange.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DistributedDecl.h"
-#include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/ParameterList.h"
+#include "swift/AST/PlatformKindUtils.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/ProtocolConformanceRef.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILDeclRef.h"
 #include "swift/SIL/TypeLowering.h"
@@ -45,7 +43,7 @@ static SILValue emitActorPropertyReference(
     SILGenFunction &SGF, SILLocation loc, SILValue actorSelf,
     VarDecl *property) {
   assert(property);
-  Type formalType = SGF.F.mapTypeIntoContext(property->getInterfaceType());
+  Type formalType = SGF.F.mapTypeIntoEnvironment(property->getInterfaceType());
   SILType loweredType = SGF.getLoweredType(formalType).getAddressType();
   return SGF.B.createRefElementAddr(loc, actorSelf, property, loweredType);
 }
@@ -58,19 +56,22 @@ static void initializeProperty(SILGenFunction &SGF, SILLocation loc,
                                SILValue actorSelf,
                                VarDecl* prop, SILValue value,
                                IsTake_t isTake) {
-  Type formalType = SGF.F.mapTypeIntoContext(prop->getInterfaceType());
+  Type formalType = SGF.F.mapTypeIntoEnvironment(prop->getInterfaceType());
   SILType loweredType = SGF.getLoweredType(formalType);
 
   auto fieldAddr = emitActorPropertyReference(SGF, loc, actorSelf, prop);
 
-  if (loweredType.isAddressOnly(SGF.F)) {
+  if (loweredType.isAddressOnly(SGF.F) && SGF.useLoweredAddresses()) {
     SGF.B.createCopyAddr(loc, value, fieldAddr, isTake, IsInitialization);
   } else {
     if (value->getType().isAddress()) {
       SGF.emitSemanticLoadInto(loc, value, SGF.F.getTypeLowering(value->getType()),
           fieldAddr, SGF.getTypeLowering(loweredType), isTake, IsInitialization);
     } else {
-      value = SGF.B.emitCopyValueOperation(loc, value);
+      // If it's not semantically a take, copy it.
+      if (isTake == IsNotTake)
+        value = SGF.B.emitCopyValueOperation(loc, value);
+
       SGF.B.emitStoreValueOperation(
         loc, value, fieldAddr, StoreOwnershipQualifier::Init);
     }
@@ -81,19 +82,10 @@ static void initializeProperty(SILGenFunction &SGF, SILLocation loc,
 /******************* COMMON (DISTRIBUTED) SIL PATTERNS ************************/
 /******************************************************************************/
 
-/// Emit the following branch SIL instruction:
-/// \verbatim
-/// if __isRemoteActor(self) {
-///   <isRemoteBB>
-/// } else {
-///   <isLocalBB>
-/// }
-/// \endverbatim
-void SILGenFunction::emitDistributedIfRemoteBranch(SILLocation Loc,
-                                                   SILValue selfValue,
-                                                   Type selfTy,
-                                                   SILBasicBlock *isRemoteBB,
-                                                   SILBasicBlock *isLocalBB) {
+/// Emit a call to `__isRemoteActor(self)` and return the unwrapped i1 result.
+SILValue SILGenFunction::emitDistributedActorIsRemote(SILLocation Loc,
+                                                      SILValue selfValue,
+                                                      Type selfTy) {
   ASTContext &ctx = getASTContext();
 
   SILValue isRemoteResultUnwrapped;
@@ -120,7 +112,24 @@ void SILGenFunction::emitDistributedIfRemoteBranch(SILLocation Loc,
         std::move(result).forwardAsSingleValue(*this, Loc);
     isRemoteResultUnwrapped = emitUnwrapIntegerResult(Loc, isRemoteResult);
   }
-  B.createCondBranch(Loc, isRemoteResultUnwrapped, isRemoteBB, isLocalBB);
+  return isRemoteResultUnwrapped;
+}
+
+/// Emit the following branch SIL instruction:
+/// \verbatim
+/// if __isRemoteActor(self) {
+///   <isRemoteBB>
+/// } else {
+///   <isLocalBB>
+/// }
+/// \endverbatim
+void SILGenFunction::emitDistributedIfRemoteBranch(SILLocation Loc,
+                                                   SILValue selfValue,
+                                                   Type selfTy,
+                                                   SILBasicBlock *isRemoteBB,
+                                                   SILBasicBlock *isLocalBB) {
+  SILValue isRemote = emitDistributedActorIsRemote(Loc, selfValue, selfTy);
+  B.createCondBranch(Loc, isRemote, isRemoteBB, isLocalBB);
 }
 
 // ==== ------------------------------------------------------------------------
@@ -200,24 +209,35 @@ void SILGenFunction::emitDistActorIdentityInit(ConstructorDecl *ctor,
 
   // --- prepare `Self.self` metatype
   auto *selfTyDecl = ctor->getParent()->getSelfNominalTypeDecl();
-  auto selfTy = F.mapTypeIntoContext(selfTyDecl->getDeclaredInterfaceType());
+  auto selfTy = F.mapTypeIntoEnvironment(selfTyDecl->getDeclaredInterfaceType());
   auto selfMetatype = getLoweredType(MetatypeType::get(selfTy));
   SILValue selfMetatypeValue = B.createMetatype(loc, selfMetatype);
 
-  // --- create a temporary storage for the result of the call
-  // it will be deallocated automatically as we exit this scope
   VarDecl *var = classDecl->getDistributedActorIDProperty();
-  auto resultTy = getLoweredType(F.mapTypeIntoContext(var->getInterfaceType()));
-  auto temp = emitTemporaryAllocation(loc, resultTy);
+  if (useLoweredAddresses()) {
+    // --- create a temporary storage for the result of the call
+    // it will be deallocated automatically as we exit this scope
+    auto resultTy = getLoweredType(F.mapTypeIntoEnvironment(var->getInterfaceType()));
+    auto temp = emitTemporaryAllocation(loc, resultTy);
 
-  // --- emit the call itself.
-  emitDistributedActorSystemWitnessCall(
-      B, loc, C.Id_assignID,
-      actorSystem, getLoweredType(selfTy),
-      { temp, selfMetatypeValue });
+    // --- emit the call itself.
+    emitDistributedActorSystemWitnessCall(
+        B, loc, C.Id_assignID,
+        actorSystem, getLoweredType(selfTy),
+        { selfMetatypeValue }, temp);
 
-  // --- initialize the property.
-  initializeProperty(*this, loc, borrowedSelfArg, var, temp, IsTake);
+    // --- initialize the property.
+    initializeProperty(*this, loc, borrowedSelfArg, var, temp, IsTake);
+  } else {
+    // --- emit the call itself.
+    auto result = emitDistributedActorSystemWitnessCall(
+        B, loc, C.Id_assignID,
+        actorSystem, getLoweredType(selfTy),
+        { selfMetatypeValue });
+
+    // --- initialize the property.
+    initializeProperty(*this, loc, borrowedSelfArg, var, result.value(), IsTake);
+  }
 }
 
 // TODO(distributed): rename to DistributedActorID
@@ -249,7 +269,7 @@ void InitializeDistActorIdentity::emit(SILGenFunction &SGF, CleanupLocation loc,
     auto borrowedSelf = actorSelf.borrow(SGF, loc);
 
     // load the actorSystem value
-    Type formalType = SGF.F.mapTypeIntoContext(systemVar->getInterfaceType());
+    Type formalType = SGF.F.mapTypeIntoEnvironment(systemVar->getInterfaceType());
     SILType loweredType = SGF.getLoweredType(formalType).getAddressType();
     auto ref =
       SGF.B.createRefElementAddr(loc, borrowedSelf, systemVar, loweredType);
@@ -281,8 +301,7 @@ void InitializeDistActorIdentity::dump(SILGenFunction &) const {
 
 bool SILGenFunction::shouldReplaceConstantForApplyWithDistributedThunk(
     FuncDecl *func) const {
-  auto isDistributedFuncOrAccessor =
-      func->isDistributed();
+  auto isDistributedFuncOrAccessor = func->isDistributed();
   if (auto acc = dyn_cast<AccessorDecl>(func)) {
     isDistributedFuncOrAccessor =
         acc->getStorage()->isDistributed();
@@ -348,7 +367,7 @@ void SILGenFunction::emitDistributedActorReady(
   SGFContext sgfCxt;
   {
     VarDecl *property = classDecl->getDistributedActorSystemProperty();
-    Type formalType = F.mapTypeIntoContext(property->getInterfaceType());
+    Type formalType = F.mapTypeIntoEnvironment(property->getInterfaceType());
     SILType loweredType = getLoweredType(formalType).getAddressType();
     SILValue actorSystemRef = emitActorPropertyReference(
                                 *this, loc, borrowedSelf.getValue(), property);
@@ -361,27 +380,6 @@ void SILGenFunction::emitDistributedActorReady(
 
 // ==== ------------------------------------------------------------------------
 // MARK: remote instance initialization
-
-/// emit a call to the distributed actor system's resolve function:
-///
-/// \verbatim
-///     system.resolve(id:as:)
-/// \endverbatim
-static void createDistributedActorFactory_resolve(
-    SILGenFunction &SGF, ASTContext &C, FuncDecl *fd, SILValue idValue,
-    SILValue actorSystemValue, Type selfTy, SILValue selfMetatypeValue,
-    SILType resultTy, SILBasicBlock *normalBB, SILBasicBlock *errorBB) {
-  auto &B = SGF.B;
-
-  auto loc = SILLocation(fd);
-  loc.markAutoGenerated();
-
-  // // ---- actually call system.resolve(id: id, as: Self.self)
-  emitDistributedActorSystemWitnessCall(
-      B, loc, C.Id_resolve, actorSystemValue, SGF.getLoweredType(selfTy),
-      { idValue, selfMetatypeValue },
-      std::make_pair(normalBB, errorBB));
-}
 
 /// Function body of:
 /// \verbatim
@@ -417,7 +415,7 @@ void SILGenFunction::emitDistributedActorFactory(FuncDecl *fd) { // TODO(distrib
   // type: SpecificDistributedActor
   auto *selfTyDecl = DC->getSelfClassDecl();
   assert(selfTyDecl->isDistributedActor());
-  auto selfTy = F.mapTypeIntoContext(selfTyDecl->getDeclaredInterfaceType());
+  auto selfTy = F.mapTypeIntoEnvironment(selfTyDecl->getDeclaredInterfaceType());
   auto returnTy = getLoweredType(selfTy);
 
   // ==== Prepare all the basic blocks
@@ -436,9 +434,15 @@ void SILGenFunction::emitDistributedActorFactory(FuncDecl *fd) { // TODO(distrib
 
   // ==== Call `try system.resolve(id: id, as: Self.self)`
   {
-    createDistributedActorFactory_resolve(
-        *this, C, fd, idArg, actorSystemArg, selfTy, selfMetatypeValue,
-        optionalReturnTy, switchBB, errorBB);
+    auto loc = SILLocation(fd);
+    loc.markAutoGenerated();
+
+    // // ---- actually call system.resolve(id: id, as: Self.self)
+    emitDistributedActorSystemWitnessCall(
+        B, loc, C.Id_resolve, actorSystemArg, getLoweredType(selfTy),
+        { idArg, selfMetatypeValue },
+        /*indirectResult=*/std::nullopt,
+        std::make_pair(switchBB, errorBB));
   }
 
   // ==== switch resolved { ... }
@@ -475,20 +479,24 @@ void SILGenFunction::emitDistributedActorFactory(FuncDecl *fd) { // TODO(distrib
         /*subs*/ {},
         {selfMetatypeValue});
 
+    auto *borrowedRemote = B.createBeginBorrow(loc, remote);
+
     // ==== Initialize distributed actor properties
     loc.markAutoGenerated();
     auto *dc = fd->getDeclContext();
     auto classDecl = dc->getSelfClassDecl();
 
-    initializeProperty(*this, loc, remote,
+    initializeProperty(*this, loc, borrowedRemote,
                        classDecl->getDistributedActorIDProperty(),
                        idArg,
                        IsNotTake);
 
-    initializeProperty(*this, loc, remote,
+    initializeProperty(*this, loc, borrowedRemote,
                        classDecl->getDistributedActorSystemProperty(),
                        actorSystemArg,
                        IsNotTake);
+
+    B.createEndBorrow(loc, borrowedRemote);
 
     // ==== Branch to return the fully initialized remote instance
     B.createBranch(loc, returnBB, {remote});
@@ -522,27 +530,93 @@ void SILGenFunction::emitDistributedActorFactory(FuncDecl *fd) { // TODO(distrib
 }
 
 // ==== ------------------------------------------------------------------------
-// MARK: system.resignID()
+// MARK: system.resignID() / system.resignRemoteID()
 
 void SILGenFunction::emitDistributedActorSystemResignIDCall(
-    SILLocation loc, ClassDecl *actorDecl, ManagedValue actorSelf) {
+    SILLocation loc, ClassDecl *actorDecl, ManagedValue actorSelf,
+    DistributedResignIDKind kind) {
   ASTContext &ctx = getASTContext();
-  
-  FormalEvaluationScope scope(*this);
 
-  // ==== locate: self.id
-  auto idRef = emitActorPropertyReference(
-      *this, loc, actorSelf.getValue(), actorDecl->getDistributedActorIDProperty());
+  Identifier methodName;
+  switch (kind) {
+  case DistributedResignIDKind::ResignID:
+    methodName = ctx.Id_resignID;
+    break;
+  case DistributedResignIDKind::ResignRemoteID:
+    methodName = ctx.Id_resignRemoteID;
+    break;
+  }
 
-  // ==== locate: self.actorSystem
-  auto systemRef = emitActorPropertyReference(
-      *this, loc, actorSelf.getValue(),
-      actorDecl->getDistributedActorSystemProperty());
+  ProtocolDecl *DAS = ctx.getDistributedActorSystemDecl();
+  if (DAS && !DAS->getSingleRequirement(methodName)) {
+    assert(kind == DistributedResignIDKind::ResignRemoteID &&
+      "Only resignRemoteID may be skipped since we may be compiling against SDK which doesn't have this decl yet.");
+    return;
+  }
 
-  // Perform the call.
-  emitDistributedActorSystemWitnessCall(
-      B, loc, ctx.Id_resignID,
-      systemRef,
-      SILType(),
-      { idRef });
+  // Actually emit `self.actorSystem.<methodName>(self.id)`.
+  auto emitCall = [&] {
+    FormalEvaluationScope scope(*this);
+
+    auto idRef = emitActorPropertyReference(
+        *this, loc, actorSelf.getValue(),
+        actorDecl->getDistributedActorIDProperty());
+
+    auto systemRef = emitActorPropertyReference(
+        *this, loc, actorSelf.getValue(),
+        actorDecl->getDistributedActorSystemProperty());
+
+    // Make the call to resign(Remote)ID
+    emitDistributedActorSystemWitnessCall(
+        B, loc, methodName,
+        systemRef,
+        SILType(),
+        { idRef });
+  };
+
+  // The `resignRemoteID` requirement was introduced in Swift 6.5.
+  if (kind == DistributedResignIDKind::ResignRemoteID) {
+    auto availabilityRange = ctx.getDistributedActorResignRemoteIDAvailability();
+    // If the deployment target already guarantees the availability,
+    // emit the call unconditionally.
+    auto deploymentRange = AvailabilityRange::forDeploymentTarget(ctx);
+    if (deploymentRange.isContainedIn(availabilityRange)) {
+      emitCall();
+      return;
+    }
+
+    // If the target triple does not correspond to a versioned platform there
+    // is no OS availability to query, so emit the call unconditionally
+    auto platform = targetPlatform(ctx.LangOpts);
+    if (!platform) {
+      emitCall();
+      return;
+    }
+
+    // --- Otherwise, emit:
+    //   if #available(...) {
+    //     self.actorSystem.resignRemoteID(self.id)
+    //   }
+    auto query = AvailabilityQuery::dynamic(AvailabilityDomain::forPlatform(*platform),
+                                            availabilityRange, std::nullopt);
+    SILValue isAvailable = emitAvailabilityQuery(loc, query);
+
+    auto *availBB = createBasicBlock("resignRemoteIDAvailableBB");
+    auto *unavailBB = createBasicBlock("resignRemoteIDUnavailableBB");
+    auto *contBB = createBasicBlock("resignRemoteIDContBB");
+    B.createCondBranch(loc, isAvailable, availBB, unavailBB);
+
+    B.emitBlock(availBB);
+    emitCall();
+    B.createBranch(loc, contBB);
+
+    // Not available at runtime: no fallback, we simply skip the call.
+    B.emitBlock(unavailBB);
+    B.createBranch(loc, contBB);
+
+    B.emitBlock(contBB);
+  } else {
+    assert(kind == DistributedResignIDKind::ResignID);
+    emitCall();
+  }
 }

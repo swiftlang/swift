@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -module-name if_while_binding -Xllvm -sil-full-demangle %s | %FileCheck %s
 
@@ -114,7 +115,7 @@ func while_loop() {
 // CHECK:         [[OPTBUF:%[0-9]+]] = alloc_stack $Optional<T>
 // CHECK:         switch_enum_addr {{.*}}, case #Optional.some!enumelt: [[LOOPBODY:bb.*]], case #Optional.none!enumelt: [[OUT:bb[0-9]+]]
 // CHECK:       [[LOOPBODY]]:
-// CHECK:         [[ENUMVAL:%.*]] = unchecked_take_enum_data_addr
+// CHECK:         [[ENUMVAL:%.*]] = unchecked_inplace_enum_data_addr
 // CHECK:         copy_addr [take] [[ENUMVAL]] to [init] [[X]]
 // CHECK:         destroy_addr [[X]]
 // CHECK:         dealloc_stack [[X]]
@@ -311,6 +312,7 @@ func if_leading_boolean(_ a : Int) {
   // CHECK: [[ELSE]]:
   // CHECK:   br [[IFDONE]]
   // CHECK: [[IFDONE]]:
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT: tuple ()
 
 }

@@ -19,7 +19,7 @@
 
 /// check cas-fs content
 // RUN: %{python} %S/Inputs/SwiftDepsExtractor.py %t/deps.json E casFSRootID > %t/E_fs.casid
-// RUN: %cache-tool -cas-path %t/cas -cache-tool-action print-include-tree-list @%t/E_fs.casid | %FileCheck %s -check-prefix FS_ROOT_E
+// RUN: %cache-tool print-include-tree-list -cas-path %t/cas @%t/E_fs.casid | %FileCheck %s -check-prefix FS_ROOT_E
 
 // RUN: %{python} %S/Inputs/SwiftDepsExtractor.py %t/deps.json clang:F clangIncludeTree > %t/F_tree.casid
 // RUN: clang-cas-test --cas %t/cas --print-include-tree @%t/F_tree.casid | %FileCheck %s -check-prefix INCLUDE_TREE_F
@@ -31,6 +31,17 @@
 
 // RUN: %{python} %S/Inputs/SwiftDepsExtractor.py %t/deps.json deps commandLine > %t/deps.cmd
 // RUN: %FileCheck %s -check-prefix MAIN_CMD -input-file=%t/deps.cmd
+
+// Instance sharing must not change the results: query each batch's Clang
+// modules with one compiler instance (-no-parallel-scan), and compare against
+// one compiler instance per module. With include-tree, this also exercises the
+// CAS action controller being cloned for each name.
+// RUN: %empty-directory(%t/stats_shared_serial)
+// RUN: %empty-directory(%t/stats_no_sharing)
+// RUN: %target-swift-frontend -scan-dependencies -module-load-mode prefer-interface -module-cache-path %t/clang-module-cache %s -o %t/deps_shared_serial.json -module-name deps -I %S/../ScanDependencies/Inputs/CHeaders -I %S/../ScanDependencies/Inputs/Swift -import-objc-header %S/../ScanDependencies/Inputs/CHeaders/Bridging.h -swift-version 4 -enable-cross-import-overlays -cache-compile-job -cas-path %t/cas -auto-bridging-header-chaining -no-parallel-scan -stats-output-dir %t/stats_shared_serial
+// RUN: %target-swift-frontend -scan-dependencies -module-load-mode prefer-interface -module-cache-path %t/clang-module-cache %s -o %t/deps_no_sharing.json -module-name deps -I %S/../ScanDependencies/Inputs/CHeaders -I %S/../ScanDependencies/Inputs/Swift -import-objc-header %S/../ScanDependencies/Inputs/CHeaders/Bridging.h -swift-version 4 -enable-cross-import-overlays -cache-compile-job -cas-path %t/cas -auto-bridging-header-chaining -no-clang-scanner-instance-sharing -stats-output-dir %t/stats_no_sharing
+// RUN: diff %t/deps_shared_serial.json %t/deps_no_sharing.json
+// RUN: %{python} %utils/process-stats-dir.py --evaluate-delta 'NumDepScanFilesystemLookups == 0' %t/stats_no_sharing %t/stats_shared_serial
 
 // FS_ROOT_E-DAG: E.swiftinterface
 // FS_ROOT_E-DAG: SDKSettings.json
@@ -52,6 +63,7 @@ import SubE
 
 /// --------Main module
 // CHECK-LABEL: "modulePath": "deps.swiftmodule",
+// CHECK-NEXT: "libraryLevel":
 // CHECK-NEXT: sourceFiles
 // CHECK-NEXT: module_deps_include_tree.swift
 // CHECK-NEXT: ],
@@ -72,7 +84,6 @@ import SubE
 // CHECK-SAME: Bridging.h
 
 // CHECK-NEXT: "sourceFiles":
-// CHECK-NEXT: ChainedBridgingHeader.h
 // CHECK-NEXT: Bridging.h
 // CHECK-NEXT: BridgingOther.h
 
@@ -125,6 +136,7 @@ import SubE
 
 /// --------Swift module F
 // CHECK:      "modulePath": "{{.*}}{{/|\\}}F-{{.*}}.swiftmodule",
+// CHECK-NEXT: "libraryLevel":
 // CHECK-NEXT: "sourceFiles": [
 // CHECK-NEXT: ],
 // CHECK-NEXT: "directDependencies": [
@@ -153,7 +165,6 @@ import SubE
 // CHECK: "directDependencies"
 // CHECK-NEXT: {
 // CHECK-DAG:   "clang": "G"
-// CHECK-DAG:   "swift": "Swift"
 // CHECK-DAG:   "swift": "SwiftOnoneSupport"
 // CHECK: ],
 // CHECK-NEXT: "linkLibraries": [
@@ -166,7 +177,7 @@ import SubE
 // CHECK: "-cas-path"
 // CHECK: "-module-name"
 // CHECK: "G"
-// CHECK: "-swift-version"
+// CHECK: {{"-language-mode"|"-swift-version"}}
 // CHECK: "5"
 // CHECK: ],
 // CHECK: "contextHash": "{{.*}}",
@@ -174,10 +185,6 @@ import SubE
 /// --------Swift module E
 // CHECK: "swift": "E"
 // CHECK-LABEL: modulePath": "{{.*}}{{/|\\}}E-{{.*}}.swiftmodule"
-// CHECK: "directDependencies"
-// CHECK-NEXT: {
-// CHECK-NEXT: "swift": "Swift"
-
 // CHECK: "moduleInterfacePath"
 // CHECK-SAME: E.swiftinterface
 

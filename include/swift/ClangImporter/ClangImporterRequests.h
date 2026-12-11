@@ -17,15 +17,19 @@
 #define SWIFT_CLANG_IMPORTER_REQUESTS_H
 
 #include "swift/AST/ASTTypeIDs.h"
+#include "swift/AST/Decl.h"
 #include "swift/AST/EvaluatorDependencies.h"
 #include "swift/AST/Identifier.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/SimpleRequest.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/ClangImporter/ClangImporter.h"
+#include "clang/AST/DeclCXX.h"
 #include "clang/AST/Type.h"
 #include "clang/Basic/Specifiers.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/TinyPtrVector.h"
 
 namespace swift {
@@ -34,57 +38,6 @@ class DeclName;
 class EnumDecl;
 enum class ExplicitSafety;
 
-/// The input type for a clang direct lookup request.
-struct ClangDirectLookupDescriptor final {
-  Decl *decl;
-  const clang::Decl *clangDecl;
-  DeclName name;
-
-  ClangDirectLookupDescriptor(Decl *decl, const clang::Decl *clangDecl,
-                              DeclName name)
-      : decl(decl), clangDecl(clangDecl), name(name) {}
-
-  friend llvm::hash_code hash_value(const ClangDirectLookupDescriptor &desc) {
-    return llvm::hash_combine(desc.name, desc.decl, desc.clangDecl);
-  }
-
-  friend bool operator==(const ClangDirectLookupDescriptor &lhs,
-                         const ClangDirectLookupDescriptor &rhs) {
-    return lhs.name == rhs.name && lhs.decl == rhs.decl &&
-           lhs.clangDecl == rhs.clangDecl;
-  }
-
-  friend bool operator!=(const ClangDirectLookupDescriptor &lhs,
-                         const ClangDirectLookupDescriptor &rhs) {
-    return !(lhs == rhs);
-  }
-};
-
-void simple_display(llvm::raw_ostream &out,
-                    const ClangDirectLookupDescriptor &desc);
-SourceLoc extractNearestSourceLoc(const ClangDirectLookupDescriptor &desc);
-
-/// This matches SwiftLookupTable::SingleEntry;
-using SingleEntry = llvm::PointerUnion<clang::NamedDecl *, clang::MacroInfo *,
-                                       clang::ModuleMacro *>;
-/// Uses the appropriate SwiftLookupTable to find a set of clang decls given
-/// their name.
-class ClangDirectLookupRequest
-    : public SimpleRequest<ClangDirectLookupRequest,
-                           SmallVector<SingleEntry, 4>(
-                               ClangDirectLookupDescriptor),
-                           RequestFlags::Uncached> {
-public:
-  using SimpleRequest::SimpleRequest;
-
-private:
-  friend SimpleRequest;
-
-  // Evaluation.
-  SmallVector<SingleEntry, 4> evaluate(Evaluator &evaluator,
-                                       ClangDirectLookupDescriptor desc) const;
-};
-
 /// The input type for a namespace member lookup request.
 struct CXXNamespaceMemberLookupDescriptor final {
   EnumDecl *namespaceDecl;
@@ -92,7 +45,7 @@ struct CXXNamespaceMemberLookupDescriptor final {
 
   CXXNamespaceMemberLookupDescriptor(EnumDecl *namespaceDecl, DeclName name)
       : namespaceDecl(namespaceDecl), name(name) {
-    assert(isa<clang::NamespaceDecl>(namespaceDecl->getClangDecl()));
+    ASSERT(isa<clang::NamespaceDecl>(namespaceDecl->getClangDecl()));
   }
 
   friend llvm::hash_code
@@ -116,7 +69,7 @@ void simple_display(llvm::raw_ostream &out,
 SourceLoc
 extractNearestSourceLoc(const CXXNamespaceMemberLookupDescriptor &desc);
 
-/// Uses ClangDirectLookup to find a named member inside of the given namespace.
+/// Find a named member inside of the given Clang namespace.
 class CXXNamespaceMemberLookup
     : public SimpleRequest<CXXNamespaceMemberLookup,
                            TinyPtrVector<ValueDecl *>(
@@ -192,7 +145,7 @@ void simple_display(llvm::raw_ostream &out,
 SourceLoc
 extractNearestSourceLoc(const ClangRecordMemberLookupDescriptor &desc);
 
-/// Uses ClangDirectLookup to find a named member inside of the given record.
+/// Find a named member inside of the given Clang record.
 class ClangRecordMemberLookup
     : public SimpleRequest<ClangRecordMemberLookup,
                            TinyPtrVector<ValueDecl *>(
@@ -341,16 +294,185 @@ private:
    void cacheResult(ObjCInterfaceAndImplementation value) const;
 };
 
+/// Information describing a possible foreign reference type, produced by the
+/// analysis performed by a ForeignReferenceTypeInfoRequest.
+///
+/// This information incorporates several independent dimensions for "foreign
+/// reference typedness," including the notion of an "invalid" foreign reference
+/// type that can result from, say, a derived type inheriting from multiple FRT
+/// bases (invalid due to ambiguous retain/release functions).
+///
+/// For valid shared reference types, this info also tracks the "canonical"
+/// FRT base which signifies which retain/release functions are to be used.
+class ForeignReferenceTypeInfo {
+  enum Flag {
+    /// This type has (or inherits) valid reference type attributes, if any
+    FlagIsValid = 1 << 0,
+    /// This type is a foreign reference type
+    FlagIsRef = 1 << 1,
+    /// This reference type is immortal (has no custom retain/release)
+    FlagIsImmortal = 1 << 2,
+    /// This is libkern's OSMetaClassBase or one of its subclasses
+    FlagIsLibkernObject = 1 << 3,
+  };
+
+  static constexpr unsigned NumBaseAndFlagsBits = 3;
+  static constexpr unsigned NumSuperclassAndFlagsBits = 1;
+  static constexpr unsigned BaseAndFlagsMask =
+      llvm::maskTrailingOnes<unsigned>(NumBaseAndFlagsBits);
+
+  llvm::PointerIntPair<const clang::RecordDecl *, NumBaseAndFlagsBits>
+      BaseAndFlags;
+
+  llvm::PointerIntPair<const clang::CXXRecordDecl *, NumSuperclassAndFlagsBits>
+      SuperclassAndFlags;
+
+  unsigned getFlags() const {
+    return BaseAndFlags.getInt() |
+           (SuperclassAndFlags.getInt() << NumBaseAndFlagsBits);
+  }
+
+  void setFlags(unsigned flags) {
+    BaseAndFlags.setInt(flags & BaseAndFlagsMask);
+    SuperclassAndFlags.setInt(flags >> NumBaseAndFlagsBits);
+  }
+
+  ForeignReferenceTypeInfo(const clang::RecordDecl *decl,
+                           const clang::CXXRecordDecl *primarySuperclass,
+                           bool isValid, bool isRef, bool isImmortal,
+                           bool isLibkernObject = false)
+      : BaseAndFlags{decl}, SuperclassAndFlags{primarySuperclass} {
+    unsigned int flags = 0;
+    flags |= isValid ? FlagIsValid : 0;
+    flags |= isRef ? FlagIsRef : 0;
+    flags |= isImmortal ? FlagIsImmortal : 0;
+    flags |= isLibkernObject ? FlagIsLibkernObject : 0;
+    setFlags(flags);
+  }
+
+public:
+  /// Not a reference type, not valid
+  ForeignReferenceTypeInfo() : BaseAndFlags{nullptr, 0} {}
+
+  /// Not a reference type
+  static ForeignReferenceTypeInfo Value(bool isValid = true) {
+    return {nullptr, nullptr, isValid, /*isRef=*/false, /*isImmortal=*/false};
+  }
+
+  /// A shared reference type using the retain/release functions from \a decl.
+  static ForeignReferenceTypeInfo
+  Shared(const clang::RecordDecl *decl,
+         const clang::CXXRecordDecl *primarySuperclass, bool isLibkernObject,
+         bool isValid = true) {
+    ASSERT(decl && "shared reference must have a non-null base decl");
+    return {decl,
+            primarySuperclass,
+            isValid,
+            /*isRef=*/true,
+            /*isImmortal=*/false,
+            isLibkernObject};
+  }
+
+  /// An immortal reference type, which has no custom retain/release. \a decl
+  /// is the base that carries the immortal annotation.
+  static ForeignReferenceTypeInfo
+  Immortal(const clang::RecordDecl *decl,
+           const clang::CXXRecordDecl *primarySuperclass, bool isValid = true) {
+    ASSERT(decl && "immortal reference must have a non-null base decl");
+    return {decl, primarySuperclass, isValid, /*isRef=*/true,
+            /*isImmortal=*/true};
+  }
+
+  /// The base decl that is annotated with the retain/release functions that
+  /// this reference type uses (or the base carrying the immortal annotation).
+  ///
+  /// If this is an invalid reference type, this returns an arbitrary FRT base
+  /// (there may be multiple FRT bases that cause this to be invalid due to
+  /// ambiguity about which retain/release values to use).
+  ///
+  /// Returns \c nullptr for non-reference (value) types.
+  const clang::RecordDecl *getDecl() const { return BaseAndFlags.getPointer(); }
+
+  /// All of its (and its bases') foreign reference type attributes (if any)
+  /// are valid.
+  ///
+  /// This is independent of whether this foreign type should be actually be
+  /// imported with reference semantics.
+  bool isValid() const { return getFlags() & FlagIsValid; }
+
+  /// Whether this type or its bases have attributes that ask for it to be
+  /// imported as a reference type.
+  ///
+  /// This is independent of whether those attributes are actually valid.
+  bool isReference() const { return getFlags() & FlagIsRef; }
+
+  /// Whether this is an immortal reference type: a reference type with no
+  /// custom retain/release operations (all of its ops are "immortal").
+  bool isImmortal() const { return getFlags() & FlagIsImmortal; }
+
+  /// Whether this is libkern's OSMetaClassBase or one of its subclasses, which
+  /// follow libkern's ownership convention for returned objects.
+  bool isLibkernObject() const { return getFlags() & FlagIsLibkernObject; }
+
+  /// The single FRT base that is the primary (first) direct base of this
+  /// type, suitable for use as the Swift superclass. Returns nullptr if there
+  /// is no single primary FRT base (e.g., multiple FRT bases, or the FRT
+  /// base is not the first direct base).
+  const clang::CXXRecordDecl *getPrimarySuperclass() const {
+    return SuperclassAndFlags.getPointer();
+  }
+};
+
+struct ForeignReferenceTypeInfoDescriptor {
+  const clang::RecordDecl *decl;
+
+  ForeignReferenceTypeInfoDescriptor(const clang::RecordDecl *decl)
+      : decl{decl} {}
+
+  friend llvm::hash_code
+  hash_value(const ForeignReferenceTypeInfoDescriptor &desc) {
+    return llvm::hash_combine(desc.decl);
+  }
+
+  friend bool operator==(const ForeignReferenceTypeInfoDescriptor &lhs,
+                         const ForeignReferenceTypeInfoDescriptor &rhs) {
+    return lhs.decl == rhs.decl;
+  }
+
+  friend bool operator!=(const ForeignReferenceTypeInfoDescriptor &lhs,
+                         const ForeignReferenceTypeInfoDescriptor &rhs) {
+    return !(lhs == rhs);
+  }
+};
+
+void simple_display(llvm::raw_ostream &out,
+                    const ForeignReferenceTypeInfoDescriptor &desc);
+SourceLoc
+extractNearestSourceLoc(const ForeignReferenceTypeInfoDescriptor &desc);
+
+class ForeignReferenceTypeInfoRequest
+    : public SimpleRequest<ForeignReferenceTypeInfoRequest,
+                           ForeignReferenceTypeInfo(
+                               ForeignReferenceTypeInfoDescriptor),
+                           RequestFlags::Cached> {
+public:
+  using SimpleRequest::SimpleRequest;
+
+  bool isCached() const { return true; }
+
+  SourceLoc getNearestLoc() const { return SourceLoc(); };
+
+private:
+  friend SimpleRequest;
+
+  ForeignReferenceTypeInfo evaluate(Evaluator &evaluator,
+                                    ForeignReferenceTypeInfoDescriptor) const;
+};
+
 enum class CxxRecordSemanticsKind {
-  Trivial,
-  Owned,
-  MoveOnly,
+  Value,
   Reference,
   Iterator,
-  // A record that is either not copyable/movable or not destructible.
-  MissingLifetimeOperation,
-  // A record that has no copy and no move operations
-  UnavailableConstructors,
   // A C++ record that represents a Swift class type exposed to C++ from Swift.
   SwiftClassType
 };
@@ -358,11 +480,9 @@ enum class CxxRecordSemanticsKind {
 struct CxxRecordSemanticsDescriptor final {
   const clang::RecordDecl *decl;
   ASTContext &ctx;
-  ClangImporter::Implementation *importerImpl;
 
-  CxxRecordSemanticsDescriptor(const clang::RecordDecl *decl, ASTContext &ctx,
-                               ClangImporter::Implementation *importerImpl)
-      : decl(decl), ctx(ctx), importerImpl(importerImpl) {}
+  CxxRecordSemanticsDescriptor(const clang::RecordDecl *decl, ASTContext &ctx)
+      : decl(decl), ctx(ctx) {}
 
   friend llvm::hash_code hash_value(const CxxRecordSemanticsDescriptor &desc) {
     return llvm::hash_combine(desc.decl);
@@ -425,122 +545,11 @@ private:
   ValueDecl *evaluate(Evaluator &evaluator, CxxRecordSemanticsDescriptor) const;
 };
 
-struct SafeUseOfCxxDeclDescriptor final {
-  const clang::Decl *decl;
-
-  SafeUseOfCxxDeclDescriptor(const clang::Decl *decl) : decl(decl) {}
-
-  friend llvm::hash_code hash_value(const SafeUseOfCxxDeclDescriptor &desc) {
-    return llvm::hash_combine(desc.decl);
-  }
-
-  friend bool operator==(const SafeUseOfCxxDeclDescriptor &lhs,
-                         const SafeUseOfCxxDeclDescriptor &rhs) {
-    return lhs.decl == rhs.decl;
-  }
-
-  friend bool operator!=(const SafeUseOfCxxDeclDescriptor &lhs,
-                         const SafeUseOfCxxDeclDescriptor &rhs) {
-    return !(lhs == rhs);
-  }
-};
-
-void simple_display(llvm::raw_ostream &out, SafeUseOfCxxDeclDescriptor desc);
-SourceLoc extractNearestSourceLoc(SafeUseOfCxxDeclDescriptor desc);
-
-class IsSafeUseOfCxxDecl
-    : public SimpleRequest<IsSafeUseOfCxxDecl, bool(SafeUseOfCxxDeclDescriptor),
-                           RequestFlags::Uncached> {
-public:
-  using SimpleRequest::SimpleRequest;
-
-  // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
-
-private:
-  friend SimpleRequest;
-
-  // Evaluation.
-  bool evaluate(Evaluator &evaluator, SafeUseOfCxxDeclDescriptor desc) const;
-};
-
-enum class CustomRefCountingOperationKind { retain, release };
-
-struct CustomRefCountingOperationDescriptor final {
-  const ClassDecl *decl;
-  CustomRefCountingOperationKind kind;
-
-  CustomRefCountingOperationDescriptor(const ClassDecl *decl,
-                                       CustomRefCountingOperationKind kind)
-      : decl(decl), kind(kind) {}
-
-  friend llvm::hash_code
-  hash_value(const CustomRefCountingOperationDescriptor &desc) {
-    return llvm::hash_combine(desc.decl, desc.kind);
-  }
-
-  friend bool operator==(const CustomRefCountingOperationDescriptor &lhs,
-                         const CustomRefCountingOperationDescriptor &rhs) {
-    return lhs.decl == rhs.decl && lhs.kind == rhs.kind;
-  }
-
-  friend bool operator!=(const CustomRefCountingOperationDescriptor &lhs,
-                         const CustomRefCountingOperationDescriptor &rhs) {
-    return !(lhs == rhs);
-  }
-};
-
-void simple_display(llvm::raw_ostream &out,
-                    CustomRefCountingOperationDescriptor desc);
-SourceLoc extractNearestSourceLoc(CustomRefCountingOperationDescriptor desc);
-
-struct CustomRefCountingOperationResult {
-  enum CustomRefCountingOperationResultKind {
-    noAttribute,
-    tooManyAttributes,
-    immortal,
-    notFound,
-    tooManyFound,
-    foundOperation
-  };
-
-  CustomRefCountingOperationResultKind kind;
-  ValueDecl *operation;
-  std::string name;
-};
-
-class CustomRefCountingOperation
-    : public SimpleRequest<CustomRefCountingOperation,
-                           CustomRefCountingOperationResult(
-                               CustomRefCountingOperationDescriptor),
-                           RequestFlags::Cached> {
-public:
-  using SimpleRequest::SimpleRequest;
-
-  // Caching
-  bool isCached() const { return true; }
-
-  // Source location
-  SourceLoc getNearestLoc() const { return SourceLoc(); };
-
-private:
-  friend SimpleRequest;
-
-  // Evaluation.
-  CustomRefCountingOperationResult
-  evaluate(Evaluator &evaluator,
-           CustomRefCountingOperationDescriptor desc) const;
-};
-
 enum class CxxEscapability { Escapable, NonEscapable, Unknown };
 
 struct EscapabilityLookupDescriptor final {
   const clang::Type *type;
   ClangImporter::Implementation *impl;
-  // Only explicitly ~Escapable annotated types are considered ~Escapable.
-  // This is for backward compatibility, so we continue to import aggregates
-  // containing pointers as Escapable types.
-  bool annotationOnly = true;
 
   friend llvm::hash_code hash_value(const EscapabilityLookupDescriptor &desc) {
     return llvm::hash_combine(desc.type);
@@ -548,7 +557,7 @@ struct EscapabilityLookupDescriptor final {
 
   friend bool operator==(const EscapabilityLookupDescriptor &lhs,
                          const EscapabilityLookupDescriptor &rhs) {
-    return lhs.type == rhs.type && lhs.annotationOnly == rhs.annotationOnly;
+    return lhs.type == rhs.type;
   }
 
   friend bool operator!=(const EscapabilityLookupDescriptor &lhs,
@@ -576,37 +585,83 @@ private:
 void simple_display(llvm::raw_ostream &out, EscapabilityLookupDescriptor desc);
 SourceLoc extractNearestSourceLoc(EscapabilityLookupDescriptor desc);
 
-struct CxxDeclExplicitSafetyDescriptor final {
+// Swift value semantics of C++ types
+// These are usually equivalent, with the exception of references.
+// When a reference type is copied, the pointer’s value is copied rather than
+// the object’s storage. This means reference types can be imported as
+// copyable to Swift, even when they are non-copyable in C++.
+enum class CxxValueSemanticsKind { Unknown, Copyable, MoveOnly };
+
+struct CxxValueSemanticsDescriptor final {
+  const clang::Type *type;
+  ClangImporter::Implementation *importerImpl;
+
+  friend llvm::hash_code hash_value(const CxxValueSemanticsDescriptor &desc) {
+    return llvm::hash_combine(desc.type);
+  }
+
+  friend bool operator==(const CxxValueSemanticsDescriptor &lhs,
+                         const CxxValueSemanticsDescriptor &rhs) {
+    return lhs.type == rhs.type;
+  }
+
+  friend bool operator!=(const CxxValueSemanticsDescriptor &lhs,
+                         const CxxValueSemanticsDescriptor &rhs) {
+    return !(lhs == rhs);
+  }
+};
+
+class CxxValueSemantics
+    : public SimpleRequest<CxxValueSemantics,
+                           CxxValueSemanticsKind(
+                               CxxValueSemanticsDescriptor),
+                           RequestFlags::Cached> {
+public:
+  using SimpleRequest::SimpleRequest;
+
+  bool isCached() const { return true; }
+
+private:
+  friend SimpleRequest;
+
+  CxxValueSemanticsKind evaluate(Evaluator &evaluator,
+                                 CxxValueSemanticsDescriptor desc) const;
+};
+
+void simple_display(llvm::raw_ostream &out, CxxValueSemanticsDescriptor desc);
+SourceLoc extractNearestSourceLoc(CxxValueSemanticsDescriptor desc);
+
+struct ClangDeclExplicitSafetyDescriptor final {
   const clang::Decl *decl;
   bool isClass;
 
-  CxxDeclExplicitSafetyDescriptor(const clang::Decl *decl, bool isClass)
+  ClangDeclExplicitSafetyDescriptor(const clang::Decl *decl, bool isClass)
       : decl(decl), isClass(isClass) {}
 
   friend llvm::hash_code
-  hash_value(const CxxDeclExplicitSafetyDescriptor &desc) {
+  hash_value(const ClangDeclExplicitSafetyDescriptor &desc) {
     return llvm::hash_combine(desc.decl, desc.isClass);
   }
 
-  friend bool operator==(const CxxDeclExplicitSafetyDescriptor &lhs,
-                         const CxxDeclExplicitSafetyDescriptor &rhs) {
+  friend bool operator==(const ClangDeclExplicitSafetyDescriptor &lhs,
+                         const ClangDeclExplicitSafetyDescriptor &rhs) {
     return lhs.decl == rhs.decl && lhs.isClass == rhs.isClass;
   }
 
-  friend bool operator!=(const CxxDeclExplicitSafetyDescriptor &lhs,
-                         const CxxDeclExplicitSafetyDescriptor &rhs) {
+  friend bool operator!=(const ClangDeclExplicitSafetyDescriptor &lhs,
+                         const ClangDeclExplicitSafetyDescriptor &rhs) {
     return !(lhs == rhs);
   }
 };
 
 void simple_display(llvm::raw_ostream &out,
-                    CxxDeclExplicitSafetyDescriptor desc);
-SourceLoc extractNearestSourceLoc(CxxDeclExplicitSafetyDescriptor desc);
+                    ClangDeclExplicitSafetyDescriptor desc);
+SourceLoc extractNearestSourceLoc(ClangDeclExplicitSafetyDescriptor desc);
 
 /// Determine the safety of the given Clang declaration.
 class ClangDeclExplicitSafety
     : public SimpleRequest<ClangDeclExplicitSafety,
-                           ExplicitSafety(CxxDeclExplicitSafetyDescriptor),
+                           ExplicitSafety(ClangDeclExplicitSafetyDescriptor),
                            RequestFlags::Cached> {
 public:
   using SimpleRequest::SimpleRequest;
@@ -620,7 +675,54 @@ private:
 
   // Evaluation.
   ExplicitSafety evaluate(Evaluator &evaluator,
-                          CxxDeclExplicitSafetyDescriptor desc) const;
+                          ClangDeclExplicitSafetyDescriptor desc) const;
+};
+
+/// Input type for requests that act upon a (defined) C++ record decl.
+struct CxxRecordDeclDescriptor final {
+  const clang::CXXRecordDecl *decl;
+  clang::Sema &sema;
+
+  CxxRecordDeclDescriptor(const clang::CXXRecordDecl *decl, clang::Sema &sema)
+      : decl(decl), sema(sema) {
+    ASSERT(decl->hasDefinition());
+  }
+
+  friend llvm::hash_code
+  hash_value(const CxxRecordDeclDescriptor &desc) {
+    return llvm::hash_combine(desc.decl);
+  }
+
+  friend bool operator==(const CxxRecordDeclDescriptor &lhs,
+                         const CxxRecordDeclDescriptor &rhs) {
+    return lhs.decl == rhs.decl;
+  }
+
+  friend bool operator!=(const CxxRecordDeclDescriptor &lhs,
+                         const CxxRecordDeclDescriptor &rhs) {
+    return !(lhs == rhs);
+  }
+};
+
+void simple_display(llvm::raw_ostream &out,
+                    const CxxRecordDeclDescriptor &desc);
+SourceLoc
+extractNearestSourceLoc(const CxxRecordDeclDescriptor &desc);
+
+class CxxIteratorInfoRequest
+    : public SimpleRequest<CxxIteratorInfoRequest,
+                           std::optional<importer::CxxIteratorCategory>(
+                               CxxRecordDeclDescriptor),
+                           RequestFlags::Cached> {
+public:
+  using SimpleRequest::SimpleRequest;
+  bool isCached() const { return true; }
+
+private:
+  friend SimpleRequest;
+
+  std::optional<importer::CxxIteratorCategory>
+  evaluate(Evaluator &evaluator, CxxRecordDeclDescriptor desc) const;
 };
 
 #define SWIFT_TYPEID_ZONE ClangImporter

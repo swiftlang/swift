@@ -43,13 +43,23 @@ namespace swift {
 void swift::simple_display(
     llvm::raw_ostream &out,
     const llvm::PointerUnion<const TypeDecl *, const ExtensionDecl *> &value) {
-  if (auto type = value.dyn_cast<const TypeDecl *>()) {
+  if (auto type = dyn_cast<const TypeDecl *>(value)) {
     type->dumpRef(out);
     return;
   }
 
-  auto ext = value.get<const ExtensionDecl *>();
+  auto ext = cast<const ExtensionDecl *>(value);
   simple_display(out, ext);
+}
+
+void swift::simple_display(
+    llvm::raw_ostream &out,
+    const llvm::PointerUnion<ValueDecl *, ExtensionDecl *> &declOrExtension) {
+  if (auto *value = dyn_cast<ValueDecl *>(declOrExtension)) {
+    simple_display(out, value);
+    return;
+  }
+  simple_display(out, cast<ExtensionDecl *>(declOrExtension));
 }
 
 void swift::simple_display(llvm::raw_ostream &out, ASTContext *ctx) {
@@ -120,10 +130,10 @@ const InheritedEntry &InheritedTypeRequest::getInheritedEntry() const {
 
 ASTContext &InheritedTypeRequest::getASTContext() const {
   auto declUnion = std::get<0>(getStorage());
-  if (auto *td = declUnion.dyn_cast<const TypeDecl *>()) {
+  if (auto *td = dyn_cast<const TypeDecl *>(declUnion)) {
     return td->getASTContext();
   }
-  return declUnion.get<const ExtensionDecl *>()->getASTContext();
+  return cast<const ExtensionDecl *>(declUnion)->getASTContext();
 }
 
 SourceLoc InheritedTypeRequest::getNearestLoc() const {
@@ -200,7 +210,7 @@ void SuperclassTypeRequest::writeDependencySink(
 
   // FIXME: This is compatible with the existing name tracking scheme, but
   // ignoring this name when we fail to look up a class is bogus.
-  ClassDecl *Super = value->getClassOrBoundGenericClass();
+  ClassDecl *Super = value->getClassDecl();
   if (!Super)
     return;
   tracker.addPotentialMember(Super);
@@ -217,7 +227,7 @@ void EnumRawTypeRequest::diagnoseCycle(DiagnosticEngine &diags) const {
 
 void EnumRawTypeRequest::noteCycleStep(DiagnosticEngine &diags) const {
   auto *decl = std::get<0>(getStorage());
-  diags.diagnose(decl, diag::decl_declared_here_with_kind, decl);
+  diags.diagnose(decl, diag::through_decl_declared_here_with_kind, decl);
 }
 
 //----------------------------------------------------------------------------//
@@ -248,7 +258,7 @@ void ProtocolRequiresClassRequest::diagnoseCycle(DiagnosticEngine &diags) const 
 
 void ProtocolRequiresClassRequest::noteCycleStep(DiagnosticEngine &diags) const {
   auto *proto = std::get<0>(getStorage());
-  diags.diagnose(proto, diag::decl_declared_here_with_kind, proto);
+  diags.diagnose(proto, diag::through_decl_declared_here_with_kind, proto);
 }
 
 std::optional<bool> ProtocolRequiresClassRequest::getCachedResult() const {
@@ -272,7 +282,7 @@ void ExistentialConformsToSelfRequest::diagnoseCycle(DiagnosticEngine &diags) co
 
 void ExistentialConformsToSelfRequest::noteCycleStep(DiagnosticEngine &diags) const {
   auto *proto = std::get<0>(getStorage());
-  diags.diagnose(proto, diag::decl_declared_here_with_kind, proto);
+  diags.diagnose(proto, diag::through_decl_declared_here_with_kind, proto);
 }
 
 std::optional<bool> ExistentialConformsToSelfRequest::getCachedResult() const {
@@ -298,7 +308,7 @@ void HasSelfOrAssociatedTypeRequirementsRequest::diagnoseCycle(
 void HasSelfOrAssociatedTypeRequirementsRequest::noteCycleStep(
     DiagnosticEngine &diags) const {
   auto *proto = std::get<0>(getStorage());
-  diags.diagnose(proto, diag::decl_declared_here_with_kind, proto);
+  diags.diagnose(proto, diag::through_decl_declared_here_with_kind, proto);
 }
 
 std::optional<bool>
@@ -331,7 +341,8 @@ void IsFinalRequest::cacheResult(bool value) const {
 
   // Add an attribute for printing
   if (value && !decl->getAttrs().hasAttribute<FinalAttr>())
-    decl->getAttrs().add(new (decl->getASTContext()) FinalAttr(/*Implicit=*/true));
+    decl->addAttribute(new (decl->getASTContext())
+                           FinalAttr(/*Implicit=*/true));
 }
 
 //----------------------------------------------------------------------------//
@@ -353,7 +364,8 @@ void IsDynamicRequest::cacheResult(bool value) const {
   // Add an attribute for printing
   if (value && !decl->getAttrs().hasAttribute<DynamicAttr>() &&
         ABIRoleInfo(decl).providesAPI())
-    decl->getAttrs().add(new (decl->getASTContext()) DynamicAttr(/*Implicit=*/true));
+    decl->addAttribute(new (decl->getASTContext())
+                           DynamicAttr(/*Implicit=*/true));
 }
 
 //----------------------------------------------------------------------------//
@@ -466,13 +478,14 @@ WhereClauseOwner::WhereClauseOwner(AssociatedTypeDecl *atd)
       source(atd->getTrailingWhereClause()) {}
 
 SourceLoc WhereClauseOwner::getLoc() const {
-  if (auto genericParams = source.dyn_cast<GenericParamList *>()) {
+  if (auto genericParams = dyn_cast_if_present<GenericParamList *>(source)) {
     return genericParams->getWhereLoc();
-  } else if (auto attr = source.dyn_cast<AbstractSpecializeAttr *>()) {
+  } else if (auto attr =
+                 dyn_cast_if_present<AbstractSpecializeAttr *>(source)) {
     return attr->getLocation();
-  } else if (auto attr = source.dyn_cast<DifferentiableAttr *>()) {
+  } else if (auto attr = dyn_cast_if_present<DifferentiableAttr *>(source)) {
     return attr->getLocation();
-  } else if (auto where = source.dyn_cast<TrailingWhereClause *>()) {
+  } else if (auto where = dyn_cast_if_present<TrailingWhereClause *>(source)) {
     return where->getWhereLoc();
   }
 
@@ -481,14 +494,15 @@ SourceLoc WhereClauseOwner::getLoc() const {
 
 void swift::simple_display(llvm::raw_ostream &out,
                            const WhereClauseOwner &owner) {
-  if (owner.source.is<TrailingWhereClause *>()) {
+  if (isa<TrailingWhereClause *>(owner.source)) {
     simple_display(out, owner.dc->getAsDecl());
-  } else if (auto attr = owner.source.dyn_cast<AbstractSpecializeAttr *>()) {
+  } else if (auto attr =
+                 dyn_cast_if_present<AbstractSpecializeAttr *>(owner.source)) {
     if (attr->isPublic())
       out << "@specialized";
     else
       out << "@_specialize";
-  } else if (owner.source.is<DifferentiableAttr *>()) {
+  } else if (isa<DifferentiableAttr *>(owner.source)) {
     out << "@_differentiable";
   } else {
     out << "(SIL generic parameter list)";
@@ -509,15 +523,15 @@ void RequirementRequest::noteCycleStep(DiagnosticEngine &diags) const {
 }
 
 MutableArrayRef<RequirementRepr> WhereClauseOwner::getRequirements() const {
-  if (const auto genericParams = source.dyn_cast<GenericParamList *>()) {
+  if (const auto genericParams = dyn_cast<GenericParamList *>(source)) {
     return genericParams->getRequirements();
-  } else if (const auto attr = source.dyn_cast<AbstractSpecializeAttr *>()) {
+  } else if (const auto attr = dyn_cast<AbstractSpecializeAttr *>(source)) {
     if (auto whereClause = attr->getTrailingWhereClause())
       return whereClause->getRequirements();
-  } else if (const auto attr = source.dyn_cast<DifferentiableAttr *>()) {
+  } else if (const auto attr = dyn_cast<DifferentiableAttr *>(source)) {
     if (auto whereClause = attr->getWhereClause())
       return whereClause->getRequirements();
-  } else if (const auto whereClause = source.get<TrailingWhereClause *>()) {
+  } else if (const auto whereClause = cast<TrailingWhereClause *>(source)) {
     return whereClause->getRequirements();
   }
 
@@ -552,6 +566,31 @@ bool WhereClauseOwner::visitRequirements(
   }
 
   return false;
+}
+
+void WhereClauseOwner::forAllRequirementTypes(
+    llvm::function_ref<void(Type, TypeRepr *)> callback) const && {
+  std::move(*this).visitRequirements(
+      TypeResolutionStage::Interface,
+      [&](const Requirement &req, RequirementRepr *reqRepr) {
+        switch (req.getKind()) {
+        case RequirementKind::SameShape:
+        case RequirementKind::Conformance:
+        case RequirementKind::SameType:
+        case RequirementKind::Superclass:
+          callback(req.getFirstType(),
+                   RequirementRepr::getFirstTypeRepr(reqRepr));
+          callback(req.getSecondType(),
+                   RequirementRepr::getSecondTypeRepr(reqRepr));
+          break;
+
+        case RequirementKind::Layout:
+          callback(req.getFirstType(),
+                   RequirementRepr::getFirstTypeRepr(reqRepr));
+          break;
+        }
+        return false;
+      });
 }
 
 RequirementRepr &RequirementRequest::getRequirement() const {
@@ -686,6 +725,9 @@ void swift::simple_display(llvm::raw_ostream &out,
     return;
   case FragileFunctionKind::BackDeploy:
     out << "backDeploy";
+    return;
+  case FragileFunctionKind::EmbeddedAlwaysEmitIntoClient:
+    out << "embeddedAlwaysEmitIntoClient";
     return;
   case FragileFunctionKind::None:
     out << "none";
@@ -833,9 +875,9 @@ RequiresOpaqueModifyCoroutineRequest::getCachedResult() const {
       return static_cast<bool>(
           storage->LazySemanticInfo.RequiresOpaqueModifyCoroutine);
   } else {
-    if (storage->LazySemanticInfo.RequiresOpaqueModify2CoroutineComputed)
+    if (storage->LazySemanticInfo.RequiresOpaqueYieldingMutateCoroutineComputed)
       return static_cast<bool>(
-          storage->LazySemanticInfo.RequiresOpaqueModify2Coroutine);
+          storage->LazySemanticInfo.RequiresOpaqueYieldingMutateCoroutine);
   }
   return std::nullopt;
 }
@@ -847,8 +889,8 @@ void RequiresOpaqueModifyCoroutineRequest::cacheResult(bool value) const {
     storage->LazySemanticInfo.RequiresOpaqueModifyCoroutineComputed = 1;
     storage->LazySemanticInfo.RequiresOpaqueModifyCoroutine = value;
   } else {
-    storage->LazySemanticInfo.RequiresOpaqueModify2CoroutineComputed = 1;
-    storage->LazySemanticInfo.RequiresOpaqueModify2Coroutine = value;
+    storage->LazySemanticInfo.RequiresOpaqueYieldingMutateCoroutineComputed = 1;
+    storage->LazySemanticInfo.RequiresOpaqueYieldingMutateCoroutine = value;
   }
 }
 
@@ -867,10 +909,9 @@ void IsAccessorTransparentRequest::cacheResult(bool value) const {
 
   // For interface printing, API diff, etc.
   if (value) {
-    auto &attrs = accessor->getAttrs();
-    if (!attrs.hasAttribute<TransparentAttr>()) {
+    if (!accessor->getAttrs().hasAttribute<TransparentAttr>()) {
       auto &ctx = accessor->getASTContext();
-      attrs.add(new (ctx) TransparentAttr(/*IsImplicit=*/true));
+      accessor->addAttribute(new (ctx) TransparentAttr(/*IsImplicit=*/true));
     }
   }
 }
@@ -1024,24 +1065,6 @@ void StructuralTypeRequest::diagnoseCycle(DiagnosticEngine &diags) const {
 // EnumRawValuesRequest computation.
 //----------------------------------------------------------------------------//
 
-bool EnumRawValuesRequest::isCached() const {
-  return std::get<1>(getStorage()) == TypeResolutionStage::Interface;
-}
-
-std::optional<evaluator::SideEffect>
-EnumRawValuesRequest::getCachedResult() const {
-  auto *ED = std::get<0>(getStorage());
-  if (ED->SemanticFlags.contains(EnumDecl::HasFixedRawValuesAndTypes))
-    return std::make_tuple<>();
-  return std::nullopt;
-}
-
-void EnumRawValuesRequest::cacheResult(evaluator::SideEffect) const {
-  auto *ED = std::get<0>(getStorage());
-  ED->SemanticFlags |= OptionSet<EnumDecl::SemanticInfoFlags>{
-      EnumDecl::HasFixedRawValues | EnumDecl::HasFixedRawValuesAndTypes};
-}
-
 void EnumRawValuesRequest::diagnoseCycle(DiagnosticEngine &diags) const {
   // This request computes the raw type, and so participates in cycles involving
   // it. For now, the raw type provides a rich enough circularity diagnostic
@@ -1127,6 +1150,46 @@ void ResultTypeRequest::cacheResult(Type type) const {
   } else {
     cast<MacroDecl>(decl)->resultType.setType(type);
   }
+}
+
+//----------------------------------------------------------------------------//
+// YieldTypeRequest computation.
+//----------------------------------------------------------------------------//
+std::optional<Type> YieldsTypeRequest::getCachedResult() const {
+  auto *const funcDecl = std::get<0>(getStorage());
+  unsigned idx = std::get<1>(getStorage());
+
+  auto *bodyYields = funcDecl->getYields();
+  ASSERT(bodyYields && idx < bodyYields->size());
+
+  const auto &yield = bodyYields->get(idx);
+  Type type = yield.typeAndFlags.getPointer();
+
+  if (type.isNull())
+    return std::nullopt;
+
+  YieldTypeFlags flags = yield.getFlags();
+  if (flags.isInOut())
+    type = InOutType::get(type);
+
+  return type;
+}
+
+void YieldsTypeRequest::cacheResult(Type type) const {
+  auto *const funcDecl = std::get<0>(getStorage());
+  unsigned idx = std::get<1>(getStorage());
+
+  auto *bodyYields = funcDecl->getYields();
+  ASSERT(bodyYields && idx < bodyYields->size());
+
+  auto &yield = bodyYields->get(idx);
+  YieldTypeFlags flags = yield.getFlags();
+  if (auto inoutType = type->getAs<InOutType>()) {
+    flags = flags.withInOut(true);
+    type = inoutType->getObjectType();
+  }
+
+  yield.setType(type, flags);
 }
 
 //----------------------------------------------------------------------------//
@@ -1222,11 +1285,17 @@ std::optional<Type> InterfaceTypeRequest::getCachedResult() const {
 void InterfaceTypeRequest::cacheResult(Type type) const {
   auto *decl = std::get<0>(getStorage());
   if (type) {
-    assert(!type->hasTypeVariable() && "Type variable in interface type");
-    assert(!type->is<InOutType>() && "Interface type must be materializable");
-    assert(!type->hasPrimaryArchetype() && "Archetype in interface type");
-    assert(decl->getDeclContext()->isLocalContext() || !type->hasLocalArchetype() &&
+    ASSERT(!type->hasTypeVariableOrHole() &&
+           "Type variable or hole in interface type");
+    ASSERT(!type->is<InOutType>() && "Interface type must be materializable");
+    ASSERT(!type->hasPrimaryArchetype() && "Archetype in interface type");
+    ASSERT(decl->getDeclContext()->isLocalContext() || !type->hasLocalArchetype() &&
            "Local archetype in interface type of non-local declaration");
+    // Placeholders are only permitted in closure parameters.
+    if (!(isa<ParamDecl>(decl) &&
+          isa<AbstractClosureExpr>(decl->getDeclContext()))) {
+      ASSERT(!type->hasPlaceholder() && "Placeholder in interface type");
+    }
   }
   decl->TypeAndAccess.setPointer(type);
 }
@@ -1300,15 +1369,6 @@ void swift::simple_display(llvm::raw_ostream &out,
     break;
   case ImplicitMemberAction::ResolveDecodable:
     out << "resolve Decodable.init(from:)";
-    break;
-  case ImplicitMemberAction::ResolveDistributedActor:
-    out << "resolve DistributedActor";
-    break;
-  case ImplicitMemberAction::ResolveDistributedActorID:
-    out << "resolve DistributedActor.id";
-    break;
-  case ImplicitMemberAction::ResolveDistributedActorSystem:
-    out << "resolve DistributedActor.actorSystem";
     break;
   }
 }
@@ -1421,7 +1481,7 @@ void ConformanceIsolationRequest::cacheResult(ActorIsolation result) const {
   auto conformance = std::get<0>(getStorage());
 
   // Common case: conformance is nonisolated.
-  if (result.isNonisolated()) {
+  if (result.isNonisolatedOrConcurrent()) {
     conformance->setComputedNonnisolated();
     return;
   }
@@ -1443,7 +1503,7 @@ void HasCircularInheritedProtocolsRequest::diagnoseCycle(
 void HasCircularInheritedProtocolsRequest::noteCycleStep(
     DiagnosticEngine &diags) const {
   auto *decl = std::get<0>(getStorage());
-  diags.diagnose(decl, diag::decl_declared_here_with_kind, decl);
+  diags.diagnose(decl, diag::through_decl_declared_here_with_kind, decl);
 }
 
 //----------------------------------------------------------------------------//
@@ -1457,7 +1517,7 @@ void HasCircularRawValueRequest::diagnoseCycle(DiagnosticEngine &diags) const {
 
 void HasCircularRawValueRequest::noteCycleStep(DiagnosticEngine &diags) const {
   auto *decl = std::get<0>(getStorage());
-  diags.diagnose(decl, diag::decl_declared_here_with_kind, decl);
+  diags.diagnose(decl, diag::through_decl_declared_here_with_kind, decl);
 }
 
 //----------------------------------------------------------------------------//
@@ -1489,7 +1549,7 @@ std::optional<Expr *> DefaultArgumentExprRequest::getCachedResult() const {
   if (!defaultInfo->InitContextAndIsTypeChecked.getInt())
     return std::nullopt;
 
-  return defaultInfo->DefaultArg.get<Expr *>();
+  return cast<Expr *>(defaultInfo->DefaultArg);
 }
 
 void DefaultArgumentExprRequest::cacheResult(Expr *expr) const {
@@ -1546,7 +1606,7 @@ std::optional<Expr *> CallerSideDefaultArgExprRequest::getCachedResult() const {
   auto storage = defaultExpr->ContextOrCallerSideExpr;
   assert(!storage.isNull());
 
-  if (auto *expr = storage.dyn_cast<Expr *>())
+  if (auto *expr = dyn_cast<Expr *>(storage))
     return expr;
 
   return std::nullopt;
@@ -1555,6 +1615,36 @@ std::optional<Expr *> CallerSideDefaultArgExprRequest::getCachedResult() const {
 void CallerSideDefaultArgExprRequest::cacheResult(Expr *expr) const {
   auto *defaultExpr = std::get<0>(getStorage());
   defaultExpr->ContextOrCallerSideExpr = expr;
+}
+
+//----------------------------------------------------------------------------//
+// BodyDiscriminatorsRequest caching.
+//----------------------------------------------------------------------------//
+
+std::optional<evaluator::SideEffect>
+BodyDiscriminatorsRequest::getCachedResult() const {
+  auto *dc = std::get<0>(getStorage());
+  bool hasDiscriminators = true;
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(dc)) {
+    hasDiscriminators = AFD->bodyHasDiscriminators();
+  } else if (auto *TLD = dyn_cast<TopLevelCodeDecl>(dc)) {
+    hasDiscriminators = TLD->bodyHasDiscriminators();
+  }
+  if (!hasDiscriminators)
+    return std::nullopt;
+
+  return evaluator::SideEffect();
+}
+
+void BodyDiscriminatorsRequest::cacheResult(evaluator::SideEffect) const {
+  auto *dc = std::get<0>(getStorage());
+  if (auto *AFD = dyn_cast<AbstractFunctionDecl>(dc)) {
+    AFD->setBodyHasDiscriminators();
+  } else if (auto *TLD = dyn_cast<TopLevelCodeDecl>(dc)) {
+    TLD->setBodyHasDiscriminators();
+  } else {
+    ABORT("Expected TopLevelCodeDecl or AbstractFunctionDecl");
+  }
 }
 
 //----------------------------------------------------------------------------//
@@ -1652,6 +1742,25 @@ void ResolveTypeEraserTypeRequest::cacheResult(Type value) const {
 }
 
 //----------------------------------------------------------------------------//
+// ResolvePreInverseGenericsRequest computation.
+//----------------------------------------------------------------------------//
+
+std::optional<Type> ResolvePreInverseGenericsRequest::getCachedResult() const {
+  auto *attr = std::get<1>(getStorage());
+  auto Ty = attr->ExceptType;
+  if (!Ty)
+    return std::nullopt;
+
+  return Ty;
+}
+
+void ResolvePreInverseGenericsRequest::cacheResult(Type Ty) const {
+  auto *attr = std::get<1>(getStorage());
+  assert(Ty && Ty->is<ProtocolCompositionType>());
+  attr->ExceptType = Ty;
+}
+
+//----------------------------------------------------------------------------//
 // ResolveRawLayoutTypeRequest computation.
 //----------------------------------------------------------------------------//
 
@@ -1684,6 +1793,24 @@ void ResolveRawLayoutTypeRequest::cacheResult(Type value) const {
   } else {
     attr->CachedResolvedCountType = value;
   }
+}
+
+//----------------------------------------------------------------------------//
+// ResolveTailAllocatedTypesRequest computation.
+//----------------------------------------------------------------------------//
+
+std::optional<ArrayRef<Type>>
+ResolveTailAllocatedTypesRequest::getCachedResult() const {
+  auto *attr = std::get<1>(getStorage());
+  if (llvm::any_of(attr->Types, [](Type type) { return !type; }))
+    return std::nullopt;
+  return ArrayRef<Type>(attr->Types);
+}
+
+void ResolveTailAllocatedTypesRequest::cacheResult(ArrayRef<Type> value) const {
+  auto *attr = std::get<1>(getStorage());
+  assert(value.size() == attr->Types.size());
+  llvm::copy(value, attr->Types.begin());
 }
 
 //----------------------------------------------------------------------------//
@@ -1917,9 +2044,10 @@ SourceLoc MacroDefinitionRequest::getNearestLoc() const {
 
 bool ActorIsolation::requiresSubstitution() const {
   switch (kind) {
-  case CallerIsolationInheriting:
+  case NonisolatedNonsending:
   case ActorInstance:
   case Nonisolated:
+  case NonisolatedConcurrent:
   case NonisolatedUnsafe:
   case Unspecified:
     return false;
@@ -1933,8 +2061,9 @@ bool ActorIsolation::requiresSubstitution() const {
 ActorIsolation ActorIsolation::subst(SubstitutionMap subs) const {
   switch (kind) {
   case ActorInstance:
-  case CallerIsolationInheriting:
+  case NonisolatedNonsending:
   case Nonisolated:
+  case NonisolatedConcurrent:
   case NonisolatedUnsafe:
   case Unspecified:
     return *this;
@@ -1954,7 +2083,7 @@ void ActorIsolation::printForDiagnostics(llvm::raw_ostream &os,
     os << "actor" << (asNoun ? " isolation" : "-isolated");
     break;
 
-  case ActorIsolation::CallerIsolationInheriting:
+  case ActorIsolation::NonisolatedNonsending:
     os << "caller isolation inheriting"
        << (asNoun ? " isolation" : "-isolated");
     break;
@@ -1974,6 +2103,13 @@ void ActorIsolation::printForDiagnostics(llvm::raw_ostream &os,
     break;
 
   case ActorIsolation::Nonisolated:
+    os << "nonisolated";
+    break;
+
+  case ActorIsolation::NonisolatedConcurrent:
+    os << "@concurrent";
+    break;
+
   case ActorIsolation::NonisolatedUnsafe:
   case ActorIsolation::Unspecified:
     os << "nonisolated";
@@ -1982,6 +2118,16 @@ void ActorIsolation::printForDiagnostics(llvm::raw_ostream &os,
     }
     break;
   }
+}
+
+StringRef ActorIsolation::printStringForDiagnostics(
+    ASTContext &ctx, StringRef openingQuotationMark, bool asNoun) const {
+  SmallString<64> str;
+  {
+    llvm::raw_svector_ostream os(str);
+    printForDiagnostics(os, openingQuotationMark, asNoun);
+  }
+  return ctx.getIdentifier(str).str();
 }
 
 void ActorIsolation::print(llvm::raw_ostream &os) const {
@@ -1995,11 +2141,14 @@ void ActorIsolation::print(llvm::raw_ostream &os) const {
       os << ". name: '" << vd->getBaseIdentifier() << "'";
     }
     return;
-  case CallerIsolationInheriting:
-    os << "caller_isolation_inheriting";
-    return;
   case Nonisolated:
     os << "nonisolated";
+    return;
+  case NonisolatedNonsending:
+    os << "nonisolated(nonsending)";
+    return;
+  case NonisolatedConcurrent:
+    os << "@concurrent";
     return;
   case NonisolatedUnsafe:
     os << "nonisolated_unsafe";
@@ -2022,11 +2171,14 @@ void ActorIsolation::printForSIL(llvm::raw_ostream &os) const {
   case ActorInstance:
     os << "actor_instance";
     return;
-  case CallerIsolationInheriting:
-    os << "caller_isolation_inheriting";
-    return;
   case Nonisolated:
     os << "nonisolated";
+    return;
+  case NonisolatedNonsending:
+    os << "nonisolated(nonsending)";
+    return;
+  case NonisolatedConcurrent:
+    os << "@concurrent";
     return;
   case NonisolatedUnsafe:
     os << "nonisolated_unsafe";
@@ -2053,11 +2205,11 @@ void ActorIsolation::dumpForDiagnostics() const {
 
 unsigned ActorIsolation::getActorInstanceUnionIndex() const {
   assert(isActorInstanceIsolated());
-  if (actorInstance.is<NominalTypeDecl *>())
+  if (isa<NominalTypeDecl *>(actorInstance))
     return 0;
-  if (actorInstance.is<VarDecl *>())
+  if (isa<VarDecl *>(actorInstance))
     return 1;
-  if (actorInstance.is<Expr *>())
+  if (isa<Expr *>(actorInstance))
     return 2;
   llvm_unreachable("Unhandled");
 }
@@ -2081,11 +2233,12 @@ void swift::simple_display(
       }
       break;
 
-    case ActorIsolation::CallerIsolationInheriting:
+    case ActorIsolation::NonisolatedNonsending:
       out << "isolated to isolation of caller";
       break;
 
     case ActorIsolation::Nonisolated:
+    case ActorIsolation::NonisolatedConcurrent:
     case ActorIsolation::NonisolatedUnsafe:
       out << "nonisolated";
       if (state == ActorIsolation::NonisolatedUnsafe) {
@@ -2120,6 +2273,10 @@ void IsolationSource::printForDiagnostics(
     os << "explicit isolation";
     return;
 
+  case IsolationSource::FileDefault:
+    os << "file-level default isolation";
+    return;
+
   case IsolationSource::None:
     os << "unspecified isolation";
     return;
@@ -2149,7 +2306,7 @@ void IsolationSource::printForDiagnostics(
     break;
   }
 
-  auto *decl = inferenceSource.dyn_cast<Decl *>();
+  auto *decl = dyn_cast<Decl *>(inferenceSource);
   os << Decl::getDescriptiveKindName(decl->getDescriptiveKind());
   if (auto *vd = dyn_cast<ValueDecl>(decl)) {
     os << " " << openingQuotationMark;
@@ -2192,13 +2349,13 @@ GlobalActorAttributeRequest::getCachedResult() const {
   auto storage = getStorage();
   auto subject = std::get<0>(storage);
 
-  if (auto decl = subject.dyn_cast<Decl *>()) {
+  if (auto decl = dyn_cast<Decl *>(subject)) {
     if (decl->hasNoGlobalActorAttribute())
       return std::optional(std::optional<CustomAttrNominalPair>());
 
     return decl->getASTContext().evaluator.getCachedNonEmptyOutput(*this);
   } else {
-    auto closure = subject.get<ClosureExpr *>();
+    auto closure = cast<ClosureExpr *>(subject);
     if (closure->hasNoGlobalActorAttribute())
       return std::optional(std::optional<CustomAttrNominalPair>());
 
@@ -2211,7 +2368,7 @@ GlobalActorAttributeRequest::cacheResult(std::optional<CustomAttrNominalPair> va
   auto storage = getStorage();
   auto subject = std::get<0>(storage);
 
-  if (auto decl = subject.dyn_cast<Decl *>()) {
+  if (auto decl = dyn_cast<Decl *>(subject)) {
     if (!value) {
       decl->setHasNoGlobalActorAttribute();
       return;
@@ -2219,7 +2376,7 @@ GlobalActorAttributeRequest::cacheResult(std::optional<CustomAttrNominalPair> va
 
     decl->getASTContext().evaluator.cacheNonEmptyOutput(*this, std::move(value));
   } else {
-    auto closure = subject.get<ClosureExpr *>();
+    auto closure = cast<ClosureExpr *>(subject);
     if (!value) {
       closure->setHasNoGlobalActorAttribute();
       return;
@@ -2234,9 +2391,9 @@ GlobalActorAttributeRequest::cacheResult(std::optional<CustomAttrNominalPair> va
 //----------------------------------------------------------------------------//
 
 DeclNameRef UnresolvedMacroReference::getMacroName() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getMacroName();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [_, macro] = attr->destructureMacroRef();
     if (!macro)
       return DeclNameRef();
@@ -2246,17 +2403,17 @@ DeclNameRef UnresolvedMacroReference::getMacroName() const {
 }
 
 SourceLoc UnresolvedMacroReference::getSigilLoc() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getPoundLoc();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>())
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer))
     return attr->getRangeWithAt().Start;
   llvm_unreachable("Unhandled case");
 }
 
 DeclNameRef UnresolvedMacroReference::getModuleName() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getModuleName();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [module, _] = attr->destructureMacroRef();
     if (!module)
       return DeclNameRef();
@@ -2266,9 +2423,9 @@ DeclNameRef UnresolvedMacroReference::getModuleName() const {
 }
 
 DeclNameLoc UnresolvedMacroReference::getModuleNameLoc() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getModuleNameLoc();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [module, _] = attr->destructureMacroRef();
     if (!module)
       return DeclNameLoc();
@@ -2278,9 +2435,9 @@ DeclNameLoc UnresolvedMacroReference::getModuleNameLoc() const {
 }
 
 DeclNameLoc UnresolvedMacroReference::getMacroNameLoc() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getMacroNameLoc();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [_, macro] = attr->destructureMacroRef();
     if (!macro)
       return DeclNameLoc();
@@ -2290,10 +2447,10 @@ DeclNameLoc UnresolvedMacroReference::getMacroNameLoc() const {
 }
 
 SourceRange UnresolvedMacroReference::getGenericArgsRange() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getGenericArgsRange();
 
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [_, macro] = attr->destructureMacroRef();
     if (!macro)
       return SourceRange();
@@ -2305,10 +2462,10 @@ SourceRange UnresolvedMacroReference::getGenericArgsRange() const {
 }
 
 ArrayRef<TypeRepr *> UnresolvedMacroReference::getGenericArgs() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getGenericArgs();
 
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>()) {
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer)) {
     auto [_, macro] = attr->destructureMacroRef();
     if (!macro)
       return {};
@@ -2320,18 +2477,26 @@ ArrayRef<TypeRepr *> UnresolvedMacroReference::getGenericArgs() const {
 }
 
 ArgumentList *UnresolvedMacroReference::getArgs() const {
-  if (auto *expansion = pointer.dyn_cast<FreestandingMacroExpansion *>())
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
     return expansion->getArgs();
-  if (auto *attr = pointer.dyn_cast<CustomAttr *>())
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer))
     return attr->getArgs();
   llvm_unreachable("Unhandled case");
 }
 
+DeclContext *UnresolvedMacroReference::getDeclContext() const {
+  if (auto *expansion = dyn_cast<FreestandingMacroExpansion *>(pointer))
+    return expansion->getDeclContext();
+  if (auto *attr = dyn_cast<CustomAttr *>(pointer))
+    return attr->getOwner().getDeclContext();
+  llvm_unreachable("Unhandled case");
+}
+
 MacroRoles UnresolvedMacroReference::getMacroRoles() const {
-  if (pointer.is<FreestandingMacroExpansion *>())
+  if (isa<FreestandingMacroExpansion *>(pointer))
     return getFreestandingMacroRoles();
 
-  if (pointer.is<CustomAttr *>())
+  if (isa<CustomAttr *>(pointer))
     return getAttachedMacroRoles();
 
   llvm_unreachable("Unsupported macro reference");
@@ -2585,12 +2750,17 @@ DeclAttributes SemanticDeclAttrsRequest::evaluate(Evaluator &evaluator,
     (void)getActorIsolation(vd);
     (void)vd->isDynamic();
     (void)vd->isFinal();
+  } else if (auto ed = dyn_cast<ExtensionDecl>(mutableDecl)) {
+    (void)getActorIsolation(ed);
   }
   if (auto afd = dyn_cast<AbstractFunctionDecl>(decl)) {
     (void)afd->isTransparent();
   } else if (auto asd = dyn_cast<AbstractStorageDecl>(decl)) {
     (void)asd->hasStorage();
   }
+
+  // Materialize file-level `default ...` attributes onto top-level decls.
+  mutableDecl->applyFileDefaults();
 
   return decl->getAttrs();
 }
@@ -2609,62 +2779,155 @@ void SemanticDeclAttrsRequest::cacheResult(DeclAttributes attrs) const {
 }
 
 //----------------------------------------------------------------------------//
+// SectionForDeclRequest computation.
+//----------------------------------------------------------------------------//
+
+/// The set of accessors that provide read-only access to storage. A synthesized
+/// accessor in this set infers its section from an accessor in this set that
+/// was written explicitly.
+static const AccessorKind ReadAccessorKinds[] = {
+  AccessorKind::Get,
+  AccessorKind::DistributedGet,
+  AccessorKind::Read,
+  AccessorKind::YieldingBorrow,
+  AccessorKind::Borrow,
+  AccessorKind::Address
+};
+
+/// The set of accessors that provide write or read-write access to storage. A
+/// synthesized accessor in this set infers its section from an accessor in this
+/// set that was written explicitly.
+static const AccessorKind WriteAccessorKinds[] = {
+  AccessorKind::Set,
+  AccessorKind::Modify,
+  AccessorKind::YieldingMutate,
+  AccessorKind::Mutate,
+  AccessorKind::MutableAddress,
+  AccessorKind::Init,
+  AccessorKind::WillSet,
+  AccessorKind::DidSet
+};
+
+/// Find the explicitly-written accessor from which the given synthesized
+/// accessor infers its section, or nullptr if there is none.
+///
+/// An accessor that provides read-only access infers from an explicitly-written
+/// accessor that provides read-only access, and an accessor that writes infers
+/// from an explicitly-written accessor that writes.
+static AccessorDecl *
+findAccessorForSectionInference(const AccessorDecl *accessor) {
+  auto isKindIn = [&](ArrayRef<AccessorKind> kinds) {
+    return llvm::is_contained(kinds, accessor->getAccessorKind());
+  };
+
+  ArrayRef<AccessorKind> kinds;
+  if (isKindIn(WriteAccessorKinds))
+    kinds = WriteAccessorKinds;
+  else if (isKindIn(ReadAccessorKinds))
+    kinds = ReadAccessorKinds;
+  else
+    return nullptr;
+
+  auto storage = accessor->getStorage();
+  for (auto kind : kinds) {
+    auto parsed = storage->getParsedAccessor(kind);
+    if (parsed && parsed->getAttrs().hasAttribute<SectionAttr>())
+      return parsed;
+  }
+
+  return nullptr;
+}
+
+/// Infer the section for an entity based on the function or closure that
+/// encloses it, if there is one.
+static std::optional<StringRef>
+inferSectionFromEnclosingContext(const DeclContext *dc) {
+  while (dc) {
+    // A function or closure provides its own section for inference.
+    if (auto afd = dyn_cast<AbstractFunctionDecl>(dc))
+      return afd->getSection();
+    if (auto ace = dyn_cast<AbstractClosureExpr>(dc))
+      return ace->getSection();
+
+    // Look through an initializer context to the entity it initializes. This
+    // matters for the default argument of a function: the code of the default
+    // argument generator is emitted with the section of the function, so a
+    // closure written in that default argument belongs there too.
+    //
+    // For the initializer of a variable, this walks to the type or file that
+    // contains the variable, where the search then terminates: a section is
+    // never inferred from a variable to code, nor into a type.
+    if (isa<Initializer>(dc)) {
+      dc = dc->getParent();
+      continue;
+    }
+
+    break;
+  }
+
+  return std::nullopt;
+}
+
+std::optional<StringRef> SectionForDeclRequest::evaluate(
+    Evaluator &evaluator,
+    llvm::PointerUnion<const Decl *, const AbstractClosureExpr *>
+        declOrClosure) const {
+  if (auto closure = dyn_cast<const AbstractClosureExpr *>(declOrClosure)) {
+    // An explicit '@section' on the closure wins.
+    if (auto explicitClosure = dyn_cast<ClosureExpr>(closure)) {
+      if (auto attr = explicitClosure->getAttrs().getAttribute<SectionAttr>())
+        return attr->Name;
+    }
+
+    // Otherwise, infer from the enclosing function or closure.
+    return inferSectionFromEnclosingContext(closure->getParent());
+  }
+
+  auto decl = cast<const Decl *>(declOrClosure);
+
+  // An explicit '@section' wins. Note that '@section(default)' has no name,
+  // which suppresses any inference that would otherwise occur.
+  if (auto attr = decl->getAttrs().getAttribute<SectionAttr>())
+    return attr->Name;
+
+  // A synthesized accessor infers its section from an accessor that was written
+  // explicitly. Note that this includes '@section(default)', which suppresses
+  // the inference below.
+  if (auto accessor = dyn_cast<AccessorDecl>(decl)) {
+    if (accessor->isImplicit()) {
+      if (auto source = findAccessorForSectionInference(accessor))
+        return source->getSection();
+    }
+  }
+
+  // A local function (or the accessor of a local variable) infers its section
+  // from the function or closure that encloses it. Nothing else infers a
+  // section, because code and data tend to go in different sections.
+  if (isa<AbstractFunctionDecl>(decl))
+    return inferSectionFromEnclosingContext(decl->getDeclContext());
+
+  return std::nullopt;
+}
+
+//----------------------------------------------------------------------------//
 // UniqueUnderlyingTypeSubstitutionsRequest computation.
 //----------------------------------------------------------------------------//
 
 std::optional<SubstitutionMap>
 UniqueUnderlyingTypeSubstitutionsRequest::evaluate(
     Evaluator &evaluator, const OpaqueTypeDecl *decl) const {
-  // Typechecking the body of a function that is associated with the naming
-  // declaration of an opaque type declaration will have the side-effect of
-  // setting UniqueUnderlyingType on the opaque type declaration.
-  auto typecheckBodyIfNeeded = [](AbstractFunctionDecl *afd) {
-    auto shouldTypecheckFunctionBody = [](AbstractFunctionDecl *afd) -> bool {
-      auto mod = afd->getModuleContext();
-      if (!mod->isMainModule())
-        return true;
-
-      // If the main module has no primary source files then the compilation is
-      // a whole module build and all source files can be typechecked.
-      if (mod->getPrimarySourceFiles().size() == 0)
-        return true;
-
-      auto sf = afd->getParentSourceFile();
-      if (!sf)
-        return true;
-
-      if (sf->isPrimary())
-        return true;
-
-      switch (sf->Kind) {
-      case SourceFileKind::Interface:
-      case SourceFileKind::MacroExpansion:
-      case SourceFileKind::DefaultArgument:
-      case SourceFileKind::SIL:
-        return true;
-      case SourceFileKind::Main:
-      case SourceFileKind::Library:
-        // Don't typecheck bodies in auxiliary source files.
-        return false;
-      }
-
-      llvm_unreachable("bad SourceFileKind");
-    };
-
-    if (shouldTypecheckFunctionBody(afd))
-      (void)afd->getTypecheckedBody();
-  };
-
   auto namingDecl = decl->getNamingDecl();
   if (auto afd = dyn_cast<AbstractFunctionDecl>(namingDecl)) {
-    typecheckBodyIfNeeded(afd);
-
+    // Typechecking the body of a function that is associated with the naming
+    // declaration of an opaque type declaration will have the side-effect of
+    // setting UniqueUnderlyingType on the opaque type declaration.
+    (void)afd->getTypecheckedBody();
     return decl->UniqueUnderlyingType;
   }
 
   if (auto asd = dyn_cast<AbstractStorageDecl>(namingDecl)) {
     asd->visitParsedAccessors([&](AccessorDecl *accessor) {
-      typecheckBodyIfNeeded(accessor);
+      (void)accessor->getTypecheckedBody();
     });
 
     return decl->UniqueUnderlyingType;
@@ -2761,6 +3024,7 @@ void LifetimeDependenceInfoRequest::cacheResult(
     }
     auto *eed = cast<EnumElementDecl>(decl);
     eed->LazySemanticInfo.NoLifetimeDependenceInfo = 1;
+    return;
   }
 
   decl->getASTContext().evaluator.cacheNonEmptyOutput(*this, std::move(result));
@@ -2836,4 +3100,107 @@ void SemanticAvailableAttrRequest::cacheResult(
   attr->setComputedSemanticAttr();
   if (!value)
     attr->setInvalid();
+}
+
+//----------------------------------------------------------------------------//
+// AvailabilityDomainForDeclRequest computation.
+//----------------------------------------------------------------------------//
+
+std::optional<std::optional<AvailabilityDomain>>
+AvailabilityDomainForDeclRequest::getCachedResult() const {
+  auto decl = std::get<0>(getStorage());
+
+  if (decl->LazySemanticInfo.noAvailabilityDomain)
+    return std::optional<AvailabilityDomain>();
+  return decl->getASTContext().evaluator.getCachedNonEmptyOutput(*this);
+}
+
+void AvailabilityDomainForDeclRequest::cacheResult(
+    std::optional<AvailabilityDomain> domain) const {
+  auto decl = std::get<0>(getStorage());
+
+  if (!domain) {
+    decl->LazySemanticInfo.noAvailabilityDomain = 1;
+    return;
+  }
+
+  decl->getASTContext().evaluator.cacheNonEmptyOutput(*this, std::move(domain));
+}
+
+//----------------------------------------------------------------------------//
+// IsCustomAvailabilityDomainPermanentlyEnabled computation.
+//----------------------------------------------------------------------------//
+std::optional<bool>
+IsCustomAvailabilityDomainPermanentlyEnabled::getCachedResult() const {
+  auto *domain = std::get<0>(getStorage());
+
+  if (domain->flags.isPermanentlyEnabledComputed)
+    return domain->flags.isPermanentlyEnabled;
+  return std::nullopt;
+}
+
+void IsCustomAvailabilityDomainPermanentlyEnabled::cacheResult(
+    bool isPermanentlyEnabled) const {
+  auto *domain = const_cast<CustomAvailabilityDomain *>(std::get<0>(getStorage()));
+
+  domain->flags.isPermanentlyEnabledComputed = true;
+  domain->flags.isPermanentlyEnabled = isPermanentlyEnabled;
+}
+
+//----------------------------------------------------------------------------//
+// ObjCKeyPathStringRequest caching.
+//----------------------------------------------------------------------------//
+
+std::optional<Expr *> ObjCKeyPathStringRequest::getCachedResult() const {
+  auto *KP = std::get<0>(getStorage());
+  if (!KP->ObjCStringLiteralExpr)
+    return std::nullopt;
+
+  return KP->ObjCStringLiteralExpr;
+}
+
+void ObjCKeyPathStringRequest::cacheResult(Expr *strExpr) const {
+  auto *KP = std::get<0>(getStorage());
+  ASSERT(strExpr);
+  ASSERT(!KP->ObjCStringLiteralExpr || KP->ObjCStringLiteralExpr == strExpr);
+  KP->ObjCStringLiteralExpr = strExpr;
+}
+
+//----------------------------------------------------------------------------//
+// DesugarForEachStmtRequest computation.
+//----------------------------------------------------------------------------//
+std::optional<BraceStmt *> DesugarForEachStmtRequest::getCachedResult() const {
+  auto *fes = std::get<0>(getStorage());
+  if (!fes->desugaredStmtAndComputed.getInt()) {
+    return std::nullopt;
+  }
+  return fes->desugaredStmtAndComputed.getPointer();
+}
+
+void DesugarForEachStmtRequest::cacheResult(BraceStmt *stmt) const {
+  auto *fes = std::get<0>(getStorage());
+  fes->desugaredStmtAndComputed.setInt(true);
+  fes->setDesugaredStmt(stmt);
+}
+
+//----------------------------------------------------------------------------//
+// NominalScopeSignatureRequest computation.
+//----------------------------------------------------------------------------//
+
+std::optional<ScopeSignature>
+NominalScopeSignatureRequest::getCachedResult() const {
+  auto *decl = std::get<0>(getStorage());
+  if (decl->hasNoScopeParams())
+    return ScopeSignature();
+  return decl->getASTContext().evaluator.getCachedNonEmptyOutput(*this);
+}
+
+void NominalScopeSignatureRequest::cacheResult(ScopeSignature signature) const {
+  auto *decl = std::get<0>(getStorage());
+  if (signature.empty()) {
+    decl->setHasNoScopeParams();
+    return;
+  }
+  decl->getASTContext().evaluator.cacheNonEmptyOutput(*this,
+                                                      std::move(signature));
 }

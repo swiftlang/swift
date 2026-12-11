@@ -118,9 +118,8 @@ ErrorTests.test("default domain and code") {
 
 enum SillyError: Error { case JazzHands }
 
-#if !os(WASI)
-// Trap tests aren't available on WASI.
 ErrorTests.test("try!")
+  .require(.crashTesting)
   .skip(.custom({ _isFastAssertConfiguration() },
                 reason: "trap is not guaranteed to happen in -Ounchecked"))
   .crashOutputMatches(shouldCheckErrorLocation()
@@ -133,6 +132,7 @@ ErrorTests.test("try!")
 }
 
 ErrorTests.test("try!/location")
+  .require(.crashTesting)
   .skip(.custom({ _isFastAssertConfiguration() },
                 reason: "trap is not guaranteed to happen in -Ounchecked"))
   .crashOutputMatches(shouldCheckErrorLocation()
@@ -142,7 +142,6 @@ ErrorTests.test("try!/location")
     expectCrashLater()
     let _: () = try! { throw SillyError.JazzHands }()
 }
-#endif
 
 ErrorTests.test("try?") {
   var value = try? { () throws -> Int in return 1 }()
@@ -206,67 +205,6 @@ ErrorTests.test("test dealloc empty error box") {
     expectUnreachableCatch(error)
   }
 }
-
-#if !os(WASI)
-var errors: [Error] = []
-
-@inline(never)
-func throwNegativeOne() throws {
-  throw UnsignedError.negativeOne
-}
-
-@inline(never)
-func throwJazzHands() throws {
-  throw SillyError.JazzHands
-}
-
-@inline(never)
-func throwJazzHandsTyped() throws(SillyError) {
-  throw .JazzHands
-}
-
-// Error isn't allowed in a @convention(c) function when ObjC interop is
-// not available, so pass it through an UnsafeRawPointer.
-@available(SwiftStdlib 5.8, *)
-@_silgen_name("_swift_setWillThrowHandler")
-public func setWillThrowHandler(
-    _ handler: (@convention(c) (UnsafeRawPointer) -> Void)?
-)
-
-ErrorTests.test("willThrow") {
-  guard #available(SwiftStdlib 5.8, *) else {
-    return
-  }
-  setWillThrowHandler {
-    errors.append(unsafeBitCast($0, to: Error.self))
-  }
-  defer {
-    setWillThrowHandler(nil)
-  }
-  expectTrue(errors.isEmpty)
-  do {
-    try throwNegativeOne()
-  } catch {}
-  expectEqual(UnsignedError.self, type(of: errors.last!))
-
-  do {
-    try throwJazzHands()
-  } catch {}
-  expectEqual(2, errors.count)
-  expectEqual(SillyError.self, type(of: errors.last!))
-
-  // Typed errors introduced in Swift 6.0
-  guard #available(SwiftStdlib 6.0, *) else {
-    return
-  }
-
-  do {
-    try throwJazzHandsTyped()
-  } catch {}
-  expectEqual(3, errors.count)
-  expectEqual(SillyError.self, type(of: errors.last!))
-}
-#endif
 
 runAllTests()
 

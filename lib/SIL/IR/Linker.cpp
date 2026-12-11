@@ -53,18 +53,18 @@
 #define DEBUG_TYPE "sil-linker"
 #include "Linker.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/ADT/FoldingSet.h"
-#include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Debug.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/SIL/FormalLinkage.h"
+#include "swift/SIL/PrettyStackTrace.h"
 #include "swift/Serialization/SerializedSILLoader.h"
-#include <functional>
+#include "llvm/ADT/Statistic.h"
+#include "llvm/Support/Debug.h"
 
 using namespace swift;
 using namespace Lowering;
@@ -76,6 +76,8 @@ STATISTIC(NumFuncLinked, "Number of SIL functions linked");
 //===----------------------------------------------------------------------===//
 
 void SILLinkerVisitor::deserializeAndPushToWorklist(SILFunction *F) {
+  PrettyStackTraceSILFunction trace("deserializing", F);
+
   ASSERT(F->isExternalDeclaration());
 
   LLVM_DEBUG(llvm::dbgs() << "Imported function: "
@@ -108,7 +110,7 @@ void SILLinkerVisitor::maybeAddFunctionToWorklist(
   // an existing function with a wrong linkage, e.g. using `@_cdecl`.
   if(!(callerSerializedKind == IsNotSerialized ||
             F->hasValidLinkageForFragileRef(callerSerializedKind) ||
-            hasSharedVisibility(linkage) || F->isExternForwardDeclaration())) {
+            hasSharedVisibility(linkage))) {
     StringRef name = "a serialized function";
     llvm::SmallVector<char> scratch;
 
@@ -142,7 +144,7 @@ void SILLinkerVisitor::maybeAddFunctionToWorklist(
       Worklist.push_back(F);
     }
 
-    if (F->markedAsAlwaysEmitIntoClient()) {
+    if (F->isAlwaysEmitIntoClient()) {
       // For @_alwaysEmitIntoClient functions, we need to lookup its
       // differentiability witness and, if present, ask SILLoader to obtain its
       // definition. Otherwise, a linker error would occur due to undefined
@@ -175,7 +177,7 @@ void SILLinkerVisitor::maybeAddFunctionToWorklist(
   // So try deserializing HiddenExternal functions too.
   if (linkage == SILLinkage::HiddenExternal) {
     deserializeAndPushToWorklist(F);
-    if (!F->markedAsAlwaysEmitIntoClient())
+    if (!F->isAlwaysEmitIntoClient())
       return;
     // For @_alwaysEmitIntoClient functions, we need to lookup its
     // differentiability witness and, if present, ask SILLoader to obtain its
@@ -209,8 +211,9 @@ bool SILLinkerVisitor::processFunction(SILFunction *F) {
   return Changed;
 }
 
-bool SILLinkerVisitor::processConformance(ProtocolConformanceRef conformanceRef) {
-  visitProtocolConformance(conformanceRef, false);
+bool SILLinkerVisitor::processConformance(ProtocolConformanceRef conformanceRef,
+                                          bool referencedFromInitExistential) {
+  visitProtocolConformance(conformanceRef, referencedFromInitExistential);
   process();
   return Changed;
 }
@@ -333,7 +336,7 @@ void SILLinkerVisitor::visitProtocolConformance(
     // If the module is at or past the Lowered stage, then we can't do any
     // further deserialization, since pre-IRGen SIL lowering changes the types
     // of definitions to make them incompatible with canonical serialized SIL.
-    if (Mod.getStage() == SILStage::Lowered)
+    if (Mod.haveFunctionTypesBeenRewritten())
       return;
   
     WT = Mod.getSILLoader()->lookupWitnessTable(WT);
@@ -429,33 +432,41 @@ void SILLinkerVisitor::visitApplySubstitutions(SubstitutionMap subs) {
   }
 }
 
+/// Force-deserialize the witness tables for an existential's conformances.
+///
+/// A normal embedded conformance is shared and emitted lazily into the module
+/// that forms the existential, so without this the importer references a witness
+/// table no module defines, an undefined symbol at link. `init_existential_value`
+/// has no visitor: the linker runs after AddressLowering, which has already
+/// lowered it to `init_existential_addr`.
+///
+/// TODO: a two-step scheme (declare here, deserialize at the witness_method use)
+/// would be lazier, but risks visiting witness_method before this instruction.
+void SILLinkerVisitor::linkInExistentialConformances(
+    ArrayRef<ProtocolConformanceRef> conformances) {
+  for (ProtocolConformanceRef C : conformances) {
+    visitProtocolConformance(C, /*referencedFromInitExistential=*/true);
+  }
+}
+
 void SILLinkerVisitor::visitInitExistentialAddrInst(
     InitExistentialAddrInst *IEI) {
-  // Link in all protocol conformances that this touches.
-  //
-  // TODO: There might be a two step solution where the init_existential_inst
-  // causes the witness table to be brought in as a declaration and then the
-  // protocol method inst causes the actual deserialization. For now we are
-  // not going to be smart about this to enable avoiding any issues with
-  // visiting the open_existential_addr/witness_method before the
-  // init_existential_inst.
-  for (ProtocolConformanceRef C : IEI->getConformances()) {
-    visitProtocolConformance(C, true);
-  }
+  linkInExistentialConformances(IEI->getConformances());
 }
 
 void SILLinkerVisitor::visitInitExistentialRefInst(
     InitExistentialRefInst *IERI) {
-  // Link in all protocol conformances that this touches.
-  //
-  // TODO: There might be a two step solution where the init_existential_inst
-  // causes the witness table to be brought in as a declaration and then the
-  // protocol method inst causes the actual deserialization. For now we are
-  // not going to be smart about this to enable avoiding any issues with
-  // visiting the protocol_method before the init_existential_inst.
-  for (ProtocolConformanceRef C : IERI->getConformances()) {
-    visitProtocolConformance(C, true);
-  }
+  linkInExistentialConformances(IERI->getConformances());
+}
+
+void SILLinkerVisitor::visitAllocExistentialBoxInst(
+    AllocExistentialBoxInst *AEBI) {
+  linkInExistentialConformances(AEBI->getConformances());
+}
+
+void SILLinkerVisitor::visitInitExistentialMetatypeInst(
+    InitExistentialMetatypeInst *IEMI) {
+  linkInExistentialConformances(IEMI->getConformances());
 }
 
 void SILLinkerVisitor::visitBuiltinInst(BuiltinInst *bi) {
@@ -484,7 +495,7 @@ void SILLinkerVisitor::visitAllocRefDynamicInst(AllocRefDynamicInst *ARI) {
     return;
 
   // Grab the class decl from the alloc ref inst.
-  ClassDecl *D = ARI->getType().getClassOrBoundGenericClass();
+  ClassDecl *D = ARI->getType().getClassDecl();
   if (!D)
     return;
 
@@ -496,7 +507,7 @@ void SILLinkerVisitor::visitAllocRefInst(AllocRefInst *ARI) {
     return;
 
   // Grab the class decl from the alloc ref inst.
-  ClassDecl *D = ARI->getType().getClassOrBoundGenericClass();
+  ClassDecl *D = ARI->getType().getClassDecl();
   if (!D)
     return;
 
@@ -508,7 +519,7 @@ void SILLinkerVisitor::visitMetatypeInst(MetatypeInst *MI) {
     return;
 
   CanType instTy = MI->getType().castTo<MetatypeType>().getInstanceType();
-  ClassDecl *C = instTy.getClassOrBoundGenericClass();
+  ClassDecl *C = instTy.getClassDecl();
   if (!C)
     return;
 
@@ -519,10 +530,17 @@ void SILLinkerVisitor::visitGlobalAddrInst(GlobalAddrInst *GAI) {
   if (!Mod.getOptions().EmbeddedSwift)
     return;
 
-  // In Embedded Swift, we want to actually link globals from other modules too,
-  // so strip "external" from the linkage.
+  // In Embedded Swift, globals from other modules are normally materialized
+  // as definitions in the importing module (linkonce_odr at IRGen time), so
+  // strip "external" from their linkage. The exception is the Interface code
+  // generation model: those globals have a unique strong definition in their
+  // defining module, and the importer must reference them externally.
   SILGlobalVariable *G = GAI->getReferencedGlobal();
-  G->setLinkage(stripExternalFromLinkage(G->getLinkage()));
+  if (auto cgModel = G->codeGenerationModel())
+    if (*cgModel == CodeGenerationModel::Interface)
+      return;
+  if (G->isDefinition())
+    G->setLinkage(stripExternalFromLinkage(G->getLinkage()));
 }
 
 //===----------------------------------------------------------------------===//

@@ -139,11 +139,11 @@ findExpandableTernaryExpression(const ResolvedRangeInfo &Info) {
   if (Info.ContainedNodes.size() != 1)
     return nullptr;
 
-  if (auto D = Info.ContainedNodes[0].dyn_cast<Decl *>())
+  if (auto D = dyn_cast<Decl *>(Info.ContainedNodes[0]))
     if (auto Binding = dyn_cast<PatternBindingDecl>(D))
       return std::make_unique<ExpandableBindingTernaryExprInfo>(Binding);
 
-  if (auto E = Info.ContainedNodes[0].dyn_cast<Expr *>())
+  if (auto E = dyn_cast<Expr *>(Info.ContainedNodes[0]))
     if (auto Assign = dyn_cast<AssignExpr>(E))
       return std::make_unique<ExpandableAssignTernaryExprInfo>(Assign);
 

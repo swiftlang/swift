@@ -1,6 +1,4 @@
-// RUN: %target-typecheck-verify-swift -enable-experimental-feature InlineArrayTypeSugar -disable-availability-checking
-
-// REQUIRES: swift_feature_InlineArrayTypeSugar
+// RUN: %target-typecheck-verify-swift -target %target-swift-6.2-abi-triple
 
 let _: [3 of Int]
 let _ = [3 of Int](repeating: 0)
@@ -92,16 +90,36 @@ let _ = S<[_?of 3]>()
 // expected-error@-2 {{could not infer type for placeholder}}
 let _ = S<[_! of 3]>()
 // expected-error@-1 {{element count must precede inline array element type}}
-// expected-warning@-2 {{using '!' here is deprecated; this is an error in the Swift 5 language mode}}
+// expected-error@-2 {{using '!' is not allowed here}}
 // expected-note@-3 {{use '?' instead}}
 // expected-error@-4 {{could not infer type for placeholder}}
 let _ = S<[_!of 3]>()
 // expected-error@-1 {{element count must precede inline array element type}}
-// expected-warning@-2 {{using '!' here is deprecated; this is an error in the Swift 5 language mode}}
+// expected-error@-2 {{using '!' is not allowed here}}
 // expected-note@-3 {{use '?' instead}}
 // expected-error@-4 {{could not infer type for placeholder}}
 let _ = S<[Int?of 3]>()
 // expected-error@-1 {{element count must precede inline array element type}}
+
+func testEnumElementPattern(_ x: Any) {
+  // FIXME: The diagnostic should only be emitted once.
+  enum E<T> { case x }
+  switch x {
+  case E<[Int of 3]>.x: ()
+    // expected-error@-1 2{{element count must precede inline array element type}}
+  default: ()
+  }
+  if case E<[Int of 3]>.x = x {}
+  // expected-error@-1 2{{element count must precede inline array element type}}
+  _ = {
+    switch x {
+      // FIXME: This should only be emitted once.
+    case E<[Int of 3]>.x: ()
+      // expected-error@-1 2{{element count must precede inline array element type}}
+    default: ()
+    }
+  }
+}
 
 func testEllipsis(_ of: Int) {
   // Make sure this isn't parsed as '<variadic-type> of <missing type>'

@@ -25,6 +25,8 @@
 #include "swift/AST/ASTScope.h"
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
+#include "swift/AST/Attr.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DiagnosticSuppression.h"
 #include "swift/AST/DiagnosticsSema.h"
@@ -37,7 +39,6 @@
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Range.h"
-#include "swift/Basic/STLExtras.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
 #include "swift/Basic/TopCollection.h"
@@ -46,9 +47,6 @@
 #include "swift/Sema/IDETypeChecking.h"
 #include "swift/Subsystems.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/PointerUnion.h"
-#include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Debug.h"
@@ -126,7 +124,7 @@ namespace {
       // The ASTWalker doesn't walk the case body variables, contextualize them
       // ourselves.
       if (auto *CS = dyn_cast<CaseStmt>(S)) {
-        for (auto *CaseVar : CS->getCaseBodyVariablesOrEmptyArray())
+        for (auto *CaseVar : CS->getCaseBodyVariables())
           CaseVar->setDeclContext(ParentDC);
       }
       // A few statements store DeclContexts, update them.
@@ -136,6 +134,13 @@ namespace {
         CS->setDeclContext(ParentDC);
       if (auto *FS = dyn_cast<FallthroughStmt>(S))
         FS->setDeclContext(ParentDC);
+      if (auto *FES = dyn_cast<ForEachStmt>(S)) {
+        FES->setDeclContext(ParentDC);
+        // Make sure the desugared `while` statement is computed such that
+        // we contextualize it, and to ensure it's present for other subsequent
+        // type-checker walks.
+        FES->getDesugaredStmt();
+      }
 
       return Action::Continue(S);
     }
@@ -152,7 +157,7 @@ namespace {
 
       // Auxiliary decls need to have their contexts adjusted too.
       if (auto *VD = dyn_cast<VarDecl>(D)) {
-        VD->visitAuxiliaryDecls([&](VarDecl *D) {
+        VD->visitAuxiliaryVars(/*forNameLookup*/ false, [&](VarDecl *D) {
           D->setDeclContext(ParentDC);
         });
       }
@@ -266,6 +271,12 @@ namespace {
       return MacroWalking::Arguments;
     }
 
+    LazyInitializerWalking getLazyInitializerWalkingBehavior() override {
+      // Lazy initializers get discriminators assigned after
+      // re-contextualization, so we should only walk the accessor.
+      return LazyInitializerWalking::InAccessor;
+    }
+
     PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
       // Autoclosures need to be numbered and potentially reparented.
       // Reparenting is required with:
@@ -289,18 +300,19 @@ namespace {
 
       // Explicit closures start their own sequence.
       if (auto CE = dyn_cast<ClosureExpr>(E)) {
-        if(CE->getRawDiscriminator() == ClosureExpr::InvalidDiscriminator)
-          CE->setDiscriminator(NextClosureDiscriminator++);
-
-        // We need to walk into closure bodies with a new sequence.
-        SetLocalDiscriminators innerVisitor;
-        if (auto params = CE->getParameters()) {
-          for (auto *param : *params) {
-            innerVisitor.setLocalDiscriminator(param);
+        if (CE->getRawDiscriminator() == ClosureExpr::InvalidDiscriminator) {
+          // We have a debug mode where we give every closure the same
+          // discriminator to ensure SILGen catches them.
+          auto &ctx = CE->getASTContext();
+          if (ctx.LangOpts.DebugDuplicateClosureDiscriminators) {
+            CE->setDiscriminator(0);
+          } else {
+            CE->setDiscriminator(NextClosureDiscriminator++);
           }
         }
-        CE->getBody()->walk(innerVisitor);
 
+        // Walk the parameter and body in a new sequence.
+        CE->assignLocalDiscriminators();
         return Action::SkipNode(E);
       }
 
@@ -314,7 +326,7 @@ namespace {
       if (auto tap = dyn_cast<TapExpr>(E)) {
         if (auto body = tap->getBody()) {
           if (!body->empty()) {
-            if (auto decl = body->getFirstElement().dyn_cast<Decl *>()) {
+            if (auto decl = dyn_cast<Decl *>(body->getFirstElement())) {
               if (auto var = dyn_cast<VarDecl>(decl))
                 if (var->getName() ==
                         var->getASTContext().Id_dollarInterpolation)
@@ -341,7 +353,7 @@ namespace {
 
     PreWalkResult<Stmt *> walkToStmtPre(Stmt *S) override {
       if (auto caseStmt = dyn_cast<CaseStmt>(S)) {
-        for (auto var : caseStmt->getCaseBodyVariablesOrEmptyArray())
+        for (auto var : caseStmt->getCaseBodyVariables())
           setLocalDiscriminator(var);
       }
       return Action::Continue(S);
@@ -403,18 +415,41 @@ namespace {
   };
 }
 
-unsigned LocalDiscriminatorsRequest::evaluate(
-    Evaluator &evaluator, DeclContext *dc
-) const {
+evaluator::SideEffect
+BodyDiscriminatorsRequest::evaluate(Evaluator &eval, DeclContext *dc) const {
+  ASTNode body;
+  if (auto *func = dyn_cast<AbstractFunctionDecl>(dc)) {
+    if (!func->isBodySkipped())
+      body = func->getBody();
+  } else if (auto *tld = dyn_cast<TopLevelCodeDecl>(dc)) {
+    body = tld->getBody();
+  }
+  if (!body)
+    return {};
+
+  auto &ctx = dc->getASTContext();
+  SetLocalDiscriminators visitor(ctx.getNextDiscriminator(dc));
+  body.walk(visitor);
+  ctx.setMaxAssignedDiscriminator(dc, visitor.maxAssignedDiscriminator());
+  return {};
+}
+
+evaluator::SideEffect
+LocalDiscriminatorsRequest::evaluate(Evaluator &eval, DeclContext *dc) const {
   ASTContext &ctx = dc->getASTContext();
+
+  // Note that we've handled the body as part of this request.
+  if (isa<AbstractFunctionDecl, TopLevelCodeDecl>(dc))
+    eval.cacheOutput(BodyDiscriminatorsRequest{dc}, {});
 
   // Autoclosures aren't their own contexts; look to the parent instead.
   if (isa<AutoClosureExpr>(dc)) {
-    return evaluateOrDefault(evaluator,
-                             LocalDiscriminatorsRequest{dc->getParent()}, 0);
+    dc->getParent()->assignLocalDiscriminators();
+    return {};
   }
 
   ASTNode node;
+  ArgumentList *args = nullptr;
   ParameterList *params = nullptr;
   ParamDecl *selfParam = nullptr;
   if (auto func = dyn_cast<AbstractFunctionDecl>(dc)) {
@@ -422,19 +457,6 @@ unsigned LocalDiscriminatorsRequest::evaluate(
       node = func->getBody();
     selfParam = func->getImplicitSelfDecl();
     params = func->getParameters();
-
-    // Accessors for lazy properties should be walked as part of the property's
-    // pattern.
-    if (auto accessor = dyn_cast<AccessorDecl>(func)) {
-      if (accessor->isImplicit() &&
-          accessor->getStorage()->getAttrs().hasAttribute<LazyAttr>()) {
-        if (auto var = dyn_cast<VarDecl>(accessor->getStorage())) {
-          if (auto binding = var->getParentPatternBinding()) {
-            node = binding;
-          }
-        }
-      }
-    }
   } else if (auto closure = dyn_cast<ClosureExpr>(dc)) {
     node = closure->getBody();
     params = closure->getParameters();
@@ -449,7 +471,7 @@ unsigned LocalDiscriminatorsRequest::evaluate(
         cast<ValueDecl>(dc->getParent()->getAsDecl()),
         defaultArgInit->getIndex());
     if (!param)
-      return 0;
+      return {};
 
     node = param->getTypeCheckedDefaultExpr();
   } else if (auto propertyWrapperInit =
@@ -465,15 +487,19 @@ unsigned LocalDiscriminatorsRequest::evaluate(
       node = initInfo.getInitFromProjectedValue();
       break;
     }
+  } else if (auto customAttrInit = dyn_cast<CustomAttributeInitializer>(dc)) {
+    args = customAttrInit->getAttribute()->getArgs();
+    // Custom attribute initializer contexts are omitted when mangling, so
+    // number their closures in the enclosing context.
+    dc = customAttrInit->getParent();
   } else {
     params = getParameterList(dc);
   }
 
-  auto startDiscriminator = ctx.getNextDiscriminator(dc);
-  if (!node && !params && !selfParam)
-    return startDiscriminator;
+  if (!node && !args && !params && !selfParam)
+    return {};
 
-  SetLocalDiscriminators visitor(startDiscriminator);
+  SetLocalDiscriminators visitor(ctx.getNextDiscriminator(dc));
 
   // Set local discriminator for the 'self' parameter.
   if (selfParam)
@@ -489,11 +515,11 @@ unsigned LocalDiscriminatorsRequest::evaluate(
   if (node)
     node.walk(visitor);
 
-  unsigned nextDiscriminator = visitor.maxAssignedDiscriminator();
-  ctx.setMaxAssignedDiscriminator(dc, nextDiscriminator);
+  if (args)
+    args->walk(visitor);
 
-  // Return the next discriminator.
-  return nextDiscriminator;
+  ctx.setMaxAssignedDiscriminator(dc, visitor.maxAssignedDiscriminator());
+  return {};
 }
 
 /// Emits an error with a fixit for the case of unnecessary cast over a
@@ -775,6 +801,17 @@ static Expr *getDeclRefProvidingExpressionForHasSymbol(Expr *E) {
   if (auto CE = dyn_cast<CoerceExpr>(E))
     return getDeclRefProvidingExpressionForHasSymbol(CE->getSubExpr());
 
+  // Strip implicit function conversions, which may be inserted to adjust the
+  // type or isolation of the reference:
+  //
+  //   if #_hasSymbol(foo as () throws -> ()) { ... }
+  //
+  if (isa<FunctionConversionExpr>(E) ||
+      isa<CovariantFunctionConversionExpr>(E) ||
+      isa<ActorIsolationErasureExpr>(E))
+    return getDeclRefProvidingExpressionForHasSymbol(
+        cast<ImplicitConversionExpr>(E)->getSubExpr());
+
   // Unwrap curry thunks which are injected into the AST to wrap some forms of
   // unapplied method references, e.g.
   //
@@ -792,6 +829,14 @@ static Expr *getDeclRefProvidingExpressionForHasSymbol(Expr *E) {
   if (auto DSCE = dyn_cast<DotSyntaxCallExpr>(E))
     return getDeclRefProvidingExpressionForHasSymbol(DSCE->getFn());
 
+  // Drill into the right hand side of a DotSyntaxBaseIgnoredExpr, which wraps
+  // an uncurried reference to an instance member, e.g.
+  //
+  //   if #_hasSymbol(SomeStruct.foo) { ... }
+  //
+  if (auto DSBIE = dyn_cast<DotSyntaxBaseIgnoredExpr>(E))
+    return getDeclRefProvidingExpressionForHasSymbol(DSBIE->getRHS());
+
   return E;
 }
 
@@ -808,6 +853,183 @@ ConcreteDeclRef TypeChecker::getReferencedDeclForHasSymbolCondition(Expr *E) {
   }
 
   return ConcreteDeclRef();
+}
+
+/// Builds the dedented replacement text for the body of an `if` statement
+/// whose condition is always true, so that the body can replace the entire
+/// if statement.
+///
+/// The body content (between the open and close braces of the then branch) is
+/// extracted and each interior line is dedented by the difference between the
+/// body's leading indentation and the if statement's leading indentation. The
+/// first interior line has its leading indentation stripped entirely because
+/// the replacement text is inserted at the column where the `if` keyword
+/// originally appeared.
+static std::string buildDedentedIfBody(const SourceManager &SM,
+                                       SourceLoc ifStartLoc,
+                                       SourceLoc afterLBrace,
+                                       SourceLoc rBraceLoc) {
+  unsigned bufferID = SM.findBufferContainingLoc(ifStartLoc);
+  unsigned ifColumn = SM.getColumnInBuffer(ifStartLoc, bufferID);
+  unsigned ifIndent = ifColumn > 0 ? ifColumn - 1 : 0;
+
+  StringRef body =
+      SM.extractText(CharSourceRange(SM, afterLBrace, rBraceLoc), bufferID);
+
+  // For single-line bodies just trim the outer whitespace.
+  if (!body.contains('\n'))
+    return body.trim().str();
+
+  SmallVector<StringRef, 8> lines;
+  body.split(lines, '\n');
+
+  // `lines.front()` is the text between '{' and the first newline;
+  // `lines.back()` is the text between the final newline and '}'. Typically
+  // these are pure whitespace (code starts on a new line after '{' and '}' sits
+  // on its own line), in which case they are dropped. If either contains
+  // non-whitespace, the user placed code on the same line as a brace and we
+  // must preserve it.
+  bool firstHasContent = !lines.front().trim().empty();
+  bool lastHasContent = lines.size() > 1 && !lines.back().trim().empty();
+
+  ArrayRef<StringRef> contentLines(lines);
+  if (!firstHasContent)
+    contentLines = contentLines.drop_front();
+  if (!lastHasContent && !contentLines.empty())
+    contentLines = contentLines.drop_back();
+
+  if (contentLines.empty())
+    return "";
+  if (contentLines.size() == 1)
+    return contentLines.front().trim().str();
+
+  // Determine the body indentation from a line that wasn't adjacent to a brace,
+  // since brace-adjacent code has no meaningful leading indentation. Lines
+  // containing only whitespace are also skipped because their indentation is
+  // unreliable. Indentation is measured in characters, so mixing tabs and
+  // spaces between the if statement and its body will produce a visually
+  // misaligned result.
+  ArrayRef<StringRef> indentSource = contentLines;
+  if (firstHasContent)
+    indentSource = indentSource.drop_front();
+  if (lastHasContent && !indentSource.empty())
+    indentSource = indentSource.drop_back();
+
+  unsigned bodyIndent = 0;
+  for (StringRef line : indentSource) {
+    StringRef ltrimmed = line.ltrim();
+    if (!ltrimmed.empty()) {
+      bodyIndent = line.size() - ltrimmed.size();
+      break;
+    }
+  }
+
+  std::string result;
+  llvm::raw_string_ostream os(result);
+  for (auto it : llvm::enumerate(contentLines)) {
+    unsigned i = it.index();
+    StringRef line = it.value();
+
+    // Brace-adjacent content has no meaningful leading/trailing whitespace;
+    // for interior lines, strip up to bodyIndent characters of leading space.
+    StringRef dedented;
+    if (i == 0 && firstHasContent) {
+      dedented = line.ltrim();
+    } else {
+      unsigned leading = line.size() - line.ltrim().size();
+      dedented = line.substr(std::min(leading, bodyIndent));
+    }
+    if (i + 1 == contentLines.size() && lastHasContent)
+      dedented = dedented.rtrim();
+
+    if (i > 0)
+      os << '\n';
+    if (i > 0 && !dedented.empty())
+      os.indent(ifIndent);
+    os << dedented;
+  }
+  return result;
+}
+
+/// Adds a fix-it to the always-true diagnostic for an `if` or `guard`
+/// statement, removing the now-redundant statement. For `if`, the body of
+/// the then branch replaces the whole statement; for `guard`, the entire
+/// statement is removed (its body is unreachable). For an `else if` branch,
+/// the inner `if` is replaced with just its body braces, turning
+/// `else if X { body } [else ...]` into `else { body }` and discarding any
+/// now-unreachable trailing branches. No fix-it is offered for `while`,
+/// since removing an always-true condition would produce an unconditional
+/// infinite loop, and none is offered for a labeled `if`, since the label
+/// may be referenced by `break`/`continue` inside the body.
+static void addFixItForUnnecessaryConditionalStmt(InFlightDiagnostic &inflight,
+                                                  LabeledConditionalStmt *stmt,
+                                                  bool isElseIfBranch,
+                                                  ASTContext &ctx) {
+  auto &SM = ctx.SourceMgr;
+
+  if (auto *ifStmt = dyn_cast<IfStmt>(stmt)) {
+    if (ifStmt->getLabelInfo())
+      return;
+
+    auto *thenBrace = ifStmt->getThenStmt();
+    SourceLoc lBraceLoc = thenBrace->getLBraceLoc();
+    SourceLoc rBraceLoc = thenBrace->getRBraceLoc();
+    if (lBraceLoc.isInvalid() || rBraceLoc.isInvalid())
+      return;
+
+    if (isElseIfBranch) {
+      // Replace the inner if-stmt with just the text of its then-body
+      // (braces included). This converts `else if X { body } [else ...]`
+      // into `else { body }` and drops any unreachable trailing branches.
+      auto bodyCharRange = CharSourceRange(
+          SM, lBraceLoc, Lexer::getLocForEndOfToken(SM, rBraceLoc));
+      StringRef bodyText = SM.extractText(bodyCharRange);
+      inflight.fixItReplace(
+          SourceRange(ifStmt->getStartLoc(), ifStmt->getEndLoc()),
+          bodyText.str());
+      return;
+    }
+
+    SourceLoc afterLBrace = Lexer::getLocForEndOfToken(SM, lBraceLoc);
+    std::string replacement =
+        buildDedentedIfBody(SM, ifStmt->getStartLoc(), afterLBrace, rBraceLoc);
+    inflight.fixItReplace(
+        SourceRange(ifStmt->getStartLoc(), ifStmt->getEndLoc()), replacement);
+    return;
+  }
+
+  if (auto *guardStmt = dyn_cast<GuardStmt>(stmt)) {
+    inflight.fixItRemove(
+        SourceRange(guardStmt->getStartLoc(), guardStmt->getEndLoc()));
+    return;
+  }
+}
+
+static bool typeCheckAvailableStmtConditionElement(StmtConditionElement &elt,
+                                                   bool &isFalseable,
+                                                   DeclContext *dc) {
+  auto info = elt.getAvailability();
+  if (info->isInvalid()) {
+    isFalseable = true;
+    return false;
+  }
+
+  // Determine whether this element's `#available`/`#unavailable` query has a
+  // statically known result, but don't diagnose here — the per-element
+  // useless-availability warning is emitted by a second pass in
+  // `typeCheckConditionForStatement` so it can attach a fix-it that depends
+  // on the rest of the condition.
+  bool isConditionAlwaysTrue = false;
+  if (auto query = info->getAvailabilityQuery()) {
+    auto domain = query->getDomain();
+    if (query->isConstant() && domain.isPermanentlyAlwaysEnabled())
+      isConditionAlwaysTrue = *query->getConstantResult();
+  }
+
+  if (!isConditionAlwaysTrue)
+    isFalseable = true;
+
+  return false;
 }
 
 static bool typeCheckHasSymbolStmtConditionElement(StmtConditionElement &elt,
@@ -833,7 +1055,6 @@ static bool typeCheckHasSymbolStmtConditionElement(StmtConditionElement &elt,
 static bool typeCheckBooleanStmtConditionElement(StmtConditionElement &elt,
                                                  DeclContext *dc) {
   Expr *E = elt.getBoolean();
-  assert(!E->getType() && "the bool condition is already type checked");
   bool hadError = TypeChecker::typeCheckCondition(E, dc);
   elt.setBoolean(E);
   return hadError;
@@ -874,10 +1095,6 @@ typeCheckPatternBindingStmtConditionElement(StmtConditionElement &elt,
   // provide type information.
   auto contextualPattern = ContextualPattern::forRawPattern(pattern, dc);
   Type patternType = TypeChecker::typeCheckPattern(contextualPattern);
-  if (patternType->hasError()) {
-    typeCheckPatternFailed();
-    return true;
-  }
 
   // If the pattern didn't get a type, it's because we ran into some
   // unknown types along the way. We'll need to check the initializer.
@@ -885,8 +1102,8 @@ typeCheckPatternBindingStmtConditionElement(StmtConditionElement &elt,
   bool hadError = TypeChecker::typeCheckBinding(pattern, init, dc, patternType);
   elt.setPattern(pattern);
   elt.setInitializer(init);
-  
-  isFalsable |= pattern->isRefutablePattern();
+
+  isFalsable |= pattern->isRefutablePattern(/*allowIsPatternCoercion*/ true);
   return hadError;
 }
 
@@ -895,8 +1112,7 @@ bool TypeChecker::typeCheckStmtConditionElement(StmtConditionElement &elt,
                                                 DeclContext *dc) {
   switch (elt.getKind()) {
   case StmtConditionElement::CK_Availability:
-    isFalsable = true;
-    return false;
+    return typeCheckAvailableStmtConditionElement(elt, isFalsable, dc);
   case StmtConditionElement::CK_HasSymbol:
     isFalsable = true;
     return typeCheckHasSymbolStmtConditionElement(elt, dc);
@@ -906,28 +1122,118 @@ bool TypeChecker::typeCheckStmtConditionElement(StmtConditionElement &elt,
   case StmtConditionElement::CK_PatternBinding:
     return typeCheckPatternBindingStmtConditionElement(elt, isFalsable, dc);
   }
+  llvm_unreachable("covered switch");
+}
+
+/// If \p elt is a `#available` or `#unavailable` condition element whose
+/// query result is statically known because the queried domain is
+/// permanently always-enabled, emit the standard useless-check warning. When
+/// the element evaluates to a constant true, additionally attach a fix-it
+/// that removes just this element from the surrounding condition list,
+/// provided removing it preserves semantics: the surrounding statement must
+/// not itself be diagnosed as always-true (the whole-stmt fix-it would
+/// otherwise subsume the per-element one), and the condition must contain
+/// more than one element so removal leaves a non-empty list.
+static void diagnoseUselessAvailabilityCondition(StmtCondition cond,
+                                                 unsigned eltIndex,
+                                                 bool stmtAlwaysTrue,
+                                                 ASTContext &ctx) {
+  auto elt = cond[eltIndex];
+  auto *info = elt.getAvailability();
+  if (info->isInvalid())
+    return;
+  auto query = info->getAvailabilityQuery();
+  if (!query || !query->isConstant())
+    return;
+  auto domain = query->getDomain();
+  if (!domain.isPermanentlyAlwaysEnabled())
+    return;
+
+  bool isAlwaysTrue = *query->getConstantResult();
+  auto inflight = ctx.Diags.diagnose(
+      elt.getStartLoc(), diag::availability_query_useless_always_true, domain,
+      isAlwaysTrue);
+  inflight.highlight(elt.getSourceRange());
+
+  if (!isAlwaysTrue || stmtAlwaysTrue || cond.size() < 2)
+    return;
+
+  auto &SM = ctx.SourceMgr;
+  SourceLoc removeStart, removeEnd;
+  if (eltIndex + 1 < cond.size()) {
+    // Not the last element: remove from the start of this element up to
+    // the start of the next element, taking the trailing comma and
+    // whitespace with it.
+    removeStart = elt.getStartLoc();
+    removeEnd = cond[eltIndex + 1].getStartLoc();
+  } else {
+    // Last element: remove from one past the end of the previous element
+    // up to one past the end of this element, taking the leading comma and
+    // whitespace with it.
+    removeStart =
+        Lexer::getLocForEndOfToken(SM, cond[eltIndex - 1].getEndLoc());
+    removeEnd = Lexer::getLocForEndOfToken(SM, elt.getEndLoc());
+  }
+  if (removeStart.isInvalid() || removeEnd.isInvalid())
+    return;
+
+  inflight.fixItRemoveChars(removeStart, removeEnd);
+}
+
+/// Emits diagnostics for irrefutable condition elements.
+static void diagnoseIrrefutableConditionElement(StmtCondition cond,
+                                                unsigned eltIndex,
+                                                bool stmtAlwaysTrue,
+                                                ASTContext &ctx) {
+  switch (cond[eltIndex].getKind()) {
+  case StmtConditionElement::CK_Availability:
+    diagnoseUselessAvailabilityCondition(cond, eltIndex, stmtAlwaysTrue, ctx);
+    return;
+
+  case StmtConditionElement::CK_PatternBinding:
+  case StmtConditionElement::CK_Boolean:
+  case StmtConditionElement::CK_HasSymbol:
+    // FIXME: Diagnose other irrefutable conditions here (e.g.
+    //   `if case _ = x { ... }`).
+    return;
+  }
 }
 
 /// Type check the given 'if', 'while', or 'guard' statement condition.
 ///
 /// \param stmt The conditional statement to type-check, which will be modified
 /// in place.
+/// \param isElseIfBranch When \p stmt is the inner `if` of an `else if`
+/// branch. Affects the shape of the always-true fix-it.
 ///
 /// \returns true if an error occurred, false otherwise.
 static bool typeCheckConditionForStatement(LabeledConditionalStmt *stmt,
-                                           DeclContext *dc) {
+                                           DeclContext *dc,
+                                           bool isElseIfBranch = false) {
   bool hadError = false;
   bool hadAnyFalsable = false;
   auto cond = stmt->getCond();
+
+  // Type-check each element, keeping track of the statement's refutability.
   for (auto &elt : cond) {
     hadError |=
         TypeChecker::typeCheckStmtConditionElement(elt, hadAnyFalsable, dc);
   }
 
-  // If the binding is not refutable, and there *is* an else, reject it as
-  // unreachable.
-  if (!hadAnyFalsable && !hadError) {
-    auto &diags = dc->getASTContext().Diags;
+  auto &ctx = dc->getASTContext();
+  auto &diags = ctx.Diags;
+
+  bool diagnoseStmtAsAlwaysTrue =
+      !stmt->isImplicit() && !hadAnyFalsable && !hadError;
+
+  // Visit each element again to diagnose irrefutable elements.
+  for (auto i : indices(cond)) {
+    diagnoseIrrefutableConditionElement(cond, i, diagnoseStmtAsAlwaysTrue, ctx);
+  }
+
+  // If none of the statement's conditions can be false, diagnose.
+  // FIXME: Also diagnose if none of the statements conditions can be true.
+  if (diagnoseStmtAsAlwaysTrue) {
     Diag<> msg = diag::invalid_diagnostic;
     switch (stmt->getKind()) {
     case StmtKind::If:
@@ -942,7 +1248,8 @@ static bool typeCheckConditionForStatement(LabeledConditionalStmt *stmt,
     default:
       llvm_unreachable("unknown LabeledConditionalStmt kind");
     }
-    diags.diagnose(cond[0].getStartLoc(), msg);
+    auto inflight = diags.diagnose(cond[0].getStartLoc(), msg);
+    addFixItForUnnecessaryConditionalStmt(inflight, stmt, isElseIfBranch, ctx);
   }
 
   stmt->setCond(cond);
@@ -970,7 +1277,7 @@ bool swift::checkFallthroughStmt(FallthroughStmt *FS) {
   // decls. So if we match against the case body var decls,
   // transitively we will match all of the other case label items in
   // the fallthrough destination as well.
-  auto previousVars = previousBlock->getCaseBodyVariablesOrEmptyArray();
+  auto previousVars = previousBlock->getCaseBodyVariables();
   for (auto *expected : vars) {
     bool matched = false;
     if (!expected->hasName())
@@ -1014,9 +1321,14 @@ public:
   /// DC - This is the current DeclContext.
   DeclContext *DC;
 
-  /// Skip type checking any elements inside 'BraceStmt', also this is
-  /// propagated to ConstraintSystem.
-  bool LeaveBraceStmtBodyUnchecked = false;
+  /// The BraceStmts that should be type-checked. This should always be `All`,
+  /// unless we're lazy type-checking for e.g completion.
+  BraceStmtChecking BraceChecking = BraceStmtChecking::All;
+
+  /// Whether the next \c IfStmt to be visited is the inner `if` of an
+  /// `else if` branch. Set by \c visitIfStmt before recursing into the
+  /// statement's else clause.
+  bool VisitingElseIfBranch = false;
 
   ASTContext &getASTContext() const { return Ctx; };
 
@@ -1064,18 +1376,20 @@ public:
     auto &eval = getASTContext().evaluator;
     auto *S =
         evaluateOrDefault(eval, PreCheckReturnStmtRequest{RS, DC}, nullptr);
+    if (!S)
+      return nullptr;
 
-    // We do a cast here as it may have been turned into a FailStmt. We should
-    // return that without doing anything else.
-    RS = dyn_cast_or_null<ReturnStmt>(S);
+    // We do a cast here as we may now have a different stmt (e.g a FailStmt, or
+    // a BraceStmt for error cases). If so, recurse into the visitor.
+    RS = dyn_cast<ReturnStmt>(S);
     if (!RS)
-      return S;
+      return visit(S);
 
     auto TheFunc = AnyFunctionRef::fromDeclContext(DC);
     assert(TheFunc && "Should have bailed from pre-check if this is None");
 
     Type ResultTy = TheFunc->getBodyResultType();
-    if (!ResultTy || ResultTy->hasError())
+    if (!ResultTy)
       return nullptr;
 
     if (!RS->hasResult()) {
@@ -1085,12 +1399,32 @@ public:
       return RS;
     }
 
+    auto *accessor = TheFunc->getAccessorDecl();
+    auto *exprToCheck = RS->getResult();
+
+    if (accessor && accessor->isMutateAccessor()) {
+      auto *unsafeExpr = dyn_cast<UnsafeExpr>(exprToCheck);
+      // Check that the returned expression is a &.
+      if (isa<InOutExpr>(exprToCheck) ||
+          (unsafeExpr && isa<InOutExpr>(unsafeExpr->getSubExpr()))) {
+        ResultTy = InOutType::get(ResultTy);
+      } else {
+        getASTContext()
+            .Diags
+            .diagnose(exprToCheck->getLoc(), diag::missing_address_of_return)
+            .highlight(exprToCheck->getSourceRange());
+      }
+    }
     using namespace constraints;
-    auto target = SyntacticElementTarget::forReturn(RS, ResultTy, DC);
+    auto target =
+        SyntacticElementTarget::forReturn(RS, exprToCheck, ResultTy, DC);
     auto resultTarget = TypeChecker::typeCheckTarget(target);
     if (resultTarget) {
       RS->setResult(resultTarget->getAsExpr());
     } else {
+      // Update the expression even if type-checking failed as e.g pre-checking
+      // may have folded a sequence expr.
+      RS->setResult(target.getAsExpr());
       tryDiagnoseUnnecessaryCastOverOptionSet(getASTContext(), RS->getResult(),
                                               ResultTy);
     }
@@ -1107,8 +1441,14 @@ public:
 
     SmallVector<AnyFunctionType::Yield, 4> buffer;
     auto TheFunc = AnyFunctionRef::fromDeclContext(DC);
-    auto yieldResults = TheFunc->getBodyYieldResults(buffer);
+    // Checking yields requires proper interface type. If decl is invalid, then
+    // we already emitted diagnostics elsewhere.
+    if (auto *AFD = TheFunc->getAbstractFunctionDecl()) {
+      if (AFD->isInvalid())
+        return YS;
+    }
 
+    auto yieldResults = TheFunc->getBodyYieldResults(buffer);
     auto yieldExprs = YS->getMutableYields();
     if (yieldExprs.size() != yieldResults.size()) {
       getASTContext().Diags.diagnose(YS->getYieldLoc(), diag::bad_yield_count,
@@ -1225,6 +1565,7 @@ public:
     bool diagnosed = false;
 
     auto *outerDC = climbContextForDiscardStmt(DC);
+    auto *nominalDecl = outerDC->getParent()->getSelfNominalTypeDecl();
     AbstractFunctionDecl *fn = nullptr; // the type member we reside in.
     if (outerDC->getParent()->isTypeContext()) {
       fn = dyn_cast<AbstractFunctionDecl>(outerDC);
@@ -1259,22 +1600,46 @@ public:
     }
 
     // check the kind of type this discard statement appears within.
-    if (!diagnosed) {
-      auto *nominalDecl = fn->getDeclContext()->getSelfNominalTypeDecl();
+    if (!diagnosed && nominalDecl) {
       Type nominalType =
-          fn->mapTypeIntoContext(nominalDecl->getDeclaredInterfaceType());
+          fn->mapTypeIntoEnvironment(nominalDecl->getDeclaredInterfaceType());
 
       // must be noncopyable
-      if (!nominalType->isNoncopyable()) {
+      if (nominalType->isCopyable()) {
         ctx.Diags.diagnose(DS->getDiscardLoc(),
                            diag::discard_wrong_context_copyable);
         diagnosed = true;
 
-      // has to have a deinit or else it's pointless.
-      } else if (!nominalDecl->getValueTypeDestructor()) {
+        // has to have a deinit or else it's pointless, unless the type is
+        // ~Deinitable, where `discard self` is how a value's lifetime ends.
+      } else if (!nominalDecl->hasValueTypeDestructor() &&
+                 nominalType->isDeinitable()) {
         ctx.Diags.diagnose(DS->getDiscardLoc(),
                            diag::discard_no_deinit,
                            nominalType)
+            .fixItRemove(DS->getSourceRange());
+        diagnosed = true;
+      // if the type is public and not frozen, then the method must not be
+      // inlinable.
+      //
+      // `discard self` has to know the type's stored properties in order
+      // to destroy them individually, so a body emitted
+      // into a client must not bake in a layout the defining library could
+      // change.
+      } else if (auto fragileKind = fn->getFragileFunctionKind();
+                 !nominalDecl->getAttrs().hasAttribute<FrozenAttr>()
+                 && fragileKind != FragileFunctionKind{FragileFunctionKind::None}
+                 && fn->getResilienceExpansion() ==
+                        ResilienceExpansion::Minimal) {
+        ctx.Diags.diagnose(DS->getDiscardLoc(),
+                           // Code in ABI stable SDKs has already used the `@inlinable`
+                           // attribute on functions using `discard self`.
+                           // Phase this in as a warning until those APIs
+                           // can be updated.
+                           fragileKind == FragileFunctionKind{FragileFunctionKind::Inlinable}
+                             ? diag::discard_in_inlinable_method_warning
+                             : diag::discard_in_inlinable_method,
+                           fragileKind.getSelector(), nominalType)
             .fixItRemove(DS->getSourceRange());
         diagnosed = true;
       } else {
@@ -1370,16 +1735,23 @@ public:
   }
   
   Stmt *visitIfStmt(IfStmt *IS) {
-    typeCheckConditionForStatement(IS, DC);
+    bool isElseIfBranch = VisitingElseIfBranch;
+    typeCheckConditionForStatement(IS, DC, isElseIfBranch);
 
     auto sourceFile = DC->getParentSourceFile();
     checkLabeledStmtShadowing(getASTContext(), sourceFile, IS);
 
     auto *TS = IS->getThenStmt();
-    typeCheckStmt(TS);
+    {
+      llvm::SaveAndRestore<bool> save(VisitingElseIfBranch, false);
+      typeCheckStmt(TS);
+    }
     IS->setThenStmt(TS);
 
     if (auto *ES = IS->getElseStmt()) {
+      // The immediate `else` clause forms an `else if` chain when it is itself
+      // an `IfStmt`; mark that for the inner visit.
+      llvm::SaveAndRestore<bool> save(VisitingElseIfBranch, isa<IfStmt>(ES));
       typeCheckStmt(ES);
       IS->setElseStmt(ES);
     }
@@ -1433,7 +1805,15 @@ public:
   }
   
   Stmt *visitForEachStmt(ForEachStmt *S) {
-    TypeChecker::typeCheckForEachPreamble(DC, S);
+    // If we're performing IDE inspection, we also want to skip the where
+    // clause if we're leaving the body unchecked.
+    // FIXME: This is a hack to avoid cycles through NamingPatternRequest when
+    // doing lazy type-checking, we ought to fix the request to be granular in
+    // the type-checking work it kicks.
+    bool skipWhere = (BraceChecking != BraceStmtChecking::All) &&
+      Ctx.SourceMgr.hasIDEInspectionTargetBuffer();
+
+    TypeChecker::typeCheckForEachPreamble(DC, S, skipWhere);
 
     // Type-check the body of the loop.
     auto sourceFile = DC->getParentSourceFile();
@@ -1445,6 +1825,8 @@ public:
 
     return S;
   }
+
+  Stmt *visitOpaqueStmt(OpaqueStmt *S) { return S; }
 
   Stmt *visitBreakStmt(BreakStmt *S) {
     // Force the target to be computed in case it produces diagnostics.
@@ -1578,9 +1960,7 @@ public:
 
     // First pass: check all of the bindings.
     for (auto *caseBlock : make_range(casesBegin, casesEnd)) {
-      // Bind all of the pattern variables together so we can follow the
-      // "parent" pointers later on.
-      bindSwitchCasePatternVars(DC, caseBlock);
+      diagnoseCaseVarMutabilityMismatch(DC, caseBlock);
 
       auto caseLabelItemArray = caseBlock->getMutableCaseLabelItems();
       for (auto &labelItem : caseLabelItemArray) {
@@ -1597,7 +1977,7 @@ public:
       }
 
       // Setup the types of our case body var decls.
-      for (auto *expected : caseBlock->getCaseBodyVariablesOrEmptyArray()) {
+      for (auto *expected : caseBlock->getCaseBodyVariables()) {
         assert(expected->hasName());
         auto prev = expected->getParentVarDecl();
         if (prev->hasInterfaceType())
@@ -1631,10 +2011,11 @@ public:
     // Type-check the subject expression.
     Expr *subjectExpr = switchStmt->getSubjectExpr();
     auto resultTy = TypeChecker::typeCheckExpression(subjectExpr, DC);
+
     auto limitExhaustivityChecks = !resultTy;
-    if (Expr *newSubjectExpr =
-            TypeChecker::coerceToRValue(getASTContext(), subjectExpr))
-      subjectExpr = newSubjectExpr;
+    if (resultTy)
+      subjectExpr = TypeChecker::coerceToRValue(getASTContext(), subjectExpr);
+
     switchStmt->setSubjectExpr(subjectExpr);
     Type subjectType = switchStmt->getSubjectExpr()->getType();
 
@@ -1666,11 +2047,19 @@ public:
     auto sourceFile = DC->getParentSourceFile();
     checkLabeledStmtShadowing(getASTContext(), sourceFile, S);
 
-    // Type-check the 'do' body.  Type failures in here will generally
-    // not cause type failures in the 'catch' clauses.
-    Stmt *newBody = S->getBody();
-    typeCheckStmt(newBody);
-    S->setBody(newBody);
+    {
+      // If we have do-catch body checking enabled, make sure we visit the
+      // BraceStmt.
+      std::optional<llvm::SaveAndRestore<BraceStmtChecking>> braceChecking;
+      if (BraceChecking == BraceStmtChecking::OnlyDoCatchBody)
+        braceChecking.emplace(BraceChecking, BraceStmtChecking::All);
+
+      // Type-check the 'do' body.  Type failures in here will generally
+      // not cause type failures in the 'catch' clauses.
+      Stmt *newBody = S->getBody();
+      typeCheckStmt(newBody);
+      S->setBody(newBody);
+    }
 
     // Do-catch statements always limit exhaustivity checks.
     bool limitExhaustivityChecks = true;
@@ -1706,16 +2095,31 @@ Stmt *PreCheckReturnStmtRequest::evaluate(Evaluator &evaluator, ReturnStmt *RS,
   auto &ctx = DC->getASTContext();
   auto fn = AnyFunctionRef::fromDeclContext(DC);
 
+  auto errorResult = [&]() -> Stmt * {
+    // We don't need any recovery if there's no result, just bail.
+    if (!RS->hasResult())
+      return nullptr;
+
+    // If we have a result, make sure it's preserved, insert an implicit brace
+    // with a wrapping error expression. This ensures we can still do semantic
+    // functionality, and avoids downstream crashes where we expect the
+    // expression to have been type-checked.
+    auto *result = RS->getResult();
+    RS->setResult(nullptr);
+    auto *err = new (ctx) ErrorExpr(result->getSourceRange(), Type(), result);
+    return BraceStmt::createImplicit(ctx, {err});
+  };
+
   // Not valid outside of a function.
   if (!fn) {
     ctx.Diags.diagnose(RS->getReturnLoc(), diag::return_invalid_outside_func);
-    return nullptr;
+    return errorResult();
   }
 
   // If the return is in a defer, then it isn't valid either.
   if (isDefer(DC)) {
     ctx.Diags.diagnose(RS->getReturnLoc(), diag::jump_out_of_defer, "return");
-    return nullptr;
+    return errorResult();
   }
 
   // The rest of the checks only concern return statements with results.
@@ -1736,8 +2140,7 @@ Stmt *PreCheckReturnStmtRequest::evaluate(Evaluator &evaluator, ReturnStmt *RS,
     if (!nilExpr) {
       ctx.Diags.diagnose(RS->getReturnLoc(), diag::return_init_non_nil)
           .highlight(E->getSourceRange());
-      RS->setResult(nullptr);
-      return RS;
+      return errorResult();
     }
 
     // "return nil" is only permitted in a failable initializer.
@@ -1747,8 +2150,7 @@ Stmt *PreCheckReturnStmtRequest::evaluate(Evaluator &evaluator, ReturnStmt *RS,
       ctx.Diags
           .diagnose(ctor->getLoc(), diag::make_init_failable, ctor)
           .fixItInsertAfter(ctor->getLoc(), "?");
-      RS->setResult(nullptr);
-      return RS;
+      return errorResult();
     }
 
     // Replace the "return nil" with a new 'fail' statement.
@@ -1758,270 +2160,9 @@ Stmt *PreCheckReturnStmtRequest::evaluate(Evaluator &evaluator, ReturnStmt *RS,
   return RS;
 }
 
-static bool isDiscardableType(Type type) {
-  // If type is `(_: repeat ...)`, it can be discardable.
-  if (auto *tuple = type->getAs<TupleType>()) {
-    if (constraints::isSingleUnlabeledPackExpansionTuple(tuple)) {
-      type = tuple->getElementType(0);
-    }
-  }
-
-  if (auto *expansion = type->getAs<PackExpansionType>())
-    return isDiscardableType(expansion->getPatternType());
-
-  return (type->hasError() ||
-          type->isUninhabited() ||
-          type->lookThroughAllOptionalTypes()->isVoid());
-}
-
-static void diagnoseIgnoredLiteral(ASTContext &Ctx, LiteralExpr *LE) {
-  Ctx.Diags.diagnose(LE->getLoc(), diag::expression_unused_literal,
-                     LE->getLiteralKindDescription())
-    .highlight(LE->getSourceRange());
-}
-
-void TypeChecker::checkIgnoredExpr(Expr *E) {
-  // Skip checking if there is no type, which presumably means there was a
-  // type error.
-  if (!E->getType()) {
-    return;
-  }
-
-  // Complain about l-values that are neither loaded nor stored.
-  auto &Context = E->getType()->getASTContext();
-  auto &DE = Context.Diags;
-  if (E->getType()->hasLValueType()) {
-    // This must stay in sync with diag::expression_unused_lvalue.
-    enum {
-        SK_Variable = 0,
-        SK_Property,
-        SK_Subscript
-    } storageKind = SK_Variable;
-    if (auto declRef = E->getReferencedDecl()) {
-      auto decl = declRef.getDecl();
-      if (isa<SubscriptDecl>(decl))
-        storageKind = SK_Subscript;
-      else if (decl->getDeclContext()->isTypeContext())
-        storageKind = SK_Property;
-    }
-    DE.diagnose(E->getLoc(), diag::expression_unused_lvalue, storageKind)
-      .highlight(E->getSourceRange());
-    return;
-  }
-
-  // Stash the type of the original expression for display: the precise
-  // expression we're looking for might have an intermediary, non-user-facing
-  // type, such as an opened archetype.
-  const Type TypeForDiag = E->getType();
-
-  // Drill through expressions we don't care about.
-  auto valueE = E;
-  while (1) {
-    valueE = valueE->getValueProvidingExpr();
-    
-    if (auto *OEE = dyn_cast<OpenExistentialExpr>(valueE))
-      valueE = OEE->getSubExpr();
-    else if (auto *CRCE = dyn_cast<CovariantReturnConversionExpr>(valueE))
-      valueE = CRCE->getSubExpr();
-    else if (auto *EE = dyn_cast<ErasureExpr>(valueE))
-      valueE = EE->getSubExpr();
-    else if (auto *BOE = dyn_cast<BindOptionalExpr>(valueE))
-      valueE = BOE->getSubExpr();
-    else {
-      // If we have an OptionalEvaluationExpr at the top level, then someone is
-      // "optional chaining" and ignoring the result. Keep drilling if it
-      // doesn't make sense to ignore it.
-      if (auto *OEE = dyn_cast<OptionalEvaluationExpr>(valueE)) {
-        if (auto *IIO = dyn_cast<InjectIntoOptionalExpr>(OEE->getSubExpr())) {
-          valueE = IIO->getSubExpr();
-        } else if (auto *C = dyn_cast<CallExpr>(OEE->getSubExpr())) {
-          valueE = C;
-        } else if (auto *OE =
-                       dyn_cast<OpenExistentialExpr>(OEE->getSubExpr())) {
-          valueE = OE;
-        } else {
-          break;
-        }
-      } else {
-        break;
-      }
-    }
-  }
-
-  // Check for macro expressions whose macros are marked as
-  // @discardableResult.
-  if (auto expansion = dyn_cast<MacroExpansionExpr>(valueE)) {
-    if (auto macro = expansion->getMacroRef().getDecl()) {
-      if (macro->getAttrs().hasAttribute<DiscardableResultAttr>()) {
-        return;
-      }
-    }
-  }
-
-  // Complain about functions that aren't called.
-  // TODO: What about tuples which contain functions by-value that are
-  // dead?
-  if (valueE->getType()->is<AnyFunctionType>()) {
-    bool isDiscardable = false;
-
-    // The called function could be wrapped inside a `dot_syntax_call_expr`
-    // node, for example:
-    //
-    // class Bar {
-    //   @discardableResult
-    //   func foo() -> Int { return 0 }
-    //
-    //   func baz() {
-    //     self.foo
-    //     foo
-    //   }
-    // }
-    //
-    // So look through the DSCE and get the function being called.
-    auto expr = isa<DotSyntaxCallExpr>(valueE)
-                    ? cast<DotSyntaxCallExpr>(valueE)->getFn()
-                    : valueE;
-
-    if (auto *Fn = dyn_cast<ApplyExpr>(expr)) {
-      if (auto *calledValue = Fn->getCalledValue()) {
-        if (auto *FD = dyn_cast<AbstractFunctionDecl>(calledValue)) {
-          if (FD->getAttrs().hasAttribute<DiscardableResultAttr>()) {
-            isDiscardable = true;
-          }
-        }
-      }
-    }
-
-    if (!isDiscardable) {
-      DE.diagnose(E->getLoc(), diag::expression_unused_function)
-          .highlight(E->getSourceRange());
-      return;
-    }
-  }
-
-  // If the result of this expression is of type "Never" or "()"
-  // (the latter potentially wrapped in optionals) then it is
-  // safe to ignore.
-  if (isDiscardableType(valueE->getType()))
-    return;
-  
-  // Complain about '#selector'.
-  if (auto *ObjCSE = dyn_cast<ObjCSelectorExpr>(valueE)) {
-    DE.diagnose(ObjCSE->getLoc(), diag::expression_unused_selector_result)
-      .highlight(E->getSourceRange());
-    return;
-  }
-
-  // Complain about '#keyPath'.
-  if (isa<KeyPathExpr>(valueE)) {
-    DE.diagnose(valueE->getLoc(), diag::expression_unused_keypath_result)
-      .highlight(E->getSourceRange());
-    return;
-  }
-    
-  // Always complain about 'try?'.
-  if (auto *OTE = dyn_cast<OptionalTryExpr>(valueE)) {
-    DE.diagnose(OTE->getTryLoc(), diag::expression_unused_optional_try)
-      .highlight(E->getSourceRange());
-    return;
-  }
-
-  if (auto *LE = dyn_cast<LiteralExpr>(valueE)) {
-    diagnoseIgnoredLiteral(Context, LE);
-    return;
-  }
-
-  // Check if we have a call to a function not marked with
-  // '@discardableResult'.
-  if (auto call = dyn_cast<ApplyExpr>(valueE)) {
-    // Dig through all levels of calls.
-    Expr *fn = call->getFn();
-    while (true) {
-      fn = fn->getSemanticsProvidingExpr();
-      if (auto applyFn = dyn_cast<ApplyExpr>(fn)) {
-        fn = applyFn->getFn();
-      } else if (auto FVE = dyn_cast<ForceValueExpr>(fn)) {
-        fn = FVE->getSubExpr();
-      } else if (auto dotSyntaxRef = dyn_cast<DotSyntaxBaseIgnoredExpr>(fn)) {
-        fn = dotSyntaxRef->getRHS();
-      } else if (auto fnConvExpr = dyn_cast<FunctionConversionExpr>(fn)) {
-        fn = fnConvExpr->getSubExpr();
-      } else {
-        break;
-      }
-    }
-
-    // Find the callee.
-    AbstractFunctionDecl *callee = nullptr;
-    if (auto declRef = dyn_cast<DeclRefExpr>(fn))
-      callee = dyn_cast<AbstractFunctionDecl>(declRef->getDecl());
-    else if (auto ctorRef = dyn_cast<OtherConstructorDeclRefExpr>(fn))
-      callee = ctorRef->getDecl();
-    else if (auto memberRef = dyn_cast<MemberRefExpr>(fn))
-      callee = dyn_cast<AbstractFunctionDecl>(memberRef->getMember().getDecl());
-    else if (auto dynMemberRef = dyn_cast<DynamicMemberRefExpr>(fn))
-      callee = dyn_cast<AbstractFunctionDecl>(
-                 dynMemberRef->getMember().getDecl());
-    
-    // If the callee explicitly allows its result to be ignored, then don't
-    // complain.
-    if (callee && callee->getAttrs().getAttribute<DiscardableResultAttr>())
-      return;
-
-    // Otherwise, complain.  Start with more specific diagnostics.
-
-    // Diagnose unused constructor calls.
-    if (isa_and_nonnull<ConstructorDecl>(callee) && !call->isImplicit()) {
-      DE.diagnose(fn->getLoc(), diag::expression_unused_init_result,
-               callee->getDeclContext()->getDeclaredInterfaceType())
-        .highlight(call->getArgs()->getSourceRange());
-      return;
-    }
-    
-    SourceRange SR1 = call->getArgs()->getSourceRange(), SR2;
-    if (auto *BO = dyn_cast<BinaryExpr>(call)) {
-      SR1 = BO->getLHS()->getSourceRange();
-      SR2 = BO->getRHS()->getSourceRange();
-    }
-    
-    // Otherwise, produce a generic diagnostic.
-    if (callee) {
-      auto &ctx = callee->getASTContext();
-      if (callee->isImplicit()) {
-        // Translate calls to implicit functions to their user-facing names
-        if (callee->getBaseName() == ctx.Id_derived_enum_equals ||
-            callee->getBaseName() == ctx.Id_derived_struct_equals) {
-          DE.diagnose(fn->getLoc(),
-                      diag::expression_unused_result_operator_name,
-                   ctx.Id_EqualsOperator)
-            .highlight(SR1).highlight(SR2);
-          return;
-        }
-      }
-
-      auto diagID = diag::expression_unused_result_call;
-      if (callee->getName().isOperator())
-        diagID = diag::expression_unused_result_operator;
-      
-      DE.diagnose(fn->getLoc(), diagID, callee)
-        .highlight(SR1).highlight(SR2);
-    } else
-      DE.diagnose(fn->getLoc(), diag::expression_unused_result_unknown,
-                  isa<ClosureExpr>(fn), TypeForDiag)
-          .highlight(SR1)
-          .highlight(SR2);
-
-    return;
-  }
-
-  // Produce a generic diagnostic.
-  DE.diagnose(valueE->getLoc(), diag::expression_unused_result, TypeForDiag)
-      .highlight(valueE->getSourceRange());
-}
-
 void StmtChecker::typeCheckASTNode(ASTNode &node) {
   // Type check the expression
-  if (auto *E = node.dyn_cast<Expr *>()) {
+  if (auto *E = dyn_cast<Expr *>(node)) {
     auto checkMacroExpansion = [&] {
       // If we have a macro expansion expression that's been replaced with a
       // declaration, type-check that declaration.
@@ -2042,13 +2183,7 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
     auto &ctx = DC->getASTContext();
 
     TypeCheckExprOptions options = TypeCheckExprFlags::IsExprStmt;
-    bool isDiscarded =
-        (!ctx.LangOpts.Playground && !ctx.LangOpts.DebuggerSupport);
-    if (isDiscarded)
-      options |= TypeCheckExprFlags::IsDiscarded;
-
-    auto resultTy =
-        TypeChecker::typeCheckExpression(E, DC, /*contextualInfo=*/{}, options);
+    TypeChecker::typeCheckExpression(E, DC, /*contextualInfo=*/{}, options);
 
     // Check for a freestanding macro expansion that produced declarations or
     // code items.
@@ -2066,7 +2201,7 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
         ctx.Diags.diagnose(CE->getStartLoc(), diag::brace_stmt_suggest_do)
             .fixItInsert(CE->getStartLoc(), "do ");
       }
-    } else if (isDiscarded && resultTy) {
+    } else {
       TypeChecker::checkIgnoredExpr(E);
     }
 
@@ -2075,19 +2210,19 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
   }
 
   // Type check the statement.
-  if (auto *S = node.dyn_cast<Stmt *>()) {
+  if (auto *S = dyn_cast<Stmt *>(node)) {
     typeCheckStmt(S);
     node = S;
     return;
   }
 
   // Type check the declaration.
-  if (auto *D = node.dyn_cast<Decl *>()) {
+  if (auto *D = dyn_cast<Decl *>(node)) {
     TypeChecker::typeCheckDecl(D);
     return;
   }
 
-  if (auto *Cond = node.dyn_cast<StmtConditionElement *>()) {
+  if (auto *Cond = dyn_cast<StmtConditionElement *>(node)) {
     bool IsFalsable; // ignored
     TypeChecker::typeCheckStmtConditionElement(*Cond, IsFalsable, DC);
     return;
@@ -2097,14 +2232,13 @@ void StmtChecker::typeCheckASTNode(ASTNode &node) {
 }
 
 Stmt *StmtChecker::visitBraceStmt(BraceStmt *BS) {
-  if (LeaveBraceStmtBodyUnchecked)
+  if (BraceChecking != BraceStmtChecking::All)
     return BS;
 
   // Diagnose defer statement being last one in block (only if
   // BraceStmt does not start a TopLevelDecl).
   if (!BS->empty()) {
-    if (auto stmt =
-            BS->getLastElement().dyn_cast<Stmt *>()) {
+    if (auto stmt = dyn_cast<Stmt *>(BS->getLastElement())) {
       if (auto deferStmt = dyn_cast<DeferStmt>(stmt)) {
         if (!isa<TopLevelCodeDecl>(DC) ||
             cast<TopLevelCodeDecl>(DC)->getBody() != BS) {
@@ -2123,12 +2257,12 @@ Stmt *StmtChecker::visitBraceStmt(BraceStmt *BS) {
 }
 
 void TypeChecker::typeCheckASTNode(ASTNode &node, DeclContext *DC,
-                                   bool LeaveBodyUnchecked) {
+                                   BraceStmtChecking braceChecking) {
   StmtChecker stmtChecker(DC);
   // FIXME: 'ActiveLabeledStmts', etc. in StmtChecker are not
   // populated. Since they don't affect "type checking", it's doesn't cause
   // any issue for now. But it should be populated nonetheless.
-  stmtChecker.LeaveBraceStmtBodyUnchecked = LeaveBodyUnchecked;
+  stmtChecker.BraceChecking = braceChecking;
   stmtChecker.typeCheckASTNode(node);
 }
 
@@ -2148,12 +2282,35 @@ static Expr* constructCallToSuperInit(ConstructorDecl *ctor,
     r = new (Context) TryExpr(SourceLoc(), r, Type(), /*implicit=*/true);
 
   DiagnosticSuppression suppression(ctor->getASTContext().Diags);
-  auto resultTy = TypeChecker::typeCheckExpression(
-      r, ctor, /*contextualInfo=*/{}, TypeCheckExprFlags::IsDiscarded);
+  auto resultTy = TypeChecker::typeCheckExpression(r, ctor, /*contextInfo=*/{});
   if (!resultTy)
     return nullptr;
   
   return r;
+}
+
+bool TypeChecker::diagnoseForeignReferenceSuperInit(ConstructorDecl *ctor,
+                                                    SourceLoc loc,
+                                                    bool implicitlyGenerated) {
+  auto classDecl = ctor->getDeclContext()->getSelfClassDecl();
+  if (!classDecl || !classDecl->isForeignReferenceType())
+    return false;
+
+  auto &ctx = ctor->getASTContext();
+  if (!ctx.LangOpts.hasFeature(Feature::ForeignReferenceTypeSubclassing))
+    return false;
+
+  // Only a C++ constructor can construct the base subobject of this object. We
+  // don't currently support global-functions-as-initializers for the purpose
+  // of constructing a base subobject.
+  if (ctx.getClangModuleLoader()->getOriginalForeignReferenceConstructor(ctor))
+    return false;
+
+  ctx.Diags.diagnose(loc, diag::chain_foreign_reference_non_constructor_init,
+                     implicitlyGenerated, ctor,
+                     classDecl->getDeclaredInterfaceType());
+  ctor->diagnose(diag::decl_declared_here, ctor);
+  return true;
 }
 
 /// Check a super.init call.
@@ -2162,16 +2319,27 @@ static Expr* constructCallToSuperInit(ConstructorDecl *ctor,
 static bool checkSuperInit(ConstructorDecl *fromCtor,
                            ApplyExpr *apply, bool implicitlyGenerated) {
   // Make sure we are referring to a designated initializer.
-  auto otherCtorRef = dyn_cast<OtherConstructorDeclRefExpr>(
-                        apply->getSemanticFn());
-  if (!otherCtorRef)
+  auto *ctor = dyn_cast_or_null<ConstructorDecl>(
+      apply->getCalledValue(/*skipFunctionConversions=*/true));
+  if (!ctor)
     return false;
-  
-  auto ctor = otherCtorRef->getDecl();
+
   if (!ctor->isDesignatedInit()) {
+    // A Swift subclass of a C++ FRT calls the base's imported constructor.
+    // There is no designated initializer to chain to.
+    if (auto classDecl = ctor->getDeclContext()->getSelfClassDecl()) {
+      auto &ctx = fromCtor->getASTContext();
+      if (ctx.LangOpts.hasFeature(Feature::ForeignReferenceTypeSubclassing) &&
+          classDecl->isForeignReferenceType()) {
+        if (!implicitlyGenerated)
+          return false;
+        return TypeChecker::diagnoseForeignReferenceSuperInit(
+            ctor, fromCtor->getLoc(), /*implicitlyGenerated=*/true);
+      }
+    }
     if (!implicitlyGenerated) {
       auto selfTy = fromCtor->getDeclContext()->getSelfInterfaceType();
-      if (auto classTy = selfTy->getClassOrBoundGenericClass()) {
+      if (auto classTy = selfTy->getClassDecl()) {
         assert(classTy->getSuperclass());
         auto &Diags = fromCtor->getASTContext().Diags;
         Diags.diagnose(apply->getArgs()->getLoc(), diag::chain_convenience_init,
@@ -2191,7 +2359,7 @@ static bool checkSuperInit(ConstructorDecl *fromCtor,
     superclassDecl->synthesizeSemanticMembersIfNeeded(
         DeclBaseName::createConstructor());
 
-    NLOptions subOptions = NL_QualifiedDefault;
+    NLOptions subOptions = NLFlags::QualifiedDefault;
 
     SmallVector<ValueDecl *, 4> lookupResults;
     fromCtor->lookupQualified(superclassDecl,
@@ -2243,7 +2411,7 @@ static bool checkSuperInit(ConstructorDecl *fromCtor,
 }
 
 static bool isKnownEndOfConstructor(ASTNode N) {
-  auto *S = N.dyn_cast<Stmt*>();
+  auto *S = dyn_cast<Stmt *>(N);
   if (!S) return false;
 
   return isa<ReturnStmt>(S) || isa<FailStmt>(S);
@@ -2649,22 +2817,32 @@ bool TypeCheckASTNodeAtLocRequest::evaluate(
   // function, we unfortunately need to type-check everything since we need to
   // apply the solution.
   // FIXME: We ought to see if we can do better in that case.
-  if (auto *CE = DC->getInnermostClosureForCaptures()) {
-    if (CE->getBodyState() == ClosureExpr::BodyState::Parsed) {
-      swift::typeCheckASTNodeAtLoc(
-          TypeCheckASTNodeAtLocContext::declContext(CE->getParent()),
-          CE->getLoc());
+  //
+  // We don't need to do this for unattached nodes since we already would have
+  // type-checked the surrounding context, and unattached nodes cannot be
+  // typechecked via DeclContext since they aren't actually part of the AST.
+  if (!typeCheckCtx.isForUnattachedNode()) {
+    if (auto *CE = DC->getInnermostClosureForCaptures()) {
+      // Walk up to the parent-most closure.
+      while (auto *parent = dyn_cast_or_null<ClosureExpr>(CE->getParent()))
+        CE = parent;
 
-      // If the context itself is a ClosureExpr, we should have type-checked
-      // the completion expression now. If it's a nested local declaration,
-      // fall through to type-check the AST node now that we've type-checked
-      // the surrounding closure.
-      if (isa<ClosureExpr>(DC))
-        return false;
+      if (CE->getBodyState() == ClosureExpr::BodyState::Parsed) {
+        swift::typeCheckASTNodeAtLoc(
+            TypeCheckASTNodeAtLocContext::declContext(CE->getParent()),
+            CE->getLoc());
+
+        // If the context itself is a ClosureExpr, we should have type-checked
+        // the completion expression now. If it's a nested local declaration,
+        // fall through to type-check the AST node now that we've type-checked
+        // the surrounding closure.
+        if (isa<ClosureExpr>(DC))
+          return false;
+      }
     }
   }
 
-  TypeChecker::typeCheckASTNode(finder.getRef(), DC, /*LeaveBodyUnchecked=*/false);
+  TypeChecker::typeCheckASTNode(finder.getRef(), DC);
   return false;
 }
 
@@ -2690,7 +2868,7 @@ static void addImplicitReturnIfNeeded(BraceStmt *body, DeclContext *dc) {
 
   // For a constructor, we only support nil literals as the implicit result.
   if (auto *ctor = dyn_cast<ConstructorDecl>(dc)) {
-    if (auto *E = node.dyn_cast<Expr *>()) {
+    if (auto *E = dyn_cast<Expr *>(node)) {
       if (ctor->isFailable() && isa<NilLiteralExpr>(E))
         makeResult(E);
     }
@@ -2708,7 +2886,7 @@ static void addImplicitReturnIfNeeded(BraceStmt *body, DeclContext *dc) {
   }
 
   // A statement can potentially become an expression.
-  if (auto *S = node.dyn_cast<Stmt *>()) {
+  if (auto *S = dyn_cast<Stmt *>(node)) {
     if (S->mayProduceSingleValue(ctx)) {
       auto *SVE = SingleValueStmtExpr::createWithWrappedBranches(
           ctx, S, dc, /*mustBeExpr*/ false);
@@ -2717,7 +2895,7 @@ static void addImplicitReturnIfNeeded(BraceStmt *body, DeclContext *dc) {
     }
   }
 
-  if (auto *E = node.dyn_cast<Expr *>()) {
+  if (auto *E = dyn_cast<Expr *>(node)) {
     // Take any expression, except for assignments. This helps improves
     // diagnostics.
     // TODO: We probably ought to apply this to closures too, but that currently
@@ -2824,6 +3002,11 @@ static bool requiresDefinition(Decl *decl) {
       return false;
   }
 
+  // A '@specialized' declaration that names another module's declaration
+  // doesn't have a body.
+  if (SpecializedAttr::isSpecializationDeclaration(decl))
+    return false;
+
   // Declarations in SIL and module interface files don't require
   // definitions.
   auto dc = decl->getDeclContext();
@@ -2836,6 +3019,7 @@ static bool requiresDefinition(Decl *decl) {
     case SourceFileKind::Main:
     case SourceFileKind::MacroExpansion:
     case SourceFileKind::DefaultArgument:
+    case SourceFileKind::SyntheticMacro:
       break;
     }
   }
@@ -2972,17 +3156,6 @@ TypeCheckFunctionBodyRequest::evaluate(Evaluator &eval,
   return hadError ? errorBody() : body;
 }
 
-bool TypeChecker::typeCheckTapBody(TapExpr *expr, DeclContext *DC) {
-  // We intentionally use typeCheckStmt instead of typeCheckBody here
-  // because we want to contextualize TapExprs with the body they're in.
-  BraceStmt *body = expr->getBody();
-  bool HadError = StmtChecker(DC).typeCheckStmt(body);
-  if (body) {
-    expr->setBody(body);
-  }
-  return HadError;
-}
-
 void TypeChecker::typeCheckTopLevelCodeDecl(TopLevelCodeDecl *TLCD) {
   BraceStmt *Body = TLCD->getBody();
   StmtChecker(TLCD).typeCheckBody(Body);
@@ -3099,7 +3272,7 @@ areBranchesValidForSingleValueStmt(ASTContext &ctx, const Stmt *parentStmt,
       if (BS->empty())
         return false;
 
-      auto *S = BS->getLastElement().dyn_cast<Stmt *>();
+      auto *S = dyn_cast<Stmt *>(BS->getLastElement());
       if (!S)
         return false;
 
@@ -3167,6 +3340,12 @@ IsSingleValueStmtRequest::evaluate(Evaluator &eval, const Stmt *S,
     return areBranchesValidForSingleValueStmt(ctx, DCS,
                                               DCS->getBranches(scratch));
   }
+  if (auto *FS = dyn_cast<ForEachStmt>(S)) {
+    if (!ctx.LangOpts.hasFeature(Feature::ForExpressions))
+      return IsSingleValueStmtResult::unhandledStmt();
+
+    return areBranchesValidForSingleValueStmt(ctx, FS, FS->getBody());
+  }
   return IsSingleValueStmtResult::unhandledStmt();
 }
 
@@ -3206,7 +3385,8 @@ void swift::checkUnknownAttrRestrictions(
   }
 }
 
-void swift::bindSwitchCasePatternVars(DeclContext *dc, CaseStmt *caseStmt) {
+void swift::diagnoseCaseVarMutabilityMismatch(DeclContext *dc,
+                                              CaseStmt *caseStmt) {
   llvm::SmallDenseMap<Identifier, std::pair<VarDecl *, bool>, 4> latestVars;
   auto recordVar = [&](Pattern *pattern, VarDecl *var) {
     if (!var->hasName())
@@ -3216,16 +3396,10 @@ void swift::bindSwitchCasePatternVars(DeclContext *dc, CaseStmt *caseStmt) {
     // parent of this new variable.
     auto &entry = latestVars[var->getName()];
     if (entry.first) {
-      assert(!var->getParentVarDecl() ||
-             var->getParentVarDecl() == entry.first);
-      var->setParentVarDecl(entry.first);
-
       // Check for a mutability mismatch.
-      if (pattern && entry.second != var->isLet()) {
+      if (entry.second != var->isLet()) {
         // Find the original declaration.
-        auto initialCaseVarDecl = entry.first;
-        while (auto parentVar = initialCaseVarDecl->getParentVarDecl())
-          initialCaseVarDecl = parentVar;
+        auto initialCaseVarDecl = entry.first->getCanonicalVarDecl();
 
         auto diag = var->diagnose(diag::mutability_mismatch_multiple_pattern_list,
                                   var->isLet(), initialCaseVarDecl->isLet());
@@ -3236,10 +3410,10 @@ void swift::bindSwitchCasePatternVars(DeclContext *dc, CaseStmt *caseStmt) {
             if (VP->getSingleVar() == var)
               foundVP = VP;
         });
-        if (foundVP)
+        if (foundVP) {
           diag.fixItReplace(foundVP->getLoc(),
                             initialCaseVarDecl->isLet() ? "let" : "var");
-
+        }
         var->setInvalid();
         initialCaseVarDecl->setInvalid();
       }
@@ -3251,8 +3425,6 @@ void swift::bindSwitchCasePatternVars(DeclContext *dc, CaseStmt *caseStmt) {
     entry.first = var;
   };
 
-  // Wire up the parent var decls for each variable that occurs within
-  // the patterns of each case item. in source order.
   for (auto &caseItem : caseStmt->getMutableCaseLabelItems()) {
     // Resolve the pattern.
     auto *pattern = caseItem.getPattern();
@@ -3267,11 +3439,6 @@ void swift::bindSwitchCasePatternVars(DeclContext *dc, CaseStmt *caseStmt) {
     pattern->forEachVariable( [&](VarDecl *var) {
       recordVar(pattern, var);
     });
-  }
-
-  // Wire up the case body variables to the latest patterns.
-  for (auto bodyVar : caseStmt->getCaseBodyVariablesOrEmptyArray()) {
-    recordVar(nullptr, bodyVar);
   }
 }
 
@@ -3308,4 +3475,626 @@ FuncDecl *TypeChecker::getForEachIteratorNextFunction(
 
   // Fall back to AsyncIteratorProtocol.next().
   return ctx.getAsyncIteratorNext();
+}
+
+bool swift::shouldUseIterable(ASTContext &ctx, Type seqTy,
+                                       bool isAsync, SourceLoc loc,
+                                       DeclContext *dc) {
+  if (isAsync || seqTy->isExistentialType()) {
+    return false;
+  }
+
+  auto *borrowingSeqProto =
+      ctx.getProtocol(KnownProtocolKind::Iterable);
+  if (!borrowingSeqProto) {
+    return false;
+  }
+
+  // Always try to use Iterable for sequences that conform to
+  // CxxIterable when it is available.
+  if (auto cxxIterable =
+          ctx.getProtocol(KnownProtocolKind::CxxIterable)) {
+    if (auto conf = lookupConformance(seqTy, cxxIterable)) {
+      auto availability = AvailabilityContext::forLocation(loc, dc);
+      return !availability.hasUnsatisfiedRestrictionsForConformance(conf);
+    }
+  }
+
+  // Else, always prefer conformance to Sequence over Iterable when
+  // both are available.
+  if (lookupConformance(seqTy, ctx.getProtocol(KnownProtocolKind::Sequence))) {
+    return false;
+  }
+
+  // Fall back to Sequence if no conformance to Iterable is found.
+  // This ensures that we maintain Sequence as the minimal required
+  // conformance.
+  auto seqConformanceRef = lookupConformance(seqTy, borrowingSeqProto);
+  if (seqConformanceRef.isInvalid()) {
+    return false;
+  }
+
+  return true;
+}
+
+namespace {
+class DesugarForEachStmt {
+  ForEachStmt *stmt;
+  DeclContext *dc;
+  ASTContext &ctx;
+  bool isAsync;
+  bool isBorrowing = false;
+  VarDecl *makeIteratorVar = nullptr;
+  VarDecl *sequenceVar = nullptr;
+  ProtocolDecl *sequenceProto = nullptr;
+  ProtocolConformanceRef seqConformanceRef;
+  WhileStmt *innerLoop = nullptr;
+
+public:
+  DesugarForEachStmt(ForEachStmt *stmt)
+      : stmt(stmt), dc(stmt->getDeclContext()),
+        ctx(stmt->getDeclContext()->getASTContext()),
+        isAsync(stmt->getAwaitLoc().isValid()) {}
+
+  BraceStmt *operator()() {
+    auto *sequence = stmt->getSequence();
+    auto seqType = sequence->getType();
+
+    if (isa<PackExpansionExpr>(sequence))
+      return nullptr;
+
+    if (!seqType || (stmt->getWhere() && !stmt->getWhere()->getType()))
+      return nullptr;
+
+    if (seqType->hasError() || stmt->getPattern()->getType()->hasError() ||
+        (stmt->getWhere() && stmt->getWhere()->getType()->hasError()))
+      return nullptr;
+
+    isBorrowing = shouldUseIterable(ctx, seqType, isAsync,
+                                             sequence->getStartLoc(), dc);
+
+    sequenceProto =
+        isAsync ? ctx.getProtocol(KnownProtocolKind::AsyncSequence)
+                : (isBorrowing
+                       ? ctx.getProtocol(KnownProtocolKind::Iterable)
+                       : ctx.getProtocol(KnownProtocolKind::Sequence));
+    seqConformanceRef = lookupConformance(seqType, sequenceProto);
+    ASSERT(!seqConformanceRef.isInvalid() || seqType->isExistentialType());
+
+    if (!ctx.LangOpts.DisableAvailabilityChecking) {
+      auto availability =
+          AvailabilityContext::forLocation(stmt->getForLoc(), dc);
+      bool hadError = false;
+      availability.enumerateUnsatisfiedRestrictionsForConformance(
+          seqConformanceRef,
+          [&](const Decl *decl, const ProtocolDecl *proto,
+              AvailabilityRestriction restriction) {
+            hadError =
+                emitDiagnosticForUnavailableConformance(seqType, proto,
+                                                        restriction);
+            return true;
+          });
+      if (hadError)
+        return nullptr;
+    }
+
+    buildMakeIteratorVar();
+    buildOpaqueSequenceExpr();
+
+    // `buildMakeIterator` refers to the sequence binding, build it first.
+    auto *sequenceBinding = buildSequenceBinding();
+
+    SmallVector<ASTNode, 2> stmts;
+    stmts.push_back(buildMakeIterator());
+    stmts.push_back(buildWhileStmt());
+
+    // The iterator depends on the sequence binding, so it has to be destroyed
+    // before the binding's borrow ends. SILGen ends the local borrow accesses
+    // of a brace before it runs the brace's cleanups, so the iterator can't
+    // share a brace with the binding: nest it in an inner brace, which destroys
+    // the iterator when it is popped.
+    if (sequenceBinding) {
+      auto *loopBrace = BraceStmt::createImplicit(
+          ctx, stmt->getStartLoc(), stmts, stmt->getEndLoc());
+      stmts.clear();
+      stmts.push_back(sequenceBinding);
+      stmts.push_back(loopBrace);
+    }
+
+    auto *braceStmt = BraceStmt::createImplicit(ctx, stmt->getStartLoc(), stmts,
+                                                stmt->getEndLoc());
+
+    bool HadError = StmtChecker(dc).typeCheckStmt(braceStmt);
+    if (HadError)
+      return nullptr;
+
+    return braceStmt;
+  }
+
+private:
+  bool emitDiagnosticForUnavailableConformance(
+      Type seqType, const ProtocolDecl *unavailableProto,
+      AvailabilityRestriction restriction) {
+    auto loc = stmt->getForLoc();
+    auto protoDecl = seqConformanceRef.getProtocol();
+
+    llvm::SmallString<64> scratch;
+    auto diag =
+        ctx.Diags.diagnose(loc, diag::for_loop_sequence_conformance_unavailable,
+                           seqType, protoDecl,
+                           restriction.getDiagnosticDescription(scratch, ctx));
+
+    // An unavailable conformance to 'Sendable' must be downgraded to a warning
+    // since previously there may have been code silently working with this violation,
+    // and we don't want to source-break those sites.
+    bool isSendableConformance =
+        unavailableProto &&
+        unavailableProto->isSpecificProtocol(KnownProtocolKind::Sendable);
+
+    if (isSendableConformance)
+      diag.warnUntilLanguageMode(LanguageMode::v6);
+
+    // A restriction that is unavailable cannot be satisfied with a runtime
+    // availability query, so only offer a fix-it for the other restrictions.
+    if (!restriction.isUnavailable())
+      fixAvailability(loc, dc, restriction.getFixItDomainAndRange(ctx), ctx);
+
+    // Only return true if we truly emitted an error diagnostic.
+    return !isSendableConformance ||
+           ctx.LangOpts.isLanguageModeAtLeast(LanguageMode::v6);
+  }
+
+  void buildMakeIteratorVar() {
+    std::string name;
+    {
+      if (auto np = dyn_cast_or_null<NamedPattern>(stmt->getPattern()))
+        name = "$" + np->getBoundName().str().str();
+      name += "$generator";
+    }
+
+    makeIteratorVar = new (ctx) VarDecl(
+        /*isStatic=*/false, VarDecl::Introducer::Var,
+        stmt->getSequence()->getStartLoc(), ctx.getIdentifier(name), dc);
+    makeIteratorVar->setImplicit();
+
+    // Async iterators are not `Sendable`; they're only meant to be used from
+    // the isolation domain that creates them. But the `next()` method runs on
+    // the generic executor, so calling it from an actor-isolated context passes
+    // non-`Sendable` state across the isolation boundary. `next()` should
+    // inherit the isolation of the caller, but for now, use the opt out.
+    if (isAsync) {
+      auto *nonisolated =
+          NonisolatedAttr::createImplicit(ctx, NonIsolatedModifier::Unsafe);
+      makeIteratorVar->addAttribute(nonisolated);
+    }
+  }
+
+  Expr *buildNextSpanCall(DeclRefExpr *makeIteratorVarRef) {
+    // For borrowing: call nextSpan(maxCount: Int.max)
+    auto *nextSpanFn = ctx.getBorrowingIteratorNextSpan();
+    auto associatedType =
+        sequenceProto->getAssociatedType(ctx.Id_BorrowingIterator);
+    auto typeWitness = seqConformanceRef.getTypeWitness(associatedType);
+    auto iteratorConformanceRef = lookupConformance(
+        typeWitness, cast<ProtocolDecl>(nextSpanFn->getDeclContext()));
+    auto nextSpanWitness =
+        iteratorConformanceRef.getWitnessByName(nextSpanFn->getName());
+    auto *nextSpanRef = new (ctx)
+        MemberRefExpr(makeIteratorVarRef, stmt->getForLoc(), nextSpanWitness,
+                      DeclNameLoc(stmt->getForLoc()), /*implicit=*/true);
+
+    // Build Int.max as an unresolved member reference
+    auto *intRef = TypeExpr::createImplicit(ctx.getIntType(), ctx);
+    auto *maxRef = UnresolvedDotExpr::createImplicit(ctx, intRef, ctx.Id_max);
+
+    // Create argument: maxCount: Int.max
+    auto *args =
+        ArgumentList::forImplicitSingle(ctx, ctx.Id_maxCount, maxRef);
+
+    return CallExpr::createImplicit(ctx, nextSpanRef, args);
+  }
+
+  Expr *buildNextCall() {
+    // The result type of `.makeIterator()` is used to form a call to
+    // `.next()/.nextSpan()`.
+    // `next()` is called on each iteration of the loop.
+    // `nextSpan()` returns a span. For more details, see
+    // https://github.com/airspeedswift/swift-evolution/blob/61c3640ea04c4fc3b74de2a1f43cad61647c8786/proposals/NNNN-borrowing-sequence.md?plain=1#L114.
+    // FIXME: update above link
+    auto *makeIteratorVarRef =
+        new (ctx) DeclRefExpr(makeIteratorVar, DeclNameLoc(stmt->getForLoc()),
+                              /*Implicit=*/true);
+
+    if (isBorrowing) {
+      return buildNextSpanCall(makeIteratorVarRef);
+    }
+
+    // Regular (non-borrowing): call next()
+    FuncDecl *nextFn = TypeChecker::getForEachIteratorNextFunction(
+        dc, stmt->getForLoc(), isAsync);
+    TinyPtrVector<Identifier> labels;
+    if (nextFn && nextFn->getParameters()->size() == 1)
+      labels.push_back(ctx.Id_isolation);
+
+    ConcreteDeclRef nextWitness;
+    if (stmt->getSequence()->getType()->isExistentialType()) {
+      nextWitness = ConcreteDeclRef(nextFn);
+    } else if (nextFn) {
+      auto iteratorId = isAsync ? ctx.Id_AsyncIterator : ctx.Id_Iterator;
+      auto associatedType = sequenceProto->getAssociatedType(iteratorId);
+      auto typeWitness = seqConformanceRef.getTypeWitness(associatedType);
+      auto iteratorConformanceRef = lookupConformance(
+          typeWitness, cast<ProtocolDecl>(nextFn->getDeclContext()));
+      nextWitness = iteratorConformanceRef.getWitnessByName(nextFn->getName());
+    }
+
+    auto *nextRef = new (ctx)
+        MemberRefExpr(makeIteratorVarRef, stmt->getForLoc(), nextWitness,
+                      DeclNameLoc(stmt->getForLoc()), /*implicit=*/true);
+
+    ArgumentList *nextArgs;
+    if (nextFn && nextFn->getParameters()->size() == 1) {
+      // Debugger expressions do not resolve #isolation; see
+      // checkFunctionActorIsolation.
+      auto *func =
+          cast_or_null<AbstractFunctionDecl>(dc->getOutermostFunctionContext());
+      Expr *isolationArg;
+      if (func && func->getAttrs().hasAttribute<LLDBDebuggerFunctionAttr>())
+        isolationArg =
+            new (ctx) NilLiteralExpr(stmt->getForLoc(), /*implicit=*/true);
+      else
+        isolationArg =
+            new (ctx) CurrentContextIsolationExpr(stmt->getForLoc(), Type());
+      nextArgs = ArgumentList::createImplicit(
+          ctx, {Argument(SourceLoc(), ctx.Id_isolation, isolationArg)});
+    } else {
+      nextArgs = ArgumentList::createImplicit(ctx, {});
+    }
+
+    Expr *nextCall = CallExpr::createImplicit(ctx, nextRef, nextArgs);
+
+    // Wrap the 'next' call in 'unsafe', if the loop is async (in which case
+    // the iterator variable is nonisolated(unsafe).
+    if (isAsync &&
+        ctx.LangOpts.StrictConcurrencyLevel == StrictConcurrency::Complete) {
+      SourceLoc loc = stmt->getUnsafeLoc();
+      if (loc.isInvalid())
+        loc = stmt->getForLoc();
+      nextCall = UnsafeExpr::createImplicit(ctx, loc, nextCall);
+    }
+
+    return nextCall;
+  }
+
+  void buildOpaqueSequenceExpr() {
+    auto *sequence = stmt->getSequence();
+    auto *opaqueSeqExpr = new (ctx)
+        OpaqueValueExpr(sequence->getSourceRange(), sequence->getType());
+    stmt->setOpaqueSequenceExpr(opaqueSeqExpr);
+  }
+
+  /// Borrow the sequence in an implicit local whose scope encloses the loop.
+  PatternBindingDecl *buildSequenceBinding() {
+    // Only a borrowing iterator holds onto the sequence for the duration of
+    // the loop.
+    if (!isBorrowing)
+      return nullptr;
+
+    std::string name;
+    if (auto *np = dyn_cast_or_null<NamedPattern>(stmt->getPattern()))
+      name = "$" + np->getBoundName().str().str();
+    name += "$sequence";
+
+    sequenceVar = new (ctx) VarDecl(
+        /*isStatic=*/false, VarDecl::Introducer::Borrowing,
+        stmt->getSequence()->getStartLoc(), ctx.getIdentifier(name), dc);
+    sequenceVar->setImplicit();
+
+    Pattern *pattern = NamedPattern::createImplicit(ctx, sequenceVar);
+    return PatternBindingDecl::createImplicit(
+        ctx, StaticSpellingKind::None, pattern, stmt->getOpaqueSequenceExpr(),
+        dc);
+  }
+
+  PatternBindingDecl *buildMakeIterator() {
+    auto seqType = stmt->getSequence()->getType();
+
+    // First, let's form a call from sequence to `.makeIterator()` and save
+    // that in a special variable which is going to be used by SILGen.
+    FuncDecl *makeIterator =
+        isAsync ? ctx.getAsyncSequenceMakeAsyncIterator()
+                : (isBorrowing ? ctx.getIterableMakeBorrowingIterator()
+                               : ctx.getSequenceMakeIterator());
+
+    ConcreteDeclRef witness;
+    if (seqType->isExistentialType())
+      witness = ConcreteDeclRef(makeIterator);
+    else {
+      witness = seqConformanceRef.getWitnessByName(makeIterator->getName());
+    }
+
+    // Call `makeBorrowingIterator()` on the sequence binding when there is
+    // one, so that the iterator depends on the binding's scope.
+    Expr *base;
+    if (sequenceVar) {
+      base = new (ctx) DeclRefExpr(
+          sequenceVar, DeclNameLoc(stmt->getSequence()->getStartLoc()),
+          /*implicit=*/true);
+    } else {
+      base = stmt->getOpaqueSequenceExpr();
+    }
+
+    auto *makeIteratorRef = new (ctx)
+        MemberRefExpr(base, stmt->getForLoc(), witness,
+                      DeclNameLoc(stmt->getForLoc()), /*implicit=*/true);
+
+    Expr *makeIteratorCall =
+        CallExpr::createImplicitEmpty(ctx, makeIteratorRef);
+
+    Pattern *pattern = NamedPattern::createImplicit(ctx, makeIteratorVar);
+    auto *PB = PatternBindingDecl::createImplicit(
+        ctx, StaticSpellingKind::None, pattern, makeIteratorCall, dc);
+    return PB;
+  }
+
+  StmtCondition buildWhileCond(VarDecl *nextCallVar, Expr *nextCall) {
+    Pattern *nextCallVarPattern =
+        NamedPattern::createImplicit(ctx, nextCallVar);
+
+    // For the borrowing logic, nextCallVarPattern returns a Span so
+    // the actual condition is the isEmpty check done below.
+    // For non-borrowing, we need to wrap the result of the nextCall
+    // in an optional some pattern to check whether it contains a value.
+    if (!isBorrowing) {
+      nextCallVarPattern =
+          OptionalSomePattern::createImplicit(ctx, nextCallVarPattern);
+    }
+
+    auto PBI = ConditionalPatternBindingInfo::create(
+        ctx, SourceLoc(), nextCallVarPattern, nextCall);
+
+    auto conditionElement = StmtConditionElement(PBI);
+    SmallVector<StmtConditionElement, 2> cond;
+    cond.push_back(conditionElement);
+
+    // For borrowing iterators, add !span.isEmpty condition.
+    // To signal that there are no more elements, `nextSpan()` will return
+    // an empty span.
+    if (isBorrowing) {
+      auto *spanRef =
+          new (ctx) DeclRefExpr(nextCallVar, DeclNameLoc(), /*implicit=*/true);
+      auto *isEmptyRef =
+          UnresolvedDotExpr::createImplicit(ctx, spanRef, ctx.Id_isEmpty);
+
+      // Create !span.isEmpty as a prefix unary operator call
+      auto notOpId = ctx.getIdentifier("!");
+      auto *notOpRef = new (ctx) UnresolvedDeclRefExpr(
+          DeclNameRef(notOpId), DeclRefKind::PrefixOperator,
+          DeclNameLoc(stmt->getForLoc()));
+      auto *notOp = PrefixUnaryExpr::create(ctx, notOpRef, isEmptyRef);
+      notOp->setImplicit();
+
+      cond.push_back(StmtConditionElement(notOp));
+    }
+
+    return ctx.AllocateCopy(cond);
+  }
+
+  VarDecl *buildCountVar() {
+    auto *countVar = new (ctx) VarDecl(
+        /*isStatic=*/false, VarDecl::Introducer::Let, stmt->getForLoc(),
+        ctx.getIdentifier("$count"), dc);
+    countVar->setImplicit();
+    return countVar;
+  }
+
+  StmtCondition buildInnerWhileCond(VarDecl *countVar, VarDecl *indexVar,
+                                    Pattern *opaquePattern, Expr *element) {
+    auto *indexRef =
+        new (ctx) DeclRefExpr(indexVar, DeclNameLoc(), /*implicit=*/true);
+    auto *countVarRef =
+        new (ctx) DeclRefExpr(countVar, DeclNameLoc(), /*implicit=*/true);
+
+    auto *lessThanOp = new (ctx) UnresolvedDeclRefExpr(
+        DeclNameRef(ctx.getIdentifier("<")), DeclRefKind::BinaryOperator,
+        DeclNameLoc(stmt->getForLoc()));
+    auto *condition = BinaryExpr::create(ctx, indexRef, lessThanOp, countVarRef,
+                                         /*implicit=*/true);
+
+    auto conditionElement = StmtConditionElement(condition);
+    SmallVector<StmtConditionElement> innerWhileCond;
+    innerWhileCond.push_back(conditionElement);
+
+    auto PBI = ConditionalPatternBindingInfo::create(ctx, SourceLoc(),
+                                                     opaquePattern, element);
+    auto elementDecl = StmtConditionElement(PBI);
+    innerWhileCond.push_back(elementDecl);
+
+    return ctx.AllocateCopy(innerWhileCond);
+  }
+
+  AssignExpr *buildIndexIncrAssignment(VarDecl *indexVar) {
+    // Add $i = $i + 1 at the end of the body
+    auto *indexRefForIncr =
+        new (ctx) DeclRefExpr(indexVar, DeclNameLoc(), /*implicit=*/true);
+    auto *indexRefRHS =
+        new (ctx) DeclRefExpr(indexVar, DeclNameLoc(), /*implicit=*/true);
+    auto *oneLiteral =
+        IntegerLiteralExpr::createFromUnsigned(ctx, 1, stmt->getForLoc());
+
+    auto *plusOp = new (ctx)
+        UnresolvedDeclRefExpr(DeclNameRef(ctx.getIdentifier("+")),
+                              DeclRefKind::BinaryOperator, DeclNameLoc());
+    auto *addExpr = BinaryExpr::create(ctx, indexRefRHS, plusOp, oneLiteral,
+                                       /*implicit=*/true);
+
+    return new (ctx)
+        AssignExpr(indexRefForIncr, SourceLoc(), addExpr, /*implicit=*/true);
+  }
+
+  SmallVector<ASTNode> buildWhileBody(VarDecl *nextCallVar) {
+    SmallVector<ASTNode> bodyElements;
+
+    auto elementPattern = stmt->getPattern();
+    if (isBorrowing && elementPattern->getType()->isNoncopyable()) {
+      // We need to borrow the element to be able to use it in the loop.
+      if (auto *forVarDecl = elementPattern->getSingleVar()) {
+        forVarDecl->setIntroducer(VarDecl::Introducer::Borrowing);
+      } else if (auto *anyPattern = dyn_cast<AnyPattern>(
+                     elementPattern->getSemanticsProvidingPattern(
+                         /*lookThroughOpaque*/ true))) {
+        // This branch will no longer be needed once `_` is always borrowing.
+        anyPattern->setIsBorrowing();
+      }
+    }
+
+    auto *opaquePattern = new (ctx) OpaquePattern(elementPattern);
+    auto *nextCallVarRef = new (ctx) DeclRefExpr(
+        nextCallVar, DeclNameLoc(stmt->getForLoc()), /*Implicit=*/true);
+
+    // Either an unwrapped value returned by next, or an element of the span
+    // returned by nextSpan when dealing with BorrowingIterators.
+    Expr *element = nextCallVarRef;
+
+    Pattern *indexPattern = nullptr;
+
+    if (isBorrowing) {
+      // Bind original pattern to span[i] in inner loop.
+      auto *indexVar = new (ctx) VarDecl(
+          /*isStatic=*/false, VarDecl::Introducer::Var, stmt->getForLoc(),
+          ctx.getIdentifier("$i"), dc);
+      indexVar->setImplicit();
+      indexPattern = NamedPattern::createImplicit(ctx, indexVar);
+      auto *indexRef =
+          new (ctx) DeclRefExpr(indexVar, DeclNameLoc(), /*implicit=*/true);
+
+      // Create span[i] subscript
+      auto *indexArgs =
+          ArgumentList::forImplicitSingle(ctx, Identifier(), indexRef);
+      element = SubscriptExpr::create(ctx, nextCallVarRef, indexArgs,
+                                      ConcreteDeclRef(), /*implicit=*/true);
+    }
+
+    auto isRefutable =
+        elementPattern->isRefutablePattern(/*allowIsPatternCoercion*/ false);
+    if (!isRefutable && !isBorrowing) {
+      auto PBD = PatternBindingDecl::createImplicit(
+          ctx, StaticSpellingKind::None, opaquePattern, element, dc);
+      bodyElements.push_back(PBD);
+    }
+
+    /* For a non-borrowing ForEachStmt,
+     * for ... in ... where cond { body }
+     * becomes:
+     * while ... { if cond then body }
+     */
+    auto *whereClause = stmt->getWhere();
+
+    OpaqueStmt *opaqueForBody = new (ctx) OpaqueStmt();
+    stmt->setOpaqueBodyStmt(opaqueForBody);
+
+    if (whereClause || (isRefutable && !isBorrowing)) {
+      SmallVector<StmtConditionElement, 1> internalConditions;
+
+      if (isRefutable && !isBorrowing) {
+        auto PBI = ConditionalPatternBindingInfo::create(
+            ctx, SourceLoc(), opaquePattern, element);
+        auto conditionElement = StmtConditionElement(PBI);
+        internalConditions.push_back(conditionElement);
+      }
+
+      if (whereClause) {
+        auto *opaqueWhere = new (ctx) OpaqueValueExpr(
+            whereClause->getSourceRange(), whereClause->getType());
+        stmt->setOpaqueWhereExpr(opaqueWhere);
+        internalConditions.push_back(opaqueWhere);
+      }
+
+      bodyElements.push_back(new (ctx) IfStmt(
+          LabeledStmtInfo(), SourceLoc(), ctx.AllocateCopy(internalConditions),
+          BraceStmt::createImplicit(ctx, {opaqueForBody}), SourceLoc(), nullptr,
+          /*implicit*/ true));
+    } else {
+      bodyElements.push_back(opaqueForBody);
+    }
+
+    if (isBorrowing) {
+      // Create integer literal 0 for initial value of $i
+      auto *zeroLiteral =
+          IntegerLiteralExpr::createFromUnsigned(ctx, 0, stmt->getForLoc());
+      auto *indexInitPB = PatternBindingDecl::createImplicit(
+          ctx, StaticSpellingKind::None, indexPattern, zeroLiteral, dc);
+
+      // $count = $span.count
+      auto *countVar = buildCountVar();
+      auto *countPattern = NamedPattern::createImplicit(ctx, countVar);
+
+      auto *countRef =
+          UnresolvedDotExpr::createImplicit(ctx, nextCallVarRef, ctx.Id_count);
+      auto *countPB = PatternBindingDecl::createImplicit(
+          ctx, StaticSpellingKind::None, countPattern, countRef, dc);
+
+      auto *indexVar = indexPattern->getSingleVar();
+      ASSERT(indexVar != nullptr);
+
+      // Add $i = $i + 1 at the beginning of the body
+      bodyElements.insert(bodyElements.begin(),
+                          buildIndexIncrAssignment(indexVar));
+
+      auto *innerWhileBody =
+          BraceStmt::create(ctx, stmt->getBody()->getLBraceLoc(), bodyElements,
+                            stmt->getBody()->getRBraceLoc(),
+                            /*implicit=*/true);
+
+      innerLoop = new (ctx) WhileStmt(
+          LabeledStmtInfo(), stmt->getForLoc(),
+          /* $i < $count, case let $element = span[i]  */
+          buildInnerWhileCond(countVar, indexVar, opaquePattern, element),
+          innerWhileBody, /*implicit=*/true);
+
+      return {indexInitPB, countPB, innerLoop};
+    }
+
+    return bodyElements;
+  }
+
+  WhileStmt *buildWhileStmt() {
+    Expr *nextCall = buildNextCall();
+    auto varName = isBorrowing ? "$span" : "$element";
+    auto nextCallVar = new (ctx)
+        VarDecl(/*isStatic=*/false, VarDecl::Introducer::Let,
+                nextCall->getStartLoc(), ctx.getIdentifier(varName), dc);
+    nextCallVar->setImplicit();
+
+    auto *whileBody = BraceStmt::create(
+        ctx, stmt->getBody()->getLBraceLoc(), buildWhileBody(nextCallVar),
+        stmt->getBody()->getRBraceLoc(), /*implicit*/ true);
+
+    auto *whileStmt = new (ctx)
+        WhileStmt(LabeledStmtInfo(), stmt->getForLoc(),
+                  buildWhileCond(nextCallVar, nextCall), whileBody, true);
+
+    // Set the statement as a target for any Break or Continue statements in the
+    // ForEach.
+    stmt->setBreakTarget(whileStmt);
+
+    if (isBorrowing) {
+      ASSERT(innerLoop);
+      innerLoop->setParentForEach(stmt);
+      stmt->setContinueTarget(innerLoop);
+    } else {
+      stmt->setContinueTarget(whileStmt);
+    }
+
+    whileStmt->setParentForEach(stmt);
+
+    return whileStmt;
+  }
+};
+} // namespace
+
+BraceStmt *DesugarForEachStmtRequest::evaluate(Evaluator &evaluator,
+                                               ForEachStmt *stmt) const {
+  DesugarForEachStmt desugarForEachStmt(stmt);
+  return desugarForEachStmt();
 }

@@ -5,21 +5,20 @@
 // RUN: %target-codesign %t/a.out
 // RUN: %target-run %t/a.out | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: executable_test
 // REQUIRES: objc_interop
 
 import Foundation
 
 // CHECK-SIL-LABEL: sil hidden [noinline] @$s4test0A17NonOptionalStringyyF
-// CHECK-SIL:     [[F1:%[0-9]+]] = function_ref @returnNSString
+// CHECK-SIL:     [[F1:%[0-9]+]] = function_ref @$sSo14returnNSStringSSyFTo
 // CHECK-SIL:     apply [[F1]]()
 // CHECK-SIL-NOT: apply
 // CHECK-SIL:     switch_enum
 // CHECK-SIL:     [[F2:%[0-9]+]] = function_ref @$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF
 // CHECK-SIL:     apply [[F2]]
 // CHECK-SIL-NOT: apply
-// CHECK-SIL:     [[F3:%[0-9]+]] = function_ref @useNSString
+// CHECK-SIL:     [[F3:%[0-9]+]] = function_ref @$sSo11useNSStringyySSFTo
 // CHECK-SIL:     apply [[F3]]
 // CHECK-SIL: // end sil function '$s4test0A17NonOptionalStringyyF'
 @inline(never)
@@ -36,14 +35,14 @@ func testOptionalString(_ some: Bool) {
 }
 
 // CHECK-SIL-LABEL: sil hidden [noinline] @$s4test0a13NonOptionalToC6StringyyF
-// CHECK-SIL:     [[F1:%[0-9]+]] = function_ref @returnNSString
+// CHECK-SIL:     [[F1:%[0-9]+]] = function_ref @$sSo14returnNSStringSSyFTo
 // CHECK-SIL:     apply [[F1]]()
 // CHECK-SIL-NOT: apply
 // CHECK-SIL:     switch_enum
 // CHECK-SIL:     [[F2:%[0-9]+]] = function_ref @$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF
 // CHECK-SIL:     apply [[F2]]
 // CHECK-SIL-NOT: apply
-// CHECK-SIL:     [[F3:%[0-9]+]] = function_ref @useOptNSString
+// CHECK-SIL:     [[F3:%[0-9]+]] = function_ref @$sSo14useOptNSStringyySSSgFTo
 // CHECK-SIL:     apply [[F3]]
 // CHECK-SIL: // end sil function '$s4test0a13NonOptionalToC6StringyyF'
 @inline(never)
@@ -62,14 +61,14 @@ func testOptionalToNonOptionalString(_ some: Bool) {
 }
 
 // CHECK-SIL-LABEL: sil hidden [noinline] @$s4test0A15NonOptionalLoopyySiF
-// CHECK-SIL:     [[F1:%[0-9]+]] = function_ref @returnNSString
+// CHECK-SIL:     [[F1:%[0-9]+]] = function_ref @$sSo14returnNSStringSSyFTo
 // CHECK-SIL:     apply [[F1]]()
 // CHECK-SIL-NOT: apply
 // CHECK-SIL:     switch_enum
 // CHECK-SIL:     [[F2:%[0-9]+]] = function_ref @$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF
 // CHECK-SIL:     apply [[F2]]
 // CHECK-SIL-NOT: apply
-// CHECK-SIL:     [[F3:%[0-9]+]] = function_ref @useNSString
+// CHECK-SIL:     [[F3:%[0-9]+]] = function_ref @$sSo11useNSStringyySSFTo
 // CHECK-SIL:     apply [[F3]]
 // CHECK-SIL: // end sil function '$s4test0A15NonOptionalLoopyySiF'
 @inline(never)
@@ -96,6 +95,24 @@ func testNonOptionalNullString() {
   useNSString(returnNullNSString())
 }
 
+@inline(never)
+func testMutableString() {
+  let x = NSMutableString()
+  let s = (x as String)
+  let y = s as NSString
+  x.append("abc")
+  let z = s as NSString
+  print(s.count, y.length, z.length)
+}
+
+@inline(never)
+func testOptionalMutableString(_ x: NSMutableString?) {
+  let s = (x as String?)
+  let y = s as NSString?
+  x?.append("abc")
+  let z = s as NSString?
+  print(s!.count, y!.length, z!.length)
+}
 
 // CHECK-LABEL: testNonOptionalString
 print("testNonOptionalString:")
@@ -154,5 +171,19 @@ print("end")
 print("testNonOptionalNullString:")
 // CHECK-NEXT: <empty>
 testNonOptionalNullString()
+// CHECK-NEXT: end
+print("end")
+
+// CHECK-LABEL: testMutableString
+print("testMutableString:")
+// CHECK-NEXT: 0 0 0
+testMutableString()
+// CHECK-NEXT: end
+print("end")
+
+// CHECK-LABEL: testOptionalMutableString
+print("testOptionalMutableString:")
+// CHECK-NEXT: 0 0 0
+testOptionalMutableString(NSMutableString())
 // CHECK-NEXT: end
 print("end")

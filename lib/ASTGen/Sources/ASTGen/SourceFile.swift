@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2022-2023 Apple Inc. and the Swift project authors
+// Copyright (c) 2022-2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -13,6 +13,7 @@
 import ASTBridging
 import SwiftDiagnostics
 import SwiftIfConfig
+@_spi(ExperimentalLanguageFeatures) import SwiftWarningControl
 @_spi(ExperimentalLanguageFeatures) import SwiftParser
 import SwiftParserDiagnostics
 @_spi(Compiler) import SwiftSyntax
@@ -34,37 +35,64 @@ public struct ExportedSourceFile {
   public let syntax: Syntax
 
   /// A source location converter to convert `AbsolutePosition`s in `syntax` to line/column locations.
-  ///
-  /// Cached so we don't need to re-build the line table every time we need to convert a position.
-  public let sourceLocationConverter: SourceLocationConverter
+  public lazy var sourceLocationConverter: SourceLocationConverter = SourceLocationConverter(
+    fileName: fileName,
+    tree: syntax
+  )
 
   /// Configured regions for this source file.
   ///
   /// This is a cached value; access via configuredRegions(astContext:).
   var _configuredRegions: ConfiguredRegions? = nil
 
-  public func position(of location: BridgedSourceLoc) -> AbsolutePosition? {
+  /// Whether placeholder errors are downgraded to warnings, as recorded when
+  /// the parser diagnostics were emitted, for parsing the replacement for an
+  /// edited function body later.
+  var downgradePlaceholderErrorsToWarnings: Bool = false
+
+  /// The parser and `#if` diagnostics inside each function body or member list
+  /// that is built on demand, keyed by the body or member list, which are
+  /// emitted when it is built.
+  var heldBackDiagnostics: [SyntaxIdentifier: [HeldBackDiagnostic]] = [:]
+
+  /// The function bodies and member lists that ASTGen builds on demand.
+  let delayedRegions = DelayedRegions()
+
+  /// Warning group control regions for this source file
+  ///
+  /// This is a cached value; access via warningGroupControlRegionTree(astContext:)
+  var _warningControlRegionTree: WarningControlRegionTree? = nil
+
+  /// Configured regions for this source file assuming if it were being treated
+  /// as Embedded Swift. This is used only when we are compiling non-Embedded
+  /// Swift but diagnosing uses of constructs that aren't allowed in Embedded
+  /// Swift.
+  ///
+  /// This is a cached value; access via configuredRegionsAsEmbedded(astContext:).
+  var _configuredRegionsIfEmbedded: ConfiguredRegions? = nil
+
+  public func position(of location: SourceLoc) -> AbsolutePosition? {
     let sourceFileBaseAddress = UnsafeRawPointer(buffer.baseAddress!)
-    guard let opaqueValue = location.getOpaquePointerValue() else {
+    guard let rawAddress = location.raw else {
       return nil
     }
-    return AbsolutePosition(utf8Offset: opaqueValue - sourceFileBaseAddress)
+    return AbsolutePosition(utf8Offset: rawAddress - sourceFileBaseAddress)
   }
 
-  /// Retrieve a bridged source location for the given absolute position in
+  /// Retrieve a C++ source location for the given absolute position in
   /// this source file.
-  public func sourceLoc(at position: AbsolutePosition) -> BridgedSourceLoc {
-    BridgedSourceLoc(at: position, in: buffer)
+  public func sourceLoc(at position: AbsolutePosition) -> SourceLoc {
+    SourceLoc(at: position, in: buffer)
   }
 }
 
-extension Parser.ExperimentalFeatures {
+extension Parser.LanguageFeatures {
   init(from context: BridgedASTContext?) {
     self = []
     guard let context = context else { return }
 
     func mapFeature(_ bridged: BridgedFeature, to feature: Self) {
-      if context.langOptsHasFeature(bridged) {
+      if context.langOpts.hasFeature(bridged) {
         insert(feature)
       }
     }
@@ -77,8 +105,12 @@ extension Parser.ExperimentalFeatures {
     mapFeature(.CoroutineAccessors, to: .coroutineAccessors)
     mapFeature(.OldOwnershipOperatorSpellings, to: .oldOwnershipOperatorSpellings)
     mapFeature(.KeyPathWithMethodMembers, to: .keypathWithMethodMembers)
-    mapFeature(.InlineArrayTypeSugar, to: .inlineArrayTypeSugar)
-    mapFeature(.DefaultIsolationPerFile, to: .defaultIsolationPerFile)
+    mapFeature(.BorrowAndMutateAccessors, to: .borrowAndMutateAccessors)
+    mapFeature(.LiteralExpressions, to: .literalExpressions)
+    mapFeature(.OnceFunctions, to: .onceFunctions)
+    mapFeature(.CoroutineFunctions, to: .coroutineFunctions)
+    mapFeature(.ExtendedSpecializedAttribute, to: .extendedSpecializedAttribute)
+    mapFeature(.SingleYieldFunctions, to: .singleYieldFunctions)
   }
 }
 
@@ -113,7 +145,7 @@ public func parseSourceFile(
   var parser = Parser(
     buffer,
     swiftVersion: Parser.SwiftVersion(from: ctx),
-    experimentalFeatures: Parser.ExperimentalFeatures(from: ctx)
+    languageFeatures: Parser.LanguageFeatures(from: ctx)
   )
 
   let parsed: Syntax
@@ -130,7 +162,8 @@ public func parseSourceFile(
 
   case .declarationMacroExpansion,
       .codeItemMacroExpansion,
-      .peerMacroExpansion:
+      .peerMacroExpansion,
+      .syntheticMacro:
     if let dc, dc.isTypeContext {
       parsed = Syntax(MemberBlockItemListFileSyntax.parse(from: &parser))
     } else {
@@ -167,8 +200,7 @@ public func parseSourceFile(
       buffer: buffer,
       moduleName: moduleName,
       fileName: fileName,
-      syntax: parsed,
-      sourceLocationConverter: SourceLocationConverter(fileName: fileName, tree: parsed)
+      syntax: parsed
     )
   )
 
@@ -204,7 +236,8 @@ public func emitParserDiagnostics(
   diagEnginePtr: UnsafeMutableRawPointer,
   sourceFilePtr: UnsafeMutablePointer<UInt8>,
   emitOnlyErrors: CInt,
-  downgradePlaceholderErrorsToWarnings: CInt
+  downgradePlaceholderErrorsToWarnings: CInt,
+  delayFunctionBodies: CInt
 ) -> CInt {
   return sourceFilePtr.withMemoryRebound(
     to: ExportedSourceFile.self,
@@ -212,26 +245,23 @@ public func emitParserDiagnostics(
   ) { sourceFile in
     var anyDiags = false
 
-    let sourceFileSyntax = sourceFile.pointee.syntax
-    let diags = ParseDiagnosticsGenerator.diagnostics(for: sourceFileSyntax)
+    let downgrade = downgradePlaceholderErrorsToWarnings != 0
+    sourceFile.pointee.downgradePlaceholderErrorsToWarnings = downgrade
+    let configuredRegions = sourceFile.pointee.configuredRegions(astContext: ctx)
+    // If the diagnostic is in an unparsed #if region, don't emit it.
+    var diags = ParseDiagnosticsGenerator.diagnostics(for: sourceFile.pointee.syntax).filter {
+      configuredRegions.isActive($0.node) != .unparsed
+    }
+    if delayFunctionBodies != 0 {
+      // Diagnostics inside bodies built on demand wait for the body.
+      sourceFile.pointee.holdBackDelayedDiagnostics(&diags) {
+        parserDiagnosticSeverity($0, downgradePlaceholderErrorsToWarnings: downgrade)
+      }
+    }
 
     let diagnosticEngine = BridgedDiagnosticEngine(raw: diagEnginePtr)
-    let configuredRegions = sourceFile.pointee.configuredRegions(astContext: ctx)
     for diag in diags {
-      // If the diagnostic is in an unparsed #if region, don't emit it.
-      if configuredRegions.isActive(diag.node) == .unparsed {
-        continue
-      }
-
-      let diagnosticSeverity: DiagnosticSeverity
-      if downgradePlaceholderErrorsToWarnings == 1
-        && diag.diagMessage.diagnosticID == StaticTokenError.editorPlaceholder.diagnosticID
-      {
-        diagnosticSeverity = .warning
-      } else {
-        diagnosticSeverity = diag.diagMessage.severity
-      }
-
+      let diagnosticSeverity = parserDiagnosticSeverity(diag, downgradePlaceholderErrorsToWarnings: downgrade)
       if emitOnlyErrors != 0, diagnosticSeverity != .error {
         continue
       }
@@ -247,6 +277,20 @@ public func emitParserDiagnostics(
 
     return anyDiags ? 1 : 0
   }
+}
+
+/// The severity to emit a parser diagnostic with: an editor placeholder is only
+/// a warning in a playground or with `-warn-on-editor-placeholder`.
+func parserDiagnosticSeverity(
+  _ diagnostic: Diagnostic,
+  downgradePlaceholderErrorsToWarnings: Bool
+) -> DiagnosticSeverity {
+  if downgradePlaceholderErrorsToWarnings,
+    diagnostic.diagMessage.diagnosticID == StaticTokenError.editorPlaceholder.diagnosticID
+  {
+    return .warning
+  }
+  return diagnostic.diagMessage.severity
 }
 
 /// Find a token in the given source file at the given location.
@@ -384,4 +428,26 @@ func freeVirtualFiles(
   }
   buffer.deinitialize()
   buffer.deallocate()
+}
+
+/// Rename the virtual files of a source file, as `swift_ASTGen_virtualFiles`
+/// lists them, to `names`.
+@_cdecl("swift_ASTGen_renameVirtualFiles")
+func renameVirtualFiles(
+  sourceFilePtr: UnsafeMutableRawPointer,
+  namesPtr: UnsafePointer<BridgedStringRef>,
+  numNames: Int
+) {
+  let sourceFilePtr = sourceFilePtr.assumingMemoryBound(to: ExportedSourceFile.self)
+  let converter = sourceFilePtr.pointee.sourceLocationConverter
+  let names = UnsafeBufferPointer(start: namesPtr, count: numNames)
+  precondition(names.count == converter.lineTable.virtualFiles.count)
+
+  var namesByStart: [AbsolutePosition: String] = [:]
+  for (virtualFile, name) in zip(converter.lineTable.virtualFiles, names) {
+    namesByStart[virtualFile.startPosition] = String(bridged: name)
+  }
+  sourceFilePtr.pointee.sourceLocationConverter = converter.renamingVirtualFiles {
+    namesByStart[$0.startPosition] ?? $0.fileName
+  }
 }

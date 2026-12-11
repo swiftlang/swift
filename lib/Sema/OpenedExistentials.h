@@ -14,7 +14,6 @@
 #define SWIFT_OPENED_EXISTENTIALS_H
 
 #include "swift/AST/Type.h"
-#include "swift/Basic/OptionalEnum.h"
 #include <optional>
 
 namespace swift {
@@ -149,6 +148,23 @@ isMemberAvailableOnExistential(Type baseTy, const ValueDecl *member);
 std::optional<std::pair<TypeVariableType *, Type>>
 canOpenExistentialCallArgument(ValueDecl *callee, unsigned paramIdx,
                                Type paramTy, Type argTy);
+
+/// A limited form of the check performed by \c canOpenExistentialCallArgument
+/// that assumes that a declaration where parameter came from, the parameter
+/// itself, and the types involved have been validated already.
+bool canOpenExistentialAt(ValueDecl *callee, unsigned paramIdx,
+                          GenericTypeParamType *genericParam,
+                          Type existentialTy);
+
+/// Determine whether an existential argument that \c canOpenExistentialAt
+/// chose to open could instead be passed as the existential itself, because it
+/// satisfies every protocol requirement on the generic parameter it binds to.
+///
+/// This is the condition under which coercing the argument (`x as any P`)
+/// is a valid substitute for opening it.
+bool canPassExistentialArgumentWithoutOpening(ValueDecl *callee,
+                                              unsigned paramIdx,
+                                              Type existentialTy);
 
 /// Given a type that includes an existential type that has been opened to
 /// the given type variable, replace the opened type variable and its member

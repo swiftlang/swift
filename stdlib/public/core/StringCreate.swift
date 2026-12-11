@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2023 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -13,60 +13,126 @@
 //===----------------------------------------------------------------------===//
 
 internal func _allASCII(_ input: UnsafeBufferPointer<UInt8>) -> Bool {
-  if input.isEmpty { return true }
+  //--------------- Implementation building blocks ---------------------------//
+#if arch(arm64_32)
+  typealias Word = UInt64
+#else
+  typealias Word = UInt
+#endif
+  let mask = Word(truncatingIfNeeded: 0x80808080_80808080 as UInt64)
 
-  // NOTE: Avoiding for-in syntax to avoid bounds checks
+#if (arch(i386) || arch(x86_64)) && SWIFT_STDLIB_ENABLE_VECTOR_TYPES
+  // TODO: Should consider AVX2 / AVX512 / AVX10 path here
+  typealias Block = (SIMD16<UInt8>, SIMD16<UInt8>)
+  @_transparent func pmovmskb(_ vec: SIMD16<UInt8>) -> UInt16 {
+    UInt16(Builtin.bitcast_Vec16xInt1_Int16(
+      Builtin.cmp_slt_Vec16xInt8(vec._storage._value, Builtin.zeroInitializer())
+    ))
+  }
+#elseif (arch(arm64) || arch(arm64_32)) && SWIFT_STDLIB_ENABLE_VECTOR_TYPES
+  typealias Block = (SIMD16<UInt8>, SIMD16<UInt8>)
+  @_transparent func umaxv(_ vec: SIMD16<UInt8>) -> UInt8 {
+    UInt8(Builtin.int_vector_reduce_umax_Vec16xInt8(vec._storage._value))
+  }
+#else
+  typealias Block = (Word, Word, Word, Word)
+#endif
+  
+  @_transparent
+  func allASCII(wordAt pointer: UnsafePointer<UInt8>) -> Bool {
+    let word = unsafe UnsafeRawPointer(pointer).loadUnaligned(as: Word.self)
+    return word & mask == 0
+  }
+  
+  @_transparent
+  func allASCII(blockAt pointer: UnsafePointer<UInt8>) -> Bool {
+    let block = unsafe UnsafeRawPointer(pointer).loadUnaligned(as: Block.self)
+#if (arch(i386) || arch(x86_64)) && SWIFT_STDLIB_ENABLE_VECTOR_TYPES
+    return pmovmskb(block.0 | block.1) == 0
+#elseif (arch(arm64) || arch(arm64_32)) && SWIFT_STDLIB_ENABLE_VECTOR_TYPES
+    return umaxv(block.0 | block.1) < 0x80
+#else
+    return (block.0 | block.1 | block.2 | block.3) & mask == 0
+#endif
+  }
+  //----------------------- Implementation proper ----------------------------//
+  guard input.count >= MemoryLayout<Word>.size else {
+    // They gave us a region of memory
+    // whose size is as modest as it can be.
+    // We'll check every byte
+    // for the bit of most height
+    // and return if we happen on any
+    //
+    // I'm sorry, I'm sorry, I'm trying to delete it. (This chunk of code, not
+    // the Limerick. I would wager that--at least for Strings--we could
+    // unconditionally load 16B here,¹ because of the small string encoding,
+    // and check them all at once, which would be much more efficient. That
+    // probably has to happen by lifting this check into the SmallString
+    // initializer directly, though.)
+    //
+    // ¹ well, most of the time, which makes it a rather conditional
+    // "unconditionally".
+    return unsafe input.allSatisfy { $0 < 0x80 }
+  }
+  
+  // bytes.count is non-zero, so we can unconditionally unwrap baseAddress.
+  let base = unsafe input.baseAddress._unsafelyUnwrappedUnchecked
+  let n = input.count
+  var i = 0
+  
+  guard n >= MemoryLayout<Block>.size else {
+    // The size isn't yet to a block
+    // word-by-word we are forced to walk.
+    // So as to not leave a gap
+    // the last word may lap
+    // the word that we already chalked.
+    //
+    //     0      k      2k     3k      ?k   n-k    n-1
+    //     |      |      |      |       |     |      |
+    //     +------+------+------+       +------+     |
+    //     | word | word | word |  ...  | word |     |
+    //     +------+------+------+       +------+     v
+    //                                        +------+
+    //      possibly overlapping final word > | word |
+    //                                        +------+
+    //
+    // This means that we check any bytes in the overlap region twice, but
+    // that's much preferrable to using smaller accesses to avoid rechecking,
+    // because the entire last word is about as expensive as checking just
+    // one byte would be, and on average there's more than one byte remaining.
+    //
+    // Note that we don't bother trying to align any of these accesses, because
+    // there is minimal benefit to doing so on "modern" OoO cores, which can
+    // handle cacheline-crossing loads at full speed. If the string happens to
+    // be aligned, they'll be aligned, if not, they won't be. It will likely
+    // make sense to add a path that does align everything for more limited
+    // embedded CPUs, though.
+    let k = MemoryLayout<Word>.size
+    let last = n &- k
+    while i < last {
+      guard unsafe allASCII(wordAt: base + i) else { return false }
+      i &+= k
+    }
+    return unsafe allASCII(wordAt: base + last)
+  }
+  
+  // check block-by-block, with a possibly overlapping last block to avoid
+  // sub-block cleanup. We should be able to avoid manual index arithmetic
+  // and write this loop and the one above something like the following:
   //
-  // TODO(String performance): SIMD-ize
+  //  return stride(from: 0, to: last, by: k).allSatisfy {
+  //    allASCII(blockAt: base + $0)
+  //  } && allASCII(blockAt: base + last)
   //
-  let count = input.count
-  var ptr = unsafe UnsafeRawPointer(input.baseAddress._unsafelyUnwrappedUnchecked)
-
-  let asciiMask64 = 0x8080_8080_8080_8080 as UInt64
-  let asciiMask32 = UInt32(truncatingIfNeeded: asciiMask64)
-  let asciiMask16 = UInt16(truncatingIfNeeded: asciiMask64)
-  let asciiMask8 = UInt8(truncatingIfNeeded: asciiMask64)
-  
-  let end128 = unsafe ptr + count & ~(MemoryLayout<(UInt64, UInt64)>.stride &- 1)
-  let end64 = unsafe ptr + count & ~(MemoryLayout<UInt64>.stride &- 1)
-  let end32 = unsafe ptr + count & ~(MemoryLayout<UInt32>.stride &- 1)
-  let end16 = unsafe ptr + count & ~(MemoryLayout<UInt16>.stride &- 1)
-  let end = unsafe ptr + count
-
-  
-  while unsafe ptr < end128 {
-    let pair = unsafe ptr.loadUnaligned(as: (UInt64, UInt64).self)
-    let result = (pair.0 | pair.1) & asciiMask64
-    guard result == 0 else { return false }
-    unsafe ptr = unsafe ptr + MemoryLayout<(UInt64, UInt64)>.stride
+  // but LLVM leaves one unnecessary conditional operation in the loop
+  // when we do that, so we write them out as while loops instead for now.
+  let k = MemoryLayout<Block>.size
+  let last = n &- k
+  while i < last {
+    guard unsafe allASCII(blockAt: base + i) else { return false }
+    i &+= k
   }
-  
-  // If we had enough bytes for two iterations of this, we would have hit
-  // the loop above, so we only need to do this once
-  if unsafe ptr < end64 {
-    let value = unsafe ptr.loadUnaligned(as: UInt64.self)
-    guard value & asciiMask64 == 0 else { return false }
-    unsafe ptr = unsafe ptr + MemoryLayout<UInt64>.stride
-  }
-  
-  if unsafe ptr < end32 {
-    let value = unsafe ptr.loadUnaligned(as: UInt32.self)
-    guard value & asciiMask32 == 0 else { return false }
-    unsafe ptr = unsafe ptr + MemoryLayout<UInt32>.stride
-  }
-  
-  if unsafe ptr < end16 {
-    let value = unsafe ptr.loadUnaligned(as: UInt16.self)
-    guard value & asciiMask16 == 0 else { return false }
-    unsafe ptr = unsafe ptr + MemoryLayout<UInt16>.stride
-  }
-
-  if unsafe ptr < end {
-    let value = unsafe ptr.loadUnaligned(fromByteOffset: 0, as: UInt8.self)
-    guard value & asciiMask8 == 0 else { return false }
-  }
-  unsafe _internalInvariant(ptr == end || ptr + 1 == end)
-  return true
+  return unsafe allASCII(blockAt: base + last)
 }
 
 extension String {
@@ -122,12 +188,12 @@ extension String {
     }
   }
 
-  internal static func _fromLargeUTF8Repairing(
+  internal static func _fromLargeUTF8Repairing<E: Error>(
     uninitializedCapacity capacity: Int,
     initializingWith initializer: (
       _ buffer: UnsafeMutableBufferPointer<UInt8>
-    ) throws -> Int
-  ) rethrows -> String {
+    ) throws(E) -> Int
+  ) throws(E) -> String {
     let result = try unsafe __StringStorage.create(
       uninitializedCodeUnitCapacity: capacity,
       initializingUncheckedUTF8With: initializer)
@@ -145,25 +211,55 @@ extension String {
       return unsafe repairUTF8(result.codeUnits, firstKnownBrokenRange: initialRange)
     }
   }
-
-  @usableFromInline
-  internal static func _uncheckedFromUTF8(
-    _ input: UnsafeBufferPointer<UInt8>
-  ) -> String {
-    return unsafe _uncheckedFromUTF8(input, isASCII: _allASCII(input))
-  }
-
+  
   @usableFromInline
   internal static func _uncheckedFromUTF8(
     _ input: UnsafeBufferPointer<UInt8>,
-    isASCII: Bool
+  ) -> String {
+    return unsafe _uncheckedFromUTF8(
+      input,
+      isASCII: _allASCII(input),
+      precalculatedUTF16Count: nil
+    )
+  }
+
+  internal static func _uncheckedFromUTF8(
+    _ input: UnsafeBufferPointer<UInt8>,
+    precalculatedUTF16Count utf16Count: Int?
+  ) -> String {
+    return unsafe _uncheckedFromUTF8(
+      input,
+      isASCII: _allASCII(input),
+      precalculatedUTF16Count: utf16Count
+    )
+  }
+  
+  @usableFromInline
+  internal static func _uncheckedFromUTF8(
+    _ input: UnsafeBufferPointer<UInt8>,
+    isASCII: Bool,
+  ) -> String {
+    return unsafe _uncheckedFromUTF8(
+      input,
+      isASCII: isASCII,
+      precalculatedUTF16Count: nil
+    )
+  }
+
+  internal static func _uncheckedFromUTF8(
+    _ input: UnsafeBufferPointer<UInt8>,
+    isASCII: Bool,
+    precalculatedUTF16Count utf16Count: Int?
   ) -> String {
     if let smol = unsafe _SmallString(input) {
       return String(_StringGuts(smol))
     }
 
     let storage = unsafe __StringStorage.create(
-      initializingFrom: input, isASCII: isASCII)
+      initializingFrom: input,
+      isASCII: isASCII,
+      precalculatedUTF16Count: utf16Count
+    )
     return storage.asString
   }
 
@@ -181,29 +277,64 @@ extension String {
       initializingFrom: input, isASCII: isASCII)
     return storage.asString
   }
+  
+  internal static func _fromUTF16(
+    _ input: UnsafeBufferPointer<UInt16>,
+    repairing: Bool = true
+  ) -> (String, repairsMade: Bool)? {
+    if input.isEmpty { return ("", repairsMade: false) }
+    guard let (utf8Len, isASCII) = unsafe utf8Length(
+      of: input,
+      repairing: repairing
+    ) else {
+      return nil
+    }
+    var repairsMade = false
+    if utf8Len <= _SmallString.capacity {
+      let smol = unsafe _SmallString(initializingUTF8With: {
+        let (count, tmpRepairsMade) = unsafe transcodeUTF16ToUTF8(
+          UTF16CodeUnits: input,
+          intoKnownSufficientlyLarge: $0,
+          repairing: repairing
+        )
+        repairsMade = tmpRepairsMade
+        return count
+      })
+      return (String(_StringGuts(smol)), repairsMade: repairsMade)
+    }
+    let result = unsafe __StringStorage.create(
+      uninitializedCodeUnitCapacity: utf8Len,
+      precalculatedUTF16Count: input.count,
+      initializingUncheckedUTF8With: { buffer -> Int in
+        let (count, tmpRepairsMade) = unsafe transcodeUTF16ToUTF8(
+          UTF16CodeUnits: input,
+          intoKnownSufficientlyLarge: buffer,
+          repairing: repairing
+        )
+        repairsMade = tmpRepairsMade
+        return count
+      }
+    )
+    result._updateCountAndFlags(
+      newCount: result.count,
+      newIsASCII: isASCII,
+      precalculatedUTF16Count: input.count
+    )
+    return (result.asString, repairsMade: repairsMade)
+  }
 
   @usableFromInline
   internal static func _uncheckedFromUTF16(
     _ input: UnsafeBufferPointer<UInt16>
   ) -> String {
-    // TODO(String Performance): Attempt to form smol strings
-
-    // TODO(String performance): Skip intermediary array, transcode directly
-    // into a StringStorage space.
-    var contents: [UInt8] = []
-    contents.reserveCapacity(input.count)
-    let repaired = unsafe transcode(
-      input.makeIterator(),
-      from: UTF16.self,
-      to: UTF8.self,
-      stoppingOnError: false,
-      into: { contents.append($0) })
+    let (result, repaired) = unsafe _fromUTF16(input, repairing: true)!
     _internalInvariant(!repaired, "Error present")
-
-    return unsafe contents.withUnsafeBufferPointer { unsafe String._uncheckedFromUTF8($0) }
+    return result
   }
 
   @inline(never) // slow path
+  @_specialize(
+    where Input == UnsafeBufferPointer<UInt16>, Encoding == Unicode.UTF16)
   private static func _slowFromCodeUnits<
     Input: Collection,
     Encoding: Unicode.Encoding
@@ -227,7 +358,17 @@ extension String {
       into: { contents.append($0) })
     guard repair || !repaired else { return nil }
 
-    let str = unsafe contents.withUnsafeBufferPointer { unsafe String._uncheckedFromUTF8($0) }
+    let str:String
+    if Encoding.self == UTF16.self {
+      str = contents.withUnsafeBufferPointer {
+        unsafe String._uncheckedFromUTF8(
+          $0, precalculatedUTF16Count: input.count)
+      }
+    } else {
+      str = contents.withUnsafeBufferPointer {
+        unsafe String._uncheckedFromUTF8($0)
+      }
+    }
     return (str, repaired)
   }
 
@@ -236,6 +377,10 @@ extension String {
     where Input == UnsafeBufferPointer<UInt8>, Encoding == Unicode.ASCII)
   @_specialize(
     where Input == Array<UInt8>, Encoding == Unicode.ASCII)
+  @_specialize(
+    where Input == UnsafeBufferPointer<UInt16>, Encoding == Unicode.UTF16)
+  @_specialize(
+    where Input == Array<UInt16>, Encoding == Unicode.UTF16)
   internal static func _fromCodeUnits<
     Input: Collection,
     Encoding: Unicode.Encoding
@@ -245,7 +390,30 @@ extension String {
     repair: Bool
   ) -> (String, repairsMade: Bool)?
   where Input.Element == Encoding.CodeUnit {
-    guard _fastPath(encoding == Unicode.ASCII.self) else {
+    if encoding != Unicode.ASCII.self {
+      if encoding == Unicode.UTF16.self {
+        if let str = input.withContiguousStorageIfAvailable({ buffer in
+          unsafe _fromUTF16(
+            UnsafeRawBufferPointer(buffer).assumingMemoryBound(to: UInt16.self),
+            repairing: repair
+          )
+        }) {
+          return str
+        }
+#if !$Embedded
+        if let contigBytes = input as? _HasContiguousBytes,
+           contigBytes._providesContiguousBytesNoCopy {
+          if let str = contigBytes.withUnsafeBytes({ buffer in
+              unsafe _fromUTF16(
+                buffer.assumingMemoryBound(to: UInt16.self),
+                repairing: repair
+              )
+          }) {
+            return str
+          }
+        }
+#endif
+      }
       return _slowFromCodeUnits(input, encoding: encoding, repair: repair)
     }
 
@@ -279,7 +447,7 @@ extension String {
       return resultOrSlow(strOpt)
     }
 
-    return unsafe resultOrSlow(Array(input).withUnsafeBufferPointer {
+    return resultOrSlow(Array(input).withUnsafeBufferPointer {
         let buffer = unsafe UnsafeRawBufferPointer($0).bindMemory(to: UInt8.self)
         return unsafe String._fromASCIIValidating(buffer)
       })
@@ -303,97 +471,59 @@ extension String {
     return String._copying(substring)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(never) // slow-path
   internal static func _copying(_ str: String) -> String {
     return String._copying(str[...])
   }
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(never) // slow-path
   internal static func _copying(_ str: Substring) -> String {
     if _fastPath(str._wholeGuts.isFastUTF8) {
-      return unsafe str._wholeGuts.withFastUTF8(range: str._offsetRange) {
+      var new = str._wholeGuts.withFastUTF8(range: str._offsetRange) {
         unsafe String._uncheckedFromUTF8($0)
       }
+#if os(watchOS) && _pointerBitWidth(_32)
+      // Required for compatibility with some small strings that
+      // may be encoded in the 32-bit slice of watchOS binaries.
+      if str._wholeGuts.isSmall,
+         str._wholeGuts.count > _SmallString.contiguousCapacity() {
+        new.reserveCapacity(_SmallString.capacity + 1)
+        return new
+      }
+#endif
+      return new
     }
-    return unsafe Array(str.utf8).withUnsafeBufferPointer {
+    return Array(str.utf8).withUnsafeBufferPointer {
       unsafe String._uncheckedFromUTF8($0)
     }
   }
 
   @usableFromInline
   @available(SwiftStdlib 6.0, *)
+  @_specialize(where Encoding == Unicode.ASCII)
+  @_specialize(where Encoding == Unicode.UTF8)
+  @_specialize(where Encoding == Unicode.UTF16)
   internal static func _validate<Encoding: Unicode.Encoding>(
     _ input: UnsafeBufferPointer<Encoding.CodeUnit>,
     as encoding: Encoding.Type
   ) -> String? {
-    if encoding.CodeUnit.self == UInt8.self {
+    if encoding.self == Unicode.ASCII.self {
       let bytes = unsafe _identityCast(input, to: UnsafeBufferPointer<UInt8>.self)
-      if encoding.self == UTF8.self {
-        guard case .success(let info) = unsafe validateUTF8(bytes) else { return nil }
-        return unsafe String._uncheckedFromUTF8(bytes, asciiPreScanResult: info.isASCII)
-      } else if encoding.self == Unicode.ASCII.self {
-        guard unsafe _allASCII(bytes) else { return nil }
-        return unsafe String._uncheckedFromASCII(bytes)
-      }
+      guard unsafe _allASCII(bytes) else { return nil }
+      return unsafe String._uncheckedFromASCII(bytes)
+    }
+    if encoding.self == UTF8.self {
+      let bytes = unsafe _identityCast(input, to: UnsafeBufferPointer<UInt8>.self)
+      guard case .success(let info) = unsafe validateUTF8(bytes) else { return nil }
+      return unsafe String._uncheckedFromUTF8(bytes, asciiPreScanResult: info.isASCII)
+    }
+    if encoding.self == Unicode.UTF16.self {
+      let codeUnits = unsafe _identityCast(
+        input, to: UnsafeBufferPointer<UInt16>.self)
+      return unsafe String._fromUTF16(codeUnits, repairing: false)?.0
     }
 
-    // slow-path
-    var isASCII = true
-    var buffer: UnsafeMutableBufferPointer<UInt8>
-    unsafe buffer = UnsafeMutableBufferPointer.allocate(capacity: input.count*3)
-    var written = buffer.startIndex
-
-    var parser = Encoding.ForwardParser()
-    var input = unsafe input.makeIterator()
-
-    transcodingLoop:
-    while true {
-      switch unsafe parser.parseScalar(from: &input) {
-      case .valid(let s):
-        let scalar = Encoding.decode(s)
-        guard let utf8 = Unicode.UTF8.encode(scalar) else {
-          // transcoding error: clean up and return nil
-          fallthrough
-        }
-        if buffer.count < written + utf8.count {
-          let newCapacity = buffer.count + (buffer.count >> 1)
-          let copy: UnsafeMutableBufferPointer<UInt8>
-          unsafe copy = UnsafeMutableBufferPointer.allocate(capacity: newCapacity)
-          let copied = unsafe copy.moveInitialize(
-            fromContentsOf: buffer.prefix(upTo: written)
-          )
-          unsafe buffer.deallocate()
-          unsafe buffer = unsafe copy
-          written = copied
-        }
-        if isASCII && utf8.count > 1 {
-          isASCII = false
-        }
-        written = unsafe buffer.suffix(from: written).initialize(fromContentsOf: utf8)
-        break
-      case .error:
-        // validation error: clean up and return nil
-        unsafe buffer.prefix(upTo: written).deinitialize()
-        unsafe buffer.deallocate()
-        return nil
-      case .emptyInput:
-        break transcodingLoop
-      }
-    }
-
-    let storage = unsafe buffer.baseAddress.map {
-      unsafe __SharedStringStorage(
-        _mortal: $0,
-        countAndFlags: _StringObject.CountAndFlags(
-          count: buffer.startIndex.distance(to: written),
-          isASCII: isASCII,
-          isNFC: isASCII,
-          isNativelyStored: false,
-          isTailAllocated: false
-        )
-      )
-    }
-    return storage?.asString
+    return unsafe String._fromCodeUnits(input, encoding: encoding, repair: false)?.0
   }
 }

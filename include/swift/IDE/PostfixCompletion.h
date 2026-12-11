@@ -13,7 +13,6 @@
 #ifndef SWIFT_IDE_POSTFIXCOMPLETION_H
 #define SWIFT_IDE_POSTFIXCOMPLETION_H
 
-#include "swift/IDE/CodeCompletionConsumer.h"
 #include "swift/IDE/CodeCompletionContext.h"
 #include "swift/IDE/TypeCheckCompletionCallback.h"
 
@@ -68,7 +67,7 @@ class PostfixCompletionCallback : public TypeCheckCompletionCallback {
 
     /// Merge this result with \p Other, returning \c true if
     /// successful, else \c false.
-    bool tryMerge(const Result &Other, DeclContext *DC);
+    bool tryMerge(const Result &Other);
   };
 
   CodeCompletionExpr *CompletionExpr;
@@ -85,10 +84,6 @@ class PostfixCompletionCallback : public TypeCheckCompletionCallback {
 public:
   PostfixCompletionCallback(CodeCompletionExpr *CompletionExpr, DeclContext *DC)
       : CompletionExpr(CompletionExpr), DC(DC) {}
-
-  /// Typecheck the code completion expression in isolation, calling
-  /// \c sawSolution for each solution formed.
-  void fallbackTypeCheck(DeclContext *DC) override;
 
   /// Deliver code completion results that were discoverd by \c sawSolution to
   /// \p Consumer.

@@ -159,6 +159,13 @@ extension String.UTF8View: BidirectionalCollection {
     return _foreignIndex(before: i)
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable @inline(__always)
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     let i = _guts.ensureMatchingEncoding(i)
@@ -172,6 +179,19 @@ extension String.UTF8View: BidirectionalCollection {
     return _foreignIndex(i, offsetBy: n)
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable @inline(__always)
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -197,6 +217,13 @@ extension String.UTF8View: BidirectionalCollection {
     return _foreignIndex(i, offsetBy: n, limitedBy: limit)
   }
 
+  /// Returns the distance between two indices.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - j: Another valid index of the collection. If `j` is equal to `i`, the
+  ///       result is zero.
+  /// - Returns: The distance between `i` and `j`.
   @inlinable @inline(__always)
   public func distance(from i: Index, to j: Index) -> Int {
     let i = _guts.ensureMatchingEncoding(i)
@@ -220,7 +247,7 @@ extension String.UTF8View: BidirectionalCollection {
   ///     print("First character's UTF-8 code unit: \(greeting.utf8[i])")
   ///     // Prints "First character's UTF-8 code unit: 72"
   ///
-  /// - Parameter position: A valid index of the view. `position`
+  /// - Parameter i: A valid index of the view. `i`
   ///   must be less than the view's end index.
   @inlinable @inline(__always)
   public subscript(i: Index) -> UTF8.CodeUnit {
@@ -230,10 +257,10 @@ extension String.UTF8View: BidirectionalCollection {
     return self[_unchecked: i]
   }
 
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal subscript(_unchecked i: Index) -> UTF8.CodeUnit {
     if _fastPath(_guts.isFastUTF8) {
-      return unsafe _guts.withFastUTF8 { utf8 in unsafe utf8[_unchecked: i._encodedOffset] }
+      return _guts.withFastUTF8 { utf8 in unsafe utf8[_unchecked: i._encodedOffset] }
     }
 
     return _foreignSubscript(position: i)
@@ -320,7 +347,12 @@ extension String.UTF8View {
 @available(SwiftStdlib 6.2, *)
 extension String.UTF8View {
 
-  @lifetime(borrow self)
+  @_lifetime(borrow self)
+#if !_runtime(_ObjC)
+  // Unfortunately we cannot add these attributes unconditionally because
+  // the `_ObjC` branch references an internal function
+  @inlinable @inline(always)
+#endif
   internal borrowing func _underlyingSpan() -> Span<UTF8.CodeUnit> {
 #if _runtime(_ObjC)
     // handle non-UTF8 Objective-C bridging cases here
@@ -346,40 +378,43 @@ extension String.UTF8View {
   }
 
 #if !(os(watchOS) && _pointerBitWidth(_32))
-  /// A span over the UTF8 code units that make up this string.
+  /// A span over the UTF-8 code units that make up this string.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property transcodes the code units the first time
-  /// it is called. The transcoded buffer is cached, and subsequent calls
-  /// to `span` can reuse the buffer.
+  /// - Note: On Apple platforms, this property transcodes the code units
+  ///   of bridged UTF-16 `String` instances on first access and caches
+  ///   the result. Subsequent calls can reuse the cached buffer.
   ///
-  ///  Returns: a `Span` over the UTF8 code units of this String.
+  /// - Returns: A `Span` over the UTF-8 code units of this `String`.
   ///
-  ///  Complexity: O(1) for native UTF8 Strings,
-  ///  amortized O(1) for bridged UTF16 Strings.
+  /// - Complexity: O(1) for native UTF-8 strings, amortized O(1) for bridged
+  ///   UTF-16 strings.
+#if !_runtime(_ObjC)
+  // Unfortunately we cannot add these attributes unconditionally because
+  // the `_ObjC` branch in `_underlyingSpan` references an internal function
+  @inlinable @inline(always)
+#endif
   @available(SwiftStdlib 6.2, *)
   public var span: Span<UTF8.CodeUnit> {
-    @lifetime(borrow self)
+    @_lifetime(borrow self)
     borrowing get {
       _underlyingSpan()
     }
   }
 
-  /// A span over the UTF8 code units that make up this string.
+  /// A span over the UTF-8 code units that make up this string.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property transcodes the code units the first time
-  /// it is called. The transcoded buffer is cached, and subsequent calls
-  /// to `span` can reuse the buffer.
+  /// - Note: On Apple platforms, this property transcodes the code units
+  ///   of bridged UTF-16 `String` instances on first access and caches
+  ///   the result. Subsequent calls can reuse the cached buffer.
   ///
-  ///  Returns: a `Span` over the UTF8 code units of this String.
+  /// - Returns: A `Span` over the UTF-8 code units of this `String`.
   ///
-  ///  Complexity: O(1) for native UTF8 Strings,
-  ///  amortized O(1) for bridged UTF16 Strings.
+  /// - Complexity: O(1) for native UTF-8 strings, amortized O(1) for bridged
+  ///   UTF-16 strings.
   @available(SwiftStdlib 6.2, *)
   public var _span: Span<UTF8.CodeUnit>? {
-    @_alwaysEmitIntoClient @inline(__always)
-    @lifetime(borrow self)
+    @export(implementation) @inline(__always)
+    @_lifetime(borrow self)
     borrowing get {
       span
     }
@@ -387,27 +422,26 @@ extension String.UTF8View {
 #else // !(os(watchOS) && _pointerBitWidth(_32))
   @available(watchOS, unavailable)
   public var span: Span<UTF8.CodeUnit> {
-    @lifetime(borrow self)
+    @_lifetime(borrow self)
     borrowing get {
       fatalError("\(#function) unavailable on 32-bit watchOS")
     }
   }
 
-  /// A span over the UTF8 code units that make up this string.
+  /// A span over the UTF-8 code units that make up this string.
   ///
-  /// - Note: In the case of bridged UTF16 String instances (on Apple
-  /// platforms,) this property transcodes the code units the first time
-  /// it is called. The transcoded buffer is cached, and subsequent calls
-  /// to `span` can reuse the buffer.
+  /// - Note: On Apple platforms, this property transcodes the code units
+  ///   of bridged UTF-16 `String` instances on first access and caches
+  ///   the result. Subsequent calls can reuse the cached buffer.
   ///
-  ///  Returns: a `Span` over the UTF8 code units of this String, or `nil`
-  ///           if the String does not have a contiguous representation.
+  /// - Returns: A `Span` over the UTF-8 code units of this `String`, or `nil`
+  ///   if the `String`'s representation is non-contiguous.
   ///
-  ///  Complexity: O(1) for native UTF8 Strings,
-  ///  amortized O(1) for bridged UTF16 Strings.
+  /// - Complexity: O(1) for native UTF-8 strings, amortized O(1) for bridged
+  ///   UTF-16 strings.
   @available(SwiftStdlib 6.2, *)
   public var _span: Span<UTF8.CodeUnit>? {
-    @lifetime(borrow self)
+    @_lifetime(borrow self)
     borrowing get {
       if _guts.isSmall, _guts.count > _SmallString.contiguousCapacity() {
         return nil
@@ -502,6 +536,10 @@ extension String.UTF8View: CustomReflectable {
 extension String.UTF8View {
   public typealias SubSequence = Substring.UTF8View
 
+  /// Accesses a contiguous subrange of the collection's elements.
+  ///
+  /// - Parameter r: A range of the collection's indices. The bounds of the
+  ///   range must be valid indices of the collection.
   @inlinable
   @available(swift, introduced: 4)
   public subscript(r: Range<Index>) -> String.UTF8View.SubSequence {
@@ -544,7 +582,7 @@ extension String.UTF8View {
   // (referring to a continuation byte) and returns `idx`. Otherwise, this will
   // scalar-align the index. This is needed because we may be passed a
   // non-scalar-aligned foreign index from the UTF16View.
-  @_alwaysEmitIntoClient @inline(__always)
+  @export(implementation) @inline(__always)
   internal func _utf8AlignForeignIndex(_ idx: String.Index) -> String.Index {
     _internalInvariant(_guts.isForeign)
     guard idx.transcodedOffset == 0 else { return idx }
@@ -677,10 +715,22 @@ extension String.Index {
 
 extension String.UTF8View {
   @inlinable
+  @safe
   public func withContiguousStorageIfAvailable<R>(
     _ body: (UnsafeBufferPointer<Element>) throws -> R
   ) rethrows -> R? {
     guard _guts.isFastUTF8 else { return nil }
-    return unsafe try _guts.withFastUTF8(body)
+    return try _guts.withFastUTF8(body)
+  }
+}
+
+extension String.UTF8View {
+  /// Returns a boolean value indicating whether this UTF8 view
+  /// is trivially identical to `other`.
+  ///
+  /// - Complexity: O(1)
+  @available(StdlibDeploymentTarget 6.4, *)
+  public func isTriviallyIdentical(to other: Self) -> Bool {
+    self._guts.isTriviallyIdentical(to: other._guts)
   }
 }

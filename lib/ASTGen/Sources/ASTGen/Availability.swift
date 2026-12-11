@@ -21,8 +21,8 @@ import SwiftIfConfig
 extension ASTGenVisitor {
   /// Implementation detail for `generateAvailableAttr(attribute:)` and `generateSpecializeAttr(attribute:)`.
   func generateAvailableAttr(
-    atLoc: BridgedSourceLoc,
-    range: BridgedSourceRange,
+    atLoc: SourceLoc,
+    range: SourceRange,
     attrName: SyntaxText,
     args: AvailabilityArgumentListSyntax
   ) -> [BridgedAvailableAttr] {
@@ -66,8 +66,8 @@ extension ASTGenVisitor {
   }
 
   func generateAvailableAttrShorthand(
-    atLoc: BridgedSourceLoc,
-    range: BridgedSourceRange,
+    atLoc: SourceLoc,
+    range: SourceRange,
     args: AvailabilityArgumentListSyntax,
     isSPI: Bool
   ) -> [BridgedAvailableAttr] {
@@ -101,11 +101,12 @@ extension ASTGenVisitor {
         introduced: spec.rawVersion,
         introducedRange: spec.versionRange,
         deprecated: BridgedVersionTuple(),
-        deprecatedRange: BridgedSourceRange(),
+        deprecatedRange: SourceRange(),
         obsoleted: BridgedVersionTuple(),
-        obsoletedRange: BridgedSourceRange(),
+        obsoletedRange: SourceRange(),
         isSPI: isSPI
       )
+      attr.setMacroLoc(spec.macroLoc)
       attr.setIsGroupMember()
       if containsWildCard {
         attr.setIsGroupedWithWildcard()
@@ -121,8 +122,8 @@ extension ASTGenVisitor {
   }
 
   func generateAvailableAttrExtended(
-    atLoc: BridgedSourceLoc,
-    range: BridgedSourceRange,
+    atLoc: SourceLoc,
+    range: SourceRange,
     args: AvailabilityArgumentListSyntax,
     isSPI: Bool
   ) -> BridgedAvailableAttr? {
@@ -155,7 +156,7 @@ extension ASTGenVisitor {
 
     struct VersionAndRange {
       let version: VersionTuple
-      let range: BridgedSourceRange
+      let range: SourceRange
     }
 
     var introduced: VersionAndRange? = nil
@@ -263,11 +264,11 @@ extension ASTGenVisitor {
       message: message ?? BridgedStringRef(),
       renamed: renamed ?? BridgedStringRef(),
       introduced: introduced?.version.bridged ?? BridgedVersionTuple(),
-      introducedRange: introduced?.range ?? BridgedSourceRange(),
+      introducedRange: introduced?.range ?? SourceRange(),
       deprecated: deprecated?.version.bridged ?? BridgedVersionTuple(),
-      deprecatedRange: deprecated?.range ?? BridgedSourceRange(),
+      deprecatedRange: deprecated?.range ?? SourceRange(),
       obsoleted: obsoleted?.version.bridged ?? BridgedVersionTuple(),
-      obsoletedRange: obsoleted?.range ?? BridgedSourceRange(),
+      obsoletedRange: obsoleted?.range ?? SourceRange(),
       isSPI: isSPI
     )
   }
@@ -378,6 +379,13 @@ extension ASTGenVisitor {
       let platformVersionNode = element.platformVersion
       let platformName =  platformVersionNode.platform.rawText
       let version = self.generate(versionTuple: platformVersionNode.version)?.bridged ?? BridgedVersionTuple()
+
+      // A wildcard is not a platform, and it carries no version to record. The
+      // legacy parser diagnoses it and skips the entry.
+      // TODO: Diagnostics.
+      if platformName == "*" {
+        continue
+      }
 
       // If the name is a platform name, use it.
       let platform = BridgedOptionalPlatformKind(from: platformName.bridged)

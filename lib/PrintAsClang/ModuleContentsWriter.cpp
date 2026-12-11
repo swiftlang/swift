@@ -20,6 +20,7 @@
 #include "PrintSwiftToClangCoreScaffold.h"
 #include "SwiftToClangInteropContext.h"
 
+#include "swift/AST/AttrKind.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
@@ -29,7 +30,7 @@
 #include "swift/AST/SwiftNameTranslation.h"
 #include "swift/AST/TypeDeclFinder.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/SourceManager.h"
+#include "swift/Basic/Feature.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/Strings.h"
@@ -38,7 +39,10 @@
 #include "clang/AST/DeclObjC.h"
 #include "clang/Basic/Module.h"
 
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/raw_ostream.h"
+#include <utility>
 
 using namespace swift;
 using namespace swift::objc_translation;
@@ -53,6 +57,27 @@ static bool isOSObjectType(const clang::Decl *decl) {
   return !DeclAndTypePrinter::maybeGetOSObjectBaseName(named).empty();
 }
 
+/// Whether \p ty is printed as an ObjC runtime type in a C header (AnyClass ->
+/// 'Class'), which requires <objc/objc.h>.
+static bool cReferencesObjCRuntimeType(Type ty) {
+  ty = ty->lookThroughAllOptionalTypes();
+  if (auto metatype = ty->getAs<ExistentialMetatypeType>())
+    return metatype->getInstanceType()->isAnyObject();
+  return false;
+}
+
+/// Whether \p FD's C signature uses such a type.
+static bool cDeclUsesObjCRuntimeType(const AbstractFunctionDecl *FD) {
+  if (auto *fd = dyn_cast<FuncDecl>(FD))
+    if (cReferencesObjCRuntimeType(fd->getResultInterfaceType()))
+      return true;
+  if (auto *params = FD->getParameters())
+    for (auto *param : *params)
+      if (cReferencesObjCRuntimeType(param->getInterfaceType()))
+        return true;
+  return false;
+}
+
 namespace {
 class ReferencedTypeFinder : public TypeDeclFinder {
   friend TypeDeclFinder;
@@ -64,7 +89,31 @@ class ReferencedTypeFinder : public TypeDeclFinder {
     : Callback(callback) {}
 
   Action visitNominalType(NominalType *nominal) override {
-    Callback(*this, nominal->getDecl());
+    auto *decl = nominal->getDecl();
+
+    if (nominal->hasGenericArgs()) {
+      NeedsDefinition = true;
+      Callback(*this, decl);
+      NeedsDefinition = false;
+    } else {
+      Callback(*this, decl);  
+    }
+
+    if (nominal->hasGenericArgs()) {
+      bool isObjCGeneric = decl->hasClangNode();
+      auto sig = decl->getGenericSignature();
+
+      for_each(nominal->getGenericArgs(),
+               sig.getInnermostGenericParams(),
+               [&](Type argTy, GenericTypeParamType *paramTy) {
+        // FIXME: I think there's a bug here with recursive generic types.
+        if (isObjCGeneric && isConstrained(sig, paramTy))
+          NeedsDefinition = true;
+        argTy.walk(*this);
+        NeedsDefinition = false;
+      });
+    }
+    
     return Action::SkipNode;
   }
 
@@ -84,28 +133,6 @@ class ReferencedTypeFinder : public TypeDeclFinder {
                             GenericTypeParamType *paramTy) {
     auto existentialTy = sig->getExistentialType(paramTy);
     return !(existentialTy->isAny() || existentialTy->isAnyObject());
-  }
-
-  Action visitBoundGenericType(BoundGenericType *boundGeneric) override {
-    auto *decl = boundGeneric->getDecl();
-
-    NeedsDefinition = true;
-    Callback(*this, decl);
-    NeedsDefinition = false;
-
-    bool isObjCGeneric = decl->hasClangNode();
-    auto sig = decl->getGenericSignature();
-
-    for_each(boundGeneric->getGenericArgs(),
-             sig.getInnermostGenericParams(),
-             [&](Type argTy, GenericTypeParamType *paramTy) {
-      // FIXME: I think there's a bug here with recursive generic types.
-      if (isObjCGeneric && isConstrained(sig, paramTy))
-        NeedsDefinition = true;
-      argTy.walk(*this);
-      NeedsDefinition = false;
-    });
-    return Action::SkipNode;
   }
 
 public:
@@ -153,8 +180,7 @@ static std::string getMangledNameString(const Decl *D) {
   if (!VD)
     return std::string();
   Mangle::ASTMangler mangler(VD->getASTContext());
-  return mangler.mangleAnyDecl(VD, /*prefix=*/true,
-                               /*respectOriginallyDefinedIn=*/true);
+  return mangler.mangleAnyDecl(VD, /*addPrefix*/ true);
 }
 
 static std::string getTypeString(const ValueDecl *VD) {
@@ -390,6 +416,7 @@ class ModuleWriter {
   DeclAndTypePrinter printer;
   OutputLanguageMode outputLangMode;
   bool dependsOnStdlib = false;
+  bool requiresObjCRuntimeHeader = false;
 
 public:
   ModuleWriter(raw_ostream &os, raw_ostream &prologueOS,
@@ -410,6 +437,10 @@ public:
   bool isStdlibRequired() const {
     return dependsOnStdlib;
   }
+
+  /// Returns true if an emitted `@c` declaration uses a type whose C
+  /// representation needs <objc/objc.h> (AnyClass -> 'Class').
+  bool isObjCRuntimeHeaderRequired() const { return requiresObjCRuntimeHeader; }
 
   /// Returns true if we added the decl's module to the import set, false if
   /// the decl is a local decl.
@@ -447,7 +478,7 @@ public:
 
     if (outputLangMode == OutputLanguageMode::Cxx) {
       // Do not expose compiler private '_ObjC' module.
-      if (otherModule->getName().str() == CLANG_HEADER_MODULE_NAME)
+      if (otherModule->isClangBridgingHeaderImportModule())
         return true;
       // Add C++ module imports in C++ mode explicitly, to ensure that their
       // import is always emitted in the header.
@@ -455,6 +486,14 @@ public:
         if (auto *clangMod = otherModule->findUnderlyingClangModule())
           imports.insert(clangMod);
       }
+    }
+
+    if (isa<EnumDecl>(D) && !D->hasClangNode() &&
+        outputLangMode != OutputLanguageMode::Cxx) {
+      // We don't want to add an import for a @c or @objc enum declared
+      // in Swift. We either do nothing for special enums like Optional as
+      // done in the prologue here, or we forward declare them.
+      return false;
     }
 
     imports.insert(otherModule);
@@ -470,8 +509,7 @@ public:
       seenTypes[D] = { EmissionState::Defined, true };
       return true;
     }
-    auto &state = seenTypes[D];
-    return state.first == EmissionState::Defined;
+    return seenTypes.lookup(D).first == EmissionState::Defined;
   }
 
   bool require(const TypeDecl *D) { return requireTypes(D, declsToWrite); }
@@ -530,12 +568,17 @@ public:
   }
 
   void forwardDeclare(const EnumDecl *ED) {
-    assert(ED->isObjC() || ED->hasClangNode());
+    // Optional and Never don't need to be forward-declared.
+    if (ED->isOptionalDecl() || ED->getASTContext().getNeverDecl() == ED)
+      return;
+
+    assert(ED->isCCompatibleEnum() || ED->hasClangNode());
     
     forwardDeclare(ED, [&]{
-      os << "enum " << getNameForObjC(ED) << " : ";
+      // Forward declare in a way to be compatible with older C standards.
+      os << "SWIFT_ENUM_FWD_DECL(";
       printer.print(ED->getRawType());
-      os << ";\n";
+      os << ", " << getNameForObjC(ED) << ")\n";
     });
   }
 
@@ -553,11 +596,12 @@ public:
     }
     if (!isa<clang::TypeDecl>(clangDecl))
       return;
-    // Get the underlying clang type from a type alias decl or record decl.
+    // Get the underlying clang type from a type alias decl, record decl, or
+    // enum decl.
     auto clangType = clangDecl->getASTContext()
                          .getTypeDeclType(cast<clang::TypeDecl>(clangDecl))
                          .getCanonicalType();
-    if (!isa<clang::RecordType>(clangType.getTypePtr()))
+    if (!isa<clang::RecordType, clang::EnumType>(clangType.getTypePtr()))
       return;
     auto it = seenClangTypes.insert(clangType.getTypePtr());
     if (it.second)
@@ -579,8 +623,12 @@ public:
           forwardDeclareCxxValueTypeIfNeeded(NTD);
         else if (isa<StructDecl>(TD) && NTD->hasClangNode())
           emitReferencedClangTypeMetadata(NTD);
+        else if (isa<EnumDecl>(TD) && NTD->hasClangNode() &&
+                 isa<clang::EnumDecl>(NTD->getClangDecl()))
+          emitReferencedClangTypeMetadata(NTD);
         else if (const auto *cd = dyn_cast<ClassDecl>(TD))
-          if (cd->isObjC() || cd->isForeignReferenceType())
+          if ((cd->isObjC() && cd->getClangDecl()) ||
+              cd->isForeignReferenceType())
             emitReferencedClangTypeMetadata(NTD);
       } else if (auto TAD = dyn_cast<TypeAliasDecl>(TD)) {
         if (TAD->hasClangNode())
@@ -599,11 +647,12 @@ public:
       bool imported = false;
       if (TAD->hasClangNode())
         imported = addImport(TD);
-      assert((imported || !TAD->isGeneric()) &&
+      assert((imported || !TAD->hasGenericParamList()) &&
              "referencing non-imported generic typealias?");
     } else if (addImport(TD)) {
       return;
     } else if (auto ED = dyn_cast<EnumDecl>(TD)) {
+      // Treat this after addImport to filter out special enums from the stdlib.
       forwardDeclare(ED);
     } else if (isa<GenericTypeParamDecl>(TD)) {
       llvm_unreachable("should not see generic parameters here");
@@ -656,15 +705,17 @@ public:
           // Don't emit nested types that are just implicitly @objc.
           // You should have to opt into this, since they are even less
           // namespaced than usual.
-          if (std::any_of(VD->getAttrs().begin(), VD->getAttrs().end(),
-                          [](const DeclAttribute *attr) {
-                            return isa<ObjCAttr>(attr) && !attr->isImplicit();
-                          })) {
+          if (llvm::any_of(VD->getAttrs().getAttributes<ObjCAttr>(),
+                           [](const ObjCAttr *attr) {
+                             return !attr->isImplicit();
+                           })) {
             nestedTypes.push_back(VD);
           }
         }
         continue;
       }
+
+      addImportsForReferencedAvailabilityDomains(member);
 
       bool needsToBeIndividuallyDelayed = false;
       ReferencedTypeFinder::walk(VD->getInterfaceType(),
@@ -683,6 +734,15 @@ public:
           // We can delay individual members of classes; do so if necessary.
           if (isa<ClassDecl>(container)) {
             if (!tryRequire(TD)) {
+              // In C++ the class body only declares its members, and a
+              // forward declaration of the class template is enough for that.
+              // The member definitions are printed out of line after all
+              // types.
+              if (outputLangMode == OutputLanguageMode::Cxx) {
+                forwardDeclareType(TD);
+                needsToBeIndividuallyDelayed = true;
+                return;
+              }
               needsToBeIndividuallyDelayed = true;
               hadAnyDelayedMembers = true;
             }
@@ -727,11 +787,20 @@ public:
     return !hadAnyDelayedMembers;
   }
 
+  void addImportsForReferencedAvailabilityDomains(const Decl *D) {
+    for (auto attr : D->getSemanticAvailableAttrs()) {
+      if (auto *domainDecl = attr.getDomain().getDecl()) {
+        if (domainDecl->hasClangNode())
+          addImport(domainDecl);
+      }
+    }
+  }
+
   bool writeClass(const ClassDecl *CD) {
     if (addImport(CD))
       return true;
 
-    if (seenTypes[CD].first == EmissionState::Defined)
+    if (seenTypes.lookup(CD).first == EmissionState::Defined)
       return true;
 
     bool allRequirementsSatisfied = true;
@@ -750,11 +819,16 @@ public:
       return false;
 
     (void)forwardDeclareMemberTypes(CD->getAllMembers(), CD);
+    for (const auto *ed :
+         printer.getInteropContext().getExtensionsForNominalType(CD)) {
+      (void)forwardDeclareMemberTypes(ed->getAllMembers(), CD);
+    }
     auto [it, inserted] =
         seenTypes.try_emplace(CD, EmissionState::NotYetDefined, false);
     if (outputLangMode == OutputLanguageMode::Cxx &&
         (inserted || !it->second.second))
       ClangValueTypePrinter::forwardDeclType(os, CD, printer);
+    addImportsForReferencedAvailabilityDomains(CD);
     it->second = {EmissionState::Defined, true};
     printer.print(CD);
     return true;
@@ -763,6 +837,12 @@ public:
   bool writeFunc(const FuncDecl *FD) {
     if (addImport(FD))
       return true;
+
+    // A @c function in the C section using an ObjC runtime type (AnyClass ->
+    // 'Class') needs <objc/objc.h>.
+    if (outputLangMode == OutputLanguageMode::C &&
+        cDeclUsesObjCRuntimeType(FD))
+      requiresObjCRuntimeHeader = true;
 
     PrettyStackTraceDecl entry(
         "printing forward declarations needed by function", FD);
@@ -773,6 +853,7 @@ public:
                                      TD);
           forwardDeclareType(TD);
         });
+    addImportsForReferencedAvailabilityDomains(FD);
 
     printer.print(FD);
     return true;
@@ -789,6 +870,7 @@ public:
       }
       forwardDeclareCxxValueTypeIfNeeded(SD);
     }
+    addImportsForReferencedAvailabilityDomains(SD);
     printer.print(SD);
     return true;
   }
@@ -797,7 +879,7 @@ public:
     if (addImport(PD))
       return true;
 
-    if (seenTypes[PD].first == EmissionState::Defined)
+    if (seenTypes.lookup(PD).first == EmissionState::Defined)
       return true;
 
     bool allRequirementsSatisfied = true;
@@ -814,6 +896,8 @@ public:
 
     if (!forwardDeclareMemberTypes(PD->getAllMembers(), PD))
       return false;
+
+    addImportsForReferencedAvailabilityDomains(PD);
 
     seenTypes[PD] = { EmissionState::Defined, true };
     printer.print(PD);
@@ -841,6 +925,8 @@ public:
     if (!forwardDeclareMemberTypes(ED->getAllMembers(), ED))
       return false;
 
+    addImportsForReferencedAvailabilityDomains(ED);
+
     printer.print(ED);
     return true;
   }
@@ -851,12 +937,18 @@ public:
 
     if (outputLangMode == OutputLanguageMode::Cxx) {
       forwardDeclareMemberTypes(ED->getAllMembers(), ED);
+      for (const auto *ed :
+           printer.getInteropContext().getExtensionsForNominalType(ED)) {
+        (void)forwardDeclareMemberTypes(ed->getAllMembers(), ED);
+      }
       forwardDeclareCxxValueTypeIfNeeded(ED);
     }
 
-    if (seenTypes[ED].first == EmissionState::Defined)
+    if (seenTypes.lookup(ED).first == EmissionState::Defined)
       return true;
-    
+
+    addImportsForReferencedAvailabilityDomains(ED);
+
     seenTypes[ED] = {EmissionState::Defined, true};
     printer.print(ED);
 
@@ -864,13 +956,12 @@ public:
 
     SmallVector<ProtocolConformance *, 1> conformances;
     auto errorTypeProto = ctx.getProtocol(KnownProtocolKind::Error);
-    if (outputLangMode != OutputLanguageMode::Cxx
+    if (outputLangMode == OutputLanguageMode::ObjC
         && ED->lookupConformance(errorTypeProto, conformances)) {
-      bool hasDomainCase = std::any_of(ED->getAllElements().begin(),
-                                       ED->getAllElements().end(),
-                                       [](const EnumElementDecl *elem) {
-        return elem->getBaseIdentifier().str() == "Domain";
-      });
+      bool hasDomainCase =
+          llvm::any_of(ED->getAllElements(), [](const EnumElementDecl *elem) {
+            return elem->getBaseIdentifier().str() == "Domain";
+          });
       if (!hasDomainCase) {
         os << "static NSString * _Nonnull const " << getNameForObjC(ED)
            << "Domain = @\"" << getErrorDomainStringForObjC(ED) << "\";\n";
@@ -883,29 +974,32 @@ public:
   void write() {
     SmallVector<Decl *, 64> decls;
     M.getTopLevelDeclsWithAuxiliaryDecls(decls);
-    llvm::DenseSet<const ValueDecl *> removedValueDecls;
+    llvm::SmallSetVector<const ValueDecl *, 4> removedValueDecls;
 
-    auto newEnd =
-        std::remove_if(decls.begin(), decls.end(),
-                       [this, &removedValueDecls](const Decl *D) -> bool {
-                         if (auto VD = dyn_cast<ValueDecl>(D)) {
-                           auto shouldRemove = !printer.shouldInclude(VD);
-                           if (shouldRemove)
-                             removedValueDecls.insert(VD);
-                           return shouldRemove;
-                         }
+    llvm::erase_if(decls, [this, &removedValueDecls](const Decl *D) -> bool {
+      if (auto VD = dyn_cast<ValueDecl>(D)) {
+        auto shouldRemove = !printer.shouldInclude(VD);
+        if (shouldRemove)
+          removedValueDecls.insert(VD);
+        return shouldRemove;
+      }
 
-                         if (auto ED = dyn_cast<ExtensionDecl>(D)) {
-                           if (outputLangMode == OutputLanguageMode::Cxx)
-                             return false;
-                           auto baseClass = ED->getSelfClassDecl();
-                           return !baseClass ||
-                                  !printer.shouldInclude(baseClass) ||
-                                  baseClass->isForeign();
-                         }
-                         return true;
-                       });
-    decls.erase(newEnd, decls.end());
+      if (auto ED = dyn_cast<ExtensionDecl>(D)) {
+        // Immediately filter out invalid extensions.
+        if (ED->isInvalid())
+          return true;
+        // With lazy type checking, an extension of an unresolvable type
+        // might not have been diagnosed and marked invalid yet.
+        if (!ED->getExtendedNominal())
+          return true;
+        if (outputLangMode == OutputLanguageMode::Cxx)
+          return false;
+        auto baseClass = ED->getSelfClassDecl();
+        return !baseClass || !printer.shouldInclude(baseClass) ||
+               baseClass->isForeign();
+      }
+      return true;
+    });
 
     if (M.isStdlibModule()) {
       llvm::SmallVector<Decl *, 2> nestedAdds;
@@ -957,8 +1051,8 @@ public:
         else if (auto SD = dyn_cast<StructDecl>(D))
           success = writeStruct(SD);
         else if (auto *vd = dyn_cast<ValueDecl>(D))
-          topLevelEmissionScope.additionalUnrepresentableDeclarations.push_back(
-              vd);
+          topLevelEmissionScope.additionalUnrepresentableDeclarations.insert(
+              {vd, ""});
       } else if (isa<ValueDecl>(D)) {
         if (auto PD = dyn_cast<ProtocolDecl>(D))
           success = writeProtocol(PD);
@@ -1005,9 +1099,10 @@ public:
     if (outputLangMode != OutputLanguageMode::Cxx)
       return;
     auto &emissionScope = topLevelEmissionScope;
+
     auto removedVDList = std::vector<const ValueDecl *>(
         removedValueDecls.begin(), removedValueDecls.end());
-    for (const auto *removedVD :
+    for (const auto &[removedVD, reason] :
          emissionScope.additionalUnrepresentableDeclarations)
       removedVDList.push_back(removedVD);
 
@@ -1017,21 +1112,27 @@ public:
     // library. Also skip structs from the standard library, they can cause
     // ambiguities because of the arithmetic types that conflict with types we
     // already have in `swift::` namespace. Also skip `Error` protocol from
-    // stdlib, we have experimental support for it.
+    // stdlib, we have experimental support for it. Also skip explicitly exluded
+    // declarations. Also skip special names: a top-level `init` or `subscript`
+    // only exists in invalid code, and has no C++ name.
     removedVDList.erase(
         llvm::remove_if(
             removedVDList,
             [&](const ValueDecl *vd) {
               return !printer.isVisible(vd) || vd->isObjC() ||
-                     (vd->isStdlibDecl() && !vd->getName().isSpecial() &&
+                     vd->getName().isSpecial() ||
+                     (vd->isStdlibDecl() &&
                       vd->getBaseIdentifier().hasUnderscoredNaming()) ||
                      (vd->isStdlibDecl() && isa<StructDecl>(vd)) ||
                      (vd->isStdlibDecl() &&
-                      vd->getASTContext().getErrorDecl() == vd);
+                      vd->getASTContext().getErrorDecl() == vd) ||
+                     cxx_translation::getCxxExposure(vd) ==
+                         cxx_translation::CxxExposure::NotExposed;
             }),
         removedVDList.end());
     // Sort the unavaiable decls by their name and kind.
-    llvm::sort(removedVDList, [](const ValueDecl *lhs, const ValueDecl *rhs) {
+    llvm::stable_sort(removedVDList, [](const ValueDecl *lhs,
+                                        const ValueDecl *rhs) {
       auto getSortKey = [](const ValueDecl *vd) {
         std::string sortKey;
         llvm::raw_string_ostream os(sortKey);
@@ -1045,29 +1146,32 @@ public:
     for (const auto *vd : removedVDList) {
       assert(!vd->isObjC());
       os << "\n";
-      auto emitStubComment = [&]() {
-        // Emit a generic comment for an handled declaration.
+      auto emitStubComment = [&](StringRef reason = "") {
         os << "// Unavailable in C++: Swift "
-           << vd->getDescriptiveKindName(vd->getDescriptiveKind()) << " '";
+           << Decl::getDescriptiveKindName(vd->getDescriptiveKind()) << " '";
         vd->getName().print(os);
-        os << "'.\n";
+        os << "'.";
+        if (!reason.empty())
+          os << " " << reason << ".";
+        os << "\n";
       };
 
       // Do not emit a C++ declaration with a specific C++ name more than once.
       auto cxxName = cxx_translation::getNameForCxx(vd);
-      if (emissionScope.emittedDeclarationNames.contains(cxxName)) {
-        emitStubComment();
-        continue;
-      }
-      emissionScope.emittedDeclarationNames.insert(cxxName);
+      bool isDuplicateName =
+          !emissionScope.emittedDeclarationNames.insert(cxxName).second;
 
       // Emit an unavailable stub for a Swift type.
       if (auto *nmtd = dyn_cast<NominalTypeDecl>(vd)) {
+        // Do not emit a C++ class stub if a declaration with this name was
+        // already emitted; just emit the comment.
+        if (isDuplicateName) {
+          emitStubComment();
+          continue;
+        }
         auto representation = cxx_translation::getDeclRepresentation(
-            vd, [this](const NominalTypeDecl *decl) {
-              return printer.isZeroSized(decl);
-            });
-        if (nmtd->isGeneric()) {
+            vd, /*layoutQueries=*/&printer);
+        if (nmtd->hasGenericParamList()) {
           auto genericSignature =
               nmtd->getGenericSignature().getCanonicalSignature();
           ClangSyntaxPrinter(nmtd->getASTContext(), os).printGenericSignature(genericSignature);
@@ -1094,62 +1198,93 @@ public:
         continue;
       }
 
-      // FIXME: Emit an unavailable stub for a function / function overload set
-      // / variable.
-      // FIXME: Note unrepresented type aliases too.
-      emitStubComment();
+      // Emit a comment with a reason for functions, variables, and other
+      // non-type value decls.
+      auto reasonIt =
+          emissionScope.additionalUnrepresentableDeclarations.find(vd);
+      if (reasonIt !=
+              emissionScope.additionalUnrepresentableDeclarations.end() &&
+          !reasonIt->second.empty()) {
+        emitStubComment(reasonIt->second);
+      } else {
+        auto representation = cxx_translation::getDeclRepresentation(
+            vd, /*layoutQueries=*/&printer);
+        std::string reasonStr;
+        if (representation.isUnsupported() &&
+            representation.error.has_value()) {
+          auto diag = cxx_translation::diagnoseRepresenationError(
+              *representation.error, const_cast<ValueDecl *>(vd));
+          auto diagString =
+              M.getASTContext().Diags.getFormatStringForDiagnostic(
+                  diag.getID());
+          llvm::raw_string_ostream reasonOS(reasonStr);
+          DiagnosticEngine::formatDiagnosticText(
+              reasonOS, diagString, diag.getArgs(), DiagnosticFormatOptions());
+        }
+        emitStubComment(reasonStr);
+      }
     }
   }
 };
 } // end anonymous namespace
 
-static AccessLevel getRequiredAccess(const ModuleDecl &M) {
+static AccessLevel getRequiredAccess(const ModuleDecl &M,
+                                     std::optional<AccessLevel> minAccess) {
+  if (minAccess)
+    return *minAccess;
   return M.isExternallyConsumed() ? AccessLevel::Public : AccessLevel::Internal;
 }
 
 void swift::printModuleContentsAsObjC(
     raw_ostream &os, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
-    ModuleDecl &M, SwiftToClangInteropContext &interopContext) {
+    ModuleDecl &M, SwiftToClangInteropContext &interopContext,
+    std::optional<AccessLevel> minAccess) {
   llvm::raw_null_ostream prologueOS;
   llvm::StringSet<> exposedModules;
-  ModuleWriter(os, prologueOS, imports, M, interopContext, getRequiredAccess(M),
+  ModuleWriter(os, prologueOS, imports, M, interopContext,
+               getRequiredAccess(M, minAccess),
                /*requiresExposedAttribute=*/false, exposedModules,
                OutputLanguageMode::ObjC)
       .write();
 }
 
-void swift::printModuleContentsAsC(
+bool swift::printModuleContentsAsC(
     raw_ostream &os, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
-    ModuleDecl &M, SwiftToClangInteropContext &interopContext) {
+    ModuleDecl &M, SwiftToClangInteropContext &interopContext,
+    std::optional<AccessLevel> minAccess) {
   llvm::raw_null_ostream prologueOS;
   llvm::StringSet<> exposedModules;
-  ModuleWriter(os, prologueOS, imports, M, interopContext, getRequiredAccess(M),
-               /*requiresExposedAttribute=*/false, exposedModules,
-               OutputLanguageMode::C)
-      .write();
+  ModuleWriter writer(os, prologueOS, imports, M, interopContext,
+                      getRequiredAccess(M, minAccess),
+                      /*requiresExposedAttribute=*/false, exposedModules,
+                      OutputLanguageMode::C);
+  writer.write();
+  return writer.isObjCRuntimeHeaderRequired();
 }
 
 EmittedClangHeaderDependencyInfo swift::printModuleContentsAsCxx(
     raw_ostream &os, ModuleDecl &M, SwiftToClangInteropContext &interopContext,
-    bool requiresExposedAttribute, llvm::StringSet<> &exposedModules) {
+    AccessLevel minAccess, bool requiresExposedAttribute,
+    llvm::StringSet<> &exposedModules) {
   std::string moduleContentsBuf;
   llvm::raw_string_ostream moduleOS{moduleContentsBuf};
   std::string modulePrologueBuf;
   llvm::raw_string_ostream prologueOS{modulePrologueBuf};
   EmittedClangHeaderDependencyInfo info;
+  auto &context = M.getASTContext();
 
   // Define the `SWIFT_SYMBOL` macro.
   os << "#ifdef SWIFT_SYMBOL\n";
   os << "#undef SWIFT_SYMBOL\n";
   os << "#endif\n";
   os << "#define SWIFT_SYMBOL(usrValue) SWIFT_SYMBOL_MODULE_USR(\"";
-  ClangSyntaxPrinter(M.getASTContext(), os).printBaseName(&M);
+  ClangSyntaxPrinter(context, os).printBaseName(&M);
   os << "\", usrValue)\n";
 
   // FIXME: Use getRequiredAccess once @expose is supported.
   ModuleWriter writer(moduleOS, prologueOS, info.imports, M, interopContext,
-                      AccessLevel::Public, requiresExposedAttribute,
-                      exposedModules, OutputLanguageMode::Cxx);
+                      minAccess, requiresExposedAttribute, exposedModules,
+                      OutputLanguageMode::Cxx);
   writer.write();
   info.dependsOnStandardLibrary = writer.isStdlibRequired();
   if (M.isStdlibModule()) {
@@ -1158,9 +1293,11 @@ EmittedClangHeaderDependencyInfo swift::printModuleContentsAsCxx(
     os << "#include <string>\n";
     os << "#endif\n";
     os << "#include <new>\n";
+    if (context.LangOpts.hasFeature(Feature::Embedded))
+      os << "#define __EmbeddedSwift__\n";
     // Embed an overlay for the standard library.
-    ClangSyntaxPrinter(M.getASTContext(), moduleOS).printIncludeForShimHeader(
-        "_SwiftStdlibCxxOverlay.h");
+    ClangSyntaxPrinter(context, moduleOS)
+        .printIncludeForShimHeader("_SwiftStdlibCxxOverlay.h");
     // Ignore typos in Swift stdlib doc comments.
     os << "#pragma clang diagnostic push\n";
     os << "#pragma clang diagnostic ignored \"-Wdocumentation\"\n";
@@ -1168,7 +1305,7 @@ EmittedClangHeaderDependencyInfo swift::printModuleContentsAsCxx(
 
   os << "#ifndef SWIFT_PRINTED_CORE\n";
   os << "#define SWIFT_PRINTED_CORE\n";
-  printSwiftToClangCoreScaffold(interopContext, M.getASTContext(),
+  printSwiftToClangCoreScaffold(interopContext, context,
                                 writer.getTypeMapping(), os);
   os << "#endif\n";
 
@@ -1180,9 +1317,9 @@ EmittedClangHeaderDependencyInfo swift::printModuleContentsAsCxx(
       os << "#endif\n";
     os << "#ifdef __cplusplus\n";
     os << "namespace ";
-    ClangSyntaxPrinter(M.getASTContext(), os).printBaseName(&M);
+    ClangSyntaxPrinter(context, os).printBaseName(&M);
     os << " SWIFT_PRIVATE_ATTR";
-    ClangSyntaxPrinter(M.getASTContext(), os).printSymbolUSRAttribute(&M);
+    ClangSyntaxPrinter(context, os).printSymbolUSRAttribute(&M);
     os << " {\n";
     os << "namespace " << cxx_synthesis::getCxxImplNamespaceName() << " {\n";
     os << "extern \"C\" {\n";
@@ -1200,10 +1337,13 @@ EmittedClangHeaderDependencyInfo swift::printModuleContentsAsCxx(
   os << "#pragma clang diagnostic push\n";
   os << "#pragma clang diagnostic ignored \"-Wreserved-identifier\"\n";
   // Construct a C++ namespace for the module.
-  ClangSyntaxPrinter(M.getASTContext(), os).printNamespace(
-      [&](raw_ostream &os) { ClangSyntaxPrinter(M.getASTContext(), os).printBaseName(&M); },
-      [&](raw_ostream &os) { os << moduleOS.str(); },
-      ClangSyntaxPrinter::NamespaceTrivia::AttributeSwiftPrivate, &M);
+  ClangSyntaxPrinter(context, os)
+      .printNamespace(
+          [&](raw_ostream &os) {
+            ClangSyntaxPrinter(context, os).printBaseName(&M);
+          },
+          [&](raw_ostream &os) { os << moduleOS.str(); },
+          ClangSyntaxPrinter::NamespaceTrivia::AttributeSwiftPrivate, &M);
   os << "#pragma clang diagnostic pop\n";
 
   if (M.isStdlibModule()) {

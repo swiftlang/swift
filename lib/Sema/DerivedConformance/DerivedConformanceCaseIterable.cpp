@@ -20,6 +20,7 @@
 #include "swift/AST/Expr.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/Types.h"
+#include "swift/Basic/QuotedString.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace swift;
@@ -70,13 +71,24 @@ static ArraySliceType *computeAllCasesType(NominalTypeDecl *enumDecl) {
   return ArraySliceType::get(enumType);
 }
 
+static ValueDecl *deriveCaseIterableViaMacros(DerivedConformance &derived,
+                                              ValueDecl *requirement) {
+  std::string macro;
+  auto os = llvm::raw_string_ostream(macro);
+  os << "#_deriveCaseIterable("
+     << QuotedString(getNominalTypeInfoString(derived)) << ")";
+  return deriveRequirementViaMacro(
+      derived, requirement, macro,
+      BuiltinDerivedConformanceMacroKind::DeriveCaseIterable);
+}
+
 static Type deriveCaseIterable_AllCases(DerivedConformance &derived) {
   // enum SomeEnum : CaseIterable {
   //   @derived
   //   typealias AllCases = [SomeEnum]
   // }
   auto *rawInterfaceType = computeAllCasesType(cast<EnumDecl>(derived.Nominal));
-  return derived.getConformanceContext()->mapTypeIntoContext(rawInterfaceType);
+  return derived.getConformanceContext()->mapTypeIntoEnvironment(rawInterfaceType);
 }
 
 ValueDecl *DerivedConformance::deriveCaseIterable(ValueDecl *requirement) {
@@ -96,6 +108,9 @@ ValueDecl *DerivedConformance::deriveCaseIterable(ValueDecl *requirement) {
     return nullptr;
   }
 
+  if (Context.LangOpts.hasFeature(Feature::DeriveConformancesViaMacros))
+    return deriveCaseIterableViaMacros(*this, requirement);
+
   // Define the property.
   auto *returnTy = computeAllCasesType(Nominal);
 
@@ -105,7 +120,7 @@ ValueDecl *DerivedConformance::deriveCaseIterable(ValueDecl *requirement) {
       SynthesizedIntroducer::Var, Context.Id_allCases, returnTy,
       /*isStatic=*/true, /*isFinal=*/true);
 
-  propDecl->getAttrs().add(NonisolatedAttr::createImplicit(C));
+  propDecl->addAttribute(NonisolatedAttr::createImplicit(C));
 
   // Define the getter.
   auto *getterDecl = addGetterToReadOnlyDerivedProperty(propDecl);
@@ -130,4 +145,3 @@ Type DerivedConformance::deriveCaseIterable(AssociatedTypeDecl *assocType) {
                          diag::broken_case_iterable_requirement);
   return nullptr;
 }
-

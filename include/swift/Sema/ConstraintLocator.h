@@ -26,7 +26,6 @@
 #include "swift/Basic/NullablePtr.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/FoldingSet.h"
-#include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Allocator.h"
@@ -55,13 +54,13 @@ enum ContextualTypePurpose : uint8_t {
   CTP_ThrowStmt,         ///< Value specified to a 'throw' statement.
   CTP_DiscardStmt,       ///< Value specified to a 'discard' statement.
   CTP_EnumCaseRawValue,  ///< Raw value specified for "case X = 42" in enum.
+  CTP_IntGenericParam,   ///< Integer expression specified for a generic value argument.
   CTP_DefaultParameter,  ///< Default value in parameter 'foo(a : Int = 42)'.
 
   /// Default value in @autoclosure parameter
   /// 'foo(a : @autoclosure () -> Int = 42)'.
   CTP_AutoclosureDefaultParameter,
 
-  CTP_CalleeResult,     ///< Constraint is placed on the result of a callee.
   CTP_CallArgument,     ///< Call to function or operator requires type.
   CTP_ClosureResult,    ///< Closure result expects a specific type.
   CTP_ArrayElement,     ///< ArrayExpr wants elements to have a specific type.
@@ -76,23 +75,14 @@ enum ContextualTypePurpose : uint8_t {
   CTP_CaseStmt,         ///< A single case statement associated with a `switch` or
                         ///  a `do-catch` statement. It has to be convertible
                         ///  to a type of a switch subject or an `Error` type.
-  CTP_ForEachStmt,      ///< "expression/sequence" associated with 'for-in' loop
-                        ///< is expected to conform to 'Sequence' protocol.
-  CTP_ForEachSequence,  ///< Sequence expression associated with `for-in` loop,
-                        ///  this element acts slightly differently compared to
-                        ///  \c CTP_ForEachStmt in a sence that it would
-                        ///  produce conformance constraints.
+  CTP_ForEachSequence,  ///< Sequence expression associated with `for-in` loop.
   CTP_WrappedProperty,  ///< Property type expected to match 'wrappedValue' type
-  CTP_ComposedPropertyWrapper, ///< Composed wrapper type expected to match
-                               ///< former 'wrappedValue' type
 
   CTP_SingleValueStmtBranch, ///< The contextual type for a branch in a single
                              ///< value statement expression.
 
   CTP_ExprPattern,      ///< `~=` operator application associated with expression
                         /// pattern.
-
-  CTP_CannotFail,       ///< Conversion can never fail. abort() if it does.
 };
 
 namespace constraints {
@@ -163,19 +153,19 @@ public:
     /// subclass, returning \c None if unsuccessful.
     template <class T>
     std::optional<T> getAs() const {
-      if (auto *result = dyn_cast<T>(this))
+      if (auto *result = llvm::dyn_cast<T>(this))
         return *result;
       return std::nullopt;
     }
 
     /// Cast the path element to a specific \c LocatorPathElt subclass.
     template <class T>
-    T castTo() const { return *cast<T>(this); }
+    T castTo() const { return *llvm::cast<T>(this); }
 
     /// Checks whether the path element is a specific \c LocatorPathElt
     /// subclass.
     template <class T>
-    bool is() const { return isa<T>(this); }
+    bool is() const { return llvm::isa<T>(this); }
 
     /// Return the summary flags for this particular element.
     unsigned getNewSummaryFlags() const;
@@ -260,6 +250,10 @@ public:
   /// of the key path at some index.
   bool isKeyPathMemberComponent() const;
 
+  /// Determine whether this locator points to an apply component of the key
+  /// path at some index.
+  bool isKeyPathApplyComponent() const;
+
   /// Determine whether this locator points to the member found
   /// via key path dynamic member lookup.
   bool isForKeyPathDynamicMemberLookup() const;
@@ -304,9 +298,6 @@ public:
   /// Determine whether this locator points to the `try?` expression.
   bool isForOptionalTry() const;
 
-  /// Determine whether this locator is for a result builder body result type.
-  bool isForResultBuilderBodyResult() const;
-
   /// Determine whether this locator is for a macro expansion.
   bool isForMacroExpansion() const;
 
@@ -329,6 +320,12 @@ public:
   /// Whether the locator in question is for a pattern match.
   bool isForPatternMatch() const;
 
+  /// Whether the locator is for a named or `_` pattern decl.
+  bool isForPatternDecl() const;
+
+  /// Whether this locator identifies an element type of a collection literal.
+  bool isForCollectionElement() const;
+
   /// Returns true if \p locator is ending with either of the following
   ///  - Member
   ///  - Member -> KeyPathDynamicMember
@@ -336,7 +333,7 @@ public:
 
   /// Determine whether this locator points directly to a given expression.
   template <typename E> bool directlyAt() const {
-    if (auto *expr = getAnchor().dyn_cast<Expr *>())
+    if (auto *expr = dyn_cast_if_present<Expr *>(getAnchor()))
       return isa<E>(expr) && getPath().empty();
     return false;
   }
@@ -668,7 +665,7 @@ class LocatorPathElt::GenericType : public StoredPointerElement<TypeBase> {
 public:
   GenericType(Type type)
       : StoredPointerElement(PathElementKind::GenericType, type.getPointer()) {
-    assert(type->getDesugaredType()->is<BoundGenericType>());
+    assert(type->getDesugaredType()->is<NominalType>());
   }
 
   Type getType() const { return getStoredPointer(); }
@@ -1014,26 +1011,6 @@ public:
   }
 };
 
-class LocatorPathElt::ImplicitConversion final
-    : public StoredIntegerElement<1> {
-public:
-  ImplicitConversion(ConversionRestrictionKind kind)
-      : StoredIntegerElement(ConstraintLocator::ImplicitConversion,
-                             static_cast<unsigned>(kind)) {}
-
-  ConversionRestrictionKind getConversionKind() const {
-    return static_cast<ConversionRestrictionKind>(getValue());
-  }
-
-  bool is(ConversionRestrictionKind kind) const {
-    return getConversionKind() == kind;
-  }
-
-  static bool classof(const LocatorPathElt *elt) {
-    return elt->getKind() == ConstraintLocator::ImplicitConversion;
-  }
-};
-
 class LocatorPathElt::ContextualType final : public StoredIntegerElement<1> {
 public:
   ContextualType(ContextualTypePurpose purpose)
@@ -1084,25 +1061,25 @@ public:
   ASTNode getElement() const {
     // Unfortunately \c getFromOpaqueValue doesn't produce an ASTNode.
     auto node = ASTNode::getFromOpaqueValue(getStoredPointer());
-    if (auto *expr = node.dyn_cast<Expr *>())
+    if (auto *expr = dyn_cast<Expr *>(node))
       return expr;
 
-    if (auto *stmt = node.dyn_cast<Stmt *>())
+    if (auto *stmt = dyn_cast<Stmt *>(node))
       return stmt;
 
-    if (auto *decl = node.dyn_cast<Decl *>())
+    if (auto *decl = dyn_cast<Decl *>(node))
       return decl;
 
-    if (auto *pattern = node.dyn_cast<Pattern *>())
+    if (auto *pattern = dyn_cast<Pattern *>(node))
       return pattern;
 
-    if (auto *repr = node.dyn_cast<TypeRepr *>())
+    if (auto *repr = dyn_cast<TypeRepr *>(node))
       return repr;
 
-    if (auto *cond = node.dyn_cast<StmtConditionElement *>())
+    if (auto *cond = dyn_cast<StmtConditionElement *>(node))
       return cond;
 
-    if (auto *caseItem = node.dyn_cast<CaseLabelItem *>())
+    if (auto *caseItem = dyn_cast<CaseLabelItem *>(node))
       return caseItem;
 
     llvm_unreachable("unhandled ASTNode element kind");
@@ -1110,7 +1087,7 @@ public:
 
   Stmt *asStmt() const {
     auto node = ASTNode::getFromOpaqueValue(getStoredPointer());
-    return node.get<Stmt *>();
+    return cast<Stmt *>(node);
   }
 
   static bool classof(const LocatorPathElt *elt) {
@@ -1254,7 +1231,7 @@ public:
   /// given expression.
   template <typename E>
   bool directlyAt() const {
-    if (auto *expr = getAnchor().dyn_cast<Expr *>())
+    if (auto *expr = dyn_cast_if_present<Expr *>(getAnchor()))
       return isa<E>(expr) && !last();
     return false;
   }
@@ -1280,6 +1257,7 @@ public:
     auto last = std::find_if(
         path.rbegin(), path.rend(), [](LocatorPathElt &elt) -> bool {
           return elt.getKind() != ConstraintLocator::OptionalInjection &&
+                 elt.getKind() != ConstraintLocator::OptionalPayload &&
                  elt.getKind() != ConstraintLocator::GenericArgument;
         });
 
@@ -1299,13 +1277,15 @@ public:
 
   bool isForExistentialMemberAccessConversion() const {
     for (auto prev = this; prev;
-         prev = prev->previous.dyn_cast<ConstraintLocatorBuilder *>()) {
+         prev =
+             dyn_cast_if_present<ConstraintLocatorBuilder *>(prev->previous)) {
       if (auto elt = prev->element) {
         if (elt->is<LocatorPathElt::ExistentialMemberAccessConversion>())
           return true;
       }
 
-      if (auto locator = prev->previous.dyn_cast<ConstraintLocator *>())
+      if (auto locator =
+              dyn_cast_if_present<ConstraintLocator *>(prev->previous))
         return bool(locator->findLast<
                     LocatorPathElt::ExistentialMemberAccessConversion>());
     }
@@ -1352,10 +1332,11 @@ public:
   /// Retrieve the base constraint locator, on which this builder's
   /// path is based.
   ConstraintLocator *getBaseLocator() const {
-    for (auto prev = this;
-         prev;
-         prev = prev->previous.dyn_cast<ConstraintLocatorBuilder *>()) {
-      if (auto locator = prev->previous.dyn_cast<ConstraintLocator *>())
+    for (auto prev = this; prev;
+         prev =
+             dyn_cast_if_present<ConstraintLocatorBuilder *>(prev->previous)) {
+      if (auto locator =
+              dyn_cast_if_present<ConstraintLocator *>(prev->previous))
         return locator;
     }
 
@@ -1365,8 +1346,10 @@ public:
   /// Get anchor expression associated with this locator builder.
   ASTNode getAnchor() const {
     for (auto prev = this; prev;
-         prev = prev->previous.dyn_cast<ConstraintLocatorBuilder *>()) {
-      if (auto *locator = prev->previous.dyn_cast<ConstraintLocator *>())
+         prev =
+             dyn_cast_if_present<ConstraintLocatorBuilder *>(prev->previous)) {
+      if (auto *locator =
+              dyn_cast_if_present<ConstraintLocator *>(prev->previous))
         return locator->getAnchor();
     }
 
@@ -1376,14 +1359,15 @@ public:
   /// Retrieve the components of the complete locator, which includes
   /// the anchor expression and the path.
   ASTNode getLocatorParts(SmallVectorImpl<LocatorPathElt> &path) const {
-    for (auto prev = this;
-         prev;
-         prev = prev->previous.dyn_cast<ConstraintLocatorBuilder *>()) {
+    for (auto prev = this; prev;
+         prev =
+             dyn_cast_if_present<ConstraintLocatorBuilder *>(prev->previous)) {
       // If there is an element at this level, add it.
       if (prev->element)
         path.push_back(*prev->element);
 
-      if (auto locator = prev->previous.dyn_cast<ConstraintLocator *>()) {
+      if (auto locator =
+              dyn_cast_if_present<ConstraintLocator *>(prev->previous)) {
         // We found the end of the chain. Reverse the path we've built up,
         // then prepend the locator's path.
         std::reverse(path.begin(), path.end());
@@ -1408,11 +1392,12 @@ public:
     if (element) return *element;
 
     // Otherwise, look in the previous builder if there is one.
-    if (auto prevBuilder = previous.dyn_cast<ConstraintLocatorBuilder *>())
+    if (auto prevBuilder =
+            dyn_cast_if_present<ConstraintLocatorBuilder *>(previous))
       return prevBuilder->last();
 
     // Next, check the constraint locator itself.
-    if (auto locator = previous.dyn_cast<ConstraintLocator *>()) {
+    if (auto locator = dyn_cast_if_present<ConstraintLocator *>(previous)) {
       auto path = locator->getPath();
       if (path.empty())
         return std::nullopt;

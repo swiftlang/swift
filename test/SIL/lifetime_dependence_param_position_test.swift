@@ -1,14 +1,13 @@
 // RUN: %target-swift-frontend %s -emit-silgen \
 // RUN:   -enable-experimental-feature Lifetimes
 
-// REQUIRES: swift_in_compiler
 // REQUIRES: swift_feature_Lifetimes
 
 
 public struct Span<Element> : ~Escapable {
   private var baseAddress: UnsafeRawPointer
   public let count: Int
-  @_lifetime(copy owner)
+  @_lifetime(borrow owner)
   public init<Owner: ~Copyable & ~Escapable>(
       baseAddress: UnsafeRawPointer,
       count: Int,

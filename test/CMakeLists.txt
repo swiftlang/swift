@@ -2,6 +2,15 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules")
 
 include(SwiftTestUtils)
 
+if(SWIFT_ENABLE_WASI_THREADS AND "WASI" IN_LIST SWIFT_SDKS
+   AND NOT SWIFT_WASI_TEST_LINKER_FLAGS)
+  message(FATAL_ERROR
+    "SWIFT_WASI_TEST_LINKER_FLAGS must carry the WASI threads test link flags: "
+    "--import-memory and --export-memory, without which every guest aborts "
+    "with no diagnostic, and --max-memory, without which wasm-ld pins the "
+    "shared memory maximum to its initial size.")
+endif()
+
 function(swift_configure_lit_site_cfg source_path destination_path installed_name)
   if (CMAKE_CFG_INTDIR STREQUAL ".")
     set(SWIFT_BUILD_MODE ".")
@@ -11,6 +20,13 @@ function(swift_configure_lit_site_cfg source_path destination_path installed_nam
 
   string(REPLACE ${CMAKE_CFG_INTDIR} ${SWIFT_BUILD_MODE} LLVM_TOOLS_DIR ${LLVM_TOOLS_BINARY_DIR})
   string(REPLACE ${CMAKE_CFG_INTDIR} ${SWIFT_BUILD_MODE} LLVM_LIBS_DIR  ${LLVM_LIBRARY_DIR})
+  # Where the LLVM shared libraries live: DLL platforms put them in bin, like
+  # LLVM_SHLIB_OUTPUT_INTDIR does.
+  if(WIN32 OR CYGWIN)
+    set(SHLIBDIR ${LLVM_TOOLS_DIR})
+  else()
+    set(SHLIBDIR ${LLVM_LIBS_DIR})
+  endif()
 
   set(LIT_SWIFTLIB_DIR ${SWIFTLIB_DIR})
 
@@ -104,7 +120,9 @@ function(get_test_dependencies SDK result_var_name)
     endif()
 
     if(SWIFT_BUILD_SWIFT_SYNTAX)
-      list(APPEND deps_binaries swift-plugin-server)
+      list(APPEND deps_binaries
+        swift-plugin-server
+        swift-function-caller-generator)
     endif()
   endif()
 
@@ -135,7 +153,8 @@ function(get_test_dependencies SDK result_var_name)
       llvm-strings
       llvm-readtapi
       not
-      split-file)
+      split-file
+      yaml2obj)
   endif()
 
   if(("${SDK}" STREQUAL "IOS") OR
@@ -156,7 +175,9 @@ function(get_test_dependencies SDK result_var_name)
      ("${SDK}" STREQUAL "ANDROID") OR
      ("${SDK}" STREQUAL "WINDOWS") OR
      ("${SDK}" STREQUAL "HAIKU") OR
-     ("${SDK}" STREQUAL "WASI"))
+     ("${SDK}" STREQUAL "WASI") OR
+     ("${SDK}" STREQUAL "WASIP3") OR
+     ("${SDK}" STREQUAL "EMSCRIPTEN"))
     # No extra dependencies.
   else()
     message(FATAL_ERROR "Unknown SDK: ${SDK}")
@@ -176,51 +197,129 @@ set(SWIFT_LIT_ARGS "" CACHE STRING "Arguments to pass to lit")
 
 set(SWIFT_LIT_ENVIRONMENT "" CACHE STRING "Environment to use for lit invocations")
 
-if(NOT SWIFT_INCLUDE_TOOLS)
-  if(SWIFT_RUN_TESTS_WITH_HOST_COMPILER)
-    precondition(CMAKE_Swift_COMPILER MESSAGE "Can only run tests if a Swift compiler is specified")
-    get_filename_component(SWIFT_COMPILER_DIR "${CMAKE_Swift_COMPILER}" DIRECTORY)
-    precondition(SWIFT_COMPILER_DIR)
-    # We assume that we are building against a toolchain where all tools are
-    # next to swiftc.
-    list(APPEND SWIFT_LIT_ARGS
-      "--path=${SWIFT_COMPILER_DIR}")
-  else()
-    list(APPEND SWIFT_LIT_ARGS
-      "--path=${SWIFT_NATIVE_LLVM_TOOLS_PATH}"
-      "--param" "swift_native_llvm_tools_path=${SWIFT_NATIVE_LLVM_TOOLS_PATH}"
-      "--path=${SWIFT_NATIVE_CLANG_TOOLS_PATH}"
-      "--param" "swift_native_clang_tools_path=${SWIFT_NATIVE_CLANG_TOOLS_PATH}"
-      "--path=${SWIFT_NATIVE_SWIFT_TOOLS_PATH}"
-      "--param" "swift_native_swift_tools_path=${SWIFT_NATIVE_SWIFT_TOOLS_PATH}"
-      )
-  endif()
-  if(SWIFT_BUILD_STDLIB)
-    # If building only static stdlib, use `swift_static` resources directory.
-    if(NOT SWIFT_BUILD_DYNAMIC_STDLIB AND SWIFT_BUILD_STATIC_STDLIB)
-      list(APPEND SWIFT_LIT_ARGS
-           "--param" "test_resource_dir=${SWIFTSTATICLIB_DIR}")
+option(SWIFT_TEST_USE_LEAKS "Run Swift stdlib tests under leaks" FALSE)
+
+function(setup_lit_args ARGS_VAR_OUT tested_sdk test_results_dir resource_dir_override)
+  set(swift_lit_args_result)
+
+  if(NOT SWIFT_INCLUDE_TOOLS)
+    if(SWIFT_RUN_TESTS_WITH_HOST_COMPILER)
+      precondition(CMAKE_Swift_COMPILER MESSAGE "Can only run tests if a Swift compiler is specified")
+      get_filename_component(SWIFT_COMPILER_DIR "${CMAKE_Swift_COMPILER}" DIRECTORY)
+      precondition(SWIFT_COMPILER_DIR)
+      # We assume that we are building against a toolchain where all tools are
+      # next to swiftc.
+      list(APPEND swift_lit_args_result
+        "--path=${SWIFT_COMPILER_DIR}")
     else()
-      list(APPEND SWIFT_LIT_ARGS
-           "--param" "test_resource_dir=${SWIFTLIB_DIR}")
+      list(APPEND swift_lit_args_result
+        "--path=${SWIFT_NATIVE_LLVM_TOOLS_PATH}"
+        "--param" "swift_native_llvm_tools_path=${SWIFT_NATIVE_LLVM_TOOLS_PATH}"
+        "--path=${SWIFT_NATIVE_CLANG_TOOLS_PATH}"
+        "--param" "swift_native_clang_tools_path=${SWIFT_NATIVE_CLANG_TOOLS_PATH}"
+        "--path=${SWIFT_NATIVE_SWIFT_TOOLS_PATH}"
+        "--param" "swift_native_swift_tools_path=${SWIFT_NATIVE_SWIFT_TOOLS_PATH}"
+        )
+    endif()
+    if(SWIFT_BUILD_STDLIB)
+      if(resource_dir_override)
+        list(APPEND swift_lit_args_result
+             "--param" "test_resource_dir=${resource_dir_override}")
+      # If building only static stdlib, use `swift_static` resources directory.
+      elseif(NOT SWIFT_BUILD_DYNAMIC_STDLIB AND SWIFT_BUILD_STATIC_STDLIB)
+        list(APPEND swift_lit_args_result
+             "--param" "test_resource_dir=${SWIFTSTATICLIB_DIR}")
+      else()
+        list(APPEND swift_lit_args_result
+             "--param" "test_resource_dir=${SWIFTLIB_DIR}")
+      endif()
     endif()
   endif()
-endif()
 
-option(SWIFT_TEST_USE_LEAKS "Run Swift stdlib tests under leaks" FALSE)
-if (SWIFT_TEST_USE_LEAKS)
-  list(APPEND SWIFT_LIT_ARGS "--param" "leaks-all")
-endif()
+  if (SWIFT_TEST_USE_LEAKS)
+    list(APPEND swift_lit_args_result "--param" "leaks-all")
+  endif()
 
-if (SWIFT_ENABLE_ARRAY_COW_CHECKS)
-  list(APPEND SWIFT_LIT_ARGS
-       "--param" "array_cow_checks")
-endif()
+  if (SWIFT_ENABLE_ARRAY_COW_CHECKS)
+    list(APPEND swift_lit_args_result
+         "--param" "array_cow_checks")
+  endif()
 
-if(NOT CMAKE_CFG_INTDIR STREQUAL ".")
-  list(APPEND SWIFT_LIT_ARGS
-       "--param" "build_mode=${CMAKE_CFG_INTDIR}")
-endif()
+  if(NOT CMAKE_CFG_INTDIR STREQUAL ".")
+    list(APPEND swift_lit_args_result
+         "--param" "build_mode=${CMAKE_CFG_INTDIR}")
+  endif()
+
+  if(SWIFT_ENABLE_EXPERIMENTAL_DIFFERENTIABLE_PROGRAMMING)
+    list(APPEND swift_lit_args_result "--param" "differentiable_programming")
+  endif()
+
+  if(SWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY)
+    list(APPEND swift_lit_args_result "--param" "concurrency")
+  endif()
+
+  if(SWIFT_ENABLE_EXPERIMENTAL_DISTRIBUTED)
+    list(APPEND swift_lit_args_result "--param" "distributed")
+  endif()
+
+  if(SWIFT_ENABLE_EXPERIMENTAL_STRING_PROCESSING)
+    list(APPEND swift_lit_args_result "--param" "string_processing")
+  endif()
+
+  if(SWIFT_ENABLE_BACKTRACING)
+    list(APPEND swift_lit_args_result "--param" "backtracing")
+  endif()
+
+  if(SWIFT_ENABLE_EXPERIMENTAL_OBSERVATION)
+    list(APPEND swift_lit_args_result "--param" "observation")
+  endif()
+
+  if(SWIFT_ENABLE_SYNCHRONIZATION)
+    list(APPEND swift_lit_args_result "--param" "synchronization")
+  endif()
+
+  if(SWIFT_ENABLE_VOLATILE)
+    list(APPEND swift_lit_args_result "--param" "volatile")
+  endif()
+
+  if(SWIFT_ENABLE_RUNTIME_MODULE)
+    list(APPEND swift_lit_args_result "--param" "runtime_module")
+  endif()
+
+  if(SWIFT_BUILD_REMOTE_MIRROR)
+    list(APPEND swift_lit_args_result "--param" "remote_mirror")
+  endif()
+
+  list(APPEND swift_lit_args_result "--param" "threading=${SWIFT_SDK_${tested_sdk}_THREADING_PACKAGE}")
+
+  # Enable on-crash backtracing if supported
+  if(("${tested_sdk}" STREQUAL "OSX" OR "${tested_sdk}" STREQUAL "LINUX")
+      AND NOT SWIFT_ASAN_BUILD)
+    list(APPEND swift_lit_args_result "--param" "backtrace_on_crash")
+  endif()
+
+  execute_process(COMMAND
+      "${Python3_EXECUTABLE}" "-c" "import psutil"
+      RESULT_VARIABLE python_psutil_status
+      TIMEOUT 1 # second
+      ERROR_QUIET)
+  if(NOT python_psutil_status)
+    list(APPEND swift_lit_args_result "--timeout=3000") # 50 minutes
+  endif()
+
+  list(APPEND swift_lit_args_result "--xunit-xml-output=${test_results_dir}/lit-tests.xml")
+
+  if(NOT SWIFT_BUILD_STDLIB AND NOT SWIFT_PATH_TO_EXTERNAL_STDLIB_BUILD)
+    list(APPEND swift_lit_args_result
+        "--param" "test_sdk_overlay_dir=${SWIFTLIB_DIR}/${SWIFT_SDK_${tested_sdk}_LIB_SUBDIR}")
+  endif()
+
+
+  set(swift_lit_args_result "${swift_lit_args_result} ${SWIFT_LIT_ARGS} ${LLVM_LIT_ARGS}")
+  separate_arguments(swift_lit_args_result)
+
+  set(${ARGS_VAR_OUT} ${swift_lit_args_result} PARENT_SCOPE)
+endfunction()
 
 if (LLVM_USE_SANITIZER STREQUAL "Address")
   set(SWIFT_ASAN_BUILD TRUE)
@@ -255,21 +354,33 @@ normalize_boolean_spelling(SWIFT_STDLIB_ENABLE_OBJC_INTEROP)
 normalize_boolean_spelling(SWIFT_ENABLE_BACKTRACING)
 normalize_boolean_spelling(SWIFT_ENABLE_RUNTIME_MODULE)
 normalize_boolean_spelling(SWIFT_BUILD_SWIFT_SYNTAX)
+normalize_boolean_spelling(SWIFT_ENABLE_WASM_PLUGINS)
 normalize_boolean_spelling(SWIFT_ENABLE_SYNCHRONIZATION)
 normalize_boolean_spelling(SWIFT_ENABLE_VOLATILE)
 normalize_boolean_spelling(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB)
 normalize_boolean_spelling(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING)
+normalize_boolean_spelling(SWIFT_USE_SWIFT_EMBEDDED_PLATFORM)
 normalize_boolean_spelling(SWIFT_BUILD_REMOTE_MIRROR)
 is_build_type_optimized("${SWIFT_STDLIB_BUILD_TYPE}" SWIFT_OPTIMIZED)
 
-# Get 'SWIFT_HOST_SDKROOT' for lit.site.cfg.in
-set(SWIFT_HOST_SDKROOT "${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_ARCH_${SWIFT_HOST_VARIANT_ARCH}_PATH}")
+# Allow callers to pin the host SDK used by lit.site.cfg.in.
+if(NOT SWIFT_HOST_SDKROOT)
+  set(SWIFT_HOST_SDKROOT "${SWIFT_SDK_${SWIFT_HOST_VARIANT_SDK}_ARCH_${SWIFT_HOST_VARIANT_ARCH}_PATH}")
+endif()
+
+if(WINDOWS IN_LIST SWIFT_SDKS)
+  file(TO_CMAKE_PATH
+       "${WindowsSdkDir}/Include/${WindowsSDKVersion}/module.modulemap"
+       SWIFT_WINDOWS_MODULE_MAP)
+endif()
 
 set(profdata_merge_worker
     "${CMAKE_CURRENT_SOURCE_DIR}/../utils/profdata_merge/main.py")
 
 set(TEST_MODES
     optimize_none optimize optimize_unchecked optimize_size
+    optimize_none_with_opaque_values
+    optimize_none_with_lifetime_resolution
     optimize_none_with_implicit_dynamic
     optimize_with_implicit_dynamic
     only_executable only_non_executable
@@ -301,9 +412,11 @@ foreach(SDK ${SWIFT_SDKS})
     foreach(BUILD_FLAVOR ${build_flavors})
       # Configure variables for this subdirectory.
       set(VARIANT_SDK "${SWIFT_SDK_${SDK}_ARCH_${ARCH}_PATH}")
+      set(SWIFT_STDLIB_DARWIN_ARCHS "${SWIFT_SDK_${SDK}_ARCHITECTURES}")
       get_swift_test_variant_suffix(VARIANT_SUFFIX "${SDK}" "${ARCH}" "${BUILD_FLAVOR}")
       get_swift_test_variant_suffix(DEFAULT_OSX_VARIANT_SUFFIX "${SDK}" "${ARCH}" "default")
       get_swift_test_versioned_target_triple(VARIANT_TRIPLE "${SDK}" "${ARCH}" "${SWIFT_SDK_${SDK}_DEPLOYMENT_VERSION}" "${BUILD_FLAVOR}")
+      set(VARIANT_MODULE_TRIPLE "${SWIFT_SDK_${SDK}_ARCH_${ARCH}_MODULE}")
 
       # A directory where to put the xUnit-style XML test results.
       set(SWIFT_TEST_RESULTS_DIR
@@ -317,14 +430,19 @@ foreach(SDK ${SWIFT_SDKS})
       set(validation_test_bin_dir
           "${CMAKE_CURRENT_BINARY_DIR}/../validation-test${VARIANT_SUFFIX}")
 
-      if(LLVM_ENABLE_LIBXML2)
-        set(SWIFT_HAVE_LIBXML2 TRUE)
-      else()
-        set(SWIFT_HAVE_LIBXML2 FALSE)
-      endif()
-
       set(VARIANT_EXTERNAL_EMBEDDED_PLATFORM FALSE)
       set(VARIANT_EXTERNAL_EMBEDDED_DEVICE)
+
+      # Wasm-hosted SDKs have their own embedded-stdlib lit config; disable
+      # the embedded features on the non-embedded lit config so the same
+      # embedded test is not matched and executed twice.
+      set(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_old ${SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB})
+      set(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING_old ${SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING})
+      is_wasm_sdk("${SDK}" _is_wasm_sdk)
+      if(_is_wasm_sdk)
+        set(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB OFF)
+        set(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING OFF)
+      endif()
 
       swift_configure_lit_site_cfg(
           "${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.in"
@@ -347,6 +465,10 @@ foreach(SDK ${SWIFT_SDKS})
         DEPENDS
           "${test_bin_dir}/lit.swift-features.cfg"
           "${validation_test_bin_dir}/lit.swift-features.cfg")
+
+      # Restore old values in case they were reset above for Wasm-hosted SDKs.
+      set(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB ${SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_old})
+      set(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING ${SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING_old})
 
       set(test_dependencies)
       get_test_dependencies("${SDK}" test_dependencies)
@@ -379,9 +501,11 @@ foreach(SDK ${SWIFT_SDKS})
         list(APPEND test_dependencies "touch-covering-tests")
       endif()
 
-      list(APPEND test_dependencies
-        "swiftStdlibCollectionUnittest-${SWIFT_SDK_${SDK}_LIB_SUBDIR}"
-        "swiftStdlibUnicodeUnittest-${SWIFT_SDK_${SDK}_LIB_SUBDIR}")
+      if(SWIFT_BUILD_STDLIB)
+        list(APPEND test_dependencies
+          "swiftStdlibCollectionUnittest-${SWIFT_SDK_${SDK}_LIB_SUBDIR}"
+          "swiftStdlibUnicodeUnittest-${SWIFT_SDK_${SDK}_LIB_SUBDIR}")
+      endif()
 
       set(validation_test_dependencies)
 
@@ -425,73 +549,6 @@ foreach(SDK ${SWIFT_SDKS})
           COMMENT "Uploading stdlib")
 
       foreach(test_mode ${TEST_MODES})
-        set(LIT_ARGS "${SWIFT_LIT_ARGS} ${LLVM_LIT_ARGS}")
-        separate_arguments(LIT_ARGS)
-
-        if(NOT SWIFT_BUILD_STDLIB AND NOT SWIFT_PATH_TO_EXTERNAL_STDLIB_BUILD)
-          list(APPEND LIT_ARGS
-              "--param" "test_sdk_overlay_dir=${SWIFTLIB_DIR}/${SWIFT_SDK_${SDK}_LIB_SUBDIR}")
-        endif()
-
-        execute_process(COMMAND
-            $<TARGET_FILE:Python3::Interpreter> "-c" "import psutil"
-            RESULT_VARIABLE python_psutil_status
-            TIMEOUT 1 # second
-            ERROR_QUIET)
-        if(NOT python_psutil_status)
-          list(APPEND LIT_ARGS "--timeout=3000") # 50 minutes
-        endif()
-
-        list(APPEND LIT_ARGS "--xunit-xml-output=${SWIFT_TEST_RESULTS_DIR}/lit-tests.xml")
-
-        if(SWIFT_ENABLE_EXPERIMENTAL_DIFFERENTIABLE_PROGRAMMING)
-          list(APPEND LIT_ARGS "--param" "differentiable_programming")
-        endif()
-
-        if(SWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY)
-          list(APPEND LIT_ARGS "--param" "concurrency")
-        endif()
-
-        if(SWIFT_ENABLE_EXPERIMENTAL_DISTRIBUTED)
-          list(APPEND LIT_ARGS "--param" "distributed")
-        endif()
-
-        if(SWIFT_ENABLE_EXPERIMENTAL_STRING_PROCESSING)
-          list(APPEND LIT_ARGS "--param" "string_processing")
-        endif()
-
-        if(SWIFT_ENABLE_BACKTRACING)
-          list(APPEND LIT_ARGS "--param" "backtracing")
-        endif()
-
-        if(SWIFT_ENABLE_EXPERIMENTAL_OBSERVATION)
-          list(APPEND LIT_ARGS "--param" "observation")
-        endif()
-
-        if(SWIFT_ENABLE_SYNCHRONIZATION)
-          list(APPEND LIT_ARGS "--param" "synchronization")
-        endif()
-
-        if(SWIFT_ENABLE_VOLATILE)
-          list(APPEND LIT_ARGS "--param" "volatile")
-        endif()
-
-        if(SWIFT_ENABLE_RUNTIME_MODULE)
-          list(APPEND LIT_ARGS "--param" "runtime_module")
-        endif()
-
-        if(SWIFT_BUILD_REMOTE_MIRROR)
-          list(APPEND LIT_ARGS "--param" "remote_mirror")
-        endif()
-
-        list(APPEND LIT_ARGS "--param" "threading=${SWIFT_SDK_${SDK}_THREADING_PACKAGE}")
-
-        # Enable on-crash backtracing if supported
-        if(("${SDK}" STREQUAL "OSX" OR "${SDK}" STREQUAL "LINUX")
-            AND NOT SWIFT_ASAN_BUILD)
-          list(APPEND LIT_ARGS "--param" "backtrace_on_crash")
-        endif()
-
         foreach(test_subset ${TEST_SUBSETS})
           set(directories)
           set(dependencies ${test_dependencies})
@@ -531,6 +588,8 @@ foreach(SDK ${SWIFT_SDKS})
             set(maybe_command_upload_stdlib ${command_upload_stdlib})
           endif()
 
+          setup_lit_args(final_lit_args "${SDK}" "${SWIFT_TEST_RESULTS_DIR}" OFF)
+
           set(test_target_name
               "check-swift${test_subset_target_suffix}${test_mode_target_suffix}${VARIANT_SUFFIX}")
           add_custom_target("${test_target_name}"
@@ -538,9 +597,9 @@ foreach(SDK ${SWIFT_SDKS})
               ${command_upload_swift_reflection_test}
               ${command_clean_test_results_dir}
               COMMAND
-                ${CMAKE_COMMAND} -E env ${SWIFT_LIT_ENVIRONMENT}
+                ${CMAKE_COMMAND} -E env ${SWIFT_LIT_ENVIRONMENT} --
                 $<TARGET_FILE:Python3::Interpreter> "${LIT}"
-                ${LIT_ARGS}
+                ${final_lit_args}
                 "--param" "swift_test_subset=${test_subset}"
                 "--param" "swift_test_mode=${test_mode}"
                 ${directories}
@@ -558,9 +617,9 @@ foreach(SDK ${SWIFT_SDKS})
               ${command_upload_swift_reflection_test}
               ${command_clean_test_results_dir}
               COMMAND
-                ${CMAKE_COMMAND} -E env ${SWIFT_LIT_ENVIRONMENT}
+                ${CMAKE_COMMAND} -E env ${SWIFT_LIT_ENVIRONMENT} --
                 $<TARGET_FILE:Python3::Interpreter> "${LIT}"
-                ${LIT_ARGS}
+                ${final_lit_args}
                 "--param" "swift_test_subset=${test_subset}"
                 "--param" "swift_test_mode=${test_mode}"
                 ${SWIFT_LIT_TEST_PATHS}
@@ -574,6 +633,45 @@ foreach(SDK ${SWIFT_SDKS})
               PROPERTY FOLDER "Tests/check-swift")
         endforeach()
       endforeach()
+
+      is_wasm_sdk("${SDK}" _is_wasm_sdk)
+      if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB_CROSS_COMPILING AND _is_wasm_sdk)
+        string(TOLOWER "${SDK}" _sdk_lower)
+        set(VARIANT_SUFFIX "-embedded-${_sdk_lower}")
+        set(VARIANT_TRIPLE "${SWIFT_SDK_${SDK}_ARCH_wasm32_TRIPLE}")
+        set(test_mode "optimize_none")
+        set(test_subset "primary")
+        set(test_bin_dir "${CMAKE_CURRENT_BINARY_DIR}${VARIANT_SUFFIX}/embedded")
+        set(VARIANT_EXTERNAL_EMBEDDED_PLATFORM FALSE)
+        set(VARIANT_EXTERNAL_EMBEDDED_DEVICE)
+        set(SWIFT_TEST_RESULTS_DIR "${CMAKE_BINARY_DIR}/${CMAKE_CFG_INTDIR}/swift-test-results/${VARIANT_TRIPLE}")
+        swift_configure_lit_site_cfg(
+            "${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.in"
+            "${CMAKE_CURRENT_BINARY_DIR}${VARIANT_SUFFIX}/lit.site.cfg"
+            "test${VARIANT_SUFFIX}.lit.site.cfg")
+        swift_generate_lit_swift_features_cfg("${CMAKE_CURRENT_BINARY_DIR}${VARIANT_SUFFIX}/lit.swift-features.cfg")
+
+        set(test_target_name "check-swift${VARIANT_SUFFIX}")
+        set(directories "${test_bin_dir}")
+
+        set(embedded_wasm_lit_args)
+        setup_lit_args(embedded_wasm_lit_args "${SDK}" "${SWIFT_TEST_RESULTS_DIR}" "${SWIFTLIB_DIR}")
+
+        add_custom_target("${test_target_name}"
+            ${maybe_command_upload_stdlib}
+            ${command_upload_swift_reflection_test}
+            ${command_clean_test_results_dir}
+            COMMAND
+              ${CMAKE_COMMAND} -E env ${SWIFT_LIT_ENVIRONMENT} --
+              $<TARGET_FILE:Python3::Interpreter> "${LIT}"
+              ${embedded_wasm_lit_args}
+              "--param" "swift_test_subset=${test_subset}"
+              "--param" "swift_test_mode=${test_mode}"
+              ${directories}
+            DEPENDS ${dependencies}
+            COMMENT "Running ${test_subset} Swift tests for ${VARIANT_TRIPLE}"
+            USES_TERMINAL)
+      endif()
     endforeach()
   endforeach()
 endforeach()

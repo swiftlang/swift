@@ -61,7 +61,7 @@ func transpose(v: Float) -> Float
 @transpose(of: foo, wrt)
 func transpose(v: Float) -> Float
 
-// expected-error @+1 {{unexpected ',' separator}}
+// expected-error @+1 {{unexpected ',' separator}} {{19-20=}}
 @transpose(of: foo,)
 func transpose(v: Float) -> Float
 
@@ -95,14 +95,14 @@ func transpose(v: Float) -> Float
 func transpose(v: Float) -> Float
 
 // TF-1168: missing comma before `wrt:`.
-// expected-error @+2 {{expected ',' separator}}
+// expected-error @+2 {{expected ',' separator}} {{19-19=,}}
 // expected-error @+1 {{expected declaration}}
 @transpose(of: foo wrt: x)
 func transpose(v: Float) -> Float
 
 func testLocalTransposeRegistration() {
   // Transpose registration can only be non-local.
-  // expected-error @+1 {{attribute '@transpose' can only be used in a non-local scope}}
+  // expected-error @+1 {{'@transpose' can only be used in a non-local scope}}
   @transpose(of: +)
   func transpose(_ x: Float) -> (Float, Float)
 }

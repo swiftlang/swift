@@ -32,7 +32,7 @@ public var errno : Int32 {
 //===----------------------------------------------------------------------===//
 
 #if os(FreeBSD) || os(PS4)
-public var stdin : UnsafeMutablePointer<FILE> {
+nonisolated(unsafe) public var stdin : UnsafeMutablePointer<FILE> {
   get {
     return __stdinp
   }
@@ -41,7 +41,7 @@ public var stdin : UnsafeMutablePointer<FILE> {
   }
 }
 
-public var stdout : UnsafeMutablePointer<FILE> {
+nonisolated(unsafe) public var stdout : UnsafeMutablePointer<FILE> {
   get {
     return __stdoutp
   }
@@ -50,7 +50,7 @@ public var stdout : UnsafeMutablePointer<FILE> {
   }
 }
 
-public var stderr : UnsafeMutablePointer<FILE> {
+nonisolated(unsafe) public var stderr : UnsafeMutablePointer<FILE> {
   get {
     return __stderrp
   }
@@ -74,17 +74,33 @@ public func snprintf(ptr: UnsafeMutablePointer<Int8>, _ len: Int, _ format: Unsa
 #endif
 
 #elseif os(OpenBSD)
-public var stdin: UnsafeMutablePointer<FILE> { return _swift_stdlib_stdin() }
-public var stdout: UnsafeMutablePointer<FILE> { return _swift_stdlib_stdout() }
-public var stderr: UnsafeMutablePointer<FILE> { return _swift_stdlib_stderr() }
+nonisolated(unsafe) public var stdin: OpaquePointer { return OpaquePointer(_swift_stdlib_stdin()) }
+nonisolated(unsafe) public var stdout: OpaquePointer { return OpaquePointer(_swift_stdlib_stdout()) }
+nonisolated(unsafe) public var stderr: OpaquePointer { return OpaquePointer(_swift_stdlib_stderr()) }
 #elseif os(Windows)
-public var stdin: UnsafeMutablePointer<FILE> { return __acrt_iob_func(0) }
-public var stdout: UnsafeMutablePointer<FILE> { return __acrt_iob_func(1) }
-public var stderr: UnsafeMutablePointer<FILE> { return __acrt_iob_func(2) }
+nonisolated(unsafe) public var stdin: UnsafeMutablePointer<FILE> {
+  return _swift_stdlib_stdin()
+}
 
-public var STDIN_FILENO: Int32 { return _fileno(stdin) }
-public var STDOUT_FILENO: Int32 { return _fileno(stdout) }
-public var STDERR_FILENO: Int32 { return _fileno(stderr) }
+nonisolated(unsafe) public var stdout: UnsafeMutablePointer<FILE> {
+  return _swift_stdlib_stdout()
+}
+
+nonisolated(unsafe) public var stderr: UnsafeMutablePointer<FILE> {
+  return _swift_stdlib_stderr()
+}
+
+public var STDIN_FILENO: Int32 {
+  return unsafe _fileno(stdin)
+}
+
+public var STDOUT_FILENO: Int32 {
+  return unsafe _fileno(stdout)
+}
+
+public var STDERR_FILENO: Int32 {
+  return unsafe _fileno(stderr)
+}
 #endif
 
 
@@ -272,13 +288,15 @@ public var SIG_HOLD: sighandler_t {
 #elseif os(Windows)
 public var SIG_DFL: _crt_signal_t? { return nil }
 public var SIG_IGN: _crt_signal_t {
-  return unsafeBitCast(1, to: _crt_signal_t.self)
+  return unsafe unsafeBitCast(1, to: _crt_signal_t.self)
 }
 public var SIG_ERR: _crt_signal_t {
-  return unsafeBitCast(-1, to: _crt_signal_t.self)
+  return unsafe unsafeBitCast(-1, to: _crt_signal_t.self)
 }
 #elseif os(WASI)
 // No signals support on WASI yet, see https://github.com/WebAssembly/WASI/issues/166.
+#elseif os(Emscripten)
+// Emscripten has signal.h but limited support in single-threaded mode.
 #else
 internal var _ignore = _UnsupportedPlatformError()
 #endif
@@ -287,7 +305,7 @@ internal var _ignore = _UnsupportedPlatformError()
 // semaphore.h
 //===----------------------------------------------------------------------===//
 
-#if !os(Windows) && !os(WASI)
+#if !os(Windows) && !os(WASI) && !os(Emscripten)
 
 #if os(OpenBSD)
 public typealias Semaphore = UnsafeMutablePointer<sem_t?>
@@ -334,7 +352,7 @@ extension timespec {
   @available(SwiftStdlib 5.7, *)
   public init(_ duration: Duration) {
     let comps = duration.components
-    self.init(tv_sec: Int(comps.seconds),
+    self.init(tv_sec: time_t(comps.seconds),
               tv_nsec: Int(comps.attoseconds / 1_000_000_000))
   }
 }
@@ -352,9 +370,19 @@ extension timeval {
   @available(SwiftStdlib 5.7, *)
   public init(_ duration: Duration) {
     let comps = duration.components
-  // Linux platforms define timeval as Int/Int
-  self.init(tv_sec: Int(comps.seconds),
-              tv_usec: Int(comps.attoseconds / 1_000_000_000_000))
+#if os(Linux)
+    // Linux platforms define timeval as Int/Int, except on 32-bit platforms
+    // where _TIME_BITS=64 is defined. Abuse time_t as an alias for the correct
+    // suseconds_t type, as it is not an alias to the 64-bit type on 32-bit
+    // platforms.
+    typealias _Seconds = time_t
+    typealias _Microseconds = time_t
+#else
+    typealias _Seconds = Int
+    typealias _Microseconds = Int // note: was Int32 in release/6.1
+#endif
+    self.init(tv_sec: _Seconds(comps.seconds),
+              tv_usec: _Microseconds(comps.attoseconds / 1_000_000_000_000))
   }
 }
 

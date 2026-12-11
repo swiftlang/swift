@@ -20,11 +20,8 @@
 #include "swift/LLVMPasses/Passes.h"
 #include "ARCEntryPointBuilder.h"
 #include "LLVMARCOpts.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/NullablePtr.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
-#include "llvm/IR/Module.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/Pass.h"
 #include "llvm/Analysis/AliasAnalysis.h"
@@ -36,12 +33,9 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/TinyPtrVector.h"
-#include "llvm/TargetParser/Triple.h"
-#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IRBuilder.h"
-#include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/AtomicOrdering.h"
 #include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
@@ -89,15 +83,17 @@ static bool canonicalizeInputFunction(Function &F, ARCEntryPointBuilder &B,
       Instruction &Inst = *I++;
 
       switch (classifyInstruction(Inst)) {
-      // These instructions should not reach here based on the pass ordering.
-      // i.e. LLVMARCOpt -> LLVMContractOpt.
+      // The *_n forms are normally only created by LLVMARCContract, which
+      // runs after this pass. But IR that defines the runtime entry points
+      // themselves (e.g. EmbeddedRuntime.swift) can contain calls to them
+      // directly, so just leave them alone.
       case RT_RetainN:
       case RT_UnknownObjectRetainN:
       case RT_BridgeRetainN:
       case RT_ReleaseN:
       case RT_UnknownObjectReleaseN:
       case RT_BridgeReleaseN:
-        llvm_unreachable("These are only created by LLVMARCContract !");
+        break;
       case RT_Unknown:
       case RT_BridgeRelease:
       case RT_AllocObject:
@@ -286,15 +282,19 @@ static bool performLocalReleaseMotion(CallInst &Release, BasicBlock &BB,
     }
 
     switch (classifyInstruction(*BBI)) {
-    // These instructions should not reach here based on the pass ordering.
-    // i.e. LLVMARCOpt -> LLVMContractOpt.
+    // The *_n forms are normally only created by LLVMARCContract, which
+    // runs after this pass. But IR that defines the runtime entry points
+    // themselves (e.g. EmbeddedRuntime.swift) can contain calls to them
+    // directly, or get them by inlining an entry point that calls one. Don't
+    // move the release past them.
     case RT_UnknownObjectRetainN:
     case RT_BridgeRetainN:
     case RT_RetainN:
     case RT_UnknownObjectReleaseN:
     case RT_BridgeReleaseN:
     case RT_ReleaseN:
-        llvm_unreachable("These are only created by LLVMARCContract !");
+      ++BBI;
+      goto OutOfLoop;
     case RT_NoMemoryAccessed:
       // Skip over random instructions that don't touch memory.  They don't need
       // protection by retain/release.
@@ -398,7 +398,7 @@ OutOfLoop:
   // there) move the release to the top of the block.
   // TODO: This is where we'd plug in some global algorithms someday.
   if (&*BBI != &Release) {
-    Release.moveBefore(&*BBI);
+    Release.moveBefore(BBI);
     return true;
   }
 
@@ -408,6 +408,16 @@ OutOfLoop:
 //===----------------------------------------------------------------------===//
 //                         Retain() Motion
 //===----------------------------------------------------------------------===//
+
+/// isNonReleasingMemoryAccess - Return true if the specified instruction is a
+/// load, store, memcpy etc that can't cause any object to be released.  A store
+/// with release or stronger ordering doesn't qualify: it can publish an object
+/// to another thread, which may then release it.
+static bool isNonReleasingMemoryAccess(const Instruction &I) {
+  if (auto *SI = dyn_cast<StoreInst>(&I))
+    return !isReleaseOrStronger(SI->getOrdering());
+  return isa<LoadInst>(I) || isa<MemIntrinsic>(I);
+}
 
 /// performLocalRetainMotion - Scan forward from the specified retain, moving it
 /// later in the function if possible, over instructions that provably can't
@@ -436,15 +446,18 @@ static bool performLocalRetainMotion(CallInst &Retain, BasicBlock &BB,
     // can be skipped and is interesting, and a "continue" when it is a retain
     // of the same pointer.
     switch (classifyInstruction(CurInst)) {
-    // These instructions should not reach here based on the pass ordering.
-    // i.e. LLVMARCOpt -> LLVMContractOpt.
+    // The *_n forms are normally only created by LLVMARCContract, which
+    // runs after this pass. But IR that defines the runtime entry points
+    // themselves (e.g. EmbeddedRuntime.swift) can contain calls to them
+    // directly, or get them by inlining an entry point that calls one. Don't
+    // move the retain past them.
     case RT_RetainN:
     case RT_UnknownObjectRetainN:
     case RT_BridgeRetainN:
     case RT_ReleaseN:
     case RT_UnknownObjectReleaseN:
     case RT_BridgeReleaseN:
-        llvm_unreachable("These are only created by LLVMARCContract !");
+      goto OutOfLoop;
     case RT_NoMemoryAccessed:
     case RT_AllocObject:
     case RT_CheckUnowned:
@@ -502,9 +515,8 @@ static bool performLocalRetainMotion(CallInst &Retain, BasicBlock &BB,
       if (isa<LoadInst>(CurInst))
         continue;
 
-      // Load, store, memcpy etc can't do a release.
-      if (isa<LoadInst>(CurInst) || isa<StoreInst>(CurInst) ||
-          isa<MemIntrinsic>(CurInst))
+      // Store, memcpy etc can't do a release.
+      if (isNonReleasingMemoryAccess(CurInst))
         break;
 
       // CurInst->dump(); BBI->dump();
@@ -520,7 +532,7 @@ OutOfLoop:
   // If we were able to move the retain down, move it now.
   // TODO: This is where we'd plug in some global algorithms someday.
   if (MadeProgress) {
-    Retain.moveBefore(&*BBI);
+    Retain.moveBefore(BBI);
     return true;
   }
 
@@ -590,15 +602,17 @@ static DtorKind analyzeDestructor(Value *P) {
     for (Instruction &I : BB) {
       // Note that the destructor may not be in any particular canonical form.
       switch (classifyInstruction(I)) {
-      // These instructions should not reach here based on the pass ordering.
-      // i.e. LLVMARCOpt -> LLVMContractOpt.
+      // The *_n forms are normally only created by LLVMARCContract, which
+      // runs after this pass. But IR that defines the runtime entry points
+      // themselves (e.g. EmbeddedRuntime.swift) can contain calls to them
+      // directly, so just leave them alone.
       case RT_RetainN:
       case RT_UnknownObjectRetainN:
       case RT_BridgeRetainN:
       case RT_ReleaseN:
       case RT_UnknownObjectReleaseN:
       case RT_BridgeReleaseN:
-        llvm_unreachable("These are only created by LLVMARCContract !");
+        break;
       case RT_NoMemoryAccessed:
       case RT_AllocObject:
       case RT_FixLifetime:
@@ -706,15 +720,17 @@ static bool performStoreOnlyObjectElimination(CallInst &Allocation,
 
     // Okay, this is the first time we've seen this instruction, proceed.
     switch (classifyInstruction(*I)) {
-    // These instructions should not reach here based on the pass ordering.
-    // i.e. LLVMARCOpt -> LLVMContractOpt.
+    // The *_n forms are normally only created by LLVMARCContract, which
+    // runs after this pass. But IR that defines the runtime entry points
+    // themselves (e.g. EmbeddedRuntime.swift) can contain calls to them
+    // directly, so just leave them alone.
     case RT_RetainN:
     case RT_UnknownObjectRetainN:
     case RT_BridgeRetainN:
     case RT_ReleaseN:
     case RT_UnknownObjectReleaseN:
     case RT_BridgeReleaseN:
-      llvm_unreachable("These are only created by LLVMARCContract !");
+      break;
     case RT_AllocObject:
       // If this is a different swift_allocObject than we started with, then
       // there is some computation feeding into a size or alignment computation
@@ -908,8 +924,8 @@ static void performRedundantCheckUnownedRemoval(BasicBlock &BB) {
       }
         
       case RT_Unknown:
-        // Loads cannot affect the retain.
-        if (isa<LoadInst>(I) || isa<StoreInst>(I) || isa<MemIntrinsic>(I))
+        // Loads, stores, memcpy etc cannot affect the retain.
+        if (isNonReleasingMemoryAccess(I))
           continue;
         break;
         
@@ -1015,6 +1031,12 @@ void SwiftARCOpt::getAnalysisUsage(llvm::AnalysisUsage &AU) const {
 
 static bool runSwiftARCOpts(Function &F, SwiftRCIdentity &RC) {
   bool Changed = false;
+
+  // Don't touch those functions that implement reference counting in the
+  // runtime.
+  if (!allowArcOptimizations(F.getName()))
+    return Changed;
+
   ARCEntryPointBuilder B(F);
 
   // First thing: canonicalize swift_retain and similar calls so that nothing

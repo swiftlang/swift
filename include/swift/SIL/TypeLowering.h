@@ -16,10 +16,12 @@
 #include "swift/ABI/ProtocolDispatchStrategy.h"
 #include "swift/AST/CaptureInfo.h"
 #include "swift/AST/Module.h"
+#include "swift/Basic/AccessControls.h"
 #include "swift/SIL/AbstractionPattern.h"
 #include "swift/SIL/SILDeclRef.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILLocation.h"
+#include "swift/SIL/SILTypeProperties.h"
 #include "swift/SIL/SILValue.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/Hashing.h"
@@ -92,251 +94,17 @@ adjustFunctionType(CanSILFunctionType t, SILFunctionType::Representation rep,
                             witnessMethodConformance);
 }
 
-/// Is a lowered SIL type trivial?  That is, are copies ultimately just
-/// bit-copies, and it takes no work to destroy a value?
-enum IsTrivial_t : bool {
-  IsNotTrivial = false,
-  IsTrivial = true
-};
-
-/// Is a lowered SIL type the Builtin.RawPointer or a struct/tuple/enum which
-/// contains a Builtin.RawPointer?
-/// HasRawPointer is true only for types that are known to contain
-/// Builtin.RawPointer. It is not assumed true for generic or resilient types.
-enum HasRawPointer_t : bool {
-  DoesNotHaveRawPointer = false,
-  HasRawPointer = true
-};
-
-/// Is a lowered SIL type fixed-ABI?  That is, can the current context
-/// assign it a fixed size and alignment and perform value operations on it
-/// (such as copies, destroys, constructions, and projections) without
-/// metadata?
-///
-/// Note that a fully concrete type can be non-fixed-ABI without being
-/// itself resilient if it contains a subobject which is not fixed-ABI.
-///
-/// Also note that we're only concerned with the external value ABI here:
-/// resilient class types are still fixed-ABI, indirect enum cases do not
-/// affect the fixed-ABI-ness of the enum, and so on.
-enum IsFixedABI_t : bool {
-  IsNotFixedABI = false,
-  IsFixedABI = true
-};
-
-/// Is a lowered SIL type address-only?  That is, is the current context
-/// required to keep the value in memory for some reason?
-///
-/// A type might be address-only because:
-///
-///   - it is not fixed-size (e.g. because it is a resilient type) and
-///     therefore cannot be loaded into a statically-boundable set of
-///     registers; or
-///
-///   - it is semantically bound to memory, either because its storage
-///     address is used by the language runtime to implement its semantics
-///     (as with a weak reference) or because its representation is somehow
-///     address-dependent (as with something like a relative pointer).
-///
-/// An address-only type can be fixed-layout and/or trivial.
-/// A non-fixed-layout type is always address-only.
-enum IsAddressOnly_t : bool {
-  IsNotAddressOnly = false,
-  IsAddressOnly = true
-};
-
-/// Is this type somewhat like a reference-counted type?
-enum IsReferenceCounted_t : bool {
-  IsNotReferenceCounted = false,
-  IsReferenceCounted = true
-};
-
-/// Is this type address only because it's resilient?
-enum IsResilient_t : bool {
-  IsNotResilient = false,
-  IsResilient = true
-};
-
-/// Does this type contain an opaque result type that affects type lowering?
-enum IsTypeExpansionSensitive_t : bool {
-  IsNotTypeExpansionSensitive = false,
-  IsTypeExpansionSensitive = true
-};
-
-/// Is the type infinitely defined in terms of itself? (Such types can never
-/// be concretely instantiated, but may still arise from generic specialization.)
-enum IsInfiniteType_t : bool {
-  IsNotInfiniteType = false,
-  IsInfiniteType = true,
-};
-
-/// Does this type contain any pack-like thing.
-enum HasPack_t : bool {
-  HasNoPack = false,
-  HasPack = true,
-};
-
-/// Is the type addressable-for-dependencies?
-///
-/// Values of an addressable-for-dependency type are passed indirectly into
-/// functions that specify a return value lifetime dependency on the value.
-/// This allows the dependent value to safely contain pointers to the in-memory
-/// representation of the source of the dependency.
-enum IsAddressableForDependencies_t : bool {
-  IsNotAddressableForDependencies = false,
-  IsAddressableForDependencies = true,
-};
-
 /// Extended type information used by SIL.
 class TypeLowering {
-public:
-  class RecursiveProperties {
-    // These are chosen so that bitwise-or merges the flags properly.
-    //
-    // clang-format off
-    enum : unsigned {
-      NonTrivialFlag                 = 1 << 0,
-      NonFixedABIFlag                = 1 << 1,
-      AddressOnlyFlag                = 1 << 2,
-      ResilientFlag                  = 1 << 3,
-      TypeExpansionSensitiveFlag     = 1 << 4,
-      InfiniteFlag                   = 1 << 5,
-      HasRawPointerFlag              = 1 << 6,
-      LexicalFlag                    = 1 << 7,
-      HasPackFlag                    = 1 << 8,
-      AddressableForDependenciesFlag = 1 << 9,
-    };
-    // clang-format on
-
-    uint16_t Flags;
-
-  public:
-    /// Construct a default RecursiveProperties, which corresponds to
-    /// a trivial, loadable, fixed-layout type.
-    constexpr RecursiveProperties() : Flags(0) {}
-
-    constexpr RecursiveProperties(
-        IsTrivial_t isTrivial, IsFixedABI_t isFixedABI,
-        IsAddressOnly_t isAddressOnly, IsResilient_t isResilient,
-        IsTypeExpansionSensitive_t isTypeExpansionSensitive =
-            IsNotTypeExpansionSensitive,
-        HasRawPointer_t hasRawPointer = DoesNotHaveRawPointer,
-        IsLexical_t isLexical = IsNotLexical, HasPack_t hasPack = HasNoPack,
-        IsAddressableForDependencies_t isAFD = IsNotAddressableForDependencies)
-        : Flags((isTrivial ? 0U : NonTrivialFlag) |
-                (isFixedABI ? 0U : NonFixedABIFlag) |
-                (isAddressOnly ? AddressOnlyFlag : 0U) |
-                (isResilient ? ResilientFlag : 0U) |
-                (isTypeExpansionSensitive ? TypeExpansionSensitiveFlag : 0U) |
-                (hasRawPointer ? HasRawPointerFlag : 0U) |
-                (isLexical ? LexicalFlag : 0U) |
-                (hasPack ? HasPackFlag : 0U) |
-                (isAFD ? AddressableForDependenciesFlag : 0U)) {}
-
-    constexpr bool operator==(RecursiveProperties p) const {
-      return Flags == p.Flags;
-    }
-
-    static constexpr RecursiveProperties forTrivial() {
-      return {IsTrivial, IsFixedABI, IsNotAddressOnly, IsNotResilient};
-    }
-
-    static constexpr RecursiveProperties forTrivialOpaque() {
-      return {IsTrivial, IsFixedABI, IsNotAddressOnly, IsNotResilient,
-              IsNotTypeExpansionSensitive, HasRawPointer, IsNotLexical,
-              HasNoPack, IsAddressableForDependencies};
-    }
-
-    static constexpr RecursiveProperties forRawPointer() {
-      return {IsTrivial, IsFixedABI, IsNotAddressOnly, IsNotResilient,
-              IsNotTypeExpansionSensitive, HasRawPointer};
-    }
-
-    static constexpr RecursiveProperties forReference() {
-      return {IsNotTrivial, IsFixedABI, IsNotAddressOnly, IsNotResilient,
-              IsNotTypeExpansionSensitive, DoesNotHaveRawPointer, IsLexical};
-    }
-
-    static constexpr RecursiveProperties forOpaque() {
-      return {IsNotTrivial, IsNotFixedABI, IsAddressOnly, IsNotResilient,
-              IsNotTypeExpansionSensitive, HasRawPointer, IsLexical,
-              HasNoPack, IsAddressableForDependencies};
-    }
-
-    static constexpr RecursiveProperties forResilient() {
-      return {IsTrivial, IsFixedABI, IsNotAddressOnly, IsResilient,
-              IsNotTypeExpansionSensitive, HasRawPointer, IsNotLexical,
-              HasNoPack, IsNotAddressableForDependencies};
-    }
-
-    void addSubobject(RecursiveProperties other) {
-      Flags |= other.Flags;
-    }
-
-    IsTrivial_t isTrivial() const {
-      return IsTrivial_t((Flags & NonTrivialFlag) == 0);
-    }
-    HasRawPointer_t isOrContainsRawPointer() const {
-      return HasRawPointer_t((Flags & HasRawPointerFlag) != 0);
-    }
-    IsFixedABI_t isFixedABI() const {
-      return IsFixedABI_t((Flags & NonFixedABIFlag) == 0);
-    }
-    IsAddressOnly_t isAddressOnly() const {
-      return IsAddressOnly_t((Flags & AddressOnlyFlag) != 0);
-    }
-    IsResilient_t isResilient() const {
-      return IsResilient_t((Flags & ResilientFlag) != 0);
-    }
-    IsTypeExpansionSensitive_t isTypeExpansionSensitive() const {
-      return IsTypeExpansionSensitive_t(
-          (Flags & TypeExpansionSensitiveFlag) != 0);
-    }
-    IsInfiniteType_t isInfinite() const {
-      return IsInfiniteType_t((Flags & InfiniteFlag) != 0);
-    }
-    IsLexical_t isLexical() const {
-      return IsLexical_t((Flags & LexicalFlag) != 0);
-    }
-    HasPack_t isOrContainsPack() const {
-      return HasPack_t((Flags & HasPackFlag) != 0);
-    }
-    IsAddressableForDependencies_t isAddressableForDependencies() const {
-      return IsAddressableForDependencies_t(
-                                (Flags & AddressableForDependenciesFlag) != 0);
-    }
-
-    void setNonTrivial() { Flags |= NonTrivialFlag; }
-    void setIsOrContainsRawPointer() { Flags |= HasRawPointerFlag; }
-
-    void setNonFixedABI() { Flags |= NonFixedABIFlag; }
-    void setAddressOnly() { Flags |= AddressOnlyFlag; }
-    void setTypeExpansionSensitive(
-        IsTypeExpansionSensitive_t isTypeExpansionSensitive) {
-      Flags = (Flags & ~TypeExpansionSensitiveFlag) |
-              (isTypeExpansionSensitive ? TypeExpansionSensitiveFlag : 0);
-    }
-    void setInfinite() { Flags |= InfiniteFlag; }
-    void setLexical(IsLexical_t isLexical) {
-      Flags = (Flags & ~LexicalFlag) | (isLexical ? LexicalFlag : 0);
-    }
-    void setHasPack() { Flags |= HasPackFlag; }
-    void setAddressableForDependencies() {
-      Flags |= AddressableForDependenciesFlag;
-    }
-  };
-
 private:
   friend class TypeConverter;
-
-  virtual void setLoweredAddresses() const {}
 
 protected:
   /// The SIL type of values with this Swift type.
   mutable SILType LoweredType;
 
 private:
-  RecursiveProperties Properties;
+  SILTypeProperties Properties;
 
   /// The resilience expansion for this type lowering.
   /// If the type is not resilient at all, this is always Minimal.
@@ -348,8 +116,14 @@ private:
   /// The first lowering is always for ResilientExpansion::Minimal.
   mutable const TypeLowering *NextExpansion = nullptr;
 
+  void printProperties(llvm::raw_ostream &os, unsigned indentation) const;
+
 protected:
-  TypeLowering(SILType type, RecursiveProperties properties,
+  void printForAbstractTypeLayoutInfoBase(llvm::raw_ostream &os,
+                                       unsigned indentation,
+                                       llvm::StringRef concreteTypeName) const;
+
+  TypeLowering(SILType type, SILTypeProperties properties,
                IsReferenceCounted_t isRefCounted,
                TypeExpansionContext expansionContext)
       : LoweredType(type), Properties(properties),
@@ -364,10 +138,15 @@ public:
   /// Print out the internal state of this type lowering into \p os.
   void print(llvm::raw_ostream &os) const;
 
+  /// Print the SIL-level properties that affect abstract type lowering.
+  virtual void printForAbstractTypeLayoutInfo(TypeConverter &TC,
+                                           llvm::raw_ostream &os,
+                                           unsigned indentation = 0) const = 0;
+
   /// Dump out the internal state of this type lowering to llvm::dbgs().
   SWIFT_DEBUG_DUMP;
 
-  RecursiveProperties getRecursiveProperties() const {
+  SILTypeProperties getRecursiveProperties() const {
     return Properties;
   }
 
@@ -375,14 +154,26 @@ public:
   /// is address-only if it is a resilient value type, or if it is a fragile
   /// value type with a resilient member. In either case, the full layout of
   /// values of the type is unavailable to the compiler.
+  SWIFT_UNAVAILABLE_IN_SILGEN_MSG(
+      "use `!isLoadableOrOpaque(F)` or `isAddress()` depending on your needs")
   bool isAddressOnly() const {
     return Properties.isAddressOnly();
   }
+  /// isLoadableOrOpaque - Returns true if values of this type can be handled as
+  /// direct, loaded SSA values.
+  ///
+  /// The SIL pass AddressLowering transforms a function so that types with
+  /// opaque layouts, i.e., "address-only", are no longer used as a loadable
+  /// type. That's why this query is dependent on the current function F.
+  ///  
+  /// Mirrors SILType::isLoadableOrOpaque.
+  bool isLoadableOrOpaque(const SILFunction &F) const;
+
   /// isLoadable - Returns true if the type is loadable, in other words, its
   /// full layout is available to the compiler. This is the inverse of
   /// isAddressOnly.
   bool isLoadable() const {
-    return !isAddressOnly();
+    return Properties.isLoadable();
   }
 
   /// isFixedABI - Returns true if the type has a known fixed layout.
@@ -394,9 +185,12 @@ public:
   
   /// Returns true if the type is trivial, meaning it is a loadable
   /// value type with no reference type members that require releasing.
+  SWIFT_DEPRECATED_IN_SILGEN_MSG("should check whether function being emitted has ownership for trivial values enabled")
   bool isTrivial() const {
     return Properties.isTrivial();
   }
+  
+  bool isTrivial(SILFunction *inFunction) const;
   
   bool isOrContainsRawPointer() const {
     return Properties.isOrContainsRawPointer();
@@ -414,6 +208,17 @@ public:
     return LoweredType;
   }
 
+  /// getLoweredType - Get the type used to represent values of the Swift type
+  /// in SIL, with its value category derived from \p loweredAddresses.
+  /// 
+  /// Address-only types are by address (\c $*T) when \p loweredAddresses is
+  /// true and opaque SSA values (\c $T) otherwise.
+  SILType getLoweredType(bool loweredAddresses) const {
+    return LoweredType.getCategoryType((loweredAddresses && Properties.isAddressOnly())
+                                           ? SILValueCategory::Address
+                                           : SILValueCategory::Object);
+  }
+
   /// Returns true if the SIL type is an address.
   bool isAddress() const {
     return LoweredType.isAddress();
@@ -427,6 +232,10 @@ public:
   /// type is lowered if we could look through to the underlying type.
   bool isTypeExpansionSensitive() const {
     return Properties.isTypeExpansionSensitive();
+  }
+
+  IsInfiniteType_t isInfinite() const {
+    return Properties.isInfinite();
   }
 
   /// Should a value of this type have its lifetime tied to its lexical scope?
@@ -706,6 +515,10 @@ struct SILConstantInfo {
   }
 };
 
+/// Whether SILGen binds the noncopyable variable \p var as a value, rather than
+/// storing it in a box.
+bool isNoncopyableBoundAsValue(const VarDecl *var);
+
 /// Different ways in which a function can capture context.
 enum class CaptureKind {
   /// A local value captured as a mutable box.
@@ -718,7 +531,12 @@ enum class CaptureKind {
   /// A local value captured as a constant.
   Constant,
   /// A let constant captured as a pointer to storage
-  Immutable
+  Immutable,
+  /// A local value captured directly, moved (not boxed or copied) into the
+  /// closure's context. This is only used for at-most-once closures
+  /// that capture at-most-once values at the moment because such
+  /// closures cannot be copied or called multiple times.
+  Consuming,
 };
 
 /// Interesting information about the lowering of a function type.
@@ -827,6 +645,17 @@ class TypeConverter {
         return isa<FunctionType>(type) && type->hasTypeParameter();
       });
     }
+
+    friend bool operator==(const TypeKey &lhs,
+                           const TypeKey &rhs) {
+      return lhs.OrigType == rhs.OrigType && lhs.SubstType == rhs.SubstType
+        && lhs.expansionContext == rhs.expansionContext
+        && lhs.IsCacheable == rhs.IsCacheable;
+    }
+    friend bool operator!=(const TypeKey &lhs,
+                           const TypeKey &rhs) {
+      return !(lhs == rhs);
+    }
   };
 
   friend struct llvm::DenseMapInfo<CachingTypeKey>;
@@ -865,9 +694,6 @@ class TypeConverter {
   void removeNullEntry(const TypeKey &k);
 #endif
 
-  /// True if SIL conventions force address-only to be passed by address.
-  bool LoweredAddresses;
-
   CanGenericSignature CurGenericSignature;
 
   /// Stack of types currently being lowered as part of an aggregate.
@@ -888,9 +714,19 @@ class TypeConverter {
   /// Second element is a ResilienceExpansion.
   llvm::DenseMap<std::pair<SILType, unsigned>, unsigned> TypeFields;
 
+  /// Cache for TypeSubElementCount.
+  llvm::DenseMap<std::pair<SILType, TypeExpansionContext>, unsigned> TypeSubElementCache;
+
   llvm::DenseMap<AbstractClosureExpr *, FunctionTypeInfo> ClosureInfos;
   llvm::DenseMap<SILDeclRef, TypeExpansionContext>
     CaptureTypeExpansionContexts;
+
+  /// True while lowering a non-layout type.
+  bool isLoweringNonLayoutType = false;
+
+  /// True if this lowering should be cached.
+  ///
+  bool isCacheableLowering(const TypeLowering *tl);
 
   CanAnyFunctionType makeConstantInterfaceType(SILDeclRef constant);
   
@@ -913,7 +749,7 @@ public:
   ModuleDecl &M;
   ASTContext &Context;
 
-  TypeConverter(ModuleDecl &m, bool loweredAddresses = true);
+  TypeConverter(ModuleDecl &m);
   ~TypeConverter();
   TypeConverter(TypeConverter const &) = delete;
   TypeConverter &operator=(TypeConverter const &) = delete;
@@ -964,6 +800,28 @@ public:
     }
   };
 
+  // Wraps lowering of any type that does not contribute to the layout of its
+  // parent type. Avoids caching incomplete 'isInfinite' properties for types
+  // with complete layouts.
+  class NonLayoutTypeRAII {
+    TypeConverter &TC;
+
+  public:
+    const bool wasLoweringNonFieldType;
+
+    NonLayoutTypeRAII(TypeConverter &TC)
+      : TC(TC), wasLoweringNonFieldType(TC.isLoweringNonLayoutType)
+    {
+      TC.isLoweringNonLayoutType = true;
+    }
+    NonLayoutTypeRAII(const NonLayoutTypeRAII &) = delete;
+    NonLayoutTypeRAII &operator=(const NonLayoutTypeRAII &) = delete;
+
+    ~NonLayoutTypeRAII() {
+      TC.isLoweringNonLayoutType = wasLoweringNonFieldType;
+    }
+  };
+
   /// Return the CaptureKind to use when capturing a decl.
   CaptureKind getDeclCaptureKind(CapturedValue capture,
                                  TypeExpansionContext expansion);
@@ -990,8 +848,13 @@ public:
   /// Get the method dispatch strategy for a protocol.
   static ProtocolDispatchStrategy getProtocolDispatchStrategy(ProtocolDecl *P);
 
-  /// Count the total number of fields inside the given SIL Type
+  /// Count the total number of fields inside the given SILType.
   unsigned countNumberOfFields(SILType Ty, TypeExpansionContext expansion);
+
+  /// Count number of sub-elements inside the given SILType.
+  ///
+  /// FIXME: This is going away soon.
+  uint32_t getTypeSubElementCount(SILType type, TypeExpansionContext context);
 
   /// True if a protocol uses witness tables for dynamic dispatch.
   static bool protocolRequiresWitnessTable(ProtocolDecl *P) {
@@ -1061,15 +924,39 @@ public:
       .getLoweredType();
   }
 
-  SILType getLoweredLoadableType(Type t,
-                                 TypeExpansionContext forExpansion,
-                                 SILModule &M) {
+  // Returns the lowered SIL type for a Swift type, with the value category
+  // derived from \p loweredAddresses (see TypeLowering::getLoweredType(bool)).
+  // Callers with a SILFunction pass F.hasLoweredAddresses(); context-free
+  // callers pass a fixed default.
+  SILType getLoweredType(Type t, TypeExpansionContext forExpansion,
+                         bool loweredAddresses) {
+    return getTypeLowering(t, forExpansion).getLoweredType(loweredAddresses);
+  }
+
+  SILType getLoweredType(AbstractionPattern origType, Type substType,
+                         TypeExpansionContext forExpansion,
+                         bool loweredAddresses) {
+    return getTypeLowering(origType, substType, forExpansion)
+        .getLoweredType(loweredAddresses);
+  }
+
+  // \p loweredAddresses is supplied by the caller (e.g.
+  // SILFunction::hasLoweredAddresses()), not derived from the module.
+  SILType getLoweredLoadableType(Type t, TypeExpansionContext forExpansion,
+                                 bool loweredAddresses) {
     const TypeLowering &ti = getTypeLowering(t, forExpansion);
-    assert(
-        (ti.isLoadable() || !SILModuleConventions(M).useLoweredAddresses()) &&
-        "unexpected address-only type");
+    assert((ti.isLoadable() || !loweredAddresses) &&
+           "unexpected address-only type");
     return ti.getLoweredType();
   }
+
+  SILTypeProperties getTypeProperties(AbstractionPattern origType,
+                                      Type substType,
+                                      TypeExpansionContext forExpansion);
+  SILTypeProperties getTypeProperties(Type substType,
+                                      TypeExpansionContext forExpansion);
+  SILTypeProperties getTypeProperties(SILType type,
+                                      TypeExpansionContext forExpansion);
 
   CanType getLoweredRValueType(TypeExpansionContext context, Type t) {
     return getLoweredType(t, context).getRawASTType();
@@ -1325,8 +1212,6 @@ public:
                            const FunctionTypeInfo &closureInfo,
                            llvm::function_ref<void()> operation);
 
-  void setLoweredAddresses();
-
 private:
   CanType computeLoweredRValueType(TypeExpansionContext context,
                                    AbstractionPattern origType,
@@ -1378,6 +1263,8 @@ private:
 #endif
 };
 
+clang::CXXRecordDecl *getBridgedSmartPtr(AbstractionPattern pattern);
+
 } // namespace Lowering
 
 CanSILFunctionType getNativeSILFunctionType(
@@ -1392,7 +1279,7 @@ CanSILFunctionType getNativeSILFunctionType(
 /// origConstant is the parent decl ref in the case of class methods and the
 /// witness method decl ref if we are working with a protocol witness. Pass in
 /// None otherwise.
-std::optional<ActorIsolation>
+ActorIsolation
 getSILFunctionTypeActorIsolation(CanAnyFunctionType substFnInterfaceType,
                                  std::optional<SILDeclRef> origConstant,
                                  std::optional<SILDeclRef> constant);
@@ -1438,15 +1325,6 @@ namespace llvm {
 
     using CanTypeInfo = DenseMapInfo<swift::CanType>;
 
-    // Use the second field because the first field can validly be null.
-    static CachingTypeKey getEmptyKey() {
-      return {nullptr, APCachingKey(), CanTypeInfo::getEmptyKey(),
-              swift::TypeExpansionContext::minimal()};
-    }
-    static CachingTypeKey getTombstoneKey() {
-      return {nullptr, APCachingKey(), CanTypeInfo::getTombstoneKey(),
-              swift::TypeExpansionContext::minimal()};
-    }
     static unsigned getHashValue(CachingTypeKey val) {
       auto hashSig =
         DenseMapInfo<swift::GenericSignature>::getHashValue(val.Sig);
@@ -1469,12 +1347,6 @@ namespace llvm {
 
     using SILDeclRefInfo = DenseMapInfo<swift::SILDeclRef>;
 
-    static OverrideKey getEmptyKey() {
-      return {SILDeclRefInfo::getEmptyKey(), SILDeclRefInfo::getEmptyKey()};
-    }
-    static OverrideKey getTombstoneKey() {
-      return {SILDeclRefInfo::getTombstoneKey(), SILDeclRefInfo::getTombstoneKey()};
-    }
     static unsigned getHashValue(OverrideKey val) {
       return hash_combine(SILDeclRefInfo::getHashValue(val.base),
                           SILDeclRefInfo::getHashValue(val.derived));

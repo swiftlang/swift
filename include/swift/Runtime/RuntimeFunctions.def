@@ -56,12 +56,30 @@ FUNCTION(AllocBox, Swift, swift_allocBox, SwiftCC, AlwaysAvailable,
          EFFECT(RuntimeEffect::Allocating),
          UNKNOWN_MEMEFFECTS)
 
+// BoxPair swift_allocBoxTyped(Metadata const *type, int64_t typeId);
+FUNCTION(AllocBoxTyped, Swift, swift_allocBoxTyped, SwiftCC, AlwaysAvailable,
+         RETURNS(RefCountedPtrTy, OpaquePtrTy),
+         ARGS(TypeMetadataPtrTy, Int64Ty),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Allocating),
+         UNKNOWN_MEMEFFECTS)
+
 //  BoxPair swift_makeBoxUnique(OpaqueValue *buffer, Metadata *type, size_t alignMask);
 FUNCTION(MakeBoxUnique,
          Swift, swift_makeBoxUnique,
          SwiftCC, AlwaysAvailable,
          RETURNS(RefCountedPtrTy, OpaquePtrTy),
          ARGS(OpaquePtrTy, TypeMetadataPtrTy, SizeTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Allocating),
+         UNKNOWN_MEMEFFECTS)
+
+//  BoxPair swift_makeBoxUniqueTyped(OpaqueValue *buffer, Metadata *type, size_t alignMask, int64_t typeId);
+FUNCTION(MakeBoxUniqueTyped,
+         Swift, swift_makeBoxUniqueTyped,
+         SwiftCC, AlwaysAvailable,
+         RETURNS(RefCountedPtrTy, OpaquePtrTy),
+         ARGS(OpaquePtrTy, TypeMetadataPtrTy, SizeTy, Int64Ty),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Allocating),
          UNKNOWN_MEMEFFECTS)
@@ -92,6 +110,14 @@ FUNCTION(AllocEmptyBox, Swift, swift_allocEmptyBox, C_CC, AlwaysAvailable,
 FUNCTION(AllocObject, Swift, swift_allocObject, C_CC, AlwaysAvailable,
          RETURNS(RefCountedPtrTy),
          ARGS(TypeMetadataPtrTy, SizeTy, SizeTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Allocating),
+         UNKNOWN_MEMEFFECTS)
+
+// RefCounted *swift_allocObjectTyped(Metadata *type, size_t size, size_t alignMask, uint64_t typeId);
+FUNCTION(AllocObjectTyped, Swift, swift_allocObjectTyped, C_CC, AlwaysAvailable,
+         RETURNS(RefCountedPtrTy),
+         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy, Int64Ty),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Allocating),
          UNKNOWN_MEMEFFECTS)
@@ -130,11 +156,28 @@ FUNCTION(DeallocObject, Swift, swift_deallocObject, C_CC, AlwaysAvailable,
          EFFECT(RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
 
+// void swift_deallocObjectTyped(HeapObject *obj, size_t size, size_t alignMask, uint64_t typeId);
+FUNCTION(DeallocObjectTyped, Swift, swift_deallocObjectTyped, C_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(RefCountedPtrTy, SizeTy, SizeTy, Int64Ty),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Deallocating),
+         UNKNOWN_MEMEFFECTS)
+
 // void swift_deallocUninitializedObject(HeapObject *obj, size_t size, size_t alignMask);
 FUNCTION(DeallocUninitializedObject, Swift, swift_deallocUninitializedObject,
          C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
          ARGS(RefCountedPtrTy, SizeTy, SizeTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Deallocating),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_deallocUninitializedObjectTyped(HeapObject *obj, size_t size, size_t alignMask, int64_t typeId);
+FUNCTION(DeallocUninitializedObjectTyped, Swift, swift_deallocUninitializedObjectTyped,
+         C_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(RefCountedPtrTy, SizeTy, SizeTy, Int64Ty),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
@@ -147,11 +190,28 @@ FUNCTION(DeallocClassInstance, Swift, swift_deallocClassInstance, C_CC, AlwaysAv
          EFFECT(RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
 
+// void swift_deallocClassInstanceTyped(HeapObject *obj, size_t size, size_t alignMask, int64_t typdId);
+FUNCTION(DeallocClassInstanceTyped, Swift, swift_deallocClassInstanceTyped, C_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(RefCountedPtrTy, SizeTy, SizeTy, Int64Ty),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Deallocating),
+         UNKNOWN_MEMEFFECTS)
+
 // void swift_deallocPartialClassInstance(HeapObject *obj, HeapMetadata *type, size_t size, size_t alignMask);
 FUNCTION(DeallocPartialClassInstance, Swift, swift_deallocPartialClassInstance,
          C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
          ARGS(RefCountedPtrTy, TypeMetadataPtrTy, SizeTy, SizeTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Deallocating),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_deallocPartialClassInstanceTyped(HeapObject *obj, HeapMetadata *type, size_t size, size_t alignMask, int64_t typeId);
+FUNCTION(DeallocPartialClassInstanceTyped, Swift, swift_deallocPartialClassInstanceTyped,
+         C_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(RefCountedPtrTy, TypeMetadataPtrTy, SizeTy, SizeTy, Int64Ty),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
@@ -172,10 +232,26 @@ FUNCTION(SlowDealloc, Swift, swift_slowDealloc, C_CC, AlwaysAvailable,
          EFFECT(RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
 
+// void *swift_allocRawTyped(size_t size, size_t alignMask, int64_t typeId);
+FUNCTION(AllocRawTyped, Swift, swift_allocRawTyped, C_CC, AlwaysAvailable,
+         RETURNS(Int8PtrTy),
+         ARGS(SizeTy, SizeTy, Int64Ty),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Allocating),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_deallocRawTyped(void *ptr, size_t size, size_t alignMask, int64_t typeId);
+FUNCTION(DeallocRawTyped, Swift, swift_deallocRawTyped, C_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy, SizeTy, SizeTy, Int64Ty),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Deallocating),
+         UNKNOWN_MEMEFFECTS)
+
 // void swift_willThrow(error *ptr);
 FUNCTION(WillThrow, Swift, swift_willThrow, SwiftCC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(Int8PtrTy, ErrorPtrTy->getPointerTo()),
+         ARGS(Int8PtrTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
@@ -216,6 +292,38 @@ FUNCTION(NativeStrongRetain, Swift, swift_retain, C_CC, AlwaysAvailable,
 FUNCTION(NativeStrongRelease, Swift, swift_release, C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
          ARGS(RefCountedPtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::RefCounting, RuntimeEffect::Deallocating),
+         UNKNOWN_MEMEFFECTS)
+
+// void *swift_retain(void *ptr);
+FUNCTION(NativeStrongRetainDirect, Swift, swift_retainDirect, SwiftDirectRR_CC, AlwaysAvailable,
+         RETURNS(RefCountedPtrTy),
+         ARGS(RefCountedPtrTy),
+         ATTRS(NoUnwind, FirstParamReturned, WillReturn),
+         EFFECT(RuntimeEffect::RefCounting),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_release(void *ptr);
+FUNCTION(NativeStrongReleaseDirect, Swift, swift_releaseDirect, SwiftDirectRR_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(RefCountedPtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::RefCounting, RuntimeEffect::Deallocating),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_releaseBox(void *ptr);
+FUNCTION(ReleaseBox, Swift, swift_releaseBox, C_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(RefCountedPtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::RefCounting, RuntimeEffect::Deallocating),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_releaseBoxTyped(void *ptr, int64_t typeId);
+FUNCTION(ReleaseBoxTyped, Swift, swift_releaseBoxTyped, C_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(RefCountedPtrTy, Int64Ty),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::RefCounting, RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
@@ -420,6 +528,24 @@ FUNCTION(BridgeObjectStrongRelease, Swift, swift_bridgeObjectRelease,
          EFFECT(RuntimeEffect::RefCounting, RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
 
+// void *swift_bridgeObjectRetainDirect(void *ptr);
+FUNCTION(BridgeObjectStrongRetainDirect, Swift, swift_bridgeObjectRetainDirect,
+         SwiftDirectRR_CC, AlwaysAvailable,
+         RETURNS(BridgeObjectPtrTy),
+         ARGS(BridgeObjectPtrTy),
+         ATTRS(NoUnwind, FirstParamReturned),
+         EFFECT(RuntimeEffect::RefCounting),
+         UNKNOWN_MEMEFFECTS)
+
+// void *swift_bridgeObjectReleaseDirect(void *ptr);
+FUNCTION(BridgeObjectStrongReleaseDirect, Swift, swift_bridgeObjectReleaseDirect,
+         SwiftDirectRR_CC, AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(BridgeObjectPtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::RefCounting, RuntimeEffect::Deallocating),
+         UNKNOWN_MEMEFFECTS)
+
 // void *swift_nonatomic_bridgeObjectRetain(void *ptr);
 FUNCTION(NonAtomicBridgeObjectStrongRetain, Swift, swift_nonatomic_bridgeObjectRetain,
          C_CC, AlwaysAvailable,
@@ -489,7 +615,7 @@ FUNCTION(ErrorStrongRelease, Swift, swift_errorRelease,
            RETURNS(UnknownPrefix##RefCountedPtrTy), \
            ARGS(Name##ReferencePtrTy), \
            ATTRS(NoUnwind, WillReturn), \
-           EFFECT(RuntimeEffect::NoEffect), \
+           EFFECT(RuntimeEffect::RefCounting), \
            UNKNOWN_MEMEFFECTS) \
   /* void *swift_##SymName##Take(Name##Reference *object); */ \
   FUNCTION(Nativeness##Name##TakeStrong, Swift, swift_##SymName##TakeStrong, \
@@ -497,7 +623,7 @@ FUNCTION(ErrorStrongRelease, Swift, swift_errorRelease,
            RETURNS(UnknownPrefix##RefCountedPtrTy), \
            ARGS(Name##ReferencePtrTy), \
            ATTRS(NoUnwind, WillReturn), \
-           EFFECT(RuntimeEffect::NoEffect), \
+           EFFECT(RuntimeEffect::RefCounting, RuntimeEffect::Deallocating), \
            UNKNOWN_MEMEFFECTS) \
   /* Name##Reference *swift_##SymName##CopyInit(Name##Reference *dest, Name##Reference *src); */ \
   FUNCTION(Nativeness##Name##CopyInit, Swift, swift_##SymName##CopyInit, \
@@ -759,10 +885,7 @@ FUNCTION(ArrayDestroy, Swift, swift_arrayDestroy, C_CC, AlwaysAvailable,
 FUNCTION(GetFunctionMetadata, Swift, swift_getFunctionTypeMetadata,
          C_CC, AlwaysAvailable,
          RETURNS(TypeMetadataPtrTy),
-         ARGS(SizeTy,
-              TypeMetadataPtrTy->getPointerTo(0),
-              Int32Ty->getPointerTo(0),
-              TypeMetadataPtrTy),
+         ARGS(SizeTy, PtrTy, PtrTy, TypeMetadataPtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          MEMEFFECTS(ReadOnly))
@@ -777,11 +900,7 @@ FUNCTION(GetFunctionMetadataDifferentiable,
          Swift, swift_getFunctionTypeMetadataDifferentiable,
          C_CC, AlwaysAvailable,
          RETURNS(TypeMetadataPtrTy),
-         ARGS(SizeTy,
-              SizeTy,
-              TypeMetadataPtrTy->getPointerTo(0),
-              Int32Ty->getPointerTo(0),
-              TypeMetadataPtrTy),
+         ARGS(SizeTy, SizeTy, PtrTy, PtrTy, TypeMetadataPtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          MEMEFFECTS(ReadOnly))
@@ -801,8 +920,8 @@ FUNCTION(GetFunctionMetadataExtended,
          RETURNS(TypeMetadataPtrTy),
          ARGS(SizeTy,
               SizeTy,
-              TypeMetadataPtrTy->getPointerTo(0),
-              Int32Ty->getPointerTo(0),
+              PtrTy,
+              PtrTy,
               TypeMetadataPtrTy,
               TypeMetadataPtrTy,
               Int32Ty,
@@ -824,8 +943,8 @@ FUNCTION(GetFunctionMetadataGlobalActor,
          RETURNS(TypeMetadataPtrTy),
          ARGS(SizeTy,
               SizeTy,
-              TypeMetadataPtrTy->getPointerTo(0),
-              Int32Ty->getPointerTo(0),
+              PtrTy,
+              PtrTy,
               TypeMetadataPtrTy,
               TypeMetadataPtrTy),
          ATTRS(NoUnwind),
@@ -845,8 +964,8 @@ FUNCTION(GetFunctionMetadataGlobalActorBackDeploy,
          RETURNS(TypeMetadataPtrTy),
          ARGS(SizeTy,
               SizeTy,
-              TypeMetadataPtrTy->getPointerTo(0),
-              Int32Ty->getPointerTo(0),
+              PtrTy,
+              PtrTy,
               TypeMetadataPtrTy,
               TypeMetadataPtrTy),
          ATTRS(NoUnwind),
@@ -963,7 +1082,7 @@ FUNCTION(GetCanonicalPrespecializedGenericMetadata,
          Swift, swift_getCanonicalPrespecializedGenericMetadata,
          SwiftCC, GetCanonicalPrespecializedGenericMetadataAvailability,
          RETURNS(TypeMetadataResponseTy),
-         ARGS(SizeTy, Int8PtrTy, TypeContextDescriptorPtrTy, OnceTy->getPointerTo()),
+         ARGS(SizeTy, Int8PtrTy, TypeContextDescriptorPtrTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          MEMEFFECTS(ReadOnly))
@@ -1108,22 +1227,14 @@ FUNCTION(GetWitnessTableRelative, Swift, swift_getWitnessTableRelative, C_CC, Al
 FUNCTION(GetAssociatedTypeWitness, Swift, swift_getAssociatedTypeWitness,
          SwiftCC, AlwaysAvailable,
          RETURNS(TypeMetadataResponseTy),
-         ARGS(SizeTy,
-              WitnessTablePtrTy,
-              TypeMetadataPtrTy,
-              ProtocolRequirementStructTy->getPointerTo(),
-              ProtocolRequirementStructTy->getPointerTo()),
+         ARGS(SizeTy, WitnessTablePtrTy, TypeMetadataPtrTy, PtrTy, PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData), // ?
          MEMEFFECTS(ReadNone))
 FUNCTION(GetAssociatedTypeWitnessRelative, Swift, swift_getAssociatedTypeWitnessRelative,
          SwiftCC, AlwaysAvailable,
          RETURNS(TypeMetadataResponseTy),
-         ARGS(SizeTy,
-              WitnessTablePtrTy,
-              TypeMetadataPtrTy,
-              ProtocolRequirementStructTy->getPointerTo(),
-              ProtocolRequirementStructTy->getPointerTo()),
+         ARGS(SizeTy, WitnessTablePtrTy, TypeMetadataPtrTy, PtrTy, PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData), // ?
          MEMEFFECTS(ReadNone))
@@ -1141,8 +1252,8 @@ FUNCTION(GetAssociatedConformanceWitness,
          ARGS(WitnessTablePtrTy,
               TypeMetadataPtrTy,
               TypeMetadataPtrTy,
-              ProtocolRequirementStructTy->getPointerTo(),
-              ProtocolRequirementStructTy->getPointerTo()),
+              PtrTy,
+              PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData), // ?
          MEMEFFECTS(ReadNone))
@@ -1152,8 +1263,8 @@ FUNCTION(GetAssociatedConformanceWitnessRelative,
          ARGS(WitnessTablePtrTy,
               TypeMetadataPtrTy,
               TypeMetadataPtrTy,
-              ProtocolRequirementStructTy->getPointerTo(),
-              ProtocolRequirementStructTy->getPointerTo()),
+              PtrTy,
+              PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData), // ?
          MEMEFFECTS(ReadNone))
@@ -1231,6 +1342,15 @@ FUNCTION(GetObjCClassFromMetadata, Swift, swift_getObjCClassFromMetadata,
          EFFECT(RuntimeEffect::NoEffect), // ?
          MEMEFFECTS(ReadNone))
 
+// id swift_getObjCMetatypeFromMetadata(Metadata *);
+FUNCTION(GetObjCMetatypeFromMetadata, Swift, swift_getObjCMetatypeFromMetadata,
+         C_CC, GetObjCMetatypeFromMetadataAvailability,
+         RETURNS(ObjCPtrTy),
+         ARGS(TypeMetadataPtrTy),
+         ATTRS(NoUnwind, WillReturn),
+         EFFECT(RuntimeEffect::NoEffect), // ?
+         MEMEFFECTS(ReadNone))
+
 // Metadata *swift_getObjCClassFromObject(id object);
 // This reads object metadata so cannot be marked ReadNone.
 FUNCTION(GetObjCClassFromObject, Swift, swift_getObjCClassFromObject,
@@ -1248,8 +1368,7 @@ FUNCTION(GetObjCClassFromObject, Swift, swift_getObjCClassFromObject,
 //                                             value_witness_table_t *proposed);
 FUNCTION(GetTupleMetadata, Swift, swift_getTupleTypeMetadata, SwiftCC, AlwaysAvailable,
          RETURNS(TypeMetadataResponseTy),
-         ARGS(SizeTy, SizeTy, TypeMetadataPtrTy->getPointerTo(0),
-              Int8PtrTy, WitnessTablePtrTy),
+         ARGS(SizeTy, SizeTy, PtrTy, Int8PtrTy, WitnessTablePtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData),
          MEMEFFECTS(ReadOnly))
@@ -1285,8 +1404,7 @@ FUNCTION(GetTupleMetadata3, Swift, swift_getTupleTypeMetadata3, SwiftCC, AlwaysA
 //                               const TypeLayout * const *elts);
 FUNCTION(GetTupleLayout, Swift, swift_getTupleTypeLayout, SwiftCC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(FullTypeLayoutTy->getPointerTo(0), Int32Ty->getPointerTo(0),
-              SizeTy, Int8PtrPtrTy->getPointerTo(0)),
+         ARGS(PtrTy, PtrTy, SizeTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
@@ -1296,7 +1414,7 @@ FUNCTION(GetTupleLayout, Swift, swift_getTupleTypeLayout, SwiftCC, AlwaysAvailab
 //                                  const TypeLayout *elt1);
 FUNCTION(GetTupleLayout2, Swift, swift_getTupleTypeLayout2, SwiftCC, AlwaysAvailable,
          RETURNS(SizeTy),
-         ARGS(FullTypeLayoutTy->getPointerTo(0), Int8PtrPtrTy, Int8PtrPtrTy),
+         ARGS(PtrTy, Int8PtrPtrTy, Int8PtrPtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
@@ -1307,8 +1425,7 @@ FUNCTION(GetTupleLayout2, Swift, swift_getTupleTypeLayout2, SwiftCC, AlwaysAvail
 //                                      const TypeLayout *elt2);
 FUNCTION(GetTupleLayout3, Swift, swift_getTupleTypeLayout3, SwiftCC, AlwaysAvailable,
          RETURNS(OffsetPairTy),
-         ARGS(FullTypeLayoutTy->getPointerTo(0),
-              Int8PtrPtrTy, Int8PtrPtrTy, Int8PtrPtrTy),
+         ARGS(PtrTy, Int8PtrPtrTy, Int8PtrPtrTy, Int8PtrPtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
@@ -1335,8 +1452,7 @@ FUNCTION(GetExistentialMetadata,
          Swift, swift_getExistentialTypeMetadata,
          C_CC, AlwaysAvailable,
          RETURNS(TypeMetadataPtrTy),
-         ARGS(Int1Ty, TypeMetadataPtrTy, SizeTy,
-              ProtocolDescriptorRefTy->getPointerTo()),
+         ARGS(Int1Ty, TypeMetadataPtrTy, SizeTy, PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData), // ?
          MEMEFFECTS(ReadOnly))
@@ -1396,9 +1512,7 @@ FUNCTION(RelocateClassMetadata,
 FUNCTION(InitClassMetadata,
          Swift, swift_initClassMetadata, C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy,
-              Int8PtrPtrTy->getPointerTo(),
-              SizeTy->getPointerTo()),
+         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy, PtrTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          UNKNOWN_MEMEFFECTS)
@@ -1411,9 +1525,7 @@ FUNCTION(InitClassMetadata,
 FUNCTION(UpdateClassMetadata,
          Swift, swift_updateClassMetadata, C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy,
-              Int8PtrPtrTy->getPointerTo(),
-              SizeTy->getPointerTo()),
+         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy, PtrTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          UNKNOWN_MEMEFFECTS)
@@ -1426,9 +1538,7 @@ FUNCTION(UpdateClassMetadata,
 FUNCTION(InitClassMetadata2,
          Swift, swift_initClassMetadata2, SwiftCC, AlwaysAvailable,
          RETURNS(TypeMetadataDependencyTy),
-         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy,
-              Int8PtrPtrTy->getPointerTo(),
-              SizeTy->getPointerTo()),
+         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy, PtrTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          UNKNOWN_MEMEFFECTS)
@@ -1441,9 +1551,7 @@ FUNCTION(InitClassMetadata2,
 FUNCTION(UpdateClassMetadata2,
          Swift, swift_updateClassMetadata2, SwiftCC, AlwaysAvailable,
          RETURNS(TypeMetadataDependencyTy),
-         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy,
-              Int8PtrPtrTy->getPointerTo(),
-              SizeTy->getPointerTo()),
+         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy, PtrTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          UNKNOWN_MEMEFFECTS)
@@ -1456,7 +1564,7 @@ FUNCTION(UpdateClassMetadata2,
 FUNCTION(UpdatePureObjCClassMetadata,
          Swift, swift_updatePureObjCClassMetadata, SwiftCC, AlwaysAvailable,
          RETURNS(ObjCClassPtrTy),
-         ARGS(ObjCClassPtrTy, SizeTy, SizeTy, Int8PtrPtrTy->getPointerTo()),
+         ARGS(ObjCClassPtrTy, SizeTy, SizeTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          UNKNOWN_MEMEFFECTS)
@@ -1467,9 +1575,7 @@ FUNCTION(UpdatePureObjCClassMetadata,
 FUNCTION(LookUpClassMethod,
          Swift, swift_lookUpClassMethod, C_CC, AlwaysAvailable,
          RETURNS(Int8PtrTy),
-         ARGS(TypeMetadataPtrTy,
-              MethodDescriptorStructTy->getPointerTo(),
-              TypeContextDescriptorPtrTy),
+         ARGS(TypeMetadataPtrTy, PtrTy, TypeContextDescriptorPtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
@@ -1482,9 +1588,7 @@ FUNCTION(LookUpClassMethod,
 FUNCTION(InitStructMetadata,
          Swift, swift_initStructMetadata, C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy,
-              Int8PtrPtrTy->getPointerTo(0),
-              Int32Ty->getPointerTo()),
+         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy, PtrTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          UNKNOWN_MEMEFFECTS)
@@ -1498,10 +1602,7 @@ FUNCTION(InitStructMetadata,
 FUNCTION(InitStructMetadataWithLayoutString,
          Swift, swift_cvw_initStructMetadataWithLayoutString, C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy,
-              Int8PtrPtrTy->getPointerTo(0),
-              Int8PtrTy,
-              Int32Ty->getPointerTo()),
+         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy, PtrTy, Int8PtrTy, PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          UNKNOWN_MEMEFFECTS)
@@ -1564,7 +1665,7 @@ FUNCTION(InitEnumMetadataMultiPayload,
          Swift, swift_initEnumMetadataMultiPayload,
          C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy, Int8PtrPtrTy->getPointerTo(0)),
+         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy, PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData),
          UNKNOWN_MEMEFFECTS)
@@ -1603,10 +1704,7 @@ FUNCTION(GetEnumTagSinglePayloadGeneric,
          Swift, swift_getEnumTagSinglePayloadGeneric,
          SwiftCC, AlwaysAvailable,
          RETURNS(Int32Ty),
-         ARGS(OpaquePtrTy, Int32Ty, TypeMetadataPtrTy,
-              llvm::FunctionType::get(Int32Ty, {OpaquePtrTy, Int32Ty,
-                                                TypeMetadataPtrTy},
-                                      false)->getPointerTo()),
+         ARGS(OpaquePtrTy, Int32Ty, TypeMetadataPtrTy, PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::NoEffect),
          MEMEFFECTS(ReadOnly))
@@ -1624,10 +1722,7 @@ FUNCTION(StoreEnumTagSinglePayloadGeneric,
          Swift, swift_storeEnumTagSinglePayloadGeneric,
          SwiftCC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(OpaquePtrTy, Int32Ty, Int32Ty, TypeMetadataPtrTy,
-              llvm::FunctionType::get(VoidTy, {OpaquePtrTy, Int32Ty, Int32Ty,
-                                               TypeMetadataPtrTy},
-                                      false)->getPointerTo()),
+         ARGS(OpaquePtrTy, Int32Ty, Int32Ty, TypeMetadataPtrTy, PtrTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
@@ -1694,6 +1789,14 @@ FUNCTION(GetDynamicType, Swift, swift_getDynamicType, C_CC, AlwaysAvailable,
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::MetaData),
          MEMEFFECTS(ReadOnly))
+
+// Metadata *swift_getCOMDynamicType(void *interface, Metadata *staticType);
+FUNCTION(GetCOMDynamicType, Swift, swift_getCOMDynamicType, C_CC, AlwaysAvailable,
+         RETURNS(TypeMetadataPtrTy),
+         ARGS(Int8PtrTy, TypeMetadataPtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Casting),
+         UNKNOWN_MEMEFFECTS)
 
 // void *swift_dynamicCastClass(void*, void*);
 FUNCTION(DynamicCastClass, Swift, swift_dynamicCastClass, C_CC, AlwaysAvailable,
@@ -1792,6 +1895,17 @@ FUNCTION(DynamicCast, Swift, swift_dynamicCast, C_CC, AlwaysAvailable,
          RETURNS(Int1Ty),
          ARGS(OpaquePtrTy, OpaquePtrTy, TypeMetadataPtrTy, TypeMetadataPtrTy,
               SizeTy),
+         ATTRS(ZExt, NoUnwind),
+         EFFECT(RuntimeEffect::Casting),
+         UNKNOWN_MEMEFFECTS)
+
+// bool swift_dynamicCastTest(OpaqueValue *src,
+//                            const Metadata *srcType,
+//                            const Metadata *targetType,
+//                            DynamicCastFlags flags);
+FUNCTION(DynamicCastTest, Swift, swift_dynamicCastTest, C_CC, AlwaysAvailable,
+         RETURNS(Int1Ty),
+         ARGS(OpaquePtrTy, TypeMetadataPtrTy, TypeMetadataPtrTy, SizeTy),
          ATTRS(ZExt, NoUnwind),
          EFFECT(RuntimeEffect::Casting),
          UNKNOWN_MEMEFFECTS)
@@ -1901,7 +2015,7 @@ FUNCTION(IsOptionalType,
 //                 void *context);
 FUNCTION(Once, Swift, swift_once, C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(OnceTy->getPointerTo(), Int8PtrTy, Int8PtrTy),
+         ARGS(PtrTy, Int8PtrTy, Int8PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Locking),
          UNKNOWN_MEMEFFECTS)
@@ -1936,7 +2050,7 @@ FUNCTION(RegisterTypeMetadataRecords,
 // void swift_beginAccess(void *pointer, ValueBuffer *scratch, size_t flags);
 FUNCTION(BeginAccess, Swift, swift_beginAccess, C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(Int8PtrTy, getFixedBufferTy()->getPointerTo(), SizeTy, Int8PtrTy),
+         ARGS(Int8PtrTy, PtrTy, SizeTy, Int8PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::ExclusivityChecking),
          UNKNOWN_MEMEFFECTS)
@@ -1944,7 +2058,7 @@ FUNCTION(BeginAccess, Swift, swift_beginAccess, C_CC, AlwaysAvailable,
 // void swift_endAccess(ValueBuffer *scratch);
 FUNCTION(EndAccess, Swift, swift_endAccess, C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
-         ARGS(getFixedBufferTy()->getPointerTo()),
+         ARGS(PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::ExclusivityChecking),
          UNKNOWN_MEMEFFECTS)
@@ -1952,7 +2066,7 @@ FUNCTION(EndAccess, Swift, swift_endAccess, C_CC, AlwaysAvailable,
 FUNCTION(GetOrigOfReplaceable, Swift, swift_getOrigOfReplaceable, C_CC,
          DynamicReplacementAvailability,
          RETURNS(FunctionPtrTy),
-         ARGS(FunctionPtrTy->getPointerTo()),
+         ARGS(PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
@@ -1960,7 +2074,7 @@ FUNCTION(GetOrigOfReplaceable, Swift, swift_getOrigOfReplaceable, C_CC,
 FUNCTION(GetReplacement, Swift, swift_getFunctionReplacement, C_CC,
          DynamicReplacementAvailability,
          RETURNS(FunctionPtrTy),
-         ARGS(FunctionPtrTy->getPointerTo(), FunctionPtrTy),
+         ARGS(PtrTy, FunctionPtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
@@ -2099,17 +2213,26 @@ FUNCTION(Free, c, free, C_CC, AlwaysAvailable,
          NO_ATTRS,
          EFFECT(RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
-FUNCTION(CoroFrameAlloc, Swift, swift_coroFrameAlloc, C_CC, AlwaysAvailable,
+FUNCTION(CoroFrameAlloc, Swift, swift_coroFrameAlloc, C_CC,
+         TypedCoroAllocAvailability,
          RETURNS(Int8PtrTy),
          ARGS(SizeTy, Int64Ty),
          NO_ATTRS,
          EFFECT(RuntimeEffect::Allocating),
          UNKNOWN_MEMEFFECTS)
-FUNCTION(coroFrameAllocStub, Swift, swift_coroFrameAllocStub, C_CC,
-         AlwaysAvailable, RETURNS(Int8PtrTy),
+FUNCTION(CoroFrameAllocTyped, Swift, swift_coroFrameAllocTyped, C_CC,
+         AlwaysAvailable,
+         RETURNS(Int8PtrTy),
          ARGS(SizeTy, Int64Ty),
-         ATTRS(NoUnwind),
+         NO_ATTRS,
          EFFECT(RuntimeEffect::Allocating),
+         UNKNOWN_MEMEFFECTS)
+FUNCTION(CoroFrameDeallocTyped, Swift, swift_coroFrameDeallocTyped, C_CC,
+         AlwaysAvailable,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy, Int64Ty),
+         NO_ATTRS,
+         EFFECT(RuntimeEffect::Deallocating),
          UNKNOWN_MEMEFFECTS)
 
 // void *_Block_copy(void *block);
@@ -2135,11 +2258,21 @@ FUNCTION(DeletedMethodError, Swift, swift_deletedMethodError, C_CC, AlwaysAvaila
         EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
 
-// void swift_deletedAsyncMethodError();
+// void swift_onceClosureDestroyedError(HeapObject *context);
+FUNCTION(OnceClosureDestroyedError, Swift,
+         swift_onceClosureDestroyedError, C_CC,
+         OnceClosureDestroyedErrorAvailability,
+         RETURNS(VoidTy),
+         ARGS(RefCountedPtrTy),
+         ATTRS(NoReturn, NoUnwind),
+         EFFECT(RuntimeEffect::NoEffect),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_deletedAsyncMethodError(AsyncContext *context);
 FUNCTION(DeletedAsyncMethodError, _Concurrency, swift_deletedAsyncMethodError, SwiftAsyncCC,
         ConcurrencyAvailability,
         RETURNS(VoidTy),
-        ARGS(),
+        ARGS(SwiftContextPtrTy),
         ATTRS(NoUnwind),
         EFFECT(RuntimeEffect::Concurrency),
         UNKNOWN_MEMEFFECTS)
@@ -2168,6 +2301,16 @@ FUNCTION(GetErrorValue, Swift, swift_getErrorValue, C_CC, AlwaysAvailable,
 FUNCTION(TSanInoutAccess, tsan, __tsan_external_write, C_CC, AlwaysAvailable,
          RETURNS(VoidTy),
          ARGS(Int8PtrTy, Int8PtrTy, Int8PtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::NoEffect),
+         UNKNOWN_MEMEFFECTS)
+
+// int32 __isOSVersionAtLeast(uint32_t major, uint32_t minor, uint32_t patch);
+// This a C builtin provided by compiler-rt.
+FUNCTION(OSVersionAtLeast, libgcc, __isOSVersionAtLeast,
+         C_CC, AlwaysAvailable,
+         RETURNS(Int32Ty),
+         ARGS(Int32Ty, Int32Ty, Int32Ty),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
@@ -2240,14 +2383,14 @@ FUNCTION(VerifyTypeLayoutAttribute, Swift, _swift_debug_verifyTypeLayoutAttribut
 // float swift_intToFloat32(const size_t *data, IntegerLiteralFlags flags);
 FUNCTION(IntToFloat32, Swift, swift_intToFloat32, SwiftCC, AlwaysAvailable,
          RETURNS(FloatTy),
-         ARGS(SizeTy->getPointerTo(), SizeTy),
+         ARGS(PtrTy, SizeTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::NoEffect),
          MEMEFFECTS(ReadOnly))
 
 FUNCTION(IntToFloat64, Swift, swift_intToFloat64, SwiftCC, AlwaysAvailable,
          RETURNS(DoubleTy),
-         ARGS(SizeTy->getPointerTo(), SizeTy),
+         ARGS(PtrTy, SizeTy),
          ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::NoEffect),
          MEMEFFECTS(ReadOnly))
@@ -2328,9 +2471,13 @@ FUNCTION(TaskAlloc,
          ARGS(SizeTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Concurrency),
-         MEMEFFECTS(ArgMemOnly))
+         MEMEFFECTS(InaccessibleMemOnly))
 
 // void swift_task_dealloc(void *ptr);
+//
+// The argument memory has to be part of the memory effects: deallocation
+// invalidates the pointed-to storage, and LLVM will otherwise happily move
+// accesses to it across the call (this is also how LLVM models `free`).
 FUNCTION(TaskDealloc,
          _Concurrency, swift_task_dealloc, SwiftCC,
          ConcurrencyAvailability,
@@ -2338,7 +2485,7 @@ FUNCTION(TaskDealloc,
          ARGS(Int8PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Concurrency),
-         MEMEFFECTS(ArgMemOnly))
+         MEMEFFECTS(InaccessibleOrArgMemOnly))
 
 // void swift_task_dealloc_through(void *ptr);
 FUNCTION(TaskDeallocThrough,
@@ -2348,7 +2495,7 @@ FUNCTION(TaskDeallocThrough,
          ARGS(Int8PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Concurrency),
-         MEMEFFECTS(ArgMemOnly))
+         MEMEFFECTS(InaccessibleOrArgMemOnly))
 
 // void swift_task_cancel(AsyncTask *task);
 FUNCTION(TaskCancel,
@@ -2358,7 +2505,27 @@ FUNCTION(TaskCancel,
          ARGS(SwiftTaskPtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Concurrency),
-         MEMEFFECTS(ArgMemOnly))
+         MEMEFFECTS(InaccessibleMemOnly))
+
+// void swift_task_cancelWithFlags(AsyncTask *task, size_t flags);
+FUNCTION(TaskCancelWithFlags,
+         _Concurrency, swift_task_cancelWithFlags, SwiftCC,
+         ConcurrencyAvailability,
+         RETURNS(VoidTy),
+         ARGS(SwiftTaskPtrTy, SizeTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         MEMEFFECTS(InaccessibleMemOnly))
+
+// size_t swift_task_getIsCancelledWithReason(AsyncTask *task);
+FUNCTION(TaskGetIsCancelledWithReason,
+         _Concurrency, swift_task_getIsCancelledWithReason, SwiftCC,
+         CancellationHandlerWithReasonAvailability,
+         RETURNS(SizeTy),
+         ARGS(SwiftTaskPtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         MEMEFFECTS(InaccessibleMemOnly))
 
 // AsyncTaskAndContext swift_task_create(
 //     size_t taskCreateFlags,
@@ -2386,7 +2553,7 @@ FUNCTION(TaskSwitchFunc,
          ConcurrencyAvailability,
          RETURNS(VoidTy),
          ARGS(SwiftContextPtrTy, Int8PtrTy, ExecutorFirstTy, ExecutorSecondTy),
-         ATTRS(NoUnwind),
+         ATTRS(NoUnwind, FirstParamSwiftAsync),
          EFFECT(RuntimeEffect::Concurrency),
          UNKNOWN_MEMEFFECTS)
          
@@ -2396,13 +2563,25 @@ FUNCTION(TaskSwitchFunc,
 //                                  size_t flags);
 FUNCTION(DeinitOnExecutorFunc,
          _Concurrency, swift_task_deinitOnExecutor, SwiftCC,
-         ConcurrencyAvailability,
+         IsolatedDeinitAvailability,
          RETURNS(VoidTy),
          ARGS(Int8PtrTy, Int8PtrTy, ExecutorFirstTy, ExecutorSecondTy, SizeTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Concurrency),
          UNKNOWN_MEMEFFECTS)
 
+// void swift_task_deinitOnExecutorMainActorBackDeploy(void *object,
+//                                  DeinitWorkFunction *work,
+//                                  SerialExecutorRef newExecutor,
+//                                  size_t flags);
+FUNCTION(DeinitOnExecutorMainActorBackDeployFunc,
+         _Concurrency, deinitOnExecutorMainActorBackDeploy, SwiftCC,
+         ConcurrencyAvailability,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy, Int8PtrTy, ExecutorFirstTy, ExecutorSecondTy, SizeTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
 
 // AsyncTask *swift_continuation_init(AsyncContext *continuationContext,
 //                                    AsyncContinuationFlags);
@@ -2452,6 +2631,33 @@ FUNCTION(ContinuationThrowingResumeWithError,
          ConcurrencyAvailability,
          RETURNS(VoidTy),
          ARGS(SwiftTaskPtrTy, ErrorPtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_continuation_initSplit(SplitContinuation *continuation,
+//                                   OpaqueValue *result, OpaqueValue *error,
+//                                   const Metadata *errorType,
+//                                   TaskOptionRecord *options);
+FUNCTION(ContinuationInitSplit,
+         _Concurrency, swift_continuation_initSplit, SwiftCC,
+         SplitContinuationAvailability,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy, OpaquePtrTy, OpaquePtrTy, TypeMetadataPtrTy,
+              SwiftTaskOptionRecordPtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_continuation_awaitSplit(
+//     SplitContinuation *continuation,
+//     TaskCancellationHandlerRecord *cancellationRecord,
+//     TaskEscalationHandlerRecord *escalationRecord);
+FUNCTION(ContinuationAwaitSplit,
+         _Concurrency, swift_continuation_awaitSplit, SwiftAsyncCC,
+         SplitContinuationAvailability,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy, Int8PtrTy, Int8PtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Concurrency),
          UNKNOWN_MEMEFFECTS)
@@ -2538,26 +2744,17 @@ FUNCTION(DistributedActorInitializeRemote,
          EFFECT(RuntimeEffect::Concurrency),
          UNKNOWN_MEMEFFECTS)
 
-/// void swift_asyncLet_start(
-///     AsyncLet *alet,
-///     TaskOptionRecord *options,
-///     const Metadata *futureResultType,
-///     void *closureEntryPoint,
-///     HeapObject *closureContext
-/// );
-FUNCTION(AsyncLetStart,
-         _Concurrency, swift_asyncLet_start, SwiftCC,
-         ConcurrencyAvailability,
-         RETURNS(VoidTy),
-         ARGS(SwiftAsyncLetPtrTy,         // AsyncLet*
-              SwiftTaskOptionRecordPtrTy, // options
-              TypeMetadataPtrTy,          // futureResultType
-              Int8PtrTy,                  // closureEntry
-              OpaquePtrTy                 // closureContext
-         ),
+// OpaqueValue* swift_distributedActor_remote_initialize_embedded(
+//    const Metadata *actorType, size_t allocSize, size_t alignMask
+// );
+FUNCTION(DistributedActorInitializeRemoteEmbedded,
+         _Concurrency, swift_distributedActor_remote_initialize_embedded, SwiftCC,
+         EmbeddedDistributedSwiftAvailability,
+         RETURNS(OpaquePtrTy),
+         ARGS(TypeMetadataPtrTy, SizeTy, SizeTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Concurrency),
-         MEMEFFECTS(ArgMemOnly))
+         UNKNOWN_MEMEFFECTS)
 
 /// void swift_asyncLet_begin(
 ///     AsyncLet *alet,
@@ -2580,15 +2777,27 @@ FUNCTION(AsyncLetBegin,
          ),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Concurrency),
-         MEMEFFECTS(ArgMemOnly))
+         UNKNOWN_MEMEFFECTS)
 
-// void swift_asyncLet_end(AsyncLet *alet);
-FUNCTION(EndAsyncLet,
-         _Concurrency, swift_asyncLet_end, SwiftCC,
+/// void swift_asyncLet_finish(
+///     AsyncLet *alet,
+///     TaskOptionRecord *options,
+///     const Metadata *futureResultType,
+///     void *closureEntryPoint,
+///     HeapObject *closureContext,
+///     void *resultBuffer
+/// );
+FUNCTION(AsyncLetFinish,
+         _Concurrency, swift_asyncLet_finish, SwiftAsyncCC,
          ConcurrencyAvailability,
          RETURNS(VoidTy),
-         ARGS(SwiftAsyncLetPtrTy),
-         ATTRS(NoUnwind),
+         ARGS(SwiftContextPtrTy,          // current context
+              SwiftAsyncLetPtrTy,         // AsyncLet*
+              Int8PtrTy,                  // resultBuffer
+              TaskContinuationFunctionPtrTy, // continuation
+              SwiftContextPtrTy           // temp context
+         ),
+         ATTRS(NoUnwind, FirstParamSwiftAsync),
          EFFECT(RuntimeEffect::Concurrency),
          UNKNOWN_MEMEFFECTS)
 
@@ -2657,6 +2866,192 @@ FUNCTION(TaskGroupDestroy,
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::Concurrency),
          UNKNOWN_MEMEFFECTS)
+
+// CancellationNotificationStatusRecord*
+// swift_task_addCancellationHandler(
+//     CancellationNotificationStatusRecord::FunctionType handler,
+//     void *context);
+FUNCTION(TaskAddCancellationHandler,
+        _Concurrency, swift_task_addCancellationHandler, SwiftCC,
+        ConcurrencyAvailability,
+        RETURNS(Int8PtrTy),
+        ARGS(Int8PtrTy, Int8PtrTy),
+        ATTRS(NoUnwind),
+        EFFECT(RuntimeEffect::Concurrency),
+        UNKNOWN_MEMEFFECTS)
+
+// CancellationNotificationStatusRecord*
+// swift_task_addCancellationHandlerWithReason(
+//     CancellationNotificationStatusRecord::FunctionTypeWithReason handler,
+//     void *context);
+FUNCTION(TaskAddCancellationHandlerWithReason,
+        _Concurrency, swift_task_addCancellationHandlerWithReason, SwiftCC,
+        CancellationHandlerWithReasonAvailability,
+        RETURNS(Int8PtrTy),
+        ARGS(Int8PtrTy, Int8PtrTy),
+        ATTRS(NoUnwind),
+        EFFECT(RuntimeEffect::Concurrency),
+        UNKNOWN_MEMEFFECTS)
+
+// void swift_task_removeCancellationHandler(
+//   CancellationNotificationStatusRecord *record);
+FUNCTION(TaskRemoveCancellationHandler,
+         _Concurrency, swift_task_removeCancellationHandler, SwiftCC,
+         ConcurrencyAvailability,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// EscalationNotificationStatusRecord*
+// swift_task_addPriorityEscalationHandler(
+//     EscalationNotificationStatusRecord::FunctionType handler,
+//     void *context);
+FUNCTION(TaskAddPriorityEscalationHandler,
+        _Concurrency, swift_task_addPriorityEscalationHandler, SwiftCC,
+        TaskPriorityEscalationHandlersAvailability,
+        RETURNS(Int8PtrTy),
+        ARGS(Int8PtrTy, Int8PtrTy),
+        ATTRS(NoUnwind),
+        EFFECT(RuntimeEffect::Concurrency),
+        UNKNOWN_MEMEFFECTS)
+
+// void swift_task_removePriorityEscalationHandler(
+//   EscalationNotificationStatusRecord *record);
+FUNCTION(TaskRemovePriorityEscalationHandler,
+         _Concurrency, swift_task_removePriorityEscalationHandler, SwiftCC,
+         TaskPriorityEscalationHandlersAvailability,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_task_pushDeadline(TaskDeadlineStatusRecord *record,
+//                              OpaqueValue *clock, OpaqueValue *instant,
+//                              const Metadata *clockType,
+//                              const Metadata *instantType);
+FUNCTION(TaskPushDeadline,
+        _Concurrency, swift_task_pushDeadline, SwiftCC,
+        TaskDeadlineAvailability,
+        RETURNS(VoidTy),
+        ARGS(Int8PtrTy, Int8PtrTy, Int8PtrTy, Int8PtrTy, Int8PtrTy),
+        ATTRS(NoUnwind),
+        EFFECT(RuntimeEffect::Concurrency),
+        UNKNOWN_MEMEFFECTS)
+
+// void swift_task_popDeadline(TaskDeadlineStatusRecord *record);
+FUNCTION(TaskPopDeadline,
+         _Concurrency, swift_task_popDeadline, SwiftCC,
+         TaskDeadlineAvailability,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// OpaqueValue *
+// swift_task_findNearestDeadlineForClock(OpaqueValue *queryClock,
+//                                        const Metadata *clockType,
+//                                        const WitnessTable *identifiableWT,
+//                                        const WitnessTable *clockWT);
+FUNCTION(TaskFindNearestDeadlineForClock,
+         _Concurrency, swift_task_findNearestDeadlineForClock, SwiftCC,
+         TaskDeadlineAvailability,
+         RETURNS(Int8PtrTy),
+         ARGS(Int8PtrTy, Int8PtrTy, Int8PtrTy, Int8PtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// TaskCancellationScopeRecord* swift_task_pushCancellationScope();
+FUNCTION(TaskPushCancellationScope,
+        _Concurrency, swift_task_pushCancellationScope, SwiftCC,
+        TaskCancellationScopeAvailability,
+        RETURNS(Int8PtrTy),
+        ARGS(),
+        ATTRS(NoUnwind),
+        EFFECT(RuntimeEffect::Concurrency),
+        UNKNOWN_MEMEFFECTS)
+
+// void swift_task_popCancellationScope(TaskCancellationScopeRecord *record);
+FUNCTION(TaskPopCancellationScope,
+         _Concurrency, swift_task_popCancellationScope, SwiftCC,
+         TaskCancellationScopeAvailability,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_task_cancelCancellationScope(TaskCancellationScopeRecord *record, size_t flags);
+FUNCTION(TaskCancelCancellationScope,
+         _Concurrency, swift_task_cancelCancellationScope, SwiftCC,
+         TaskCancellationScopeAvailability,
+         RETURNS(VoidTy),
+         ARGS(Int8PtrTy, SizeTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// bool swift_task_cancellationScopeIsCancelled(TaskCancellationScopeRecord *record);
+FUNCTION(TaskCancellationScopeIsCancelled,
+         _Concurrency, swift_task_cancellationScopeIsCancelled, SwiftCC,
+         TaskCancellationScopeAvailability,
+         RETURNS(Int1Ty),
+         ARGS(Int8PtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_task_localValuePush(const HeapObject *key,
+//                                /* +1 */ OpaqueValue *value,
+//                                const Metadata *valueType);
+FUNCTION(TaskLocalValuePush, _Concurrency, swift_task_localValuePush, SwiftCC,
+         ConcurrencyAvailability, RETURNS(),
+         ARGS(RefCountedPtrTy, OpaquePtrTy, TypeMetadataPtrTy), ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency), UNKNOWN_MEMEFFECTS)
+
+// void swift_task_localValuePop();
+FUNCTION(TaskLocalValuePop,
+         _Concurrency, swift_task_localValuePop, SwiftCC,
+         ConcurrencyAvailability,
+         RETURNS(),
+         ARGS(),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_task_cancellationShieldPush();
+FUNCTION(TaskCancellationShieldPush,
+         _Concurrency, swift_task_cancellationShieldPush, SwiftCC,
+         TaskCancellationShieldAvailability,
+         RETURNS(Int1Ty),
+         ARGS(),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// void swift_task_cancellationShieldPop();
+FUNCTION(TaskCancellationShieldPop,
+         _Concurrency, swift_task_cancellationShieldPop, SwiftCC,
+         TaskCancellationShieldAvailability,
+         RETURNS(),
+         ARGS(),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         UNKNOWN_MEMEFFECTS)
+
+// bool swift_task_hasActiveCancellationShield(AsyncTask *task);
+FUNCTION(TaskHasActiveCancellationShield,
+         _Concurrency, swift_task_hasActiveCancellationShield, SwiftCC,
+         ConcurrencyAvailability,
+         RETURNS(Int1Ty),
+         ARGS(SwiftTaskPtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::Concurrency),
+         MEMEFFECTS(ReadOnly))
 
 // AutoDiffLinearMapContext *swift_autoDiffCreateLinearMapContextWithType(const Metadata *);
 FUNCTION(AutoDiffCreateLinearMapContextWithType,
@@ -2771,9 +3166,7 @@ FUNCTION(GenericInitializeBufferWithCopyOfBuffer,
          Swift, swift_cvw_initializeBufferWithCopyOfBuffer,
          C_CC, AlwaysAvailable,
          RETURNS(Int8PtrTy),
-         ARGS(getFixedBufferTy()->getPointerTo(),
-              getFixedBufferTy()->getPointerTo(),
-              TypeMetadataPtrTy),
+         ARGS(PtrTy, PtrTy, TypeMetadataPtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::RefCounting),
          UNKNOWN_MEMEFFECTS)
@@ -2833,9 +3226,7 @@ FUNCTION(GenericInitializeBufferWithCopyOfBufferMultiPayloadEnumFN,
          Swift, swift_cvw_initializeBufferWithCopyOfBufferMultiPayloadEnumFN,
          C_CC, AlwaysAvailable,
          RETURNS(Int8PtrTy),
-         ARGS(getFixedBufferTy()->getPointerTo(),
-              getFixedBufferTy()->getPointerTo(),
-              TypeMetadataPtrTy),
+         ARGS(PtrTy, PtrTy, TypeMetadataPtrTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::RefCounting),
          UNKNOWN_MEMEFFECTS)
@@ -2962,7 +3353,7 @@ FUNCTION(InitRawStructMetadata,
          Swift, swift_initRawStructMetadata,
          C_CC, InitRawStructMetadataAvailability,
          RETURNS(VoidTy),
-         ARGS(TypeMetadataPtrTy, SizeTy, Int8PtrPtrTy->getPointerTo(0), Int32Ty),
+         ARGS(TypeMetadataPtrTy, SizeTy, PtrTy, Int32Ty),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
          UNKNOWN_MEMEFFECTS)
@@ -2976,7 +3367,7 @@ FUNCTION(InitRawStructMetadata2,
          Swift, swift_initRawStructMetadata2,
          C_CC, InitRawStructMetadata2Availability,
          RETURNS(VoidTy),
-         ARGS(TypeMetadataPtrTy, SizeTy, Int8PtrPtrTy->getPointerTo(0), SizeTy,
+         ARGS(TypeMetadataPtrTy, SizeTy, PtrTy, SizeTy,
               SizeTy),
          ATTRS(NoUnwind),
          EFFECT(RuntimeEffect::MetaData),
@@ -3011,6 +3402,39 @@ FUNCTION(MemsetS, c, memset_s, C_CC, AlwaysAvailable,
          RETURNS(Int32Ty),
          ARGS(PtrTy, SizeTy, Int32Ty, SizeTy),
          ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::NoEffect),
+         UNKNOWN_MEMEFFECTS)
+
+// MetadataResponse swift_getBorrowTypeMetadata(MetadataRequest request,
+//                                              Metadata *referent);
+FUNCTION(GetBorrowTypeMetadata,
+         Swift, swift_getBorrowTypeMetadata,
+         SwiftCC, BorrowingAvailability,
+         RETURNS(TypeMetadataResponseTy),
+         ARGS(SizeTy, TypeMetadataPtrTy),
+         ATTRS(NoUnwind, WillReturn),
+         EFFECT(RuntimeEffect::MetaData),
+         MEMEFFECTS(ReadOnly))
+
+// void swift_initBorrow(const Metadata *referent, OpaqueValue *destBorrow,
+//                       OpaqueValue *srcReferent);
+FUNCTION(InitBorrow,
+         Swift, swift_initBorrow,
+         C_CC, BorrowingAvailability,
+         RETURNS(VoidTy),
+         ARGS(TypeMetadataPtrTy, OpaquePtrTy, OpaquePtrTy),
+         ATTRS(NoUnwind),
+         EFFECT(RuntimeEffect::NoEffect),
+         UNKNOWN_MEMEFFECTS)
+
+// const OpaqueValue *swift_dereferenceBorrow(Metadata *referent,
+//                                            const OpaqueValue *borrow);
+FUNCTION(DereferenceBorrow,
+         Swift, swift_dereferenceBorrow,
+         C_CC, BorrowingAvailability,
+         RETURNS(OpaquePtrTy),
+         ARGS(TypeMetadataPtrTy, OpaquePtrTy),
+         ATTRS(NoUnwind, WillReturn),
          EFFECT(RuntimeEffect::NoEffect),
          UNKNOWN_MEMEFFECTS)
 

@@ -7,7 +7,6 @@
 
 // RUN: %target-build-swift -Xfrontend -enable-default-cmo -O -wmo -module-name=Main -package-name Pkg -I%t -I%S/Inputs/cross-module %s -emit-sil | %FileCheck %s
 
-// REQUIRES: swift_in_compiler
 
 import Module
 import ModuleTBD
@@ -101,5 +100,13 @@ public func getModuleKlassMember() -> Int {
 // CHECK:       } // end sil function '$s4Main23getModuleKlassMemberTBDSiyF'
 public func getModuleKlassMemberTBD() -> Int {
   return ModuleTBD.moduleKlassMember()
+}
+
+// CHECK-LABEL: sil @$s4Main8testLoad1sSi6Module1SV_tF :
+// CHECK-NOT:     function_ref 
+// CHECK-NOT:     apply 
+// CHECK:       } // end sil function '$s4Main8testLoad1sSi6Module1SV_tF'
+public func testLoad(s: Module.S) -> Int {
+  return s.load(t: Int.self, i: 0)
 }
 

@@ -57,6 +57,11 @@ def _apply_default_arguments(args):
        args.lldb_build_with_xcode is not None:
         args.build_lldb = True
 
+    # Specifying the path to a compiler dylib implies building and linking
+    # LLDB against it.
+    if args.lldb_link_against_compiler_dylib_at_path:
+        args.build_lldb = True
+
     # Build libc++ if fully static Linux was specified.
     if args.build_linux_static and args.build_libcxx is None:
         args.build_libcxx = True
@@ -71,7 +76,7 @@ def _apply_default_arguments(args):
 
     # Set the default build variant.
     if args.build_variant is None:
-        args.build_variant = 'Debug'
+        args.build_variant = 'RelWithDebInfo'
 
     if args.llvm_build_variant is None:
         args.llvm_build_variant = args.build_variant
@@ -173,6 +178,13 @@ def _apply_default_arguments(args):
     if not args.android or not args.build_android:
         args.build_android = False
 
+    # By default, pedantic diagnostics are enabled only when assertions in
+    # the Swift project are also enabled. Otherwise we risk breaking
+    # no-assertions builds, which are not among the required pull request
+    # checks.
+    if args.swift_pedantic_diagnostics is None:
+        args.swift_pedantic_diagnostics = args.swift_assertions
+
     # By default use the same number of lit workers as build jobs.
     if not args.lit_jobs:
         args.lit_jobs = args.build_jobs
@@ -203,6 +215,12 @@ def _apply_default_arguments(args):
     if args.test_optimize_none_with_implicit_dynamic:
         args.test = True
 
+    if args.test_optimize_none_with_opaque_values:
+        args.test = True
+
+    if args.test_optimize_none_with_lifetime_resolution:
+        args.test = True
+
     # If none of tests specified skip swift stdlib test on all platforms
     if not args.test and not args.validation_test and not args.long_test:
         args.test_linux = False
@@ -216,6 +234,7 @@ def _apply_default_arguments(args):
         args.test_xros = False
         args.test_android = False
         args.test_cmark = False
+        args.test_swift = False
         args.test_swiftpm = False
         args.test_foundation = False
         args.test_swift_driver = False
@@ -332,6 +351,10 @@ def create_argument_parser():
     option('--dump-config', toggle_true,
            help='instead of building, write JSON to stdout containing '
                 'various values used to build in this configuration')
+    option('--dump-options', store_true,
+           help='instead of building, write a JSON description of every '
+                'recognized option (both build-script and build-script-impl) '
+                'to stdout and exit')
 
     option(['--reconfigure'], store_true,
            help="Reconfigure all projects as we build")
@@ -481,6 +504,32 @@ def create_argument_parser():
     option('--sccache', toggle_true,
            default=os.environ.get('SWIFT_USE_SCCACHE') == '1',
            help='use sccache')
+    option('--enable-caching', toggle_true,
+           default=os.environ.get('SWIFT_USE_CACHING') == '1',
+           help='enable compilation caching using clang-cache and swift '
+                'cache-compile-job (incompatible with --sccache)')
+    option('--caching-cas-path', store_path,
+           default=None,
+           help='the path to the CAS directory for caching builds. '
+                'Defaults to $BUILD_ROOT/cas')
+    option('--caching-depscan-socket', store,
+           default='/tmp/clang-scand',
+           help='the socket path for the clang-cache depscan daemon')
+    option('--caching-plugin-path', store_path,
+           default=None,
+           help='the path to the CAS plugin for caching builds')
+    option('--caching-plugin-option', append,
+           help='options to pass to the CAS plugin. Can be specified '
+                'multiple times.')
+    option('--caching-prefix-map', toggle_true,
+           help='enable prefix mapping for cached builds. Maps source, '
+                'SDK, and toolchain paths to canonical prefixes, plus the '
+                'Xcode developer directory for Swift on macOS.')
+    option('--caching-remote-service-path', store_path,
+           default=None,
+           help='the path to the remote caching service socket. Implies '
+                '--caching-prefix-map. Uses libToolchainCASPlugin.dylib '
+                'from Xcode if --caching-plugin-path is not provided.')
     option('--enable-asan', toggle_true,
            help='enable Address Sanitizer')
     option('--enable-ubsan', toggle_true,
@@ -498,6 +547,10 @@ def create_argument_parser():
     option('--swift-enable-backtracing', toggle_true,
            default=True,
            help='enable backtracing support')
+    option('--swift-enable-wasm-plugins', toggle_true,
+           default=False,
+           help='build swift-plugin-server with support for Wasm macro '
+                'plugins.')
     option('--swift-runtime-fixed-backtracer-path', store,
            help='if set, provide a fixed path for the Swift backtracer')
 
@@ -545,6 +598,27 @@ def create_argument_parser():
            default=defaults.DARWIN_DEPLOYMENT_VERSION_XROS,
            metavar='MAJOR.MINOR',
            help='minimum deployment target version for xrOS')
+
+    option('--darwin-test-deployment-version-osx', store,
+           default=defaults.DARWIN_DEPLOYMENT_VERSION_OSX,
+           metavar='MAJOR.MINOR',
+           help='deployment target version to use when building macOS tests')
+    option('--darwin-test-deployment-version-ios', store,
+           default=defaults.DARWIN_DEPLOYMENT_VERSION_IOS,
+           metavar='MAJOR.MINOR',
+           help='deployment target version to use when building iOS tests')
+    option('--darwin-test-deployment-version-tvos', store,
+           default=defaults.DARWIN_DEPLOYMENT_VERSION_TVOS,
+           metavar='MAJOR.MINOR',
+           help='deployment target version to use when building tvOS tests')
+    option('--darwin-test-deployment-version-watchos', store,
+           default=defaults.DARWIN_DEPLOYMENT_VERSION_WATCHOS,
+           metavar='MAJOR.MINOR',
+           help='deployment target version to use when building watchOS tests')
+    option('--darwin-test-deployment-version-xros', store,
+           default=defaults.DARWIN_DEPLOYMENT_VERSION_XROS,
+           metavar='MAJOR.MINOR',
+           help='deployment target version to use when building visionOS tests')
 
     option('--extra-cmake-options', append,
            type=argparse.ShellSplitType(),
@@ -686,6 +760,12 @@ def create_argument_parser():
                 "for each cross-compiled toolchain's destdir, useful when building "
                 "multiple toolchains and can be disabled if only cross-compiling one.")
 
+    option('--cross-compile-build-swift-tools', toggle_true,
+           default=True,
+           help="Cross-compile the Swift compiler, other host tools from the "
+                "compiler repository, and various macros for each listed "
+                "--cross-compile-hosts platform.")
+
     option('--stdlib-deployment-targets', store,
            type=argparse.ShellSplitType(),
            default=None,
@@ -733,6 +813,9 @@ def create_argument_parser():
     option('--install-llvm', toggle_true,
            help='install llvm')
 
+    option('--install-swift', toggle_true,
+           help='install swift')
+
     option(['--install-back-deploy-concurrency'],
            toggle_true('install_backdeployconcurrency'),
            help='install back-deployment support libraries for concurrency')
@@ -751,6 +834,9 @@ def create_argument_parser():
 
     option(['--swiftsyntax'], toggle_true('build_swiftsyntax'),
            help='build swiftSyntax')
+
+    option(['--sarif'], toggle_true('build_sarif'),
+           help='build SARIF diagnostic serialization support into the compiler')
 
     option(['--skip-early-swiftsyntax'],
            toggle_false('build_early_swiftsyntax'),
@@ -823,11 +909,45 @@ def create_argument_parser():
     option(['--build-minimal-stdlib'], toggle_true('build_minimalstdlib'),
            help='build the \'minimal\' freestanding stdlib variant into a '
                 'separate build directory ')
-    option(['--build-wasm-stdlib'], toggle_true('build_wasmstdlib'),
-           help='build the stdlib for WebAssembly target into a'
+
+    # Wasm options
+
+    option(['--build-wasi-stdlib'], toggle_true('build_wasistdlib'),
+           help='build the stdlib for WASI target into a'
                 'separate build directory ')
     option(['--wasmkit'], toggle_true('build_wasmkit'),
            help='build WasmKit')
+    option(['--install-wasmkit'], toggle_true('install_wasmkit'),
+           help='install SourceKitLSP')
+    option('--wasm-component-tools-path', store_path,
+           help='path to a directory containing the component-embedding tool '
+                'and the component link driver (e.g. a locally built WasmKit '
+                'bin directory) used to build the wasip2/p3 wasi-libc sysroot')
+
+    # Emscripten options
+
+    option(['--build-emscripten-stdlib'],
+           toggle_true('build_emscriptenstdlib'),
+           help='build the stdlib for Emscripten target into a '
+                'separate build directory')
+    option(['--build-emscripten-host-llvm'],
+           toggle_true('build_emscripten_host_llvm'),
+           help='cross-build LLVM static libraries to run hosted on a '
+                'WebAssembly (Emscripten) runtime')
+    option(['--build-emscripten-host-swift'],
+           toggle_true('build_emscripten_host_swift'),
+           help='cross-build swift-frontend to run hosted on a WebAssembly '
+                '(Emscripten) runtime. Requires the cross-LLVM and the '
+                'emscripten target stdlib/sysroot to exist already: build '
+                'them in this or a prior invocation with '
+                '--build-emscripten-host-llvm and --build-emscripten-stdlib')
+    option(['--emscripten-path'], store_path,
+           help='path to the Emscripten checkout')
+    option(['--skip-test-emscripten-stdlib'],
+           toggle_false('test_emscriptenstdlib'),
+           help='skip testing stdlib for Emscripten')
+
+    # Swift Testing options
 
     option('--swift-testing', toggle_true('build_swift_testing'),
            help='build Swift Testing')
@@ -908,7 +1028,7 @@ def create_argument_parser():
 
     with mutually_exclusive_group():
 
-        set_defaults(build_variant='Debug')
+        set_defaults(build_variant='RelWithDebInfo')
 
         option(['-d', '--debug'], store('build_variant'),
                const='Debug',
@@ -958,6 +1078,16 @@ def create_argument_parser():
     option('--lldb-build-with-cmake', store('lldb_build_with_xcode'),
            const='0',
            help='build LLDB using CMake')
+
+    option('--lldb-link-against-compiler-dylib-at-path', store_path,
+           metavar='PATH',
+           help='path to the Swift compiler dylib (libSwiftCompilerShared). '
+                'Implies --lldb. LLDB is linked against the dylib instead of '
+                'statically linking the LLVM, Clang, and Swift libraries. '
+                'Only the parts of LLVM and Clang that LLDB needs to build '
+                'are built, and Swift is configured but not built. The dylib '
+                'must already exist. This option is not meant to work well '
+                'with other options.')
 
     option('--debug-cmark', store('cmark_build_variant'),
            const='Debug',
@@ -1056,6 +1186,18 @@ def create_argument_parser():
            help='disable strict availability checking in the Swift standard library (you want this OFF for CI or at-desk builds)')
 
     # -------------------------------------------------------------------------
+    in_group('Diagnostics')
+
+    option('--swift-pedantic-diagnostics', store,
+           const=True,
+           help='Enable and escalate certain compiler warnings for code health '
+                '(e.g. unused code) to errors when building the Swift project '
+                '(default: enabled when assertions in the Swift project are '
+                'enabled)')
+    option('--no-swift-pedantic-diagnostics', store('swift_pedantic_diagnostics'),
+           const=False)
+
+    # -------------------------------------------------------------------------
     in_group('Select the CMake generator')
 
     set_defaults(cmake_generator=defaults.CMAKE_GENERATOR)
@@ -1110,6 +1252,19 @@ def create_argument_parser():
            help='run the test suite in optimize none with implicit dynamic'
                 'mode too (implies --test)')
 
+    # NOTE: this mode is meant to aid the bring-up of opaque values
+    # and once its enabled by default, we can remove this.
+    option('--test-optimize-none-with-opaque-values', toggle_true,
+           help='run the executable tests again, compiling them with '
+                '-enable-sil-opaque-values (implies --test)')
+
+    # NOTE: this mode is meant to aid the bring-up of LifetimeResolution
+    # and once it's enabled by default, we can remove this.
+    option('--test-optimize-none-with-lifetime-resolution', toggle_true,
+           help='run the executable tests again, compiling them with '
+                '-enable-lifetime-resolution and -sanitize=address '
+                '(implies --test)')
+
     option('--long-test', toggle_true,
            help='run the long test suite')
 
@@ -1149,6 +1304,11 @@ def create_argument_parser():
            help='Builds a new toolchain including the libdispatch C library. '
                 'Then re-builds the TSan runtime (compiler-rt) using this '
                 'freshly-built Clang and runs the TSan libdispatch tests.')
+
+    option('--continue-on-test-failure', toggle_true,
+           help='Continue building and testing remaining products even if '
+                'tests fail for a product. A non-zero exit code is still '
+                'returned at the end if any test failures occurred.')
 
     option('--skip-test-osx', toggle_false('test_osx'),
            help='skip testing Swift stdlibs for Mac OS X')
@@ -1204,6 +1364,12 @@ def create_argument_parser():
            default=False,
            help='Build and preview standard library documentation with Swift-DocC.'
                 'Note: this builds Swift-DocC to perform the docs build.')
+    option('--stdlib-docs-static-hosting', toggle_true,
+           default=False,
+           help='Build the standard library documentation for static hosting.')
+    option('--stdlib-docs-hosting-base-path', store,
+           default='/',
+           help='The base path for hosting the standard library documentation.')
 
     option('--build-swift-clang-overlays', toggle_true,
            default=True,
@@ -1274,8 +1440,12 @@ def create_argument_parser():
     option('--skip-build-android', toggle_false('build_android'),
            help='skip building Swift stdlibs for Android')
 
-    option('--skip-build-benchmarks', toggle_false('build_benchmarks'),
-           help='skip building Swift Benchmark Suite')
+    option('--build-benchmarks', toggle_true('build_benchmarks'), default=False,
+           help='build Swift Benchmark Suite')
+
+    option('--skip-build-benchmarks', toggle_true('skip_build_benchmarks'),
+           help='[no-op] building the Swift Benchmark Suite is skipped by '
+                'default; pass --build-benchmarks to opt in')
 
     option('--build-external-benchmarks', toggle_true,
            help='skip building Swift Benchmark Suite')
@@ -1291,6 +1461,9 @@ def create_argument_parser():
 
     # -------------------------------------------------------------------------
     in_group('Skip testing specified targets')
+
+    option('--skip-test-swift', toggle_false('test_swift'),
+           help='skip testing swift')
 
     option('--skip-test-ios',
            toggle_false('test_ios'),
@@ -1393,8 +1566,8 @@ def create_argument_parser():
            help='skip testing swift_inspect')
     option('--skip-test-swiftdocc', toggle_false('test_swiftdocc'),
            help='skip testing swift-docc')
-    option('--skip-test-wasm-stdlib', toggle_false('test_wasmstdlib'),
-           help='skip testing stdlib for WebAssembly')
+    option('--skip-test-wasi-stdlib', toggle_false('test_wasistdlib'),
+           help='skip testing stdlib for WASI')
 
     # -------------------------------------------------------------------------
     in_group('Build settings specific for LLVM')
@@ -1402,8 +1575,18 @@ def create_argument_parser():
     option('--llvm-enable-modules', toggle_true('llvm_enable_modules'),
            help='enable building llvm using modules')
 
+    option('--llvm-enable-index-store', toggle_true('llvm_enable_index_store'),
+           default=False,
+           help='emit -index-store-path while building LLVM/Clang and Swift '
+                'host tools (gated on the host compiler accepting the flag, '
+                'so it is a no-op for older compilers). Defaults to OFF. It '
+                'is also forced OFF when --sccache or an explicit '
+                '--cmake-c-launcher/--cmake-cxx-launcher is in use (compiler '
+                'caches cannot cache the index-store side outputs and would '
+                'otherwise miss on every translation unit).')
+
     option('--llvm-targets-to-build', store,
-           default='X86;ARM;AArch64;PowerPC;SystemZ;Mips;RISCV;WebAssembly;AVR',
+           default='X86;ARM;AArch64;PowerPC;SystemZ;Mips;RISCV;WebAssembly;AVR;BPF',
            help='LLVM target generators to build')
 
     option('--llvm-ninja-targets', append,
@@ -1505,10 +1688,6 @@ def create_argument_parser():
            default=True,
            help='Enable experimental C++ interop.')
 
-    option('--enable-cxx-interop-swift-bridging-header', toggle_true,
-           default=True,
-           help='Ship the <swift/bridging> header for C++ interop')
-
     option('--enable-experimental-distributed', toggle_true,
            default=True,
            help='Enable experimental Swift distributed actors.')
@@ -1567,14 +1746,6 @@ def create_argument_parser():
            help='skip building zlib')
     option('--skip-build-curl', toggle_false('build_curl'),
            help='skip building curl')
-
-    # We need to list --skip-test-swift explicitly because otherwise argparse
-    # will auto-expand arguments like --skip-test-swift to the only known
-    # argument --skip-test-swiftevolve.
-    # These arguments are forwarded to impl_args in migration.py
-
-    option('--install-swift', toggle_true('impl_install_swift'))
-    option('--skip-test-swift', toggle_true('impl_skip_test_swift'))
 
     # -------------------------------------------------------------------------
     return builder.build()
@@ -1655,8 +1826,6 @@ Preparing to run this script
 ----------------------------
 
   See README.md for instructions on cloning Swift subprojects.
-
-If you intend to use the -l, -L, --lldb, or --debug-lldb options.
 
 That's it; you're ready to go!
 

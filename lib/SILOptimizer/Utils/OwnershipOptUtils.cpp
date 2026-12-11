@@ -21,9 +21,10 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/SIL/BasicBlockUtils.h"
-#include "swift/SIL/InstructionUtils.h"
+#include "swift/SIL/SILBridging.h"
 #include "swift/SIL/LinearLifetimeChecker.h"
 #include "swift/SIL/MemAccessUtils.h"
+#include "swift/SIL/NodeDatastructures.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/Projection.h"
 #include "swift/SIL/ScopedAddressUtils.h"
@@ -206,7 +207,7 @@ GuaranteedOwnershipExtension::checkBorrowExtension(
   assert(guaranteedLiveness.empty());
   borrow.computeTransitiveLiveness(guaranteedLiveness);
 
-  if (guaranteedLiveness.areUsesWithinBoundary(newUses, &deBlocks))
+  if (guaranteedLiveness.areUsesWithinBoundary(newUses))
     return Valid; // reuse the borrow scope as-is
 
   beginBorrow = dyn_cast<BeginBorrowInst>(borrow.value);
@@ -251,10 +252,9 @@ GuaranteedOwnershipExtension::checkLifetimeExtension(
     auto *user = use->getUser();
     if (use->isConsuming()) {
       ownedLifetime.updateForUse(user, true);
-      ownedConsumeBlocks.push_back(user->getParent());
     }
   }
-  if (ownedLifetime.areUsesWithinBoundary(newUses, &deBlocks))
+  if (ownedLifetime.areUsesWithinBoundary(newUses))
     return Valid;
 
   return ExtendLifetime; // Can't cover newUses without destroy sinking.
@@ -267,17 +267,17 @@ void GuaranteedOwnershipExtension::transform(Status status) {
     return;
   case ExtendBorrow: {
     PrunedLivenessBoundary guaranteedBoundary;
-    guaranteedLiveness.computeBoundary(guaranteedBoundary, ownedConsumeBlocks);
+    guaranteedLiveness.computeBoundary(guaranteedBoundary);
     extendLocalBorrow(beginBorrow, guaranteedBoundary, deleter);
     break;
   }
   case ExtendLifetime: {
     ownedLifetime.extendAcrossLiveness(guaranteedLiveness);
     PrunedLivenessBoundary ownedBoundary;
-    ownedLifetime.computeBoundary(ownedBoundary, ownedConsumeBlocks);
+    ownedLifetime.computeBoundary(ownedBoundary);
     extendOwnedLifetime(beginBorrow->getOperand(), ownedBoundary, deleter);
     PrunedLivenessBoundary guaranteedBoundary;
-    guaranteedLiveness.computeBoundary(guaranteedBoundary, ownedConsumeBlocks);
+    guaranteedLiveness.computeBoundary(guaranteedBoundary);
     extendLocalBorrow(beginBorrow, guaranteedBoundary, deleter);
     break;
   }
@@ -287,6 +287,54 @@ void GuaranteedOwnershipExtension::transform(Status status) {
 //===----------------------------------------------------------------------===//
 //                          Utility Helper Functions
 //===----------------------------------------------------------------------===//
+
+/// Whether a destroy_value, which is created to compensate for deleting the
+/// consuming operand \p op, should be marked [dead_end].
+///
+/// If `op`'s user forwards ownership, the new destroy_value takes over the role
+/// of the destroys which ended the forwarded lifetime. Therefore it must only be
+/// a "meaningful" destroy - one which is guaranteed to run the deinitializer -
+/// if one of those destroys was meaningful, too. Otherwise the deinitializer was
+/// never guaranteed to run and earlier optimizations may have left the value
+/// only partially initialized. Running its deinit would then be a miscompile.
+static IsDeadEnd_t isDeadEndCleanup(Operand *op) {
+  ValueWorklist worklist(op->getUser()->getFunction());
+
+  // Pushes all values which take over the forwarded ownership of \p inst,
+  // which also includes the block arguments of forwarding terminators, like
+  // `switch_enum`.
+  // Returns false if \p inst doesn't forward ownership.
+  auto pushForwardedValues = [&](SILInstruction *inst) {
+    ForwardingOperation forwarding(inst);
+    if (!forwarding)
+      return false;
+    return forwarding.visitForwardedValues([&](SILValue value) {
+      worklist.pushIfNotVisited(value);
+      return true;
+    });
+  };
+
+  if (!pushForwardedValues(op->getUser()))
+    return IsntDeadEnd;
+
+  bool foundDeadEndDestroy = false;
+  while (SILValue value = worklist.pop()) {
+    for (Operand *use : value->getUses()) {
+      if (!use->isLifetimeEnding())
+        continue;
+      if (auto *dvi = dyn_cast<DestroyValueInst>(use->getUser())) {
+        if (!dvi->isDeadEnd())
+          return IsntDeadEnd;
+        foundDeadEndDestroy = true;
+        continue;
+      }
+      // Follow forwarded lifetimes.
+      if (!pushForwardedValues(use->getUser()))
+        return IsntDeadEnd;
+    }
+  }
+  return foundDeadEndDestroy ? IsDeadEnd : IsntDeadEnd;
+}
 
 static void cleanupOperandsBeforeDeletion(SILInstruction *oldValue,
                                           InstModCallbacks &callbacks) {
@@ -300,7 +348,8 @@ static void cleanupOperandsBeforeDeletion(SILInstruction *oldValue,
     case OwnershipKind::Any:
       llvm_unreachable("Invalid ownership for value");
     case OwnershipKind::Owned: {
-      auto *dvi = builder.createDestroyValue(oldValue->getLoc(), op.get());
+      auto *dvi = builder.createDestroyValue(oldValue->getLoc(), op.get(),
+                                             isDeadEndCleanup(&op));
       callbacks.createdNewInst(dvi);
       continue;
     }
@@ -328,7 +377,8 @@ static void cleanupOperandsBeforeDeletion(SILInstruction *oldValue,
 // scope of the newValue can be fully extended.
 bool OwnershipRAUWHelper::hasValidRAUWOwnership(SILValue oldValue,
                                                 SILValue newValue,
-                                                ArrayRef<Operand *> oldUses) {
+                                                ArrayRef<Operand *> oldUses,
+                                                bool respectLexicalFlags) {
   auto newOwnershipKind = newValue->getOwnershipKind();
 
   // If the either value is lexical, replacing its uses may result in
@@ -346,10 +396,12 @@ bool OwnershipRAUWHelper::hasValidRAUWOwnership(SILValue oldValue,
   // +--------+--------+
   // |   *    |lexical | legal so long as it doesn't extend newValue's lifetime
   // +--------+--------+
-  if ((oldValue->isLexical() && !newValue->isLexical()) ||
-      (newValue->isLexical() &&
-       !areUsesWithinLexicalValueLifetime(newValue, oldUses)))
-    return false;
+  if (respectLexicalFlags) {
+    if ((oldValue->isLexical() && !newValue->isLexical()) ||
+        (newValue->isLexical() &&
+         !areUsesWithinLexicalValueLifetime(newValue, oldUses)))
+      return false;
+  }
 
   // If our new kind is ValueOwnershipKind::None, then we are fine. We
   // trivially support that. This check also ensures that we can always
@@ -388,7 +440,11 @@ bool OwnershipRAUWHelper::hasValidRAUWOwnership(SILValue oldValue,
 
   // If we are in Raw SIL, just bail at this point. We do not support
   // ownership fixups.
-  if (m->getStage() == SILStage::Raw)
+  //
+  // This asks whether the raw mandatory pipeline is still running, not what
+  // stage oldValue's function is at. Ownership fixups are an optimizer
+  // facility, so read the floor.
+  if (m->getStageFloor() == SILStage::Raw)
     return false;
 
   // OSSA rauw can create copies. Bail out if we have move only values.
@@ -399,11 +455,48 @@ bool OwnershipRAUWHelper::hasValidRAUWOwnership(SILValue oldValue,
   return true;
 }
 
+// When an unowned value is replaced with 'newValue', does the fixup require
+// finding all uses of the original unowned value?
+static bool doesUnownedFixupRequireUses(SILValue newValue) {
+  switch (newValue->getOwnershipKind()) {
+  case OwnershipKind::None:
+    return false;
+  case OwnershipKind::Any:
+    llvm_unreachable("Invalid for values");
+  case OwnershipKind::Unowned:
+    return false;
+  case OwnershipKind::Guaranteed: {
+    return !isa<SILFunctionArgument>(newValue);
+  }
+  case OwnershipKind::Owned: {
+    return true;
+  }
+  }
+  llvm_unreachable("covered switch");
+}
+
 // Determine whether it is valid to replace \p oldValue with \p newValue and
 // extend the lifetime of \p oldValue to cover the new uses.
 static bool canFixUpOwnershipForRAUW(SILValue oldValue, SILValue newValue,
-                                     OwnershipFixupContext &context) {
+                                     OwnershipFixupContext &context,
+                                     bool respectLexicalFlags) {
+  // Owned or unowned use points.
+  SmallVector<Operand *, 8> ownedUsePoints;
   switch (oldValue->getOwnershipKind()) {
+  case OwnershipKind::None:
+    break;
+  case OwnershipKind::Any:
+    llvm_unreachable("Invalid for values");
+  case OwnershipKind::Unowned: {
+    if (doesUnownedFixupRequireUses(newValue)) {
+      // Check that a copy can be extended across all unowned uses.
+      // Required by OwnershipRAUWPrepare::prepareUnowned for either
+      // borrowCopyOverGuaranteedUses or createPlusZeroCopy.
+      if (!findUsesOfSimpleValue(oldValue, &ownedUsePoints))
+        return false;
+    }
+    break;
+  }
   case OwnershipKind::Guaranteed: {
     // Check that the old lifetime can be extended and record the necessary
     // book-keeping in the OwnershipFixupContext.
@@ -423,20 +516,21 @@ static bool canFixUpOwnershipForRAUW(SILValue oldValue, SILValue newValue,
       return false;
     }
     return OwnershipRAUWHelper::hasValidRAUWOwnership(
-        oldValue, newValue, context.guaranteedUsePoints);
+        oldValue, newValue, context.guaranteedUsePoints, respectLexicalFlags);
   }
-  default: {
-    SmallVector<Operand *, 8> ownedUsePoints;
+  case OwnershipKind::Owned: {
     // If newValue is lexical, find the uses of oldValue so that it can be
     // determined whether the replacement would illegally extend the lifetime
-    // of newValue.
+    // of newValue. Only relevant when oldValue is Owned because the code above
+    // already checks for uses when oldValue is unowned or guaranteed.
     if (newValue->isLexical() &&
-        !findUsesOfSimpleValue(oldValue, &ownedUsePoints))
+        !findUsesOfSimpleValue(oldValue, &ownedUsePoints)) {
       return false;
-    return OwnershipRAUWHelper::hasValidRAUWOwnership(oldValue, newValue,
-                                                      ownedUsePoints);
+    }
   }
   }
+  return OwnershipRAUWHelper::hasValidRAUWOwnership(oldValue, newValue,
+                                                    ownedUsePoints, respectLexicalFlags);
 }
 
 bool OwnershipRAUWHelper::mayIntroduceUnoptimizableCopies() {
@@ -444,8 +538,7 @@ bool OwnershipRAUWHelper::mayIntroduceUnoptimizableCopies() {
     return false;
   }
 
-  if (areUsesWithinValueLifetime(newValue, ctx->guaranteedUsePoints,
-                                 &ctx->deBlocks)) {
+  if (areUsesWithinValueLifetime(newValue, ctx->guaranteedUsePoints)) {
     return false;
   }
   return true;
@@ -464,15 +557,13 @@ bool swift::areUsesWithinLexicalValueLifetime(SILValue value,
     auto *function = value->getFunction();
     MultiDefPrunedLiveness liveness(function);
     borrowedValue.computeTransitiveLiveness(liveness);
-    DeadEndBlocks deadEndBlocks(function);
-    return liveness.areUsesWithinBoundary(uses, &deadEndBlocks);
+    return liveness.areUsesWithinBoundary(uses);
   }
 
   return false;
 }
 
-bool swift::areUsesWithinValueLifetime(SILValue value, ArrayRef<Operand *> uses,
-                                       DeadEndBlocks *deBlocks) {
+bool swift::areUsesWithinValueLifetime(SILValue value, ArrayRef<Operand *> uses) {
   assert(value->getFunction()->hasOwnership());
 
   if (value->getOwnershipKind() == OwnershipKind::None) {
@@ -499,7 +590,7 @@ bool swift::areUsesWithinValueLifetime(SILValue value, ArrayRef<Operand *> uses,
   SSAPrunedLiveness liveness(value->getFunction());
   liveness.initializeDef(value);
   liveness.computeSimple();
-  return liveness.areUsesWithinBoundary(uses, deBlocks);
+  return liveness.areUsesWithinBoundary(uses);
 }
 
 //===----------------------------------------------------------------------===//
@@ -805,10 +896,6 @@ struct OwnershipLifetimeExtender {
   /// the BorrowedValue that begins the scope.
   SILValue borrowOverSingleUse(SILValue newValue,
                                Operand *singleGuaranteedUse);
-
-  SILValue
-  borrowOverSingleNonLifetimeEndingUser(SILValue newValue,
-                                        SILInstruction *nonLifetimeEndingUser);
 };
 
 } // end anonymous namespace
@@ -830,6 +917,34 @@ OwnershipLifetimeExtender::createPlusOneCopy(SILValue value,
 
   auto &callbacks = ctx.callbacks;
   callbacks.createdNewInst(copy);
+
+  // A destroy in a leaky block must be a `dead_end` destroy if the block is in
+  // a dead-end region. Otherwise a subsequent lifetime canonicalization would
+  // treat it as a real lifetime end and could release the value earlier than
+  // before.
+  // But this is only true if the copy cannot be re-executed afterwards, i.e.
+  // the block is not in a loop together with the copy. Then the destroy must be
+  // a real destroy. Otherwise we would leak a copy in each loop iteration.
+  auto isDeadEndDestroy = [&](SILBasicBlock *leakyBlock) -> IsDeadEnd_t {
+    if (!ctx.deBlocks.isDeadEnd(leakyBlock))
+      return IsntDeadEnd;
+    // Search forward, because most paths from a dead-end block quickly end in
+    // an `unreachable`.
+    // Don't rely on `deBlocks` alone. It might be out of date if the client
+    // changed the CFG after computing it, e.g. SimplifyCFG. Newly created blocks
+    // are then reported as dead-end blocks.
+    BasicBlockWorklist worklist(leakyBlock);
+    while (auto *block = worklist.pop()) {
+      if (block == copy->getParent() ||
+          block->getTerminator()->isFunctionExiting()) {
+        return IsntDeadEnd;
+      }
+      for (auto *succ : block->getSuccessorBlocks()) {
+        worklist.pushIfNotVisited(succ);
+      }
+    }
+    return IsDeadEnd;
+  };
 
   auto *result = copy;
   findJointPostDominatingSet(
@@ -854,7 +969,8 @@ OwnershipLifetimeExtender::createPlusOneCopy(SILValue value,
         auto front = postDomBlock->begin();
         SILBuilderWithScope newBuilder(front);
         auto loc = RegularLocation::getAutoGeneratedLocation(front->getLoc());
-        auto *dvi = newBuilder.createDestroyValue(loc, copy);
+        auto *dvi = newBuilder.createDestroyValue(loc, copy,
+                                                  isDeadEndDestroy(postDomBlock));
         callbacks.createdNewInst(dvi);
       });
   return result;
@@ -890,7 +1006,7 @@ OwnershipLifetimeExtender::createPlusZeroCopy(SILValue value,
   boundary.visitInsertionPoints(
       [&](SILBasicBlock::iterator insertPt) {
         SILBuilderWithScope builder(insertPt);
-        auto *dvi = builder.createDestroyValue(insertPt->getLoc(), copy);
+        auto *dvi = builder.createDestroyValue(RegularLocation(insertPt->getLoc()), copy);
         callbacks.createdNewInst(dvi);
       },
       &ctx.deBlocks);
@@ -973,7 +1089,14 @@ BeginBorrowInst *OwnershipLifetimeExtender::borrowCopyOverGuaranteedUsers(
   // Create destroys at the end of copy's lifetime. This only needs to consider
   // uses that end the borrow scope.
   {
-    ValueLifetimeAnalysis lifetimeAnalysis(copy, borrow->getEndBorrows());
+    SmallVector<SILInstruction *, 16> users;
+    for (auto *user : guaranteedUsers) {
+      users.push_back(user);
+    }
+    for (auto *user : borrow->getEndBorrows()) {
+      users.push_back(user);
+    }
+    ValueLifetimeAnalysis lifetimeAnalysis(copy, users);
     ValueLifetimeBoundary copyBoundary;
     lifetimeAnalysis.computeLifetimeBoundary(copyBoundary);
 
@@ -1090,27 +1213,6 @@ OwnershipLifetimeExtender::borrowOverSingleUse(SILValue newValue,
     return true;
   });
   return newBeginBorrow;
-}
-
-SILValue OwnershipLifetimeExtender::borrowOverSingleNonLifetimeEndingUser(
-    SILValue newValue, SILInstruction *nonLifetimeEndingUser) {
-  // Avoid borrowing guaranteed function arguments.
-  if (isa<SILFunctionArgument>(newValue) &&
-      newValue->getOwnershipKind() == OwnershipKind::Guaranteed) {
-    return newValue;
-  }
-  auto borrowPt = newValue->getNextInstruction()->getIterator();
-  return borrowCopyOverGuaranteedUsers(
-      newValue, borrowPt, ArrayRef<SILInstruction *>(nonLifetimeEndingUser));
-}
-
-SILValue swift::makeGuaranteedValueAvailable(SILValue value,
-                                             SILInstruction *user,
-                                             DeadEndBlocks &deBlocks,
-                                             InstModCallbacks callbacks) {
-  OwnershipFixupContext ctx{callbacks, deBlocks};
-  OwnershipLifetimeExtender extender{ctx};
-  return extender.borrowOverSingleNonLifetimeEndingUser(value, user);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1239,15 +1341,16 @@ SILValue OwnershipRAUWPrepare::prepareReplacement(SILValue newValue) {
 
   assert(
       OwnershipRAUWHelper::hasValidRAUWOwnership(oldValue, newValue,
-                                                 ctx.guaranteedUsePoints) &&
+                              ctx.guaranteedUsePoints, /*respectLexicalFlags=*/ false) &&
       "Should have checked if can perform this operation before calling it?!");
-  // If our new value is just none, we can pass anything to it so just RAUW
+  // If our new value is just none, we can pass it to anything so just RAUW
   // and return.
   //
   // NOTE: This handles RAUWing with undef.
-  if (newValue->getOwnershipKind() == OwnershipKind::None)
+  if (newValue->getOwnershipKind() == OwnershipKind::None) {
+    cleanupOperandsBeforeDeletion(getConsumingPoint(), ctx.callbacks);
     return newValue;
-
+  }
   assert(oldValue->getOwnershipKind() != OwnershipKind::None);
 
   switch (oldValue->getOwnershipKind()) {
@@ -1337,7 +1440,8 @@ OwnershipRAUWHelper::getReplacementAddress() {
 
 OwnershipRAUWHelper::OwnershipRAUWHelper(OwnershipFixupContext &inputCtx,
                                          SILValue inputOldValue,
-                                         SILValue inputNewValue)
+                                         SILValue inputNewValue,
+                                         bool respectLexicalFlags)
     : ctx(&inputCtx), oldValue(inputOldValue), newValue(inputNewValue) {
   // If we are already not valid, just bail.
   if (!isValid())
@@ -1385,7 +1489,7 @@ OwnershipRAUWHelper::OwnershipRAUWHelper(OwnershipFixupContext &inputCtx,
 
   // Otherwise, lets check if we can perform this RAUW operation. If we can't,
   // set ctx to nullptr to invalidate the helper and return.
-  if (!canFixUpOwnershipForRAUW(oldValue, newValue, inputCtx)) {
+  if (!canFixUpOwnershipForRAUW(oldValue, newValue, inputCtx, respectLexicalFlags)) {
     invalidate();
     return;
   }
@@ -1453,7 +1557,7 @@ OwnershipRAUWHelper::OwnershipRAUWHelper(OwnershipFixupContext &inputCtx,
     invalidate();
     return;
   }
-  if (addressOwnership.areUsesWithinLifetime(oldValueUses, ctx->deBlocks)) {
+  if (addressOwnership.areUsesWithinLifetime(oldValueUses)) {
     // We do not need to copy the base value! Clear the extra info we have.
     ctx->extraAddressFixupInfo.clear();
     return;
@@ -1689,7 +1793,8 @@ SILBasicBlock::iterator SingleUseReplacementUtility::perform() {
 //===----------------------------------------------------------------------===//
 
 OwnershipReplaceSingleUseHelper::OwnershipReplaceSingleUseHelper(
-    OwnershipFixupContext &inputCtx, Operand *inputUse, SILValue inputNewValue)
+    OwnershipFixupContext &inputCtx, Operand *inputUse, SILValue inputNewValue,
+    bool respectLexicalFlags)
     : ctx(&inputCtx), use(inputUse), newValue(inputNewValue) {
   // If we are already not valid, just bail.
   if (!isValid())
@@ -1710,7 +1815,7 @@ OwnershipReplaceSingleUseHelper::OwnershipReplaceSingleUseHelper(
   SmallVector<Operand *, 1> oldUses;
   oldUses.push_back(use);
   if (!OwnershipRAUWHelper::hasValidRAUWOwnership(use->get(), newValue,
-                                                  oldUses)) {
+                                                  oldUses, respectLexicalFlags)) {
     invalidate();
     return;
   }
@@ -1894,9 +1999,18 @@ bool swift::createBorrowScopeForPhiOperands(SILPhiArgument *newPhi) {
   return GuaranteedPhiBorrowFixup().createExtendedNestedBorrowScope(newPhi);
 }
 
+TermInst *swift::createThunkReturn(SILBuilder &builder, SILLocation loc,
+                                  SILValue result) {
+  if (auto *apply = dyn_cast<ApplyInst>(result)) {
+    if (BorrowedValue(apply)) {
+      return builder.createReturnBorrow(loc, result, {result});
+    }
+  }
+  return builder.createReturn(loc, result);
+}
+
 bool swift::extendStoreBorrow(StoreBorrowInst *sbi,
                               SmallVectorImpl<Operand *> &newUses,
-                              DeadEndBlocks *deadEndBlocks,
                               InstModCallbacks callbacks) {
   ScopedAddressValue scopedAddress(sbi);
 
@@ -1909,7 +2023,7 @@ bool swift::extendStoreBorrow(StoreBorrowInst *sbi,
       scopedAddress.computeTransitiveLiveness(storeBorrowLiveness);
 
   // If all new uses are within store_borrow boundary, no need for extension.
-  if (storeBorrowLiveness.areUsesWithinBoundary(newUses, deadEndBlocks)) {
+  if (storeBorrowLiveness.areUsesWithinBoundary(newUses)) {
     return true;
   }
 
@@ -1920,15 +2034,13 @@ bool swift::extendStoreBorrow(StoreBorrowInst *sbi,
   // store_borrow extension is possible only when there are no other
   // store_borrows to the same destination within the store_borrow's lifetime
   // built from newUsers.
-  if (hasOtherStoreBorrowsInLifetime(sbi, &storeBorrowLiveness,
-                                     deadEndBlocks)) {
+  if (hasOtherStoreBorrowsInLifetime(sbi, &storeBorrowLiveness)) {
     return false;
   }
 
   InstModCallbacks tempCallbacks = callbacks;
   InstructionDeleter deleter(std::move(tempCallbacks));
-  GuaranteedOwnershipExtension borrowExtension(deleter, *deadEndBlocks,
-                                               sbi->getFunction());
+  GuaranteedOwnershipExtension borrowExtension(deleter, sbi->getFunction());
   auto status = borrowExtension.checkBorrowExtension(
       BorrowedValue(sbi->getSrc()), newUses);
   if (status == GuaranteedOwnershipExtension::Invalid) {
@@ -1977,9 +2089,18 @@ void BridgedUtilities::registerPhiUpdater(UpdateFunctionFn updateAllGuaranteedPh
   replacePhisWithIncomingValuesFunction = replacePhisWithIncomingValuesFn;
 }
 
+static BridgedOptimizerUtilities::UpdateLifetimeFunctionFn completeAllLifetimesFunction;
+static BridgedOptimizerUtilities::UpdateLifetimeValuesFn completeLifetimeFunction;
+
+void BridgedOptimizerUtilities::registerLifetimeCompletion(UpdateLifetimeFunctionFn completeAllLifetimesFn,
+                                                           UpdateLifetimeValuesFn completeLifetimeFn) {
+  completeAllLifetimesFunction = completeAllLifetimesFn;
+  completeLifetimeFunction = completeLifetimeFn;
+}
+
 void swift::updateAllGuaranteedPhis(SILPassManager *pm, SILFunction *f) {
   if (updateAllGuaranteedPhisFunction)
-    updateAllGuaranteedPhisFunction({pm->getSwiftPassInvocation()}, {f});
+    updateAllGuaranteedPhisFunction({pm->getSwiftPassInvocation()->getCurrent()}, {f});
 }
 
 void swift::updateGuaranteedPhis(SILPassManager *pm, ArrayRef<SILPhiArgument *> phis) {
@@ -1990,7 +2111,7 @@ void swift::updateGuaranteedPhis(SILPassManager *pm, ArrayRef<SILPhiArgument *> 
   for (SILPhiArgument *phi : phis) {
     bridgedPhis.push_back({phi});
   }
-  updateGuaranteedPhisFunction({pm->getSwiftPassInvocation()}, ArrayRef(bridgedPhis));
+  updateGuaranteedPhisFunction({pm->getSwiftPassInvocation()->getCurrent()}, ArrayRef(bridgedPhis));
 }
 
 void swift::replacePhisWithIncomingValues(SILPassManager *pm, ArrayRef<SILPhiArgument *> phis) {
@@ -2001,7 +2122,7 @@ void swift::replacePhisWithIncomingValues(SILPassManager *pm, ArrayRef<SILPhiArg
   for (SILPhiArgument *phi : phis) {
     bridgedPhis.push_back({phi});
   }
-  replacePhisWithIncomingValuesFunction({pm->getSwiftPassInvocation()}, ArrayRef(bridgedPhis));
+  replacePhisWithIncomingValuesFunction({pm->getSwiftPassInvocation()->getCurrent()}, ArrayRef(bridgedPhis));
 }
 
 bool swift::hasOwnershipOperandsOrResults(SILInstruction *inst) {
@@ -2017,4 +2138,42 @@ bool swift::hasOwnershipOperandsOrResults(SILInstruction *inst) {
       return true;
   }
   return false;
+}
+
+void swift::completeAllLifetimes(SILPassManager *pm, SILFunction *f, bool includeTrivialVars) {
+  if (completeAllLifetimesFunction) {
+    completeAllLifetimesFunction({pm->getSwiftPassInvocation()->getCurrent()}, {f}, includeTrivialVars);
+  } else {
+    // If SwiftCompilerSources are not enabled or in SourceKit unit tests
+    f->setNeedCompleteLifetimes(false);
+  }
+}
+
+void swift::completeLifetimes(SILPassManager *pm, ArrayRef<SILValue> values, ArrayRef<SILInstruction *> deadEnds) {
+  if (completeLifetimeFunction) {
+    llvm::SmallVector<BridgedValue, 32> bridgedValues;
+    for (SILValue v : values) {
+      bridgedValues.push_back({v});
+    }
+    llvm::SmallVector<BridgedInstruction, 4> bridgedEnds;
+    for (SILInstruction *i : deadEnds) {
+      bridgedEnds.push_back(i->asSILNode());
+    }
+    completeLifetimeFunction({pm->getSwiftPassInvocation()->getCurrent()},
+                             ArrayRef(bridgedValues), ArrayRef(bridgedEnds));
+  }
+}
+
+static BridgedOptimizerUtilities::ChangeFunctionFn fixupBorrowAccessorsFunction;
+
+void BridgedOptimizerUtilities::registerBorrowAccessorFixup(ChangeFunctionFn fixupBorrowAccessorsFn) {
+  fixupBorrowAccessorsFunction = fixupBorrowAccessorsFn;
+}
+
+bool swift::fixupBorrowAccessors(SILPassManager *pm, SILFunction *f) {
+  if (!fixupBorrowAccessorsFunction) {
+    // If SwiftCompilerSources are not enabled or in SourceKit unit tests
+    return false;
+  }
+  return fixupBorrowAccessorsFunction({pm->getSwiftPassInvocation()->getCurrent()}, {f});
 }

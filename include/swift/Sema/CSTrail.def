@@ -11,6 +11,10 @@
 //===----------------------------------------------------------------------===//
 ///
 /// This file enumerates the kinds of SolverTrail::Change.
+/// If the change is stored in a Map, then the macros below generate the appropriate
+/// change, addition, removal, and dump methods when given the element types.
+/// If more control is needed, add the kind of the change to CHANGE and add
+/// appropriate code manually to CSTrail.h and CSTrail.cpp
 ///
 //===----------------------------------------------------------------------===//
 
@@ -38,8 +42,42 @@
 #define GRAPH_NODE_CHANGE(Name) CHANGE(Name)
 #endif
 
-#ifndef BINDING_RELATION_CHANGE
-#define BINDING_RELATION_CHANGE(Name) CHANGE(Name)
+#ifndef BINDING_CONSTRAINT_ADDITION
+#define BINDING_CONSTRAINT_ADDITION(PropertyName, Storage)             \
+  GRAPH_NODE_CHANGE(Added##PropertyName)
+#endif
+
+#ifndef BINDING_CONSTRAINT_RETRACTION
+#define BINDING_CONSTRAINT_RETRACTION(PropertyName, Storage)           \
+  GRAPH_NODE_CHANGE(Retracted##PropertyName)
+#endif
+
+#ifndef BINDING_VAR_RELATION_CHANGE
+#define BINDING_VAR_RELATION_CHANGE(Name) CHANGE(Name)
+#endif
+
+#ifndef BINDING_VAR_RELATION_ADDITION
+#define BINDING_VAR_RELATION_ADDITION(RelationName, Storage)           \
+  BINDING_VAR_RELATION_CHANGE(Added##RelationName)
+#endif
+
+#ifndef BINDING_VAR_RELATION_RETRACTION
+#define BINDING_VAR_RELATION_RETRACTION(RelationName, Storage)         \
+  BINDING_VAR_RELATION_CHANGE(Retracted##RelationName)
+#endif
+
+#ifndef BINDING_TYPE_RELATION_CHANGE
+#define BINDING_TYPE_RELATION_CHANGE(Name) CHANGE(Name)
+#endif
+
+#ifndef BINDING_TYPE_RELATION_ADDITION
+#define BINDING_TYPE_RELATION_ADDITION(RelationName, Storage)          \
+  BINDING_TYPE_RELATION_CHANGE(Added##RelationName)
+#endif
+
+#ifndef BINDING_TYPE_RELATION_RETRACTION
+#define BINDING_TYPE_RELATION_RETRACTION(RelationName, Storage)        \
+  BINDING_TYPE_RELATION_CHANGE(Retracted##RelationName)
 #endif
 
 #ifndef SCORE_CHANGE
@@ -58,7 +96,7 @@ LOCATOR_CHANGE(RecordedOpenedExistentialType, OpenedExistentialTypes)
 LOCATOR_CHANGE(RecordedDefaultedConstraint, DefaultedConstraints)
 LOCATOR_CHANGE(ResolvedOverload, ResolvedOverloads)
 LOCATOR_CHANGE(RecordedArgumentList, ArgumentLists)
-LOCATOR_CHANGE(RecordedImplicitCallAsFunctionRoot, ImplicitCallAsFunctionRoots)
+LOCATOR_CHANGE(RecordedImplicitCallAsFunction, ImplicitCallAsFunctions)
 LOCATOR_CHANGE(RecordedSynthesizedConformance, SynthesizedConformances)
 
 EXPR_CHANGE(AppliedPropertyWrapper)
@@ -74,14 +112,43 @@ CONSTRAINT_CHANGE(GeneratedConstraint)
 
 GRAPH_NODE_CHANGE(AddedConstraint)
 GRAPH_NODE_CHANGE(RemovedConstraint)
-GRAPH_NODE_CHANGE(InferredBindings)
-GRAPH_NODE_CHANGE(RetractedBindings)
-GRAPH_NODE_CHANGE(RetractedDelayedBy)
+GRAPH_NODE_CHANGE(AddedConstraintToInference)
+GRAPH_NODE_CHANGE(RetractedConstraintFromInference)
+GRAPH_NODE_CHANGE(AddedLiteral)
+GRAPH_NODE_CHANGE(RetractedLiteral)
 
-BINDING_RELATION_CHANGE(RetractedAdjacentVar)
-BINDING_RELATION_CHANGE(RetractedSubtypeOf)
-BINDING_RELATION_CHANGE(RetractedSupertypeOf)
-BINDING_RELATION_CHANGE(RetractedEquivalentTo)
+BINDING_CONSTRAINT_ADDITION(DelayedBy, DelayedBy)
+BINDING_CONSTRAINT_RETRACTION(DelayedBy, DelayedBy)
+
+BINDING_CONSTRAINT_ADDITION(Protocol, Protocols)
+BINDING_CONSTRAINT_RETRACTION(Protocol, Protocols)
+
+BINDING_CONSTRAINT_ADDITION(Default, Defaults)
+BINDING_CONSTRAINT_RETRACTION(Default, Defaults)
+
+BINDING_CONSTRAINT_ADDITION(LValueOf, LValueOf)
+BINDING_CONSTRAINT_RETRACTION(LValueOf, LValueOf)
+
+BINDING_VAR_RELATION_ADDITION(AdjacentVar, AdjacentVars)
+BINDING_VAR_RELATION_RETRACTION(AdjacentVar, AdjacentVars)
+
+BINDING_VAR_RELATION_ADDITION(SubtypeOf, SubtypeOf)
+BINDING_VAR_RELATION_RETRACTION(SubtypeOf, SubtypeOf)
+
+BINDING_VAR_RELATION_ADDITION(SubtypeDelay, SubtypeDelay)
+BINDING_VAR_RELATION_RETRACTION(SubtypeDelay, SubtypeDelay)
+
+BINDING_VAR_RELATION_ADDITION(SupertypeOf, SupertypeOf)
+BINDING_VAR_RELATION_RETRACTION(SupertypeOf, SupertypeOf)
+
+BINDING_VAR_RELATION_ADDITION(SupertypeDelay, SupertypeDelay)
+BINDING_VAR_RELATION_RETRACTION(SupertypeDelay, SupertypeDelay)
+
+BINDING_VAR_RELATION_ADDITION(EquivalentTo, EquivalentTo)
+BINDING_VAR_RELATION_RETRACTION(EquivalentTo, EquivalentTo)
+
+BINDING_TYPE_RELATION_ADDITION(ElementType, ElementTypes)
+BINDING_TYPE_RELATION_RETRACTION(ElementType, ElementTypes)
 
 SCORE_CHANGE(IncreasedScore)
 SCORE_CHANGE(DecreasedScore)
@@ -106,16 +173,26 @@ CHANGE(RecordedPotentialThrowSite)
 CHANGE(RecordedIsolatedParam)
 CHANGE(RecordedKeyPath)
 CHANGE(RetiredConstraint)
+CHANGE(AddedBinding)
 CHANGE(RetractedBinding)
+CHANGE(AddedConflict)
+CHANGE(PrunedDisjunction)
 
-LAST_CHANGE(RetractedBinding)
+LAST_CHANGE(PrunedDisjunction)
 
 #undef LOCATOR_CHANGE
 #undef EXPR_CHANGE
 #undef CLOSURE_CHANGE
 #undef CONSTRAINT_CHANGE
 #undef GRAPH_NODE_CHANGE
-#undef BINDING_RELATION_CHANGE
+#undef BINDING_CONSTRAINT_ADDITION
+#undef BINDING_CONSTRAINT_RETRACTION
+#undef BINDING_VAR_RELATION_CHANGE
+#undef BINDING_VAR_RELATION_ADDITION
+#undef BINDING_VAR_RELATION_RETRACTION
+#undef BINDING_TYPE_RELATION_CHANGE
+#undef BINDING_TYPE_RELATION_ADDITION
+#undef BINDING_TYPE_RELATION_RETRACTION
 #undef SCORE_CHANGE
 #undef LAST_CHANGE
 #undef CHANGE

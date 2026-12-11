@@ -14,7 +14,6 @@
 #define SWIFT_SYMBOLGRAPHGEN_AVAILABILITYMIXIN_H
 
 #include "swift/AST/Attr.h"
-#include "swift/AST/Module.h"
 #include "swift/Basic/LLVM.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/VersionTuple.h"
@@ -48,6 +47,8 @@ struct Availability {
 
   /// If \c true, is unconditionally unavailable in this \c Domain.
   bool IsUnconditionallyUnavailable;
+
+  static StringRef getDomainDescription(AvailabilityDomain Domain);
 
   Availability(const SemanticAvailableAttr &AvAttr);
 

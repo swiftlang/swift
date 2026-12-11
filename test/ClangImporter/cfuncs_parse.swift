@@ -1,5 +1,7 @@
 // XFAIL: CPU=powerpc64le
-// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify -I %S/Inputs %s
+// RUN: %target-swift-frontend(mock-sdk: %clang-importer-sdk) -typecheck -verify -verify-ignore-unrelated -I %S/Inputs %s
+
+// expected-warning@<unknown> * {{libc not found for }}
 
 import cfuncs
 
@@ -17,8 +19,8 @@ func test_cfunc2(_ i: Int) {
 #endif
   _ = f as Float
   cfunc2(b:17, a:i) // expected-error{{extraneous argument labels 'b:a:' in call}}
-  // expected-error@-1 {{cannot convert value of type 'Int' to expected argument type 'Int32'}}
-  cfunc2(17, i) // expected-error{{cannot convert value of type 'Int' to expected argument type 'Int32'}}
+  // expected-error@-1 {{cannot convert value of type 'Int' to expected argument type 'CInt' (aka 'Int32')}}
+  cfunc2(17, i) // expected-error{{cannot convert value of type 'Int' to expected argument type 'CInt' (aka 'Int32')}}
 }
 
 func test_cfunc3_a() {
@@ -70,7 +72,9 @@ func test_pow() {
 // https://github.com/apple/swift/issues/51573
 // long doubles in AAPCS64 and 64-bit Android are 128 bits, which is not
 // supported by Swift, so don't test this.
-#if !((os(Android) && _pointerBitWidth(_64)) || (os(Linux) && arch(arm64)))
+#if !((os(Android) && _pointerBitWidth(_64)) ||
+  (os(Linux) && arch(arm64)) ||
+  (os(FreeBSD) && arch(arm64)))
 func test_powl() {
   powl(1.5, 2.5)
 }
@@ -185,11 +189,11 @@ func test_decay() {
 func test_nested_pointers() {
   nested_pointer(nil)
   nested_pointer_audited(nil)
-  nested_pointer_audited2(nil) // expected-error {{'nil' is not compatible with expected argument type 'UnsafePointer<UnsafePointer<Int32>?>'}}
+  nested_pointer_audited2(nil) // expected-error {{'nil' is not compatible with expected argument type 'UnsafePointer<UnsafePointer<CInt>?>' (aka 'UnsafePointer<Optional<UnsafePointer<Int32>>>')}}
 
-  nested_pointer(0) // expected-error {{expected argument type 'UnsafePointer<UnsafePointer<Int32>?>'}}
-  nested_pointer_audited(0) // expected-error {{expected argument type 'UnsafePointer<UnsafePointer<Int32>>'}}
-  nested_pointer_audited2(0) // expected-error {{expected argument type 'UnsafePointer<UnsafePointer<Int32>?>'}}
+  nested_pointer(0) // expected-error {{cannot convert value of type 'Int' to expected argument type 'UnsafePointer<UnsafePointer<CInt>?>' (aka 'UnsafePointer<Optional<UnsafePointer<Int32>>>')}}
+  nested_pointer_audited(0) // expected-error {{cannot convert value of type 'Int' to expected argument type 'UnsafePointer<UnsafePointer<CInt>>' (aka 'UnsafePointer<UnsafePointer<Int32>>')}}
+  nested_pointer_audited2(0) // expected-error {{cannot convert value of type 'Int' to expected argument type 'UnsafePointer<UnsafePointer<CInt>?>' (aka 'UnsafePointer<Optional<UnsafePointer<Int32>>>')}}
 }
 
 func exit(_: Float) {} // expected-note {{found this candidate}}

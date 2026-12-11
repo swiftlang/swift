@@ -12,16 +12,14 @@
 
 #define DEBUG_TYPE "libsil"
 
-#include "swift/SIL/TypeLowering.h"
+#include "swift/AST/AbstractLayout.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/AnyFunctionRef.h"
 #include "swift/AST/CanTypeVisitor.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticEngine.h"
-#include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/Expr.h"
-#include "swift/AST/FileUnit.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/LocalArchetypeRequirementCollector.h"
 #include "swift/AST/Module.h"
@@ -31,21 +29,21 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/AST/TypeDifferenceVisitor.h"
+#include "swift/AST/TypeMatcher.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/LLVMExtras.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangModule.h"
-#include "swift/SIL/AbstractionPatternGenerators.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILModule.h"
+#include "swift/SIL/SILTypeProperties.h"
+#include "swift/SIL/TypeLowering.h"
 #include "swift/SIL/Test.h"
-#include "clang/AST/Type.h"
 #include "clang/AST/Decl.h"
-#include "llvm/Support/Compiler.h"
+#include "clang/AST/Type.h"
 #include "llvm/Support/Debug.h"
 
 using namespace swift;
@@ -64,26 +62,35 @@ llvm::cl::opt<bool> TypeLoweringDisableVerification(
     "type-lowering-disable-verification", llvm::cl::init(false),
     llvm::cl::desc("Disable the asserts-only verification of lowerings"));
 
+// Treat trivial types like regular loadable types with ownership.
+llvm::cl::opt<bool> TypeLoweringNoTrivialTypes(
+    "type-lowering-no-trivial-types", llvm::cl::init(false),
+    llvm::cl::desc("Force TypeLowering to treat trivial types as nontrivial"));
+
+bool TypeLowering::isTrivial(SILFunction *inFunction) const {
+  if (inFunction->hasOwnershipForTrivialValues())
+    return false;
+  
+  return isTrivial();
+}
+
 namespace {
   /// A CRTP type visitor for deciding whether the metatype for a type
   /// is a singleton type, i.e. whether there can only ever be one
   /// such value.
   struct HasSingletonMetatype : CanTypeVisitor<HasSingletonMetatype, bool> {
-    /// Class metatypes have non-trivial representation due to the
+    /// Class metatypes have non-empty representation due to the
     /// possibility of subclassing.
     bool visitClassType(CanClassType type) {
       if (type->isForeignReferenceType())
         return true;
       return false;
     }
-    bool visitBoundGenericClassType(CanBoundGenericClassType type) {
-      return false;
-    }
     bool visitDynamicSelfType(CanDynamicSelfType type) {
       return false;
     }
 
-    /// Dependent types have non-trivial representation in case they
+    /// Dependent types have non-empty representation in case they
     /// instantiate to a class metatype.
     bool visitGenericTypeParamType(CanGenericTypeParamType type) {
       return false;
@@ -95,7 +102,7 @@ namespace {
       return false;
     }
     
-    /// Archetype metatypes have non-trivial representation in case
+    /// Archetype metatypes have non-empty representation in case
     /// they instantiate to a class metatype.
     bool visitArchetypeType(CanArchetypeType type) {
       return false;
@@ -106,7 +113,7 @@ namespace {
       return visit(type.getInstanceType());
     }
 
-    /// Everything else is trivial.  Note that ordinary metatypes of
+    /// Everything else is empty.  Note that ordinary metatypes of
     /// existential types are still singleton.
     bool visitType(CanType type) {
       return true;
@@ -120,20 +127,35 @@ static bool hasSingletonMetatype(CanType instanceType) {
   return HasSingletonMetatype().visit(instanceType);
 }
 
-CaptureKind TypeConverter::getDeclCaptureKind(CapturedValue capture,
-                                              TypeExpansionContext expansion) {
+bool Lowering::isNoncopyableBoundAsValue(const VarDecl *var) {
+  // The context of a non-escaping noncopyable closure borrows its captures, and
+  // their lifetimes can only be followed through the closure's uses, so the
+  // closure must never be stored to memory.
+  if (!var->isNonEscapingFunction())
+    return false;
+  return var->getInterfaceType()
+      ->castTo<AnyFunctionType>()
+      ->hasCalledAtMostOnceSemantics();
+}
+
+CaptureKind
+TypeConverter::getDeclCaptureKind(CapturedValue capture,
+                                  TypeExpansionContext expansion) {
   if (auto *expr = capture.getPackElement()) {
     auto contextTy = expr->getType();
-    auto &lowering = getTypeLowering(
+    auto props = getTypeProperties(
         contextTy, TypeExpansionContext::noOpaqueTypeArchetypesSubstitution(
                             expansion.getResilienceExpansion()));
 
-    assert(!contextTy->isNoncopyable() && "Not implemented");
-    if (!lowering.isAddressOnly())
+    assert(contextTy->isCopyable() && "Not implemented");
+    if (!props.isAddressOnly())
       return CaptureKind::Constant;
 
     return CaptureKind::Immutable;
   }
+
+  if (capture.isConsumed())
+    return CaptureKind::Consuming;
 
   auto decl = capture.getDecl();
   auto *var = cast<VarDecl>(decl);
@@ -141,18 +163,23 @@ CaptureKind TypeConverter::getDeclCaptureKind(CapturedValue capture,
          "should not have attempted to directly capture this variable");
 
   auto contextTy = var->getTypeInContext();
-  auto &lowering = getTypeLowering(
+  auto props = getTypeProperties(
       contextTy, TypeExpansionContext::noOpaqueTypeArchetypesSubstitution(
                           expansion.getResilienceExpansion()));
 
+  // A noncopyable variable that's bound as a value is captured by value.
+  if (isNoncopyableBoundAsValue(var))
+    return CaptureKind::Constant;
+
   // If this is a noncopyable 'let' constant that is not a shared paramdecl or
   // used by a noescape capture, then we know it is boxed and want to pass it in
-  // its boxed form so we can obey Swift's capture reference semantics.
+  // its boxed form so we can obey Swift's capture reference semantics. An
+  // unannotated closure parameter is shared if the closure's type says so.
   if (!var->supportsMutation()
       && contextTy->isNoncopyable()
       && !capture.isNoEscape()) {
       auto *param = dyn_cast<ParamDecl>(var);
-      if (!param || (param->getValueOwnership() != ValueOwnership::Shared &&
+      if (!param || (param->getLoweredOwnership() != LoweredOwnership::Shared &&
                      !param->isSelfParameter())) {
         return CaptureKind::ImmutableBox;
       }
@@ -161,7 +188,7 @@ CaptureKind TypeConverter::getDeclCaptureKind(CapturedValue capture,
   // If this is a non-address-only stored 'let' constant, we can capture it
   // by value.  If it is address-only, then we can't load it, so capture it
   // by its address (like a var) instead.
-  if (!var->supportsMutation() && !lowering.isAddressOnly())
+  if (!var->supportsMutation() && !props.isAddressOnly())
       return CaptureKind::Constant;
 
   // In-out parameters are captured by address.
@@ -170,9 +197,18 @@ CaptureKind TypeConverter::getDeclCaptureKind(CapturedValue capture,
       return CaptureKind::StorageAddress;
   }
 
+  // Reference storage types can appear in a capture list, which means
+  // we might allocate boxes to store the captures. However, those boxes
+  // have the same lifetime as the closure itself, so we must capture
+  // the box itself and not the payload, even if the closure is noescape,
+  // otherwise they will be destroyed when the closure is formed.
+  if (var->getInterfaceType()->is<ReferenceStorageType>()) {
+    return CaptureKind::Box;
+  }
+
   // For 'let' constants
   if (!var->supportsMutation()) {
-    assert(getTypeLowering(
+    assert(getTypeProperties(
                var->getTypeInContext(),
                TypeExpansionContext::noOpaqueTypeArchetypesSubstitution(
                    expansion.getResilienceExpansion()))
@@ -187,9 +223,7 @@ CaptureKind TypeConverter::getDeclCaptureKind(CapturedValue capture,
           : CaptureKind::Box);
 }
 
-using RecursiveProperties = TypeLowering::RecursiveProperties;
-
-static RecursiveProperties
+static SILTypeProperties
 classifyType(AbstractionPattern origType, CanType type,
              TypeConverter &TC, TypeExpansionContext expansion);
 
@@ -213,78 +247,80 @@ namespace {
     // The subclass should implement:
     //   // Trivial, fixed-layout, and non-address-only.
     //   RetTy handleTrivial(CanType);
-    //   RetTy handleTrivial(CanType, RecursiveProperties properties);
+    //   RetTy handleTrivial(CanType, SILTypeProperties properties);
     //   // A reference type.
     //   RetTy handleReference(CanType);
-    //   RetTy handleReference(CanType, RecursiveProperties properties);
+    //   RetTy handleReference(CanType, SILTypeProperties properties);
     //   // Non-trivial, move only, loadable
-    //   RetTy handleMoveOnlyReference(CanType, RecursiveProperties properties);
+    //   RetTy handleMoveOnlyReference(CanType, SILTypeProperties properties);
     //   // Non-trivial, move only, address only
-    //   RetTy handleMoveOnlyAddressOnly(CanType, RecursiveProperties
+    //   RetTy handleMoveOnlyAddressOnly(CanType, SILTypeProperties
     //   properties);
     //   // Non-trivial and address-only.
-    //   RetTy handleAddressOnly(CanType, RecursiveProperties properties);
+    //   RetTy handleAddressOnly(CanType, SILTypeProperties properties);
     // and, if it doesn't override handleTupleType,
     //   // An aggregate type that's non-trivial.
-    //   RetTy handleNonTrivialAggregate(CanType, RecursiveProperties
+    //   RetTy handleNonTrivialAggregate(CanType, SILTypeProperties
     //   properties);
     //
     // Alternatively, it can just implement:
-    //   RetTy handle(CanType, RecursiveProperties properties);
+    //   RetTy handle(CanType, SILTypeProperties properties);
 
     /// Handle a trivial, fixed-size, loadable type.
-    RetTy handleTrivial(CanType type, RecursiveProperties properties) {
+    RetTy handleTrivial(CanType type, SILTypeProperties properties) {
       return asImpl().handle(type, properties);
     }
 
-    RetTy handleAddressOnly(CanType type, RecursiveProperties properties) {
+    RetTy handleAddressOnly(CanType type, SILTypeProperties properties) {
       return asImpl().handle(type, properties);
     }
 
     RetTy handleNonTrivialAggregate(CanType type,
-                                    RecursiveProperties properties) {
+                                    SILTypeProperties properties) {
       return asImpl().handle(type, properties);
     }
 
     RetTy handleTrivial(CanType type) {
-      return asImpl().handleTrivial(type, RecursiveProperties::forTrivial());
+      return asImpl().handleTrivial(type, SILTypeProperties::forTrivial());
     }
 
     RetTy handleReference(CanType type) {
-      return handleReference(type, RecursiveProperties::forReference());
+      // TODO: Consider final classes with no user deinit to be
+      // HasOnlyDefaultDeinit.
+      return handleReference(type, SILTypeProperties::forReference());
     }
 
-    RetTy handleReference(CanType type, RecursiveProperties properties) {
+    RetTy handleReference(CanType type, SILTypeProperties properties) {
       return asImpl().handle(type, properties);
     }
 
     RetTy handleMoveOnlyReference(CanType type,
-                                  RecursiveProperties properties) {
+                                  SILTypeProperties properties) {
       return asImpl().handle(type, properties);
     }
 
     RetTy handleMoveOnlyAddressOnly(CanType type,
-                                    RecursiveProperties properties) {
+                                    SILTypeProperties properties) {
       return asImpl().handle(type, properties);
     }
 
-    RecursiveProperties
+    SILTypeProperties
     mergeIsTypeExpansionSensitive(IsTypeExpansionSensitive_t isSensitive,
-                                  RecursiveProperties props) {
+                                  SILTypeProperties props) {
       if (isSensitive == IsTypeExpansionSensitive)
         props.setTypeExpansionSensitive(isSensitive);
       return props;
     }
 
-    RecursiveProperties mergeHasPack(HasPack_t hasPack,
-                                     RecursiveProperties props) {
+    SILTypeProperties mergeHasPack(HasPack_t hasPack,
+                                     SILTypeProperties props) {
       if (hasPack == HasPack)
         props.setHasPack();
       return props;
     }
 
-    RecursiveProperties applyLifetimeAnnotation(LifetimeAnnotation annotation,
-                                                RecursiveProperties props) {
+    SILTypeProperties applyLifetimeAnnotation(LifetimeAnnotation annotation,
+                                                SILTypeProperties props) {
       switch (annotation) {
       case LifetimeAnnotation::None:
         break;
@@ -298,32 +334,34 @@ namespace {
       return props;
     }
 
-    RecursiveProperties
-    getTrivialRecursiveProperties(IsTypeExpansionSensitive_t isSensitive) {
+    SILTypeProperties
+    getTrivialSILTypeProperties(IsTypeExpansionSensitive_t isSensitive) {
       return mergeIsTypeExpansionSensitive(isSensitive,
-                                           RecursiveProperties::forTrivial());
+                                           SILTypeProperties::forTrivial());
     }
 
-    RecursiveProperties
-    getTrivialOpaqueRecursiveProperties(IsTypeExpansionSensitive_t isSensitive) {
+    SILTypeProperties
+    getTrivialOpaqueSILTypeProperties(IsTypeExpansionSensitive_t isSensitive) {
       return mergeIsTypeExpansionSensitive(isSensitive,
-                                           RecursiveProperties::forTrivial());
+                                           SILTypeProperties::forTrivial());
     }
 
-    RecursiveProperties
-    getReferenceRecursiveProperties(IsTypeExpansionSensitive_t isSensitive) {
+    SILTypeProperties
+    getReferenceSILTypeProperties(IsTypeExpansionSensitive_t isSensitive) {
       return mergeIsTypeExpansionSensitive(isSensitive,
-                                           RecursiveProperties::forReference());
+                                           SILTypeProperties::forReference());
     }
 
-    RecursiveProperties
-    getOpaqueRecursiveProperties(IsTypeExpansionSensitive_t isSensitive) {
+    SILTypeProperties
+    getOpaqueSILTypeProperties(IsTypeExpansionSensitive_t isSensitive) {
       return mergeIsTypeExpansionSensitive(isSensitive,
-                                           RecursiveProperties::forOpaque());
+                                           SILTypeProperties::forOpaque());
     }
 
     RetTy visit(CanType substType, AbstractionPattern origType,
                 IsTypeExpansionSensitive_t isSensitive) {
+      // A variadic tuple substituted with exactly one element in the expansion
+      // becomes the scalar type.
       if (auto origEltType = origType.getVanishingTupleElementPatternType()) {
         return visit(substType, *origEltType, isSensitive);
       }
@@ -335,7 +373,7 @@ namespace {
     RetTy visit##TYPE##Type(Can##TYPE##Type type, AbstractionPattern orig,   \
                             IsTypeExpansionSensitive_t isSensitive) {        \
       return asImpl().handle##LOWERING(type,                                 \
-                           get##LOWERING##RecursiveProperties(isSensitive)); \
+                           get##LOWERING##SILTypeProperties(isSensitive)); \
     }
 
     IMPL(BuiltinInteger, Trivial)
@@ -347,6 +385,7 @@ namespace {
     IMPL(BuiltinPackIndex, Trivial)
     IMPL(BuiltinNativeObject, Reference)
     IMPL(BuiltinBridgeObject, Reference)
+    IMPL(BuiltinImplicitActor, Reference)
     IMPL(BuiltinVector, Trivial)
     IMPL(SILToken, Trivial)
     IMPL(AnyMetatype, Trivial)
@@ -355,17 +394,22 @@ namespace {
 
 #undef IMPL
 
+    RetTy visitHiddenType(CanHiddenType type, AbstractionPattern origType,
+                          IsTypeExpansionSensitive_t isSensitive) {
+      llvm_unreachable("must be implemented by derived class");
+    }
+
     RetTy visitBuiltinUnboundGenericType(CanBuiltinUnboundGenericType type,
                                          AbstractionPattern origType,
                                          IsTypeExpansionSensitive_t isSensitive){
       llvm_unreachable("not a real type");
     }
     
-    RecursiveProperties getBuiltinFixedArrayProperties(
+    SILTypeProperties getBuiltinFixedArrayProperties(
                                       CanBuiltinFixedArrayType type,
                                       AbstractionPattern origType,
                                       IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties props;
+      SILTypeProperties props;
       
       // We get most of the type properties from the element type.
       AbstractionPattern origElementType = AbstractionPattern::getOpaque();
@@ -383,7 +427,7 @@ namespace {
       // Fixed array regions are implied to be addressable-for-dependencies,
       // since the developer probably wants to be able to form Spans etc.
       // over them.
-      props.setAddressableForDependencies();
+      props.setDefinitelyAddressableForDependencies();
       
       // If the size isn't a known literal, then the layout is also dependent,
       // so make it address-only. If the size is massive, also treat it as
@@ -394,6 +438,7 @@ namespace {
           && (!fixedSize.has_value()
               || *fixedSize > BuiltinFixedArrayType::MaximumLoadableSize)) {
         props.setAddressOnly();
+        props.setVeryLargeType();
       }
       return props;
     }
@@ -403,6 +448,37 @@ namespace {
                                      IsTypeExpansionSensitive_t isSensitive) {
       return asImpl().handleAggregateByProperties(type,
                   getBuiltinFixedArrayProperties(type, origType, isSensitive));
+    }
+
+    RetTy visitBuiltinBorrowType(CanBuiltinBorrowType type,
+                                 AbstractionPattern origType,
+                                 IsTypeExpansionSensitive_t isSensitive) {
+      auto referentType = type->getReferentType();
+      AbstractionPattern origReferent = AbstractionPattern::getOpaque();
+      if (auto bfaOrigTy = origType.getAs<BuiltinBorrowType>()) {
+        origReferent = AbstractionPattern(
+          origType.getGenericSignatureOrNull(),
+          bfaOrigTy->getReferentType());
+      }
+
+      // For any particular referent's known type layout, the layout of `Borrow`
+      // is fixed size (either a bitwise image of the borrowed value, or a
+      // pointer to the value in memory), BitwiseCopyable, and non-Escapable.
+      // However, if the layout of the referent is unknown or abstracted, then
+      // we don't necessarily know which layout `Borrow` uses, so treat `Borrow`
+      // as address-only. Known raw layout types and known addressable for
+      // dependencies types are always known to be passed indirectly though, so
+      // for those we can treat it as the trivial pointer representation.
+      auto referentProps = classifyType(origReferent, referentType, TC,
+                                        Expansion);
+
+      if (referentProps.isFixedABI() ||
+          referentProps.definitelyIsOrContainsRawLayout() ||
+          referentProps.definitelyIsAddressableForDependencies()) {
+        return SILTypeProperties::forTrivial();
+      } else {
+        return SILTypeProperties::forTrivialOpaque();
+      }
     }
 
     RetTy visitPackType(CanPackType type,
@@ -430,7 +506,7 @@ namespace {
     RetTy visitPackExpansionType(CanPackExpansionType type,
                                  AbstractionPattern origType,
                                  IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties props;
+      SILTypeProperties props;
       props.setAddressOnly();
       props.addSubobject(classifyType(origType.getPackExpansionPatternType(),
                                       type.getPatternType(),
@@ -443,8 +519,8 @@ namespace {
     RetTy visitBuiltinRawPointerType(CanBuiltinRawPointerType type,
                                      AbstractionPattern orig,
                                      IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties props = mergeIsTypeExpansionSensitive(isSensitive,
-                                          RecursiveProperties::forRawPointer());
+      SILTypeProperties props = mergeIsTypeExpansionSensitive(isSensitive,
+                                          SILTypeProperties::forRawPointer());
       return asImpl().handleTrivial(type, props);
     }
 
@@ -488,11 +564,11 @@ namespace {
       case AnyFunctionType::Representation::Swift:
       case AnyFunctionType::Representation::Block:
         return asImpl().handleReference(
-            type, getReferenceRecursiveProperties(isSensitive));
+            type, getReferenceSILTypeProperties(isSensitive));
       case AnyFunctionType::Representation::CFunctionPointer:
       case AnyFunctionType::Representation::Thin:
         return asImpl().handleTrivial(
-            type, getTrivialRecursiveProperties(isSensitive));
+            type, getTrivialSILTypeProperties(isSensitive));
       }
       llvm_unreachable("bad function representation");
     }
@@ -509,13 +585,13 @@ namespace {
         return asImpl().visitNormalDifferentiableSILFunctionType(
             type, mergeIsTypeExpansionSensitive(
                       isSensitive,
-                      getNormalDifferentiableSILFunctionTypeRecursiveProperties(
+                      getNormalDifferentiableSILFunctionTypeSILTypeProperties(
                           type, origType)));
       case DifferentiabilityKind::Linear:
         return asImpl().visitLinearDifferentiableSILFunctionType(
             type, mergeIsTypeExpansionSensitive(
                       isSensitive,
-                      getNormalDifferentiableSILFunctionTypeRecursiveProperties(
+                      getNormalDifferentiableSILFunctionTypeSILTypeProperties(
                           type, origType)));
       case DifferentiabilityKind::NonDifferentiable:
         break;
@@ -529,16 +605,16 @@ namespace {
         // TODO: Nonescaping closures should also be move-only to ensure we
         // eliminate copies.
         return asImpl().handleReference(
-            type, getReferenceRecursiveProperties(isSensitive));
+            type, getReferenceSILTypeProperties(isSensitive));
       }
       
       // Contextless function references are trivial types.
       return asImpl().handleTrivial(type,
-                                    getTrivialRecursiveProperties(isSensitive));
+                                    getTrivialSILTypeProperties(isSensitive));
     }
 
-    RecursiveProperties
-    getNormalDifferentiableSILFunctionTypeRecursiveProperties(
+    SILTypeProperties
+    getNormalDifferentiableSILFunctionTypeSILTypeProperties(
         CanSILFunctionType type, AbstractionPattern origType) {
       auto origTy = type->getWithoutDifferentiability();
       // Pass the original type of abstraction pattern to
@@ -558,33 +634,33 @@ namespace {
           AutoDiffDerivativeFunctionKind::VJP, TC,
           LookUpConformanceInModule(), CanGenericSignature(),
           false, origTypeOfAbstraction);
-      RecursiveProperties props;
+      SILTypeProperties props;
       props.addSubobject(classifyType(origType, origTy, TC, Expansion));
       props.addSubobject(classifyType(origType, jvpTy, TC, Expansion));
       props.addSubobject(classifyType(origType, vjpTy, TC, Expansion));
       return props;
     }
 
-    RecursiveProperties
-    getLinearDifferentiableSILFunctionTypeRecursiveProperties(
+    SILTypeProperties
+    getLinearDifferentiableSILFunctionTypeSILTypeProperties(
         CanSILFunctionType type, AbstractionPattern origType) {
       auto origTy = type->getWithoutDifferentiability();
       auto transposeTy = origTy->getAutoDiffTransposeFunctionType(
           type->getDifferentiabilityParameterIndices(), TC,
           LookUpConformanceInModule(), origType.getGenericSignatureOrNull());
-      RecursiveProperties props;
+      SILTypeProperties props;
       props.addSubobject(classifyType(origType, origTy, TC, Expansion));
       props.addSubobject(classifyType(origType, transposeTy, TC, Expansion));
       return props;
     }
 
     RetTy visitNormalDifferentiableSILFunctionType(
-        CanSILFunctionType type, RecursiveProperties props) {
+        CanSILFunctionType type, SILTypeProperties props) {
       return handleAggregateByProperties(type, props);
     }
 
     RetTy visitLinearDifferentiableSILFunctionType(
-        CanSILFunctionType type, RecursiveProperties props) {
+        CanSILFunctionType type, SILTypeProperties props) {
       return handleAggregateByProperties(type, props);
     }
 
@@ -598,11 +674,12 @@ namespace {
                          IsTypeExpansionSensitive_t) {
       llvm_unreachable("shouldn't get an inout type here");
     }
+
     RetTy visitErrorType(CanErrorType type,
                          AbstractionPattern origType,
                          IsTypeExpansionSensitive_t isSensitive) {
       return asImpl().handleTrivial(type,
-                                    getTrivialRecursiveProperties(isSensitive));
+                                    getTrivialSILTypeProperties(isSensitive));
     }
 
     // Dependent types can be lowered according to their corresponding
@@ -614,10 +691,10 @@ namespace {
           origType.isOpaqueFunctionOrOpaqueDerivativeFunction()) {
         if (origType.requiresClass()) {
           return asImpl().handleReference(
-              type, getReferenceRecursiveProperties(isSensitive));
+              type, getReferenceSILTypeProperties(isSensitive));
         } else {
           return asImpl().handleAddressOnly(
-              type, getOpaqueRecursiveProperties(isSensitive));
+              type, getOpaqueSILTypeProperties(isSensitive));
         }
       } else {
         // If the abstraction pattern provides a concrete type, lower as that
@@ -688,14 +765,14 @@ namespace {
                                    AbstractionPattern origType, \
                                    IsTypeExpansionSensitive_t isSensitive) { \
       return asImpl().handleReference(type, \
-                                getReferenceRecursiveProperties(isSensitive)); \
+                                getReferenceSILTypeProperties(isSensitive)); \
     }
 #define SOMETIMES_LOADABLE_CHECKED_REF_STORAGE(Name, ...) \
     RetTy visitLoadable##Name##StorageType(Can##Name##StorageType type, \
                                            AbstractionPattern origType, \
                                      IsTypeExpansionSensitive_t isSensitive) { \
       return asImpl().handleReference(type, \
-                                getReferenceRecursiveProperties(isSensitive)); \
+                                getReferenceSILTypeProperties(isSensitive)); \
     } \
     RetTy visitAddressOnly##Name##StorageType(Can##Name##StorageType type, \
                                               AbstractionPattern origType, \
@@ -726,7 +803,7 @@ namespace {
                                    AbstractionPattern origType, \
                                    IsTypeExpansionSensitive_t isSensitive) { \
       return asImpl().handleTrivial(type, \
-                                  getTrivialRecursiveProperties(isSensitive)); \
+                                  getTrivialSILTypeProperties(isSensitive)); \
     }
 #include "swift/AST/ReferenceStorage.def"
 
@@ -746,26 +823,43 @@ namespace {
     RetTy
     visitArchetypeType(CanArchetypeType type, AbstractionPattern origType,
                        IsTypeExpansionSensitive_t isSensitive) {
+      // Opening a COM existential exposes the interface pointer already
+      // stored in that existential. This is distinct from an ordinary
+      // generic parameter constrained to a COM interface, which keeps its
+      // opaque Swift generic representation.
+      if (type->hasCOMInterfaceConstraint()) {
+        if (type->is<ExistentialArchetypeType>())
+          return asImpl().handleNonTrivialAggregate(
+              type, {IsNotTrivial, IsFixedABI, IsNotAddressOnly, IsNotResilient,
+                     isSensitive, DoesNotHaveRawPointer, IsLexical});
+        // AnyObject alone does not establish native reference counting for a
+        // COM value. Keep copies and destruction behind its value witnesses.
+        if (!type->getSuperclass())
+          return asImpl().handleAddressOnly(
+              type, getOpaqueSILTypeProperties(isSensitive));
+      }
+
+      // TODO: Add a HasOnlyDefaultDeinit "layout protocol".
       auto LayoutInfo = type->getLayoutConstraint();
       if (LayoutInfo) {
         if (LayoutInfo->isFixedSizeTrivial()) {
           return asImpl().handleTrivial(
-              type, getTrivialOpaqueRecursiveProperties(isSensitive));
+              type, getTrivialOpaqueSILTypeProperties(isSensitive));
         }
 
         if (LayoutInfo->isAddressOnlyTrivial()) {
-          auto properties = getTrivialOpaqueRecursiveProperties(isSensitive);
+          auto properties = getTrivialOpaqueSILTypeProperties(isSensitive);
           properties.setAddressOnly();
           return asImpl().handleAddressOnly(type, properties);
         }
 
         if (LayoutInfo->isRefCounted()) {
           return asImpl().handleReference(
-              type, getReferenceRecursiveProperties(isSensitive));
+              type, getReferenceSILTypeProperties(isSensitive));
         }
       }
       return asImpl().handleAddressOnly(
-          type, getOpaqueRecursiveProperties(isSensitive));
+          type, getOpaqueSILTypeProperties(isSensitive));
     }
 
     RetTy visitExistentialType(CanType type,
@@ -773,6 +867,18 @@ namespace {
                                IsTypeExpansionSensitive_t isSensitive) {
       switch (SILType::getPrimitiveObjectType(type)
                 .getPreferredExistentialRepresentation()) {
+      case ExistentialRepresentation::COM:
+        // COM existentials are fixed-size, loadable values with custom
+        // copy/destroy operations. They must not be classified as Swift
+        // reference-counted values: their sole pointer is an interface address,
+        // not a Swift heap-object address point.
+        return asImpl().handleNonTrivialAggregate(type, {IsNotTrivial,
+                                                         IsFixedABI,
+                                                         IsNotAddressOnly,
+                                                         IsNotResilient,
+                                                         isSensitive,
+                                                         DoesNotHaveRawPointer,
+                                                         IsLexical});
       case ExistentialRepresentation::None:
         llvm_unreachable("not an existential type?!");
       // Opaque existentials are address-only.
@@ -788,11 +894,11 @@ namespace {
       case ExistentialRepresentation::Class:
       case ExistentialRepresentation::Boxed:
         return asImpl().handleReference(
-            type, getReferenceRecursiveProperties(isSensitive));
+            type, getReferenceSILTypeProperties(isSensitive));
       // Existential metatypes are trivial.
       case ExistentialRepresentation::Metatype:
         return asImpl().handleTrivial(
-            type, getTrivialRecursiveProperties(isSensitive));
+            type, getTrivialSILTypeProperties(isSensitive));
       }
 
       llvm_unreachable("Unhandled ExistentialRepresentation in switch.");
@@ -819,22 +925,9 @@ namespace {
                                         isSensitive);
     }
 
-    RetTy visitBoundGenericClassType(CanBoundGenericClassType type,
-                                     AbstractionPattern origType,
-                                     IsTypeExpansionSensitive_t isSensitive) {
-      return asImpl().visitAnyClassType(type, origType, type->getDecl(),
-                                        isSensitive);
-    }
-
     // Enums depend on their enumerators.
     RetTy visitEnumType(CanEnumType type, AbstractionPattern origType,
                         IsTypeExpansionSensitive_t isSensitive) {
-      return asImpl().visitAnyEnumType(type, origType, type->getDecl(),
-                                       isSensitive);
-    }
-    RetTy visitBoundGenericEnumType(CanBoundGenericEnumType type,
-                                    AbstractionPattern origType,
-                                    IsTypeExpansionSensitive_t isSensitive) {
       return asImpl().visitAnyEnumType(type, origType, type->getDecl(),
                                        isSensitive);
     }
@@ -842,12 +935,6 @@ namespace {
     // Structs depend on their physical fields.
     RetTy visitStructType(CanStructType type, AbstractionPattern origType,
                           IsTypeExpansionSensitive_t isSensitive) {
-      return asImpl().visitAnyStructType(type, origType, type->getDecl(),
-                                         isSensitive);
-    }
-    RetTy visitBoundGenericStructType(CanBoundGenericStructType type,
-                                      AbstractionPattern origType,
-                                      IsTypeExpansionSensitive_t isSensitive) {
       return asImpl().visitAnyStructType(type, origType, type->getDecl(),
                                          isSensitive);
     }
@@ -860,7 +947,7 @@ namespace {
     // Tuples depend on their elements.
     RetTy visitTupleType(CanTupleType type, AbstractionPattern origType,
                          IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties props;
+      SILTypeProperties props;
       origType.forEachExpandedTupleElement(type,
           [&](AbstractionPattern origEltType, CanType substEltType,
               const TupleTypeElt &elt) {
@@ -895,7 +982,7 @@ namespace {
                           IsTypeExpansionSensitive_t isSensitive) {
       // Should not be loaded.
       return asImpl().handleReference(
-          type, getReferenceRecursiveProperties(isSensitive));
+          type, getReferenceSILTypeProperties(isSensitive));
     }
 
     RetTy visitSILMoveOnlyWrappedType(CanSILMoveOnlyWrappedType type,
@@ -903,20 +990,20 @@ namespace {
                                       IsTypeExpansionSensitive_t isSensitive) {
       AbstractionPattern innerAbstraction = origType.removingMoveOnlyWrapper();
       CanType innerType = type->getInnerType();
-      auto &lowering =
-          TC.getTypeLowering(innerAbstraction, innerType, Expansion);
-      if (lowering.isAddressOnly()) {
+      auto props =
+          TC.getTypeProperties(innerAbstraction, innerType, Expansion);
+      if (props.isAddressOnly()) {
         return asImpl().handleMoveOnlyAddressOnly(
             type->getCanonicalType(),
-            getOpaqueRecursiveProperties(isSensitive));
+            getOpaqueSILTypeProperties(isSensitive));
       }
 
       return asImpl().handleMoveOnlyReference(
           type->getCanonicalType(),
-          getReferenceRecursiveProperties(isSensitive));
+          getReferenceSILTypeProperties(isSensitive));
     }
 
-    RetTy handleAggregateByProperties(CanType type, RecursiveProperties props) {
+    RetTy handleAggregateByProperties(CanType type, SILTypeProperties props) {
       if (props.isAddressOnly()) {
         return asImpl().handleAddressOnly(type, props);
       }
@@ -929,25 +1016,25 @@ namespace {
   };
 
   class TypeClassifier :
-      public TypeClassifierBase<TypeClassifier, RecursiveProperties> {
+      public TypeClassifierBase<TypeClassifier, SILTypeProperties> {
   public:
     TypeClassifier(TypeConverter &TC,
                    TypeExpansionContext Expansion)
         : TypeClassifierBase(TC, Expansion) {}
 
-    RecursiveProperties handle(CanType type, RecursiveProperties properties) {
+    SILTypeProperties handle(CanType type, SILTypeProperties properties) {
       return properties;
     }
 
-    RecursiveProperties
+    SILTypeProperties
     visitAnyClassType(CanType type, AbstractionPattern origType, ClassDecl *D,
                       IsTypeExpansionSensitive_t isSensitive) {
-      // Consult the type lowering.
-      auto &lowering = TC.getTypeLowering(origType, type, Expansion);
-      return handleClassificationFromLowering(type, lowering, isSensitive);
+      // Consult the type properties.
+      auto props = TC.getTypeProperties(origType, type, Expansion);
+      return handleClassificationFromLowering(type, props, isSensitive);
     }
 
-    RecursiveProperties visitAnyEnumType(CanType type,
+    SILTypeProperties visitAnyEnumType(CanType type,
                                          AbstractionPattern origType,
                                          EnumDecl *D,
                                        IsTypeExpansionSensitive_t isSensitive) {
@@ -960,31 +1047,41 @@ namespace {
                      isSensitive);
       }
 
-      // Consult the type lowering.
-      auto &lowering = TC.getTypeLowering(origType, type, Expansion);
-      return handleClassificationFromLowering(type, lowering, isSensitive);
+      // Consult the type properties.
+      auto props = TC.getTypeProperties(origType, type, Expansion);
+      return handleClassificationFromLowering(type, props, isSensitive);
     }
 
-    RecursiveProperties visitAnyStructType(CanType type,
+    SILTypeProperties visitAnyStructType(CanType type,
                                            AbstractionPattern origType,
                                            StructDecl *D,
                                        IsTypeExpansionSensitive_t isSensitive) {
-      // Consult the type lowering.
-      auto &lowering = TC.getTypeLowering(origType, type, Expansion);
-      return handleClassificationFromLowering(type, lowering, isSensitive);
+      // Consult the type properties.
+      auto props = TC.getTypeProperties(origType, type, Expansion);
+      return handleClassificationFromLowering(type, props, isSensitive);
+    }
+
+    SILTypeProperties
+    visitHiddenType(CanHiddenType type, AbstractionPattern origType,
+                    IsTypeExpansionSensitive_t isSensitive) {
+      auto *layoutInfo = type->getLayoutInfoDecl();
+      assert(layoutInfo && layoutInfo->Layout &&
+             "HiddenTypeLayoutInfoDecl should have abstract layout");
+      return mergeIsTypeExpansionSensitive(
+          isSensitive, layoutInfo->Layout->typeProperties);
     }
 
   private:
-    RecursiveProperties
-    handleClassificationFromLowering(CanType type, const TypeLowering &lowering,
+    SILTypeProperties
+    handleClassificationFromLowering(CanType type,
+                                     SILTypeProperties props,
                                      IsTypeExpansionSensitive_t isSensitive) {
-      return handle(type, mergeIsTypeExpansionSensitive(
-                              isSensitive, lowering.getRecursiveProperties()));
+      return handle(type, mergeIsTypeExpansionSensitive(isSensitive, props));
     }
   };
 } // end anonymous namespace
 
-static RecursiveProperties classifyType(AbstractionPattern origType,
+static SILTypeProperties classifyType(AbstractionPattern origType,
                                         CanType type,
                                         TypeConverter &tc,
                                         TypeExpansionContext expansion) {
@@ -1009,7 +1106,7 @@ namespace {
   /// opaque values are passed by value.
   class LoadableTypeLowering : public TypeLowering {
   protected:
-    LoadableTypeLowering(SILType type, RecursiveProperties properties,
+    LoadableTypeLowering(SILType type, SILTypeProperties properties,
                          IsReferenceCounted_t isRefCounted,
                          TypeExpansionContext forExpansion)
       : TypeLowering(type, properties, isRefCounted, forExpansion) {}
@@ -1036,8 +1133,17 @@ namespace {
 
   /// A class for trivial, fixed-layout, loadable types.
   class TrivialTypeLowering final : public LoadableTypeLowering {
+    bool hasOwnershipForTrivialValues(SILBuilder &B) const {
+      return B.getFunction().hasOwnershipForTrivialValues();
+    }
   public:
-    TrivialTypeLowering(SILType type, RecursiveProperties properties,
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "TrivialTypeLowering");
+    }
+
+    TrivialTypeLowering(SILType type, SILTypeProperties properties,
                         TypeExpansionContext forExpansion)
       : LoadableTypeLowering(type, properties, IsNotReferenceCounted,
                              forExpansion) {
@@ -1048,79 +1154,117 @@ namespace {
 
     SILValue emitLoadOfCopy(SILBuilder &B, SILLocation loc, SILValue addr,
                             IsTake_t isTake) const override {
-      return emitLoad(B, loc, addr, LoadOwnershipQualifier::Trivial);
+      LoadOwnershipQualifier qual;
+      if (hasOwnershipForTrivialValues(B)) {
+        qual = isTake ? LoadOwnershipQualifier::Take
+                      : LoadOwnershipQualifier::Copy;
+      } else {
+        qual = LoadOwnershipQualifier::Trivial;
+      }
+      return emitLoad(B, loc, addr, qual);
     }
 
     void emitStoreOfCopy(SILBuilder &B, SILLocation loc,
                          SILValue value, SILValue addr,
                          IsInitialization_t isInit) const override {
-      emitStore(B, loc, value, addr, StoreOwnershipQualifier::Trivial);
+      StoreOwnershipQualifier qual;
+      if (hasOwnershipForTrivialValues(B)) {
+        qual = isInit ? StoreOwnershipQualifier::Init
+                      : StoreOwnershipQualifier::Assign;
+      } else {
+        qual = StoreOwnershipQualifier::Trivial;
+      }
+      emitStore(B, loc, value, addr, qual);
     }
 
     void emitStore(SILBuilder &B, SILLocation loc, SILValue value,
                    SILValue addr, StoreOwnershipQualifier qual) const override {
-      if (B.getFunction().hasOwnership()) {
-        B.createStore(loc, value, addr, StoreOwnershipQualifier::Trivial);
-        return;
+      if (B.getFunction().hasOwnershipForTrivialValues()) {
+        // take qualifier as given
+      } else if (B.getFunction().hasOwnership()) {
+        qual = StoreOwnershipQualifier::Trivial;
+      } else {
+        qual = StoreOwnershipQualifier::Unqualified;
       }
-      B.createStore(loc, value, addr, StoreOwnershipQualifier::Unqualified);
+      B.createStore(loc, value, addr, qual);
     }
 
     SILValue emitLoad(SILBuilder &B, SILLocation loc, SILValue addr,
                       LoadOwnershipQualifier qual) const override {
-      if (B.getFunction().hasOwnership())
-        return B.createLoad(loc, addr, LoadOwnershipQualifier::Trivial);
-      return B.createLoad(loc, addr, LoadOwnershipQualifier::Unqualified);
+      if (B.getFunction().hasOwnershipForTrivialValues()) {
+        // take qualifier as given
+      } else if (B.getFunction().hasOwnership()) {
+        qual = LoadOwnershipQualifier::Trivial;
+      } else {
+        qual = LoadOwnershipQualifier::Unqualified;
+      }
+      return B.createLoad(loc, addr, qual);
     }
 
     SILValue emitLoweredLoad(SILBuilder &B, SILLocation loc, SILValue addr,
                              LoadOwnershipQualifier qual,
                              TypeExpansionKind) const override {
-      if (B.getFunction().hasOwnership())
-        return B.createLoad(loc, addr, LoadOwnershipQualifier::Trivial);
-      return B.createLoad(loc, addr, LoadOwnershipQualifier::Unqualified);
+      return emitLoad(B, loc, addr, qual);
     }
 
     void emitLoweredStore(SILBuilder &B, SILLocation loc, SILValue value,
                           SILValue addr, StoreOwnershipQualifier qual,
                           Lowering::TypeLowering::TypeExpansionKind
                               expansionKind) const override {
-      auto storeQual = [&]() -> StoreOwnershipQualifier {
-        if (B.getFunction().hasOwnership())
-          return StoreOwnershipQualifier::Trivial;
-        return StoreOwnershipQualifier::Unqualified;
-      }();
-      B.createStore(loc, value, addr, storeQual);
+      emitStore(B, loc, value, addr, qual);
     }
 
     void emitDestroyAddress(SILBuilder &B, SILLocation loc,
                             SILValue addr) const override {
-      // Trivial
+      // Trivial types don't need to do any work to destroy, but we mark the
+      // end of value lifetime when trivial value ownership is enabled.
+      if (hasOwnershipForTrivialValues(B)) {
+        SILValue value = emitLoad(B, loc, addr, LoadOwnershipQualifier::Take);
+        emitDestroyValue(B, loc, value);
+      }
     }
 
     void
     emitLoweredDestroyValue(SILBuilder &B, SILLocation loc, SILValue value,
                             TypeExpansionKind loweringStyle) const override {
-      // Trivial
+      // Trivial types don't need to do any work to destroy, but we mark the
+      // end of value lifetime when trivial value ownership is enabled.
+      if (hasOwnershipForTrivialValues(B)) {
+        emitDestroyValue(B, loc, value);
+      }
     }
 
     SILValue emitLoweredCopyValue(SILBuilder &B, SILLocation loc,
                                   SILValue value,
                                   TypeExpansionKind style) const override {
-      // Trivial
+      // Trivial types don't need to do any work to destroy, but we mark the
+      // introduction of a new value lifetime when trivial value ownership is
+      // enabled.
+      if (hasOwnershipForTrivialValues(B)) {
+        return emitCopyValue(B, loc, value);
+      }
       return value;
     }
 
     SILValue emitCopyValue(SILBuilder &B, SILLocation loc,
                            SILValue value) const override {
-      // Trivial
+      // Trivial types don't need to do any work to destroy, but we mark the
+      // introduction of a new value lifetime when trivial value ownership is
+      // enabled.
+      if (hasOwnershipForTrivialValues(B)) {
+        return B.createCopyValue(loc, value);
+      }
       return value;
     }
 
     void emitDestroyValue(SILBuilder &B, SILLocation loc,
                           SILValue value) const override {
+      if (hasOwnershipForTrivialValues(B)) {
+        B.createDestroyValue(loc, value);
+        return;
+      }
       if (B.getFunction().hasOwnership()
-          && B.getModule().getStage() == SILStage::Raw
+          && B.getFunction().getFunctionStage() == SILStage::Raw
           && value->isFromVarDecl()) {
         // Do not use destroy_value for trivial values. The lifetime introducer
         // may be implicitly copied and used outside of its original scope,
@@ -1135,7 +1279,7 @@ namespace {
   class NonTrivialLoadableTypeLowering : public LoadableTypeLowering {
   public:
     NonTrivialLoadableTypeLowering(SILType type,
-                                   RecursiveProperties properties,
+                                   SILTypeProperties properties,
                                    IsReferenceCounted_t isRefCounted,
                                    TypeExpansionContext forExpansion)
       : LoadableTypeLowering(type, properties, isRefCounted, forExpansion) {
@@ -1277,11 +1421,24 @@ namespace {
       const = 0;
     
   public:
-    LoadableAggTypeLowering(CanType type, RecursiveProperties properties,
+    LoadableAggTypeLowering(CanType type, SILTypeProperties properties,
                             TypeExpansionContext forExpansion)
       : NonTrivialLoadableTypeLowering(SILType::getPrimitiveObjectType(type),
                                        properties, IsNotReferenceCounted,
                                        forExpansion) {
+    }
+
+    void printAggregateTypeLayoutInfo(TypeConverter &TC,
+                                      llvm::raw_ostream &os,
+                                      unsigned indentation,
+                                      StringRef concreteTypeName) const {
+      printForAbstractTypeLayoutInfoBase(os, indentation, concreteTypeName);
+      os.indent(indentation + 2) << "childTypeLowerings:\n";
+      for (const auto &[index, child] : llvm::enumerate(getChildren(TC))) {
+        os.indent(indentation + 4) << "- index: " << index << "\n";
+        child.getLowering().printForAbstractTypeLayoutInfo(
+            TC, os, indentation + 6);
+      }
     }
 
     /// CRTP Default implementation of destructuring an aggregate value.
@@ -1422,7 +1579,13 @@ namespace {
     using Super = LoadableAggTypeLowering<LoadableTupleTypeLowering, unsigned>;
 
   public:
-    LoadableTupleTypeLowering(CanType type, RecursiveProperties properties,
+    void printForAbstractTypeLayoutInfo(TypeConverter &TC, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printAggregateTypeLayoutInfo(TC, os, indentation,
+                                   "LoadableTupleTypeLowering");
+    }
+
+    LoadableTupleTypeLowering(CanType type, SILTypeProperties properties,
                               TypeExpansionContext forExpansion)
       : LoadableAggTypeLowering(type, properties, forExpansion) {}
 
@@ -1487,7 +1650,13 @@ namespace {
         LoadableAggTypeLowering<LoadableStructTypeLowering, VarDecl *>;
 
   public:
-    LoadableStructTypeLowering(CanType type, RecursiveProperties properties,
+    void printForAbstractTypeLayoutInfo(TypeConverter &TC, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printAggregateTypeLayoutInfo(TC, os, indentation,
+                                   "LoadableStructTypeLowering");
+    }
+
+    LoadableStructTypeLowering(CanType type, SILTypeProperties properties,
                                TypeExpansionContext forExpansion)
       : LoadableAggTypeLowering(type, properties, forExpansion) {}
 
@@ -1527,7 +1696,7 @@ namespace {
     void lowerChildren(TypeConverter &TC, SmallVectorImpl<Child> &children)
     const override {
       auto silTy = getLoweredType();
-      auto structDecl = silTy.getStructOrBoundGenericStruct();
+      auto structDecl = silTy.getStructDecl();
       assert(structDecl);
       
       for (auto prop : structDecl->getStoredProperties()) {
@@ -1541,7 +1710,13 @@ namespace {
   /// A lowering for loadable but non-trivial enum types.
   class LoadableEnumTypeLowering final : public NonTrivialLoadableTypeLowering {
   public:
-    LoadableEnumTypeLowering(CanType type, RecursiveProperties properties,
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "LoadableEnumTypeLowering");
+    }
+
+    LoadableEnumTypeLowering(CanType type, SILTypeProperties properties,
                              TypeExpansionContext forExpansion)
       : NonTrivialLoadableTypeLowering(SILType::getPrimitiveObjectType(type),
                                        properties,
@@ -1588,6 +1763,13 @@ namespace {
                    NormalDifferentiableFunctionTypeComponent> {
   public:
     using LoadableAggTypeLowering::LoadableAggTypeLowering;
+
+    void printForAbstractTypeLayoutInfo(TypeConverter &TC, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printAggregateTypeLayoutInfo(
+          TC, os, indentation,
+          "NormalDifferentiableSILFunctionTypeLowering");
+    }
 
     SILValue emitRValueProject(
         SILBuilder &B, SILLocation loc, SILValue tupleValue,
@@ -1648,8 +1830,14 @@ namespace {
         LoadableAggTypeLowering<MoveOnlyLoadableStructTypeLowering, VarDecl *>;
 
   public:
+    void printForAbstractTypeLayoutInfo(TypeConverter &TC, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printAggregateTypeLayoutInfo(TC, os, indentation,
+                                   "MoveOnlyLoadableStructTypeLowering");
+    }
+
     MoveOnlyLoadableStructTypeLowering(CanType type,
-                                       RecursiveProperties properties,
+                                       SILTypeProperties properties,
                                        TypeExpansionContext forExpansion)
         : LoadableAggTypeLowering(type, properties, forExpansion) {}
 
@@ -1688,9 +1876,20 @@ namespace {
     void
     emitLoweredDestroyValue(SILBuilder &B, SILLocation loc, SILValue aggValue,
                             TypeExpansionKind loweringStyle) const override {
+      if (loweringStyle == TypeExpansionKind::None)
+        return emitDestroyValue(B, loc, aggValue);
       // A value type with a deinit cannot be memberwise destroyed.
-      if (auto *nominal = getLoweredType().getNominalOrBoundGenericNominal()) {
-        if (nominal->getValueTypeDestructor()) {
+      if (auto *nominal = getLoweredType().getNominalDecl()) {
+        if (nominal->hasValueTypeDestructor()) {
+          emitDestroyValue(B, loc, aggValue);
+          return;
+        }
+      }
+      for (auto *field :
+           getLoweredType().getStructDecl()->getStoredProperties()) {
+        auto fieldTy = getLoweredType().getFieldType(
+            field, B.getModule(), B.getFunction().getTypeExpansionContext());
+        if (!B.getFunction().isTypeABIAccessible(fieldTy)) {
           emitDestroyValue(B, loc, aggValue);
           return;
         }
@@ -1702,7 +1901,7 @@ namespace {
     void lowerChildren(TypeConverter &TC,
                        SmallVectorImpl<Child> &children) const override {
       auto silTy = getLoweredType();
-      auto structDecl = silTy.getStructOrBoundGenericStruct();
+      auto structDecl = silTy.getStructDecl();
       assert(structDecl);
 
       for (auto prop : structDecl->getStoredProperties()) {
@@ -1717,8 +1916,14 @@ namespace {
   class MoveOnlyLoadableEnumTypeLowering final
       : public NonTrivialLoadableTypeLowering {
   public:
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "MoveOnlyLoadableEnumTypeLowering");
+    }
+
     MoveOnlyLoadableEnumTypeLowering(CanType type,
-                                     RecursiveProperties properties,
+                                     SILTypeProperties properties,
                                      TypeExpansionContext forExpansion)
         : NonTrivialLoadableTypeLowering(SILType::getPrimitiveObjectType(type),
                                          properties, IsNotReferenceCounted,
@@ -1765,6 +1970,13 @@ namespace {
   public:
     using LoadableAggTypeLowering::LoadableAggTypeLowering;
 
+    void printForAbstractTypeLayoutInfo(TypeConverter &TC, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printAggregateTypeLayoutInfo(
+          TC, os, indentation,
+          "LinearDifferentiableSILFunctionTypeLowering");
+    }
+
     SILValue emitRValueProject(
         SILBuilder &B, SILLocation loc, SILValue tupleValue,
         LinearDifferentiableFunctionTypeComponent component,
@@ -1803,7 +2015,7 @@ namespace {
 
   class LeafLoadableTypeLowering : public NonTrivialLoadableTypeLowering {
   public:
-    LeafLoadableTypeLowering(SILType type, RecursiveProperties properties,
+    LeafLoadableTypeLowering(SILType type, SILTypeProperties properties,
                              IsReferenceCounted_t isRefCounted,
                              TypeExpansionContext forExpansion)
       : NonTrivialLoadableTypeLowering(type, properties, isRefCounted,
@@ -1824,12 +2036,18 @@ namespace {
   /// A class for nonspecific loadable nontrivial types.
   class MiscNontrivialTypeLowering : public LeafLoadableTypeLowering {
   public:
-    MiscNontrivialTypeLowering(SILType type, RecursiveProperties properties,
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "MiscNontrivialTypeLowering");
+    }
+
+    MiscNontrivialTypeLowering(SILType type, SILTypeProperties properties,
                           TypeExpansionContext forExpansion)
         : LeafLoadableTypeLowering(type, properties, IsNotReferenceCounted,
                                    forExpansion) {}
 
-    MiscNontrivialTypeLowering(CanType type, RecursiveProperties properties,
+    MiscNontrivialTypeLowering(CanType type, SILTypeProperties properties,
                             TypeExpansionContext forExpansion)
       : MiscNontrivialTypeLowering(SILType::getPrimitiveObjectType(type),
                                    properties, forExpansion)
@@ -1863,7 +2081,13 @@ namespace {
   /// loadable.
   class ReferenceTypeLowering : public LeafLoadableTypeLowering {
   public:
-    ReferenceTypeLowering(SILType type, RecursiveProperties properties,
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "ReferenceTypeLowering");
+    }
+
+    ReferenceTypeLowering(SILType type, SILTypeProperties properties,
                           TypeExpansionContext forExpansion)
         : LeafLoadableTypeLowering(type, properties, IsReferenceCounted,
                                    forExpansion) {}
@@ -1894,7 +2118,13 @@ namespace {
   /// A class for move only types which are non-trivial and loadable
   class MoveOnlyReferenceTypeLowering : public LeafLoadableTypeLowering {
   public:
-    MoveOnlyReferenceTypeLowering(SILType type, RecursiveProperties properties,
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "MoveOnlyReferenceTypeLowering");
+    }
+
+    MoveOnlyReferenceTypeLowering(SILType type, SILTypeProperties properties,
                                   TypeExpansionContext forExpansion)
         : LeafLoadableTypeLowering(type, properties, IsReferenceCounted,
                                    forExpansion) {}
@@ -1926,9 +2156,14 @@ namespace {
 #define ALWAYS_OR_SOMETIMES_LOADABLE_CHECKED_REF_STORAGE(Name, ...) \
   class Loadable##Name##TypeLowering final : public LeafLoadableTypeLowering { \
   public: \
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os, \
+                                     unsigned indentation) const override { \
+      printForAbstractTypeLayoutInfoBase( \
+          os, indentation, "Loadable" #Name "TypeLowering"); \
+    } \
     Loadable##Name##TypeLowering(SILType type, \
                                  TypeExpansionContext forExpansion, \
-                                 RecursiveProperties props) \
+                                 SILTypeProperties props) \
       : LeafLoadableTypeLowering(type, props, \
                                  IsReferenceCounted, \
                                  forExpansion) {} \
@@ -1953,7 +2188,13 @@ namespace {
   /// A class for non-trivial, address-only types.
   class AddressOnlyTypeLowering : public TypeLowering {
   public:
-    AddressOnlyTypeLowering(SILType type, RecursiveProperties properties,
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "AddressOnlyTypeLowering");
+    }
+
+    AddressOnlyTypeLowering(SILType type, SILTypeProperties properties,
                             TypeExpansionContext forExpansion)
       : TypeLowering(type, properties, IsNotReferenceCounted,
                      forExpansion) {
@@ -2038,8 +2279,14 @@ namespace {
   /// A class for non-trivial, address-only, move only types.
   class MoveOnlyAddressOnlyTypeLowering : public TypeLowering {
   public:
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "MoveOnlyAddressOnlyTypeLowering");
+    }
+
     MoveOnlyAddressOnlyTypeLowering(SILType type,
-                                    RecursiveProperties properties,
+                                    SILTypeProperties properties,
                                     TypeExpansionContext forExpansion)
         : TypeLowering(type, properties, IsNotReferenceCounted, forExpansion) {
       assert(properties.isAddressOnly());
@@ -2048,7 +2295,10 @@ namespace {
     void emitCopyInto(SILBuilder &B, SILLocation loc, SILValue src,
                       SILValue dest, IsTake_t isTake,
                       IsInitialization_t isInit) const override {
-      assert((B.getModule().getStage() == SILStage::Raw || isTake == true) &&
+      assert(((B.maybeGetFunction() ? B.getFunction().getFunctionStage()
+                                    : B.getModule().getStageFloor()) ==
+                  SILStage::Raw ||
+              isTake == true) &&
              "Can only copy move only values in Raw SIL");
       B.createCopyAddr(loc, src, dest, isTake, isInit);
     }
@@ -2126,6 +2376,12 @@ namespace {
   /// to catch obviously broken attempts to copy or destroy the buffer.
   class UnsafeValueBufferTypeLowering : public AddressOnlyTypeLowering {
   public:
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "UnsafeValueBufferTypeLowering");
+    }
+
     UnsafeValueBufferTypeLowering(SILType type,
                                   TypeExpansionContext forExpansion,
                                   IsTypeExpansionSensitive_t isSensitive)
@@ -2155,11 +2411,13 @@ namespace {
   /// Lower address only types as opaque values.
   class OpaqueValueTypeLowering : public LeafLoadableTypeLowering {
   public:
-    void setLoweredAddresses() const override {
-      LoweredType = LoweredType.getAddressType();
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "OpaqueValueTypeLowering");
     }
 
-    OpaqueValueTypeLowering(SILType type, RecursiveProperties properties,
+    OpaqueValueTypeLowering(SILType type, SILTypeProperties properties,
                             TypeExpansionContext forExpansion)
       : LeafLoadableTypeLowering(type, properties, IsNotReferenceCounted,
                                  forExpansion) {}
@@ -2167,11 +2425,23 @@ namespace {
     void emitCopyInto(SILBuilder &B, SILLocation loc,
                       SILValue src, SILValue dest, IsTake_t isTake,
                       IsInitialization_t isInit) const override {
-      if (LoweredType.isAddress()) {
+      if (B.getFunction().hasLoweredAddresses()) {
         B.createCopyAddr(loc, src, dest, isTake, isInit);
       } else {
         SILValue value = emitLoadOfCopy(B, loc, src, isTake);
         emitStoreOfCopy(B, loc, value, dest, isInit);
+      }
+    }
+
+    // Once AddressLowering has run the value really is in memory, so it has
+    // to be destroyed in place: loading an address-only type is invalid there.
+    // Mirrors the lowered-addresses branch in emitCopyInto() above.
+    void emitDestroyAddress(SILBuilder &B, SILLocation loc,
+                            SILValue addr) const override {
+      if (B.getFunction().hasLoweredAddresses()) {
+        B.createDestroyAddr(loc, addr);
+      } else {
+        LeafLoadableTypeLowering::emitDestroyAddress(B, loc, addr);
       }
     }
 
@@ -2220,20 +2490,29 @@ namespace {
   /// FIXME: When you remove an unreachable, just delete the method.
   class MoveOnlyOpaqueValueTypeLowering : public LeafLoadableTypeLowering {
   public:
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "MoveOnlyOpaqueValueTypeLowering");
+    }
+
     MoveOnlyOpaqueValueTypeLowering(SILType type,
-                                    RecursiveProperties properties,
+                                    SILTypeProperties properties,
                                     TypeExpansionContext forExpansion)
         : LeafLoadableTypeLowering(type, properties, IsNotReferenceCounted,
                                    forExpansion) {}
 
-    void setLoweredAddresses() const override {
-      LoweredType = LoweredType.getAddressType();
-    }
-
     void emitCopyInto(SILBuilder &B, SILLocation loc, SILValue src,
                       SILValue dest, IsTake_t isTake,
                       IsInitialization_t isInit) const override {
-      llvm_unreachable("copy into");
+      ASSERT(isTake && "Cannot copy a move-only value");
+      // A take is a move, which a non-Copyable value allows.
+      if (B.getFunction().hasLoweredAddresses()) {
+        B.createCopyAddr(loc, src, dest, IsTake, isInit);
+      } else {
+        SILValue value = emitLoadOfCopy(B, loc, src, IsTake);
+        emitStoreOfCopy(B, loc, value, dest, isInit);
+      }
     }
 
     // --- Same as LeafLoadableTypeLowering.
@@ -2251,7 +2530,7 @@ namespace {
 
     SILValue emitCopyValue(SILBuilder &B, SILLocation loc,
                            SILValue value) const override {
-      assert(B.getModule().getStage() == SILStage::Raw &&
+      assert(B.getFunction().getFunctionStage() == SILStage::Raw &&
              "Can not copy a move only value in non-Raw SIL");
       return B.createCopyValue(loc, value);
     }
@@ -2262,44 +2541,164 @@ namespace {
     }
   };
 
+  class TrivialOpaqueValueTypeLowering : public LoadableTypeLowering {
+  public:
+    void printForAbstractTypeLayoutInfo(TypeConverter &, llvm::raw_ostream &os,
+                                     unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(os, indentation,
+                                      "TrivialOpaqueValueTypeLowering");
+    }
+
+    TrivialOpaqueValueTypeLowering(SILType type, SILTypeProperties properties,
+                                   TypeExpansionContext forExpansion)
+        : LoadableTypeLowering(type, properties, IsNotReferenceCounted,
+                               forExpansion) {
+      assert(properties.isTrivial());
+      assert(properties.isAddressOnly());
+    }
+
+    SILValue emitLoadOfCopy(SILBuilder &B, SILLocation loc, SILValue addr,
+                            IsTake_t isTake) const override {
+      return emitLoad(B, loc, addr, LoadOwnershipQualifier::Trivial);
+    }
+
+    void emitStoreOfCopy(SILBuilder &B, SILLocation loc, SILValue value,
+                         SILValue addr,
+                         IsInitialization_t isInit) const override {
+      emitStore(B, loc, value, addr, StoreOwnershipQualifier::Trivial);
+    }
+
+    void emitStore(SILBuilder &B, SILLocation loc, SILValue value,
+                   SILValue addr, StoreOwnershipQualifier qual) const override {
+      if (B.getFunction().hasOwnership()) {
+        B.createStore(loc, value, addr, StoreOwnershipQualifier::Trivial);
+        return;
+      }
+      B.createStore(loc, value, addr, StoreOwnershipQualifier::Unqualified);
+    }
+
+    SILValue emitLoad(SILBuilder &B, SILLocation loc, SILValue addr,
+                      LoadOwnershipQualifier qual) const override {
+      if (B.getFunction().hasOwnership())
+        return B.createLoad(loc, addr, LoadOwnershipQualifier::Trivial);
+      return B.createLoad(loc, addr, LoadOwnershipQualifier::Unqualified);
+    }
+
+    void emitLoweredStore(SILBuilder &B, SILLocation loc, SILValue value,
+                          SILValue addr, StoreOwnershipQualifier qual,
+                          Lowering::TypeLowering::TypeExpansionKind
+                              expansionKind) const override {
+      if (B.getFunction().hasOwnership()) {
+        B.createStore(loc, value, addr, StoreOwnershipQualifier::Trivial);
+        return;
+      }
+      B.createStore(loc, value, addr, StoreOwnershipQualifier::Unqualified);
+    }
+
+    SILValue emitLoweredLoad(SILBuilder &B, SILLocation loc, SILValue addr,
+                             LoadOwnershipQualifier qual,
+                             TypeExpansionKind) const override {
+      if (B.getFunction().hasOwnership())
+        return B.createLoad(loc, addr, LoadOwnershipQualifier::Trivial);
+      return B.createLoad(loc, addr, LoadOwnershipQualifier::Unqualified);
+    }
+
+    void emitDestroyAddress(SILBuilder &B, SILLocation loc,
+                            SILValue addr) const override {
+      // Trivial
+    }
+
+    void
+    emitLoweredDestroyValue(SILBuilder &B, SILLocation loc, SILValue value,
+                            TypeExpansionKind loweringStyle) const override {
+      // Trivial
+    }
+
+    SILValue emitLoweredCopyValue(SILBuilder &B, SILLocation loc,
+                                  SILValue value,
+                                  TypeExpansionKind style) const override {
+      // Trivial
+      return value;
+    }
+
+    SILValue emitCopyValue(SILBuilder &B, SILLocation loc,
+                           SILValue value) const override {
+      // Trivial
+      return value;
+    }
+
+    void emitCopyInto(SILBuilder &B, SILLocation loc, SILValue src,
+                      SILValue dest, IsTake_t isTake,
+                      IsInitialization_t isInit) const override {
+      if (B.getFunction().hasLoweredAddresses()) {
+        B.createCopyAddr(loc, src, dest, isTake, isInit);
+      } else {
+        SILValue value = emitLoad(B, loc, src, LoadOwnershipQualifier::Trivial);
+        emitStore(B, loc, value, dest, StoreOwnershipQualifier::Trivial);
+      }
+    }
+
+    void emitDestroyValue(SILBuilder &B, SILLocation loc,
+                          SILValue value) const override {
+      if (B.getFunction().hasOwnership() &&
+          B.getFunction().getFunctionStage() == SILStage::Raw &&
+          value->isFromVarDecl()) {
+        // Do not use destroy_value for trivial values. The lifetime introducer
+        // may be implicitly copied and used outside of its original scope,
+        // which violates the invariants of destroy_value.
+        B.createExtendLifetime(loc, value);
+        return;
+      }
+      // Trivial
+    }
+  };
+
+  static bool isImmortalForeignReferenceType(CanType type) {
+    if (type.isForeignReferenceType() || isa<ArchetypeType>(type))
+      return type->getReferenceCounting() == ReferenceCounting::None;
+    return false;
+  }
+
   /// Build the appropriate TypeLowering subclass for the given type,
   /// which is assumed to already have been lowered.
   class LowerType
     : public TypeClassifierBase<LowerType, TypeLowering *>
   {
-    bool loweredAddresses;
-
   public:
-    LowerType(TypeConverter &TC, TypeExpansionContext Expansion,
-              bool loweredAddresses)
-        : TypeClassifierBase(TC, Expansion),
-          loweredAddresses(loweredAddresses) {}
+    LowerType(TypeConverter &TC, TypeExpansionContext Expansion)
+        : TypeClassifierBase(TC, Expansion) {}
 
     TypeLowering *handleTrivial(CanType type) {
-      return handleTrivial(type, RecursiveProperties::forTrivial());
+      return handleTrivial(type, SILTypeProperties::forTrivial());
     }
 
     TypeLowering *handleTrivial(CanType type,
-                                RecursiveProperties properties) {
+                                SILTypeProperties properties) {
       properties = mergeHasPack(HasPack_t(type->hasAnyPack()), properties);
       auto silType = SILType::getPrimitiveObjectType(type);
+      
+      if (TypeLoweringNoTrivialTypes.getValue()) {
+        properties.setNonTrivial();
+        properties.setLexical(IsLexical);
+        return new (TC) MiscNontrivialTypeLowering(silType, properties, Expansion);
+      }
+      
       return new (TC) TrivialTypeLowering(silType, properties, Expansion);
     }
 
     TypeLowering *handleReference(CanType type,
-                                  RecursiveProperties properties) {
+                                  SILTypeProperties properties) {
       properties = mergeHasPack(HasPack_t(type->hasAnyPack()), properties);
       auto silType = SILType::getPrimitiveObjectType(type);
-      if (type.isForeignReferenceType() &&
-          type->getReferenceCounting() == ReferenceCounting::None)
+      if (isImmortalForeignReferenceType(type))
         return new (TC) TrivialTypeLowering(
-            silType, RecursiveProperties::forTrivial(), Expansion);
+            silType, SILTypeProperties::forTrivial(), Expansion);
 
       return new (TC) ReferenceTypeLowering(silType, properties, Expansion);
     }
 
     TypeLowering *handleMoveOnlyReference(CanType type,
-                                          RecursiveProperties properties) {
+                                          SILTypeProperties properties) {
       properties = mergeHasPack(HasPack_t(type->hasAnyPack()), properties);
       auto silType = SILType::getPrimitiveObjectType(type);
       return new (TC)
@@ -2307,7 +2706,7 @@ namespace {
     }
 
     TypeLowering *handleMoveOnlyAddressOnly(CanType type,
-                                            RecursiveProperties properties) {
+                                            SILTypeProperties properties) {
       properties = mergeHasPack(HasPack_t(type->hasAnyPack()), properties);
       if (!TC.Context.SILOpts.EnableSILOpaqueValues &&
           !TypeLoweringForceOpaqueValueLowering) {
@@ -2321,14 +2720,14 @@ namespace {
     }
 
     TypeLowering *handleReference(CanType type) {
-      auto properties = RecursiveProperties::forReference();
+      auto properties = SILTypeProperties::forReference();
       properties = mergeHasPack(HasPack_t(type->hasAnyPack()), properties);
       auto silType = SILType::getPrimitiveObjectType(type);
       return new (TC) ReferenceTypeLowering(silType, properties, Expansion);
     }
 
     TypeLowering *handleAddressOnly(CanType type,
-                                    RecursiveProperties properties) {
+                                    SILTypeProperties properties) {
       properties = mergeHasPack(HasPack_t(type->hasAnyPack()), properties);
       if (!TC.Context.SILOpts.EnableSILOpaqueValues &&
           !TypeLoweringForceOpaqueValueLowering) {
@@ -2336,19 +2735,54 @@ namespace {
         return new (TC) AddressOnlyTypeLowering(silType, properties,
                                                            Expansion);
       }
-      auto silType = SILType::getPrimitiveType(
-          type, loweredAddresses ? SILValueCategory::Address
-                                 : SILValueCategory::Object);
+      // Store the canonical (object) form. The address-vs-object category is
+      // derived per query by TypeLowering::getLoweredType(bool) from the
+      // caller's lowered-addresses state, rather than baked in here.
+      auto silType = SILType::getPrimitiveObjectType(type);
+      if (properties.isTrivial()) {
+        return new (TC)
+            TrivialOpaqueValueTypeLowering(silType, properties, Expansion);
+      }
       return new (TC) OpaqueValueTypeLowering(silType, properties, Expansion);
     }
-    
+
+    TypeLowering *handleNonTrivialAggregate(CanType T,
+                                            SILTypeProperties properties) {
+      properties = mergeHasPack(HasPack_t(T->hasAnyPack()), properties);
+      auto type = SILType::getPrimitiveObjectType(T);
+      return new (TC) MiscNontrivialTypeLowering(type, properties, Expansion);
+    }
+
+    TypeLowering *
+    visitHiddenType(CanHiddenType type, AbstractionPattern origType,
+                    IsTypeExpansionSensitive_t isSensitive) {
+      auto *layoutInfo = type->getLayoutInfoDecl();
+      assert(layoutInfo && layoutInfo->Layout &&
+             "HiddenTypeLayoutInfoDecl should have abstract layout");
+      auto properties = mergeIsTypeExpansionSensitive(
+          isSensitive, layoutInfo->Layout->typeProperties);
+      if (layoutInfo->Layout->referenceCountingSystem) {
+        if (*layoutInfo->Layout->referenceCountingSystem ==
+            ReferenceCounting::None)
+          return handleTrivial(type, properties);
+        return handleReference(type, properties);
+      }
+      if (properties.isAddressOnly())
+        return handleAddressOnly(type, properties);
+      assert(properties.isFixedABI() && "unsupported combination for now");
+      if (properties.isTrivial())
+        return handleTrivial(type, properties);
+      return handleNonTrivialAggregate(type, properties);
+    }
+
     TypeLowering *handleInfinite(CanType type,
-                                 RecursiveProperties properties) {
+                                 SILTypeProperties properties) {
       properties = mergeHasPack(HasPack_t(type->hasAnyPack()), properties);
       // Infinite types cannot actually be instantiated, so treat them as
       // opaque for code generation purposes.
       properties.setAddressOnly();
       properties.setInfinite();
+      properties.setNonTrivial();
       return handleAddressOnly(type, properties);
     }
 
@@ -2360,7 +2794,7 @@ namespace {
       return new (TC) Loadable##Name##TypeLowering( \
                                   SILType::getPrimitiveObjectType(type), \
                                   Expansion, \
-                                getReferenceRecursiveProperties(isSensitive)); \
+                                getReferenceSILTypeProperties(isSensitive)); \
     }
 #define SOMETIMES_LOADABLE_CHECKED_REF_STORAGE(Name, ...) \
     TypeLowering * \
@@ -2370,7 +2804,7 @@ namespace {
       return new (TC) Loadable##Name##TypeLowering( \
                                   SILType::getPrimitiveObjectType(type), \
                                   Expansion, \
-                                getReferenceRecursiveProperties(isSensitive)); \
+                                getReferenceSILTypeProperties(isSensitive)); \
     }
 #include "swift/AST/ReferenceStorage.def"
 
@@ -2383,6 +2817,19 @@ namespace {
           UnsafeValueBufferTypeLowering(silType, Expansion, isSensitive);
     }
 
+    TypeLowering *
+    visitBuiltinImplicitActorType(CanBuiltinImplicitActorType type,
+                                  AbstractionPattern origType,
+                                  IsTypeExpansionSensitive_t isSensitive) {
+      auto silType = SILType::getPrimitiveObjectType(type);
+      auto properties = SILTypeProperties();
+      properties.setTypeExpansionSensitive(isSensitive);
+      properties.setNonTrivial();
+      properties.setLexical(IsLexical);
+      return new (TC)
+          MiscNontrivialTypeLowering(silType, properties, Expansion);
+    }
+
     TypeLowering *visitPackType(CanPackType packType,
                                 AbstractionPattern origType,
                                 IsTypeExpansionSensitive_t isSensitive) {
@@ -2392,14 +2839,13 @@ namespace {
     TypeLowering *visitSILPackType(CanSILPackType packType,
                                    AbstractionPattern origType,
                                    IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties properties;
+      SILTypeProperties properties;
       properties.setAddressOnly();
       properties.setHasPack();
       for (auto i : indices(packType.getElementTypes())) {
-        auto &eltLowering =
-          TC.getTypeLowering(packType->getSILElementType(i),
-                             Expansion);
-        properties.addSubobject(eltLowering.getRecursiveProperties());
+        auto eltProps =
+          TC.getTypeProperties(packType->getSILElementType(i), Expansion);
+        properties.addSubobject(eltProps);
       }
       properties = mergeIsTypeExpansionSensitive(isSensitive, properties);
 
@@ -2409,14 +2855,14 @@ namespace {
     TypeLowering *visitPackExpansionType(CanPackExpansionType packExpansionType,
                                          AbstractionPattern origType,
                                          IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties properties;
+      SILTypeProperties properties;
       properties.setAddressOnly();
       properties.setHasPack();
-      auto &patternLowering =
-        TC.getTypeLowering(origType.getPackExpansionPatternType(),
-                           packExpansionType.getPatternType(),
-                           Expansion);
-      properties.addSubobject(patternLowering.getRecursiveProperties());
+      auto patternProps =
+        TC.getTypeProperties(origType.getPackExpansionPatternType(),
+                             packExpansionType.getPatternType(),
+                             Expansion);
+      properties.addSubobject(patternProps);
       properties = mergeIsTypeExpansionSensitive(isSensitive, properties);
 
       return handleAddressOnly(packExpansionType, properties);
@@ -2431,7 +2877,7 @@ namespace {
     TypeLowering *visitTupleType(CanTupleType tupleType,
                                  AbstractionPattern origType,
                                  IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties properties;
+      SILTypeProperties properties;
       origType.forEachExpandedTupleElement(tupleType,
           [&](AbstractionPattern origEltType, CanType substEltType,
               const TupleTypeElt &elt) {
@@ -2452,8 +2898,40 @@ namespace {
                  getBuiltinFixedArrayProperties(faType, origType, isSensitive));
     }
 
+    TypeLowering *visitBuiltinBorrowType(CanBuiltinBorrowType borrowType,
+                                       AbstractionPattern origType,
+                                       IsTypeExpansionSensitive_t isSensitive) {
+      auto referentType = borrowType->getReferentType();
+      AbstractionPattern origReferent = AbstractionPattern::getOpaque();
+      if (auto bfaOrigTy = origType.getAs<BuiltinBorrowType>()) {
+        origReferent = AbstractionPattern(
+          origType.getGenericSignatureOrNull(),
+          bfaOrigTy->getReferentType());
+      }
+
+      // For any particular referent's known type layout, the layout of `Borrow`
+      // is fixed size (either a bitwise image of the borrowed value, or a
+      // pointer to the value in memory), BitwiseCopyable, and non-Escapable.
+      // However, if the layout of the referent is unknown or abstracted, then
+      // we don't necessarily know which layout `Borrow` uses, so treat `Borrow`
+      // as address-only. Known raw layout types and known addressable for
+      // dependencies types are always known to be passed indirectly though, so
+      // for those we can treat it as the trivial pointer representation.
+      auto referentProps = classifyType(origReferent, referentType, TC,
+                                        Expansion);
+
+      if (referentProps.isFixedABI() ||
+          referentProps.definitelyIsOrContainsRawLayout() ||
+          referentProps.definitelyIsAddressableForDependencies()) {
+        return handleTrivial(borrowType);
+      } else {
+        return handleAddressOnly(borrowType,
+                                 SILTypeProperties::forTrivialOpaque());
+      }
+    }
+
     bool handleResilience(CanType type, NominalTypeDecl *D,
-                          RecursiveProperties &properties) {
+                          SILTypeProperties &properties) {
       if (D->isResilient()) {
         // If the type is resilient and defined in our module, make a note of
         // that, since our lowering now depends on the resilience expansion.
@@ -2463,7 +2941,7 @@ namespace {
         auto inSameResilienceDomain = D->getModuleContext() == &TC.M ||
                                       D->bypassResilienceInPackage(&TC.M);
         if (inSameResilienceDomain)
-          properties.addSubobject(RecursiveProperties::forResilient());
+          properties.addSubobject(SILTypeProperties::forResilient());
 
         // If the type is in a different module and not in the same package
         // resilience domain (with package-cmo), or if we're using a minimal
@@ -2476,7 +2954,7 @@ namespace {
         if (!inSameResilienceDomain ||
             Expansion.getResilienceExpansion() ==
                                ResilienceExpansion::Minimal) {
-          properties.addSubobject(RecursiveProperties::forOpaque());
+          properties.addSubobject(SILTypeProperties::forOpaque());
           return true;
         }
       }
@@ -2486,8 +2964,8 @@ namespace {
     TypeLowering *visitAnyClassType(CanType classType,
                                     AbstractionPattern origType, ClassDecl *C,
                                     IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties properties =
-          getReferenceRecursiveProperties(isSensitive);
+      SILTypeProperties properties =
+          getReferenceSILTypeProperties(isSensitive);
 
       if (C->getLifetimeAnnotation() == LifetimeAnnotation::EagerMove)
         properties.setLexical(IsNotLexical);
@@ -2501,9 +2979,11 @@ namespace {
                                      AbstractionPattern origType,
                                      StructDecl *D,
                                      IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties properties;
+      SILTypeProperties properties;
 
       properties = mergeIsTypeExpansionSensitive(isSensitive, properties);
+
+      auto subMap = structType->getContextSubstitutionMap();
 
       // Bail out if the struct layout relies on itself.
       TypeConverter::LowerAggregateTypeRAII loweringStruct(TC, structType);
@@ -2516,10 +2996,14 @@ namespace {
       }
 
       if (D->isCxxNonTrivial()) {
-        properties.setAddressableForDependencies();
+        properties.setDefinitelyAddressableForDependencies();
         properties.setAddressOnly();
         properties.setNonTrivial();
         properties.setLexical(IsLexical);
+        auto *importer =
+            static_cast<ClangImporter *>(TC.Context.getClangModuleLoader());
+        if (importer->hasNonTrivialAssignmentOperator(D))
+          properties.setCustomAssign();
       }
 
       if (auto *clangDecl = D->getClangDecl()) {
@@ -2528,6 +3012,11 @@ namespace {
           // that a union contains a pointer.
           if (recordDecl->isOrContainsUnion())
             properties.setIsOrContainsRawPointer();
+            
+          // Treat imported C structs and unions as addressable-for-dependencies
+          // so that Swift lifetime dependencies are more readily interoperable
+          // with pointers in C used for similar purposes.
+          properties.setDefinitelyAddressableForDependencies();
         }
       }
 
@@ -2544,11 +3033,29 @@ namespace {
       }
 
       // If the type has raw storage, it is move-only and address-only.
-      if (D->getAttrs().hasAttribute<RawLayoutAttr>()) {
+      if (auto rawLayout = D->getAttrs().getAttribute<RawLayoutAttr>()) {
+        properties.setDefinitelyHasRawLayout();
         properties.setAddressOnly();
-        properties.setAddressableForDependencies();
+        properties.setDefinitelyAddressableForDependencies();
         properties.setNonTrivial();
         properties.setLexical(IsLexical);
+
+        // If the raw layout does _not_ specify a manual layout, then it defines
+        // either a scalar like type or an array like type. If the like type is
+        // non-fixed abi, then this type is also non-fixed abi.
+        if (!rawLayout->getSizeAndAlignment()) {
+          auto likeType = rawLayout->getResolvedLikeType(D)->getCanonicalType();
+          auto origLikeType = AbstractionPattern(
+              D->getGenericSignature().getCanonicalSignature(), likeType);
+          likeType = likeType.subst(subMap)->getCanonicalType();
+          auto likeTypeProps = classifyType(origLikeType, likeType, TC,
+                                            Expansion);
+
+          if (!likeTypeProps.isFixedABI()) {
+            properties.setNonFixedABI();
+          }
+        }
+
         return handleMoveOnlyAddressOnly(structType, properties);
       }
 
@@ -2560,10 +3067,8 @@ namespace {
       }
       
       if (D->getAttrs().hasAttribute<AddressableForDependenciesAttr>()) {
-        properties.setAddressableForDependencies();
+        properties.setDefinitelyAddressableForDependencies();
       }
-
-      auto subMap = structType->getContextSubstitutionMap();
 
       // Classify the type according to its stored properties.
       for (auto field : D->getStoredProperties()) {
@@ -2599,6 +3104,9 @@ namespace {
       if (origType.isNoncopyable(structType)) {
         properties.setNonTrivial();
         properties.setLexical(IsLexical);
+        if (D->hasValueTypeDestructor()) {
+          properties.setCustomDeinit(MayHaveCustomDeinit);
+        }
         if (properties.isAddressOnly())
           return handleMoveOnlyAddressOnly(structType, properties);
         return new (TC) MoveOnlyLoadableStructTypeLowering(
@@ -2607,7 +3115,14 @@ namespace {
       // Regardless of their member types, Nonescapable values have ownership
       // for lifetime diagnostics.
       if (!origType.isEscapable(structType)) {
-        properties.setNonTrivial();
+        properties.setNonEscapable();
+      }
+      // Merge the CustomDeinit properties of the type parameters.
+      if (hasConditionalDefaultDeinit(structType, D)) {
+        auto genericProps = classifyTypeParameters(structType, TC, Expansion);
+        if (genericProps.mayHaveCustomDeinit() == HasOnlyDefaultDeinit) {
+          properties.setCustomDeinit(HasOnlyDefaultDeinit);
+        }
       }
       return handleAggregateByProperties<LoadableStructTypeLowering>(structType,
                                                                     properties);
@@ -2619,7 +3134,7 @@ namespace {
                                    AbstractionPattern origType,
                                    EnumDecl *D,
                                    IsTypeExpansionSensitive_t isSensitive) {
-      RecursiveProperties properties;
+      SILTypeProperties properties;
 
       properties = mergeIsTypeExpansionSensitive(isSensitive, properties);
 
@@ -2633,7 +3148,7 @@ namespace {
         return handleAddressOnly(enumType, properties);
 
       if (D->getAttrs().hasAttribute<AddressableForDependenciesAttr>()) {
-        properties.setAddressableForDependencies();
+        properties.setDefinitelyAddressableForDependencies();
       }
 
       // [is_or_contains_pack_unsubstituted] Visit the elements of the
@@ -2702,6 +3217,9 @@ namespace {
       if (origType.isNoncopyable(enumType)) {
         properties.setNonTrivial();
         properties.setLexical(IsLexical);
+        if (D->hasValueTypeDestructor()) {
+          properties.setCustomDeinit(MayHaveCustomDeinit);
+        }
         if (properties.isAddressOnly())
           return handleMoveOnlyAddressOnly(enumType, properties);
         return new (TC)
@@ -2710,7 +3228,7 @@ namespace {
       // Regardless of their member types, Nonescapable values have ownership
       // for lifetime diagnostics.
       if (!origType.isEscapable(enumType)) {
-        properties.setNonTrivial();
+        properties.setNonEscapable();
       }
       return handleAggregateByProperties<LoadableEnumTypeLowering>(enumType,
                                                                    properties);
@@ -2718,21 +3236,21 @@ namespace {
 
     TypeLowering *
     visitNormalDifferentiableSILFunctionType(CanSILFunctionType type,
-                                             RecursiveProperties props) {
+                                             SILTypeProperties props) {
       return handleAggregateByProperties
           <NormalDifferentiableSILFunctionTypeLowering>(type, props);
     }
 
     TypeLowering *
     visitLinearDifferentiableSILFunctionType(CanSILFunctionType type,
-                                             RecursiveProperties props) {
+                                             SILTypeProperties props) {
       return handleAggregateByProperties
           <LinearDifferentiableSILFunctionTypeLowering>(type, props);
     }
 
     template <class LoadableLoweringClass>
     TypeLowering *handleAggregateByProperties(CanType type,
-                                              RecursiveProperties props) {
+                                              SILTypeProperties props) {
       props = mergeHasPack(HasPack_t(type->hasAnyPack()), props);
       if (props.isAddressOnly()) {
         return handleAddressOnly(type, props);
@@ -2743,11 +3261,48 @@ namespace {
       }
       return new (TC) LoadableLoweringClass(type, props, Expansion);
     }
+
+  private:
+    bool hasConditionalDefaultDeinit(CanType type, StructDecl *structDecl) {
+      if (type->isArray() || type->is_ArrayBuffer()
+          || type->is_ContiguousArrayBuffer() || type->isDictionary()) {
+        return true;
+      }
+      if (ProtocolDecl *DestructorSafeContainer =
+          TC.Context.getProtocol(KnownProtocolKind::DestructorSafeContainer)) {
+        return bool(lookupConformance(type, DestructorSafeContainer));
+      }
+      return false;
+    }
+
+    // Merge the type properties of all the generic parameters. Useful for
+    // summarizing the properties of indirectly stored types, such as Array
+    // elements. Only non-layout flags, such as CustomDeinitFlag are relevant in
+    // the result.
+    //
+    // This may return an incomplete 'isInfinite' lowering on self-recursion. In
+    // this case, the non-layout flags have their default values.
+    SILTypeProperties classifyTypeParameters(CanType type, TypeConverter &tc,
+                                             TypeExpansionContext expansion) {
+      TypeConverter::NonLayoutTypeRAII nonLayoutLowering(tc);
+      SILTypeProperties props;
+      if (auto bgt = dyn_cast<NominalType>(type)) {
+        for (auto paramType : bgt.getGenericArgs()) {
+          // Use an opaque abstraction pattern for the element type because
+          // abstraction does not apply to the generic parameter itself.
+          AbstractionPattern origElementType = AbstractionPattern::getOpaque();
+          auto &lowering = tc.getTypeLowering(origElementType, paramType,
+                                              expansion);
+          props.addSubobject(lowering.getRecursiveProperties());
+        }
+      }
+      return props;
+    }
   };
 } // end anonymous namespace
 
-TypeConverter::TypeConverter(ModuleDecl &m, bool loweredAddresses)
-    : LoweredAddresses(loweredAddresses), M(m), Context(m.getASTContext()) {}
+TypeConverter::TypeConverter(ModuleDecl &m)
+    : M(m), Context(m.getASTContext()) {}
 
 TypeConverter::~TypeConverter() {
   // The bump pointer allocator destructor will deallocate but not destroy all
@@ -2797,7 +3352,22 @@ void TypeConverter::removeNullEntry(const TypeKey &k) {
 void TypeConverter::insert(const TypeKey &k, const TypeLowering *tl) {
   if (!k.isCacheable()) return;
 
-  LoweredTypes[k.getCachingKey()] = tl;
+  if (isCacheableLowering(tl)) {
+    LoweredTypes[k.getCachingKey()] = tl;
+    if (k == k.getKeyForMinimalExpansion())
+      return;
+  }
+#ifndef NDEBUG
+  removeNullEntry(k.getKeyForMinimalExpansion());
+#endif
+}
+
+// Infinite lowerings are incomplete. They are only cached when they
+// correspond to a self-recursive layout, which can never have a complete
+// lowering. Avoid caching an infinite non-layout lowering so that the
+// complete layout can be lowered later.
+bool TypeConverter::isCacheableLowering(const TypeLowering *tl) {
+  return !tl || !isLoweringNonLayoutType || !tl->isInfinite();
 }
 
 /// Lower each of the elements of the substituted type according to
@@ -2868,7 +3438,7 @@ static CanType computeLoweredOptionalType(TypeConverter &tc,
   }
 
   auto optDecl = tc.Context.getOptionalDecl();
-  return CanType(BoundGenericEnumType::get(optDecl, Type(), loweredObjectType));
+  return CanEnumType::get(optDecl, CanType(), loweredObjectType, tc.Context);
 }
 
 static CanType
@@ -2940,7 +3510,7 @@ TypeConverter::getTypeLowering(AbstractionPattern origType,
   // and cache it.
   if (loweredSubstType == substType && key.isCacheable()) {
     lowering =
-        LowerType(*this, forExpansion, LoweredAddresses)
+        LowerType(*this, forExpansion)
             .visit(key.SubstType, key.OrigType, isTypeExpansionSensitive);
 
     // Otherwise, check the table at a key that would be used by the
@@ -2955,9 +3525,6 @@ TypeConverter::getTypeLowering(AbstractionPattern origType,
     insert(key.getKeyForMinimalExpansion(), lowering);
   } else {
     insert(key, lowering);
-#ifndef NDEBUG
-    removeNullEntry(key.getKeyForMinimalExpansion());
-#endif
   }
 
 #ifndef NDEBUG
@@ -2965,6 +3532,21 @@ TypeConverter::getTypeLowering(AbstractionPattern origType,
 #endif
 
   return *lowering;
+}
+
+SILTypeProperties
+TypeConverter::getTypeProperties(Type substType,
+                                 TypeExpansionContext forExpansion) {
+  return getTypeProperties(AbstractionPattern(substType->getCanonicalType()),
+                           substType, forExpansion);
+}
+
+SILTypeProperties
+TypeConverter::getTypeProperties(AbstractionPattern origType,
+                                 Type substType,
+                                 TypeExpansionContext forExpansion) {
+  return getTypeLowering(origType, substType, forExpansion)
+           .getRecursiveProperties();
 }
 
 namespace swift::test {
@@ -3034,8 +3616,8 @@ bool TypeConverter::visitAggregateLeaves(
            isa<TupleType>(ty) ||
            isa<PackExpansionType>(ty) ||
            isa<BuiltinFixedArrayType>(ty) ||
-           ty.getEnumOrBoundGenericEnum() ||
-           ty.getStructOrBoundGenericStruct();
+           ty.getEnumDecl() ||
+           ty.getStructDecl();
   };
   insertIntoWorklist(substType, origType, nullptr, std::nullopt);
   while (!worklist.empty()) {
@@ -3076,7 +3658,7 @@ bool TypeConverter::visitAggregateLeaves(
       } else if (auto array = dyn_cast<BuiltinFixedArrayType>(ty)) {
         insertIntoWorklist(array->getElementType(),
                            AbstractionPattern::getOpaque(), field, index);
-      } else if (auto *decl = ty.getStructOrBoundGenericStruct()) {
+      } else if (auto *decl = ty.getStructDecl()) {
         for (auto *structField : decl->getStoredProperties()) {
           auto subMap = ty->getContextSubstitutionMap();
           auto substFieldTy =
@@ -3091,7 +3673,7 @@ bool TypeConverter::visitAggregateLeaves(
           insertIntoWorklist(substFieldTy, origFieldType, structField,
                              std::nullopt);
         }
-      } else if (auto *decl = ty.getEnumOrBoundGenericEnum()) {
+      } else if (auto *decl = ty.getEnumDecl()) {
         auto subMap = ty->getContextSubstitutionMap();
         for (auto *element : decl->getAllElements()) {
           if (!element->hasAssociatedValues())
@@ -3127,7 +3709,7 @@ void TypeConverter::verifyLowering(const TypeLowering &lowering,
                                    AbstractionPattern origType,
                                    CanType substType,
                                    TypeExpansionContext forExpansion) {
-  if (TypeLoweringDisableVerification) {
+  if (TypeLoweringDisableVerification || !isCacheableLowering(&lowering)) {
     return;
   }
   verifyLexicalLowering(lowering, origType, substType, forExpansion);
@@ -3209,6 +3791,9 @@ void TypeConverter::verifyTrivialLowering(const TypeLowering &lowering,
                                           AbstractionPattern origType,
                                           CanType substType,
                                           TypeExpansionContext forExpansion) {
+  if (TypeLoweringNoTrivialTypes) {
+    return;
+  }
   auto *bitwiseCopyableProtocol =
       Context.getProtocol(KnownProtocolKind::BitwiseCopyable);
   if (!bitwiseCopyableProtocol)
@@ -3271,6 +3856,11 @@ void TypeConverter::verifyTrivialLowering(const TypeLowering &lowering,
           if (isa<SILPackType>(ty) || isa<PackExpansionType>(ty))
             return true;
 
+          // A HiddenType placeholder is a leaf with no inner structure to
+          // walk
+          if (isa<HiddenType>(ty))
+            return true;
+
           auto *nominal = ty.getAnyNominal();
           // Only pack-related non-nominal aggregates may be responsible for
           // non-conformance; walk into the rest.
@@ -3319,6 +3909,12 @@ void TypeConverter::verifyTrivialLowering(const TypeLowering &lowering,
           if (isa<ErrorType>(ty))
             return false;
 
+          // A HiddenType placeholder stands in for a C-imported type whose
+          // identity has been elided from the client's view. It can be
+          // trivial without explicit conformance to BitwiseCopyable.
+          if (isa<HiddenType>(ty))
+            return false;
+
           // These show up in the context of non-conforming variadic generics
           // which may lack a conformance (case (7)).
           if (isa<SILPackType>(ty) || isa<PackExpansionType>(ty))
@@ -3358,6 +3954,13 @@ void TypeConverter::verifyTrivialLowering(const TypeLowering &lowering,
             if (constraint && constraint->isTrivial()) {
               return false;
             }
+          }
+
+          // Case (11): an archetype bounded by an immortal foreign reference
+          // superclass. Trivially lowered like the concrete immortal foreign
+          // reference type but doesn't conform to BitwiseCopyable.
+          if (isImmortalForeignReferenceType(ty)) {
+            return false;
           }
 
           auto *nominal = ty.getAnyNominal();
@@ -3699,6 +4302,12 @@ TypeConverter::computeLoweredRValueType(TypeExpansionContext forExpansion,
   return visitor.visit(substType);
 }
 
+SILTypeProperties
+TypeConverter::getTypeProperties(SILType type,
+                                 TypeExpansionContext forExpansion) {
+  return getTypeLowering(type, forExpansion).getRecursiveProperties();
+}
+
 const TypeLowering &
 TypeConverter::getTypeLowering(SILType type,
                                TypeExpansionContext forExpansion,
@@ -3761,16 +4370,13 @@ const TypeLowering &TypeConverter::getTypeLoweringForLoweredType(
         forExpansion, origType, loweredType);
   }
 
-  lowering = LowerType(*this, forExpansion, LoweredAddresses)
+  lowering = LowerType(*this, forExpansion)
                  .visit(loweredType, origType, isTypeExpansionSensitive);
 
   if (!lowering->isResilient() && !lowering->isTypeExpansionSensitive())
     insert(key.getKeyForMinimalExpansion(), lowering);
   else {
     insert(key, lowering);
-#ifndef NDEBUG
-    removeNullEntry(key.getKeyForMinimalExpansion());
-#endif
   }
 
   return *lowering;
@@ -3842,7 +4448,7 @@ getGenericSignatureWithCapturedEnvironments(AnyFunctionRef fn,
 
 static CanGenericSignature
 getCanonicalSignatureOrNull(GenericSignature sig) {
-  if (!sig || sig->areAllParamsConcrete())
+  if (!sig.isEffectivelyGeneric())
     return nullptr;
   return sig.getCanonicalSignature();
 }
@@ -3852,7 +4458,7 @@ static CanAnyFunctionType getGlobalAccessorType(CanType varType) {
   ASTContext &C = varType->getASTContext();
   // FIXME: Verify ExtInfo state is correct, not working by accident.
   CanFunctionType::ExtInfo info;
-  return CanFunctionType::get({}, C.TheRawPointerType, info);
+  return CanFunctionType::get({}, {}, C.TheRawPointerType, info);
 }
 
 /// Removes @noescape from the given type if it's a function type. Otherwise,
@@ -3876,7 +4482,7 @@ static CanAnyFunctionType getDefaultArgGeneratorInterfaceType(
   Type resultTy;
 
   if (auto type = pd->getTypeOfDefaultExpr()) {
-    resultTy = type->mapTypeOutOfContext();
+    resultTy = type->mapTypeOutOfEnvironment();
   } else {
     resultTy = pd->getInterfaceType();
   }
@@ -3898,7 +4504,7 @@ static CanAnyFunctionType getDefaultArgGeneratorInterfaceType(
 
   // FIXME: Verify ExtInfo state is correct, not working by accident.
   CanAnyFunctionType::ExtInfo info;
-  return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig), {},
+  return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig), {}, {},
                                  canResultTy, info);
 }
 
@@ -3907,7 +4513,7 @@ static CanAnyFunctionType getStoredPropertyInitializerInterfaceType(
                                                      VarDecl *VD) {
   auto *DC = VD->getDeclContext();
   CanType resultTy =
-    VD->getParentPattern()->getType()->mapTypeOutOfContext()
+    VD->getParentPattern()->getType()->mapTypeOutOfEnvironment()
           ->getCanonicalType();
 
   // If this is the backing storage for a property with an attached
@@ -3926,8 +4532,8 @@ static CanAnyFunctionType getStoredPropertyInitializerInterfaceType(
 
   // FIXME: Verify ExtInfo state is correct, not working by accident.
   CanAnyFunctionType::ExtInfo info;
-  return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig), {}, resultTy,
-                                 info);
+  return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig), {}, {},
+                                 resultTy, info);
 }
 
 /// Get the type of a property wrapper backing initializer,
@@ -3950,13 +4556,50 @@ static CanAnyFunctionType getPropertyWrapperBackingInitializerInterfaceType(
   GenericSignature sig = TC.getGenericSignatureWithCapturedEnvironments(c)
       .genericSig;
 
-  AnyFunctionType::Param param(
+  auto param = AnyFunctionType::Param::bodyAccess(
       inputType, Identifier(),
       ParameterTypeFlags().withOwnershipSpecifier(ParamSpecifier::LegacyOwned));
   // FIXME: Verify ExtInfo state is correct, not working by accident.
   CanAnyFunctionType::ExtInfo info;
   return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig), {param},
-                                 resultType, info);
+                                 /* yields */ {}, resultType, info);
+}
+
+static CanAnyFunctionType getPropertyWrappedFieldInitAccessorInterfaceType(
+    TypeConverter &TC, SILDeclRef wrappedPropertyRef) {
+  auto *wrappedProperty = cast<VarDecl>(wrappedPropertyRef.getDecl());
+  CanType wrappedValueType =
+      wrappedProperty->getPropertyWrapperInitValueInterfaceType()
+          ->getCanonicalType();
+  bool isLocalContext = wrappedProperty->getDeclContext()->isLocalContext();
+  GenericSignature sig =
+      TC.getGenericSignatureWithCapturedEnvironments(wrappedPropertyRef)
+          .genericSig;
+
+  SmallVector<FunctionType::Param, 2> params;
+
+  // Create the wrappedValue param
+  params.push_back(FunctionType::Param::bodyAccess(
+      wrappedValueType, Identifier(),
+      ParameterTypeFlags().withOwnershipSpecifier(
+          ParamSpecifier::LegacyOwned)));
+
+  if (!isLocalContext) {
+    CanType selfType = wrappedProperty->getDeclContext()
+                           ->getSelfInterfaceType()
+                           ->getCanonicalType();
+    selfType = sig.getReducedType(selfType);
+    // Create the self param
+    params.push_back(FunctionType::Param::bodyAccess(
+        selfType, Identifier(),
+        ParameterTypeFlags().withOwnershipSpecifier(ParamSpecifier::InOut)));
+  }
+
+  CanType resultType = TupleType::getEmpty(TC.Context)->getCanonicalType();
+  AnyFunctionType::CanParamArrayRef paramRef(params);
+  CanAnyFunctionType::ExtInfo extInfo;
+  return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig), paramRef,
+                                 /* yields */ {}, resultType, extInfo);
 }
 
 /// Get the type of a destructor function.
@@ -3985,12 +4628,13 @@ static CanAnyFunctionType getDestructorInterfaceType(DestructorDecl *dd,
                       : C.TheNativeObjectType);
   // FIXME: Verify ExtInfo state is correct, not working by accident.
   CanFunctionType::ExtInfo info;
-  CanType methodTy = CanFunctionType::get({}, resultTy, info);
+  CanType methodTy = CanFunctionType::get({}, {}, resultTy, info);
 
   auto sig = dd->getGenericSignatureOfContext();
-  FunctionType::Param args[] = {FunctionType::Param(classType)};
+  FunctionType::Param args[] = {FunctionType::Param::bodyAccess(classType)};
   return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig),
-                                 llvm::ArrayRef(args), methodTy, extInfo);
+                                 llvm::ArrayRef(args), /* yields */ {},
+                                 methodTy, extInfo);
 }
 
 /// Retrieve the type of the ivar initializer or destroyer method for
@@ -4013,11 +4657,12 @@ static CanAnyFunctionType getIVarInitDestroyerInterfaceType(ClassDecl *cd,
                                 : SILFunctionTypeRepresentation::Method)
                      .build();
 
-  resultType = CanFunctionType::get({}, resultType, extInfo);
+  resultType = CanFunctionType::get({}, {}, resultType, extInfo);
   auto sig = cd->getGenericSignature();
-  FunctionType::Param args[] = {FunctionType::Param(classType)};
+  FunctionType::Param args[] = {FunctionType::Param::bodyAccess(classType)};
   return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig),
-                                 llvm::ArrayRef(args), resultType, extInfo);
+                                 llvm::ArrayRef(args), /* yields */ {},
+                                 resultType, extInfo);
 }
 
 static CanAnyFunctionType
@@ -4052,12 +4697,12 @@ getAnyFunctionRefInterfaceType(TypeConverter &TC,
           .withIsolation(funcType->getIsolation())
           .withLifetimeDependencies(funcType->getLifetimeDependencies())
           .withSendingResult(funcType->hasSendingResult())
+          .withCoroutine(funcType->isCoroutine())
           .build();
 
-  return CanAnyFunctionType::get(
-      getCanonicalSignatureOrNull(sig.genericSig),
-      funcType.getParams(), funcType.getResult(),
-      innerExtInfo);
+  return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig.genericSig),
+                                 funcType.getParams(), funcType.getYields(),
+                                 funcType.getResult(), innerExtInfo);
 }
 
 static CanAnyFunctionType getAsyncEntryPoint(ASTContext &C) {
@@ -4082,7 +4727,7 @@ static CanAnyFunctionType getAsyncEntryPoint(ASTContext &C) {
   CanType returnType = C.getVoidType()->getCanonicalType();
   FunctionType::ExtInfo extInfo =
       FunctionType::ExtInfoBuilder().withAsync(true).build();
-  return CanAnyFunctionType::get(/*genericSig*/ nullptr, {}, returnType,
+  return CanAnyFunctionType::get(/*genericSig*/ nullptr, {}, {}, returnType,
                                  extInfo);
 }
 
@@ -4100,19 +4745,18 @@ static CanAnyFunctionType getEntryPointInterfaceType(ASTContext &C) {
   if (auto PointerDecl = C.getUnsafeMutablePointerDecl()) {
     if (auto Int8Decl = C.getInt8Decl()) {
       Type Int8Ty = Int8Decl->getDeclaredInterfaceType();
-      Type PointerInt8Ty = BoundGenericType::get(PointerDecl,
-                                                 nullptr,
-                                                 Int8Ty);
+      Type PointerInt8Ty = NominalType::get(PointerDecl, nullptr,
+                                            Int8Ty, C);
       Type OptPointerInt8Ty = OptionalType::get(PointerInt8Ty);
-      PtrPtrInt8Ty = BoundGenericType::get(PointerDecl,
-                                           nullptr,
-                                           OptPointerInt8Ty)
+      PtrPtrInt8Ty = NominalType::get(PointerDecl, nullptr,
+                                      OptPointerInt8Ty, C)
         ->getCanonicalType();
     }
   }
 
   using Param = FunctionType::Param;
-  Param params[] = {Param(Int32Ty), Param(PtrPtrInt8Ty)};
+  Param params[] = {Param::bodyAccess(Int32Ty),
+                    Param::bodyAccess(PtrPtrInt8Ty)};
 
   auto rep = FunctionTypeRepresentation::CFunctionPointer;
   auto *clangTy = C.getClangFunctionType(params, Int32Ty, rep);
@@ -4122,7 +4766,7 @@ static CanAnyFunctionType getEntryPointInterfaceType(ASTContext &C) {
                      .build();
 
   return CanAnyFunctionType::get(/*genericSig*/ nullptr, llvm::ArrayRef(params),
-                                 Int32Ty, extInfo);
+                                 /* yields */ {}, Int32Ty, extInfo);
 }
 
 CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
@@ -4136,11 +4780,13 @@ CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
     return cast<AnyFunctionType>(derivativeFnTy->getCanonicalType());
   }
 
-  auto *vd = c.loc.dyn_cast<ValueDecl *>();
+  auto *vd = c.getDecl();
+
   switch (c.kind) {
-  case SILDeclRef::Kind::Func: {
+  case SILDeclRef::Kind::Func:
+  case SILDeclRef::Kind::DistributedThunk: {
     CanAnyFunctionType funcTy;
-    if (auto *ACE = c.loc.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto *ACE = dyn_cast<AbstractClosureExpr *>(c.loc)) {
       funcTy = cast<AnyFunctionType>(ACE->getType()->getCanonicalType());
 
       // If we have a closure expr, see if we need to add Sendable to work
@@ -4163,9 +4809,8 @@ CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
       vd->getInterfaceType()->getCanonicalType());
     auto sig = vd->getDeclContext()->getGenericSignatureOfContext();
     return CanAnyFunctionType::get(getCanonicalSignatureOrNull(sig),
-                                   funcTy->getParams(),
-                                   funcTy.getResult(),
-                                   funcTy->getExtInfo());
+                                   funcTy->getParams(), funcTy->getYields(),
+                                   funcTy.getResult(), funcTy->getExtInfo());
   }
   
   case SILDeclRef::Kind::Allocator: {
@@ -4202,6 +4847,8 @@ CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
   case SILDeclRef::Kind::PropertyWrapperBackingInitializer:
   case SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue:
     return getPropertyWrapperBackingInitializerInterfaceType(*this, c);
+  case SILDeclRef::Kind::PropertyWrappedFieldInitAccessor:
+    return getPropertyWrappedFieldInitAccessorInterfaceType(*this, c);
   case SILDeclRef::Kind::IVarInitializer:
     return getIVarInitDestroyerInterfaceType(cast<ClassDecl>(vd),
                                              c.isForeign, false);
@@ -4219,11 +4866,12 @@ CanAnyFunctionType TypeConverter::makeConstantInterfaceType(SILDeclRef c) {
 
 GenericSignatureWithCapturedEnvironments
 TypeConverter::getGenericSignatureWithCapturedEnvironments(SILDeclRef c) {
-  auto *vd = c.loc.dyn_cast<ValueDecl *>();
+  auto *vd = dyn_cast<ValueDecl *>(c.loc);
 
   /// Get the function generic params, including outer params.
   switch (c.kind) {
   case SILDeclRef::Kind::Func:
+  case SILDeclRef::Kind::DistributedThunk:
   case SILDeclRef::Kind::Allocator:
   case SILDeclRef::Kind::Initializer:
   case SILDeclRef::Kind::Destroyer:
@@ -4244,6 +4892,7 @@ TypeConverter::getGenericSignatureWithCapturedEnvironments(SILDeclRef c) {
       vd->getInnermostDeclContext(), captureInfo);
   }
   case SILDeclRef::Kind::PropertyWrapperBackingInitializer:
+  case SILDeclRef::Kind::PropertyWrappedFieldInitAccessor:
   case SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue: {
     // FIXME: It might be better to compute lowered local captures of
     // the property wrapper generator directly and collapse this into the
@@ -4386,6 +5035,7 @@ TypeConverter::getLoweredLocalCaptures(SILDeclRef fn) {
   case SILDeclRef::Kind::StoredPropertyInitializer:
   case SILDeclRef::Kind::PropertyWrapperBackingInitializer:
   case SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue:
+  case SILDeclRef::Kind::PropertyWrappedFieldInitAccessor:
     return CaptureInfo::empty();
 
   default:
@@ -4521,11 +5171,13 @@ TypeConverter::getLoweredLocalCaptures(SILDeclRef fn) {
           case ReadImplKind::Read:
             collectAccessorCaptures(AccessorKind::Read);
             break;
-          case ReadImplKind::Read2:
-            collectAccessorCaptures(AccessorKind::Read2);
+          case ReadImplKind::YieldingBorrow:
+            collectAccessorCaptures(AccessorKind::YieldingBorrow);
             break;
           case ReadImplKind::Inherited:
             llvm_unreachable("inherited local variable?");
+          case ReadImplKind::Borrow:
+            llvm_unreachable("borrow accessor is not yet implemented");
           }
 
           switch (impl.getWriteImpl()) {
@@ -4545,11 +5197,13 @@ TypeConverter::getLoweredLocalCaptures(SILDeclRef fn) {
           case WriteImplKind::Modify:
             collectAccessorCaptures(AccessorKind::Modify);
             break;
-          case WriteImplKind::Modify2:
-            collectAccessorCaptures(AccessorKind::Modify2);
+          case WriteImplKind::YieldingMutate:
+            collectAccessorCaptures(AccessorKind::YieldingMutate);
             break;
           case WriteImplKind::InheritedWithObservers:
             llvm_unreachable("inherited local variable");
+          case WriteImplKind::Mutate:
+            llvm_unreachable("mutate accessor is not yet implemented");
           }
 
           switch (impl.getReadWriteImpl()) {
@@ -4565,14 +5219,16 @@ TypeConverter::getLoweredLocalCaptures(SILDeclRef fn) {
           case ReadWriteImplKind::Modify:
             collectAccessorCaptures(AccessorKind::Modify);
             break;
-          case ReadWriteImplKind::Modify2:
-            collectAccessorCaptures(AccessorKind::Modify2);
+          case ReadWriteImplKind::YieldingMutate:
+            collectAccessorCaptures(AccessorKind::YieldingMutate);
             break;
           case ReadWriteImplKind::StoredWithDidSet:
             // We've already processed the didSet operation.
             break;
           case ReadWriteImplKind::InheritedWithDidSet:
             llvm_unreachable("inherited local variable");
+          case ReadWriteImplKind::Mutate:
+            llvm_unreachable("mutate accessor is not yet implemented");
           }
         }
 
@@ -4590,8 +5246,7 @@ TypeConverter::getLoweredLocalCaptures(SILDeclRef fn) {
           //
           // However, only do this if its a 'let'; if the capture is
           // mutable, we're going to be capturing a box or an address.
-          if (captureType->getClassOrBoundGenericClass() &&
-              capturedVar->isLet()) {
+          if (captureType->getClassDecl() && capturedVar->isImmutable()) {
             // If we've already captured the same value already, just merge
             // flags.
             if (selfCapture && selfCapture->getDecl() == capture.getDecl()) {
@@ -4675,14 +5330,28 @@ TypeConverter::getLoweredLocalCaptures(SILDeclRef fn) {
 
   collectConstantCaptures(fn);
 
-  // @_inheritActorContext(always) attribute allows implicit
-  // capture of isolation parameter from the context. This
-  // cannot be done as part of computing captures because
-  // isolation is not available at that point because it in
-  // turn depends on captures sometimes.
+  // Handle implicit isolation captures:
   if (auto *closure = fn.getClosureExpr()) {
+    // @_inheritActorContext(always) attribute allows implicit
+    // capture of isolation parameter from the context. This
+    // cannot be done as part of computing captures because
+    // isolation is not available at that point because it in
+    // turn depends on captures sometimes.
     if (closure->alwaysInheritsActorContext()) {
       auto isolation = closure->getActorIsolation();
+      if (isolation.isActorInstanceIsolated()) {
+        if (auto *var = isolation.getActorInstance()) {
+          recordCapture(CapturedValue(var, /*flags=*/0, SourceLoc()));
+        } else if (auto *actorExpr = isolation.getActorInstanceExpr()) {
+          recordCapture(CapturedValue(actorExpr, /*flags=*/0));
+        }
+      }
+    }
+  } else if (auto *deferBody = fn.getDeferBodyFuncDecl()) {
+    // A defer in a closure inherits the isolation of the closure, and may
+    // need to capture the actor it is isolated to.
+    if (deferBody->getCaptureInfo().needsImplicitIsolationCapture()) {
+      auto isolation = getActorIsolation(deferBody);
       if (isolation.isActorInstanceIsolated()) {
         if (auto *var = isolation.getActorInstance()) {
           recordCapture(CapturedValue(var, /*flags=*/0, SourceLoc()));
@@ -4717,9 +5386,11 @@ TypeConverter::getLoweredLocalCaptures(SILDeclRef fn) {
   }
 
   // Cache the result.
-  CaptureInfo info(Context, resultingCaptures,
-                   capturesDynamicSelf, capturesOpaqueValue,
-                   capturesGenericParams, genericEnv.getArrayRef(),
+  OptionSet<CaptureInfo::Flags> flags;
+  if (capturesGenericParams)
+    flags |= CaptureInfo::Flags::HasGenericParamCaptures;
+  CaptureInfo info(Context, resultingCaptures, capturesDynamicSelf,
+                   capturesOpaqueValue, flags, genericEnv.getArrayRef(),
                    capturedTypes);
   auto inserted = LoweredCaptures.insert({fn, info});
   assert(inserted.second && "already in map?!");
@@ -4850,46 +5521,26 @@ TypeConverter::checkForABIDifferences(SILModule &M,
 
 namespace {
 class HaveDifferentAbstractStructure
-    : public CanTypeDifferenceVisitor<HaveDifferentAbstractStructure> {
+    : public TypeMatcher<HaveDifferentAbstractStructure> {
 public:
   // Treat any sort of abstract type as equivalent.
-  static bool isAbstract(CanType type) {
-    return (isa<SubstitutableType>(type) || isa<DependentMemberType>(type));
+  static bool isAbstract(Type type) {
+    return type->is<SubstitutableType>() || type->is<DependentMemberType>();
   };
 
-  // We can fast-path some of these checks by providing these two overrides:
-  bool visitSubstitutableType(CanSubstitutableType type1,
-                              CanSubstitutableType type2) {
-    return false;
-  }
-  bool visitDependentMemberType(CanDependentMemberType type1,
-                                CanDependentMemberType type2) {
-    return false;
-  }
-  bool visitPackElementType(CanPackElementType type1,
-                            CanPackElementType type2) {
-    return false;
-  }
-
-  // We also need to handle the general case where we have different
-  // kinds of substitutable types.
-  bool visitDifferentComponentTypes(CanType type1, CanType type2) {
-    // This is a difference only if both types aren't abstract.
-    return !(isAbstract(type1) && isAbstract(type2));
+  bool mismatch(TypeBase *firstType, TypeBase *secondType,
+                Type sugaredFirstType) {
+    return (isAbstract(firstType) && isAbstract(secondType));
   }
 
   // Change the rules used for SIL function types to only consider
   // the basic structure, not any substitutions.
-  bool visitSILFunctionType(CanSILFunctionType type1,
-                            CanSILFunctionType type2) {
-    return visitSILFunctionTypeStructure(type1, type2)
-        || visitSILFunctionTypeComponents(type1, type2);
-  }
+  bool considerSILFunctionTypeSubstitutions() const { return false; }
 };
 }
 
 static bool haveDifferentAbstractStructure(CanType type1, CanType type2) {
-  return HaveDifferentAbstractStructure().visit(type1, type2);
+  return !HaveDifferentAbstractStructure().match(type1, type2);
 }
 
 static TypeConverter::ABIDifference
@@ -4939,6 +5590,16 @@ TypeConverter::checkFunctionForABIDifferences(SILModule &M,
   // Erased isolation is a restriction on the context value, so we can
   // remove it but not add it.
   if (fnTy2->hasErasedIsolation() && !fnTy1->hasErasedIsolation())
+    return ABIDifference::NeedsThunk;
+
+  // A noncopyable value needs a context of its own, which only it refers to,
+  // so forming one from a copyable thick function value needs a thunk. So
+  // does forming a nondeinitable value from any other thick function value,
+  // even from a noncopyable value with the same ABI. A thin function has no
+  // context, so thin-to-thick can form the value directly.
+  if (fnTy1->getExtInfo().hasContext() &&
+      ((fnTy2->isNoncopyable() && !fnTy1->isNoncopyable()) ||
+       (fnTy2->isNondeinitable() && !fnTy1->isNondeinitable())))
     return ABIDifference::NeedsThunk;
 
   if (fnTy1->getParameters().size() != fnTy2->getParameters().size())
@@ -5015,6 +5676,12 @@ TypeConverter::checkFunctionForABIDifferences(SILModule &M,
   // have an error result.
   if (fnTy1->hasErrorResult() != fnTy2->hasErrorResult() &&
       (fnTy1->isAsync() || fnTy2->isAsync()))
+    return ABIDifference::NeedsThunk;
+
+  // A synchronous function requires a thunk to be treated as an asynchronous
+  // function. An async function cannot be called synchronously just by adding a
+  // thunk and hopefully doesn't get here.
+  if (!fnTy1->isAsync() && fnTy2->isAsync())
     return ABIDifference::NeedsThunk;
 
   for (unsigned i = 0, e = fnTy1->getParameters().size(); i < e; ++i) {
@@ -5118,7 +5785,7 @@ TypeConverter::getInterfaceBoxTypeForCapture(ValueDecl *captured,
 
       return paramTy;
     },
-    MakeAbstractConformanceForGenericType(),
+    LookUpConformanceInModule(),
     SubstFlags::PreservePackExpansionLevel)->getCanonicalType());
 }
 
@@ -5188,7 +5855,7 @@ TypeConverter::getContextBoxTypeForCapture(ValueDecl *captured,
 CanSILBoxType TypeConverter::getBoxTypeForEnumElement(
     TypeExpansionContext context, SILType enumType, EnumElementDecl *elt) {
 
-  auto *enumDecl = enumType.getEnumOrBoundGenericEnum();
+  auto *enumDecl = enumType.getEnumDecl();
 
   assert(elt->getDeclContext() == enumDecl);
   assert(elt->isIndirect() || elt->getParentEnum()->isIndirect());
@@ -5206,7 +5873,7 @@ CanSILBoxType TypeConverter::getBoxTypeForEnumElement(
   }
 
   // Use the enum's signature for the box type.
-  auto boundEnum = enumType.getRawASTType();
+  auto boundEnum = enumType.getASTType();
 
   // Lower the enum element's argument in the box's context.
   auto eltIntfTy = elt->getPayloadInterfaceType();
@@ -5297,18 +5964,10 @@ void TypeConverter::setCaptureTypeExpansionContext(SILDeclRef constant,
   }
 }
 
-void TypeConverter::setLoweredAddresses() {
-  assert(!LoweredAddresses);
-  for (auto &pair : this->LoweredTypes) {
-    pair.getSecond()->setLoweredAddresses();
-  }
-  LoweredAddresses = true;
-}
-
 static void countNumberOfInnerFields(unsigned &fieldsCount, TypeConverter &TC,
                                      SILType Ty,
                                      TypeExpansionContext expansion) {
-  if (auto *structDecl = Ty.getStructOrBoundGenericStruct()) {
+  if (auto *structDecl = Ty.getStructDecl()) {
     assert(
         !structDecl->isResilient(&TC.M, expansion.getResilienceExpansion()) &&
         " FSO should not be trying to explode resilient (ie address-only) "
@@ -5342,7 +6001,7 @@ static void countNumberOfInnerFields(unsigned &fieldsCount, TypeConverter &TC,
     return;
   }
 
-  if (auto *enumDecl = Ty.getEnumOrBoundGenericEnum()) {
+  if (auto *enumDecl = Ty.getEnumDecl()) {
     if (enumDecl->isIndirect()) {
       return;
     }
@@ -5388,26 +6047,76 @@ unsigned TypeConverter::countNumberOfFields(SILType Ty,
   return std::max(fieldsCount, 1U);
 }
 
-void TypeLowering::print(llvm::raw_ostream &os) const {
+uint16_t FunctionType::getPointerAuthDiscriminator(
+    ModuleDecl &m, const clang::FunctionType *clangType) {
+  TypeConverter converter(m);
+  AbstractionPattern pattern =
+      clangType ? AbstractionPattern(getCanonicalType(), clangType)
+                : AbstractionPattern(getCanonicalType());
+  auto &typeLowering =
+      converter.getTypeLowering(pattern, Type(static_cast<TypeBase *>(this)),
+                                TypeExpansionContext::minimal());
+  auto functionType = typeLowering.getLoweredType().getAs<SILFunctionType>();
+  return functionType->getPointerAuthDiscriminator(nullptr);
+}
+
+bool TypeLowering::isLoadableOrOpaque(const SILFunction &F) const {
+  return isLoadable() || !F.hasLoweredAddresses();
+}
+
+void TypeLowering::printProperties(llvm::raw_ostream &os,
+                                   unsigned indentation) const {
   auto BOOL = [&](bool b) -> StringRef {
     if (b)
       return "true";
     return "false";
   };
-  os << "Type Lowering for lowered type: " << LoweredType << ".\n"
-     << "Expansion: " << getResilienceExpansion() << "\n"
-     << "isTrivial: " << BOOL(Properties.isTrivial()) << ".\n"
-     << "isFixedABI: " << BOOL(Properties.isFixedABI()) << ".\n"
-     << "isAddressOnly: " << BOOL(Properties.isAddressOnly()) << ".\n"
-     << "isResilient: " << BOOL(Properties.isResilient()) << ".\n"
-     << "isTypeExpansionSensitive: "
-     << BOOL(Properties.isTypeExpansionSensitive()) << ".\n"
-     << "isInfinite: " << BOOL(Properties.isInfinite()) << ".\n"
-     << "isOrContainsRawPointer: " << BOOL(Properties.isOrContainsRawPointer())
-     << ".\n"
-     << "isLexical: " << BOOL(Properties.isLexical()) << ".\n"
-     << "isOrContainsPack: " << BOOL(Properties.isOrContainsPack()) << ".\n"
-     << "\n";
+
+  auto printProperty = [&](StringRef name, StringRef value) {
+    os.indent(indentation) << name << ": " << value << ".\n";
+  };
+
+  os.indent(indentation) << "Expansion: " << getResilienceExpansion() << "\n";
+  printProperty("isTrivial", BOOL(Properties.isTrivial()));
+  printProperty("isEscapable", BOOL(Properties.isEscapable()));
+  printProperty("isNonTrivialOnlyBecauseNonEscapable",
+                BOOL(Properties.isNonTrivialOnlyBecauseNonEscapable()));
+  printProperty("isReferenceCounted", BOOL(isReferenceCounted()));
+  printProperty("isFixedABI", BOOL(Properties.isFixedABI()));
+  printProperty("isAddressOnly", BOOL(Properties.isAddressOnly()));
+  printProperty("isResilient", BOOL(Properties.isResilient()));
+  printProperty("isTypeExpansionSensitive",
+                BOOL(Properties.isTypeExpansionSensitive()));
+  printProperty("isInfinite", BOOL(Properties.isInfinite()));
+  printProperty("isOrContainsRawPointer",
+                BOOL(Properties.isOrContainsRawPointer()));
+  printProperty("isLexical", BOOL(Properties.isLexical()));
+  printProperty("isOrContainsPack", BOOL(Properties.isOrContainsPack()));
+  printProperty("isAddressableForDependencies",
+                BOOL(Properties.isAddressableForDependencies()));
+  printProperty("isOrContainsRawLayout",
+                BOOL(Properties.isOrContainsRawLayout()));
+  printProperty("hasOnlyDefaultDeinit",
+                BOOL(Properties.mayHaveCustomDeinit() == HasOnlyDefaultDeinit));
+  printProperty("isVeryLargeType", BOOL(Properties.isVeryLargeType()));
+  printProperty("definitelyIsAddressableForDependencies",
+                BOOL(Properties.definitelyIsAddressableForDependencies()));
+  printProperty("definitelyIsOrContainsRawLayout",
+                BOOL(Properties.definitelyIsOrContainsRawLayout()));
+  os << "\n";
+}
+
+void TypeLowering::print(llvm::raw_ostream &os) const {
+  os << "Type Lowering for lowered type: " << LoweredType << ".\n";
+  printProperties(os, 0);
+}
+
+void TypeLowering::printForAbstractTypeLayoutInfoBase(
+    llvm::raw_ostream &os, unsigned indentation,
+    llvm::StringRef concreteTypeName) const {
+  os.indent(indentation) << "TypeLowering:\n";
+  os.indent(indentation + 2) << "class: " << concreteTypeName << "\n";
+  printProperties(os, indentation + 2);
 }
 
 void TypeLowering::dump() const {

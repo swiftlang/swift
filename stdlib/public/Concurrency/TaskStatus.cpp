@@ -23,6 +23,7 @@
 #include "swift/Runtime/ExistentialContainer.h"
 #include "swift/Threading/Mutex.h"
 #include "swift/Threading/Thread.h"
+#include <algorithm>
 #include <atomic>
 
 using namespace swift;
@@ -42,17 +43,19 @@ ActiveTaskStatus::getStatusRecordParent(TaskStatusRecord *ptr) {
 /// If the client of withStatusRecordLock has already loaded the status of the
 /// task, they may pass it into this function to avoid a double-load.
 ///
-/// The input `fn` is invoked once while holding the status record lock.
+/// The input `fn` is invoked once while holding the status record lock. It may
+/// change the status with its own compare and swap, and releasing the lock
+/// preserves that change.
 ///
 /// The optional `statusUpdate` is invoked while releasing the StatusRecordLock
 /// from the ActiveTaskStatus so that callers may make additional modifications
 /// to ActiveTaskStatus flags. `statusUpdate` can be called multiple times in a
 /// RMW loop and so much be idempotent.
-static void withStatusRecordLock(
+void swift::withStatusRecordLock(
     AsyncTask *task, ActiveTaskStatus status,
     llvm::function_ref<void(ActiveTaskStatus)> fn,
     llvm::function_ref<void(ActiveTaskStatus, ActiveTaskStatus &)>
-        statusUpdate = nullptr) {
+        statusUpdate) {
   // We need to acquire the lock AND set the is-locked bit in the status so that
   // other threads attempting lockless operations can atomically check whether
   // another thread holds the lock. Various operations can be done with a
@@ -94,8 +97,8 @@ static void withStatusRecordLock(
               status, newStatus,
               /*success*/ SWIFT_MEMORY_ORDER_CONSUME,
               /*failure*/ std::memory_order_relaxed)) {
+        newStatus.traceStatusChanged(task, status, false);
         status = newStatus;
-        status.traceStatusChanged(task, false);
         break;
       }
     }
@@ -124,13 +127,21 @@ static void withStatusRecordLock(
     }
 
     // Records can only be read with the status lock held, so the lock's
-    // memory barriers will ensure that a newly emplaced record will be
-    // visible to any reader, and we can use relaxed ordering here.
+    // memory barriers will ensure that a newly emplaced record will
+    // be visible to any reader, and we can use relaxed ordering here.
+    //
+    // NOTE: this clears the is-locked bit *before* the mutex below is
+    // released, and we still touch `task` afterwards (traceStatusChanged
+    // and unlock). Once the bit is clear, other threads may make lock-free
+    // progress on the task. Callers must therefore not have published the
+    // task anywhere it could be run and destroyed (e.g. swift_task_enqueue)
+    // before this point unless they hold their own refcount on it; see
+    // flagAsAndEnqueueOnExecutor and swift_task_getSelfOrStealerForEnqueue.
     if (task->_private()._status().compare_exchange_weak(
             status, newStatus,
             /*success*/ std::memory_order_relaxed,
             /*failure*/ std::memory_order_relaxed)) {
-      newStatus.traceStatusChanged(task, false);
+      newStatus.traceStatusChanged(task, status, false);
       break;
     }
   }
@@ -164,22 +175,9 @@ bool swift::addStatusRecord(AsyncTask *task, TaskStatusRecord *newRecord,
   while (true) {
     if (oldStatus.isStatusRecordLocked()) {
       // If the record is locked, then acquire the lock and emplace the new
-      // record with the lock held. We don't have any other work to do, so we
-      // pass an empty function for `fn`, and give a `statusUpdate` that puts
-      // the new record in place.
-      bool addRecord = false;
-      withStatusRecordLock(
-          task, oldStatus, [](ActiveTaskStatus) {},
-          [&](ActiveTaskStatus oldStatus, ActiveTaskStatus &newStatus) {
-            // Reset the parent of the new record.
-            newRecord->resetParent(newStatus.getInnermostRecord());
-            ActiveTaskStatus modifiedStatus =
-                newStatus.withInnermostRecord(newRecord);
-            addRecord = shouldAddRecord(newStatus, modifiedStatus);
-            if (addRecord)
-              newStatus = modifiedStatus;
-          });
-      return addRecord;
+      // record with the lock held.
+      return addStatusRecordWithLock(task, newRecord, oldStatus,
+                                     shouldAddRecord);
     }
 
     // If the status record is not locked, try emplacing the new record without
@@ -196,7 +194,7 @@ bool swift::addStatusRecord(AsyncTask *task, TaskStatusRecord *newRecord,
       if (task->_private()._status().compare_exchange_weak(oldStatus, newStatus,
               /*success*/ std::memory_order_release,
               /*failure*/ std::memory_order_relaxed)) {
-        newStatus.traceStatusChanged(task, false);
+        newStatus.traceStatusChanged(task, oldStatus, false);
         return true;
       } else {
         // Retry
@@ -225,6 +223,29 @@ SWIFT_CC(swift)
 bool swift::addStatusRecordToSelf(TaskStatusRecord *record, ActiveTaskStatus &status,
      llvm::function_ref<bool(ActiveTaskStatus, ActiveTaskStatus&)> testAddRecord) {
   return addStatusRecord(swift_task_getCurrent(), record, status, testAddRecord);
+}
+
+SWIFT_CC(swift)
+bool swift::addStatusRecordWithLock(AsyncTask *task, TaskStatusRecord *newRecord,
+    ActiveTaskStatus& oldStatus,
+    llvm::function_ref<bool(ActiveTaskStatus, ActiveTaskStatus&)> shouldAddRecord) {
+  SWIFT_TASK_DEBUG_LOG("Adding %p record to task %p with lock", newRecord, task);
+  // We don't have any other work to do while holding the lock, so we pass an
+  // empty function for `fn`, and give a `statusUpdate` that puts the new record
+  // in place.
+  bool addRecord = false;
+  withStatusRecordLock(
+      task, oldStatus, [](ActiveTaskStatus) {},
+      [&](ActiveTaskStatus lockedStatus, ActiveTaskStatus &newStatus) {
+        // Reset the parent of the new record.
+        newRecord->resetParent(newStatus.getInnermostRecord());
+        ActiveTaskStatus modifiedStatus =
+            newStatus.withInnermostRecord(newRecord);
+        addRecord = shouldAddRecord(lockedStatus, modifiedStatus);
+        if (addRecord)
+          newStatus = modifiedStatus;
+      });
+  return addRecord;
 }
 
 // Remove a status record that is not the innermost record. The status record
@@ -302,13 +323,97 @@ void swift::removeStatusRecord(AsyncTask *task, TaskStatusRecord *record,
             oldStatus, newStatus,
             /*success*/ std::memory_order_relaxed,
             /*failure*/ std::memory_order_relaxed)) {
-      newStatus.traceStatusChanged(task, false);
+      newStatus.traceStatusChanged(task, oldStatus, false);
       return;
     }
 
     // We failed to remove the record locklessly. Go back to the top and retry
     // removing it.
   }
+}
+
+// For when we are trying to remove a record but can only do
+// so if a certain condition of the active task status is true
+SWIFT_CC(swift)
+bool swift::removeStatusRecordIf(
+    AsyncTask *task, TaskStatusRecord *record, ActiveTaskStatus &oldStatus,
+    llvm::function_ref<void(ActiveTaskStatus, ActiveTaskStatus &)> fn,
+    llvm::function_ref<bool(ActiveTaskStatus)> condition) {
+
+  SWIFT_TASK_DEBUG_LOG("remove status record = %p, from task = %p", record,
+                       task);
+
+  bool didRemove = false;
+  while (true) {
+    // If the record is locked, then either we wait for the lock or we own the
+    // lock. Either way, acquire the status record lock and perform the removal.
+    // If the record to be removed is not the innermost record, then we need to
+    // acquire the lock to safely remove it.
+    if (oldStatus.isStatusRecordLocked() ||
+        oldStatus.getInnermostRecord() != record) {
+      withStatusRecordLock(
+          task, oldStatus,
+          [&](ActiveTaskStatus lockedStatus) {
+            // Now that we have locked the status, evaluate the condition
+            if (!condition(lockedStatus)) {
+              return;
+            }
+            didRemove = true;
+            // If the record is the innermost (always was, or became that way
+            // while we waited) then we have to remove it in the status change
+            // function, since changing the head of the list requires changing
+            // the status. If it's not the innermost then we can remove it here.
+            if (lockedStatus.getInnermostRecord() != record) {
+              removeNonInnermostStatusRecordLocked(lockedStatus, record);
+            }
+          },
+          [&](ActiveTaskStatus oldStatus, ActiveTaskStatus &newStatus) {
+            // If the condition allows us to remove
+            // the record, update the ActiveTaskStatus
+            if (didRemove) {
+              // If this record is the innermost record,
+              // set a new status with the record removed.
+              if (newStatus.getInnermostRecord() == record)
+                newStatus = newStatus.withInnermostRecord(record->getParent());
+
+              // Requested status updates
+              if (fn) {
+                fn(oldStatus, newStatus);
+              }
+            }
+          });
+      // Taking the lock never requires a retry
+      break;
+    }
+
+    // Nobody holds the lock, and the record is the
+    // innermost record. Attempt to remove it locklessly.
+    if (!condition(oldStatus)) {
+      // Condition has decided we no longer want to attempt removal
+      break;
+    }
+
+    // Remove the record
+    auto newStatus = oldStatus.withInnermostRecord(record->getParent());
+
+    // Requested status updates
+    if (fn) {
+      fn(oldStatus, newStatus);
+    }
+
+    if (task->_private()._status().compare_exchange_weak(
+            oldStatus, newStatus,
+            /*success*/ std::memory_order_relaxed,
+            /*failure*/ std::memory_order_relaxed)) {
+      newStatus.traceStatusChanged(task, oldStatus, false);
+      didRemove = true;
+      break;
+    }
+
+    // We failed to remove the record locklessly. Go back to the top and retry
+    // removing it.
+  }
+  return didRemove;
 }
 
 // For when we are trying to remove a record and also optionally trying to
@@ -415,10 +520,11 @@ void swift::removeStatusRecordFromSelf(TaskStatusRecord *record,
 }
 
 SWIFT_CC(swift)
-void swift::updateStatusRecord(AsyncTask *task, TaskStatusRecord *record,
-     llvm::function_ref<void()>updateRecord,
-     ActiveTaskStatus& status,
-     llvm::function_ref<void(ActiveTaskStatus, ActiveTaskStatus&)>fn) {
+void swift::updateStatusRecord(
+    AsyncTask *task, TaskStatusRecord *record,
+    llvm::function_ref<void(ActiveTaskStatus)> updateRecord,
+    ActiveTaskStatus &status,
+    llvm::function_ref<void(ActiveTaskStatus, ActiveTaskStatus &)> fn) {
 
   SWIFT_TASK_DEBUG_LOG("Updating status record %p of task %p", record, task);
   withStatusRecordLock(task, status, [&](ActiveTaskStatus lockedStatus) {
@@ -432,7 +538,7 @@ void swift::updateStatusRecord(AsyncTask *task, TaskStatusRecord *record,
     }
     assert(foundRecord);
 #endif
-    updateRecord();
+    updateRecord(lockedStatus);
   }, fn);
 }
 
@@ -475,7 +581,7 @@ TaskExecutorRef AsyncTask::getPreferredTaskExecutor(bool assumeHasRecord) {
   }
 
   TaskExecutorRef preference = TaskExecutorRef::undefined();
-  withStatusRecordLock(this, [&](ActiveTaskStatus status) {
+  ::withStatusRecordLock(this, [&](ActiveTaskStatus status) {
     for (auto record : status.records()) {
       if (record->getKind() == TaskStatusRecordKind::TaskExecutorPreference) {
         auto executorPreferenceRecord =
@@ -521,8 +627,8 @@ swift_task_pushTaskExecutorPreferenceImpl(TaskExecutorRef taskExecutor) {
           // the executor.
           /*retainedExecutor=*/false);
   SWIFT_TASK_DEBUG_LOG("[TaskExecutorPreference] Create task executor "
-                       "preference record %p for task:%p",
-                       allocation, task);
+                       "preference record:%p taskExecutor:%p for task:%p",
+                       allocation, taskExecutor.getIdentity(), task);
 
 
   addStatusRecord(task, record,
@@ -577,6 +683,495 @@ static void swift_task_popTaskExecutorPreferenceImpl(
   swift_task_dealloc(record);
 }
 
+/**************************************************************************/
+/******************************** DEADLINES *******************************/
+/**************************************************************************/
+
+// Task deadlines are unavailable in Embedded Swift
+#if !SWIFT_CONCURRENCY_EMBEDDED
+
+/// Bridged Swift-side helper. Called by the runtime for each candidate
+/// record whose `ClockType` metadata already pointer-equals the query
+/// clock's type. Reads the record's inline-stored clock through the
+/// runtime-supplied `I` (matched via metadata identity) and compares
+/// identities.
+///
+/// Swift-side definition (in `Task+Deadline.swift`):
+///
+///     internal func _task_isEqualIdentifiableID<I: Identifiable>(
+///       recordClockStorage: UnsafeMutableRawPointer, queryClock: I) -> Bool
+///
+/// The runtime passes `(recordClockStorage, queryClock, I metadata,
+/// Identifiable witness)` following Swift's generic calling convention.
+/// `recordClockStorage` is a pointer into the record's task-allocated
+/// tail; it holds a valid `I` because push installed it via
+/// `clockType->vw_initializeWithCopy`.
+extern "C" SWIFT_CC(swift)
+bool _task_isEqualIdentifiableID(
+    OpaqueValue *recordClockStorage,
+    OpaqueValue *queryClock,
+    const Metadata *clockType,
+    const WitnessTable *identifiableWT);
+
+SWIFT_CC(swift)
+static void
+swift_task_pushDeadlineImpl(TaskDeadlineStatusRecord *record,
+                            OpaqueValue *clock,
+                            OpaqueValue *instant,
+                            const Metadata *clockType,
+                            const Metadata *instantType) {
+  auto task = swift_task_getCurrent();
+  assert(task && "Currently, withDeadline must be used from an async context; We may relax this in the future");
+
+  // The record's storage lives in the caller's async frame (allocated by
+  // IRGen via `emitBuiltinTaskPushDeadline`, sized for
+  // `NumWords_TaskDeadline`). Placement-new the record into it and
+  // store *borrowed* pointers to the caller's clock and instant values
+  // - no copies. Their lifetimes are guaranteed to outlive the record
+  // because the paired `swift_task_popDeadline` runs before the
+  // caller's frame goes away.
+  //
+  // `IsOutermostDeadline` is decided under the status-record lock
+  // inside `addStatusRecord`'s update closure below.
+  ::new (record) TaskDeadlineStatusRecord(
+      clockType, instantType,
+      /*clockPtr=*/clock, /*instantPtr=*/instant,
+      /*isOutermostDeadline=*/false);
+
+  SWIFT_TASK_DEBUG_LOG("[Deadline] Create deadline record:%p for task:%p "
+                       "(clockType:%p, instantType:%p)",
+                       record, task, clockType, instantType);
+
+  addStatusRecord(task, record,
+                  [&](ActiveTaskStatus oldStatus, ActiveTaskStatus &newStatus) {
+                    if (!oldStatus.hasDeadline()) {
+                      // We are the outermost deadline on this task;
+                      // remember it so the matching pop can flip the
+                      // flag back off in O(1) without walking the chain.
+                      record->setIsOutermostDeadline(true);
+                      newStatus = newStatus.withDeadline();
+                    }
+                    return true; // always add the record
+                  });
+}
+
+SWIFT_CC(swift)
+static void swift_task_popDeadlineImpl(TaskDeadlineStatusRecord *record) {
+  if (!record)
+    return;
+
+  auto task = swift_task_getCurrent();
+  SWIFT_TASK_DEBUG_LOG("[Deadline] Remove deadline record:%p from task:%p",
+                       record, task);
+  if (!task)
+    return;
+
+  // If we're removing the "outermost" deadline, clear `HasDeadline` -
+  // we know for sure there's no more deadline records left.
+  bool clearHasDeadlineFlag = record->isOutermostDeadline();
+  removeStatusRecordWhere(
+      task,
+      /*condition=*/[&](ActiveTaskStatus status, TaskStatusRecord *cur) {
+        assert(status.hasDeadline() && "does not have deadline record!");
+        return cur == record;
+      },
+      /*updateStatus=*/[&](ActiveTaskStatus oldStatus,
+                            ActiveTaskStatus &newStatus) {
+        if (clearHasDeadlineFlag) {
+          assert(oldStatus.hasDeadline() && "Can't clear HasDeadline flag from task without deadline.");
+          newStatus = newStatus.withoutDeadline();
+        }
+      });
+
+  // The record's storage belongs to the caller's async frame - no
+  // deallocation. The record holds only borrowed pointers, so there is
+  // nothing to destroy either.
+}
+
+/// Whether `record` is the record of `parent` that the child task `child`
+/// belongs to: the record of its task group, or its `async let` record.
+static bool isRecordOfChildTask(TaskStatusRecord *record, AsyncTask *child) {
+  switch (record->getKind()) {
+  case TaskStatusRecordKind::TaskGroup:
+    return child->hasGroupChildFragment() &&
+           cast<TaskGroupTaskStatusRecord>(record)->getGroup() ==
+               child->groupChildFragment()->getGroup();
+  case TaskStatusRecordKind::ChildTask:
+    for (auto cur : cast<ChildTaskStatusRecord>(record)->children())
+      if (cur == child)
+        return true;
+    return false;
+  default:
+    return false;
+  }
+}
+
+/// Finds the nearest deadline record of `task` or of its parent tasks for
+/// which `matches` returns true. Returns a borrowed pointer to the matching
+/// record's instant (which itself points into the async frame of whichever
+/// ancestor task installed the deadline), or nullptr if none.
+///
+/// `withDeadline` runs its operation inside a cancellation scope. A
+/// cancellation shield prevents the scopes outside of it from cancelling the
+/// code inside of it, so that code doesn't find the deadlines outside of the
+/// shield either. For a parent
+/// task, only the records outside of the record that the child task belongs to
+/// apply to the child.
+///
+/// Takes the status-record lock of each task.
+static OpaqueValue *findNearestDeadline(
+    AsyncTask *task,
+    llvm::function_ref<bool(TaskDeadlineStatusRecord *)> matches) {
+  AsyncTask *child = nullptr;
+  for (auto cur = task; cur;) {
+    auto status = cur->_private()._status().load(std::memory_order_relaxed);
+    // We can stop our search early if the cur task definitely has no deadline,
+    // since this means its parent tasks also don't have any deadline set.
+    // See: AsyncTask::inheritDeadlineFrom.
+    if (!status.hasDeadline())
+      return nullptr;
+
+    OpaqueValue *foundInstant = nullptr;
+    bool stop = false;
+    withStatusRecordLock(cur, [&](ActiveTaskStatus status) {
+      bool reachedChild = child == nullptr;
+      for (auto record : status.records()) {
+        if (!reachedChild) {
+          reachedChild = isRecordOfChildTask(record, child);
+          continue;
+        }
+        switch (record->getKind()) {
+        case TaskStatusRecordKind::CancellationShield:
+          stop = true;
+          return;
+        case TaskStatusRecordKind::Deadline: {
+          auto deadline = cast<TaskDeadlineStatusRecord>(record);
+          if (matches(deadline)) {
+            foundInstant = deadline->getInstantPtr();
+            return;
+          }
+          break;
+        }
+        default:
+          break;
+        }
+      }
+      // The child isn't linked to the parent anymore, so none of the deadlines
+      // of the parent apply to it.
+      if (!reachedChild)
+        stop = true;
+    });
+    if (foundInstant || stop)
+      return foundInstant;
+
+    // Check the parent task next
+    if (!cur->hasChildFragment())
+      return nullptr;
+    child = cur;
+    cur = cur->childFragment()->getParent();
+  }
+  return nullptr;
+}
+
+SWIFT_CC(swift)
+static OpaqueValue *
+swift_task_findNearestDeadlineForClockImpl(
+    OpaqueValue *queryClock,
+    const Metadata *clockType,
+    const WitnessTable *identifiableWT,
+    const WitnessTable *clockWT) {
+  // `clockWT` is unused - the bridge only needs `Identifiable` - but the
+  // Swift-side generic signature <C: Clock & Identifiable> forces us into
+  // accepting both WT. Slot ordering follows Swift's canonical generic-sig
+  // order: `Identifiable` comes before `Clock`.
+  (void)clockWT;
+  auto task = swift_task_getCurrent();
+  if (!task)
+    return nullptr;
+
+  // Return borrowed (+0). The Swift caller in `_findNearestDeadline` copies the
+  // instant out immediately; the record continues to own the storage until
+  // pop.
+  return findNearestDeadline(task, [&](TaskDeadlineStatusRecord *record) {
+    // Fast-check: clock types must be pointer-equal.
+    if (record->getClockType() != clockType)
+      return false;
+
+    // Same-clock identity check via Swift callout.
+    return _task_isEqualIdentifiableID(
+        /*recordClockStorage=*/record->getClockPtr(),
+        /*queryClock=*/queryClock,
+        /*clockType=*/clockType,
+        /*identifiableWT=*/identifiableWT);
+  });
+}
+
+#endif // !SWIFT_CONCURRENCY_EMBEDDED
+
+/// Check for `Task.hasActiveDeadline`. The task status flags tell us if the
+/// task definitely has no deadline installed.
+SWIFT_CC(swift)
+SWIFT_EXPORT_FROM(swift_Concurrency)
+bool _swift_task_hasActiveDeadline() {
+  auto task = swift_task_getCurrent();
+  if (!task)
+    return false;
+  auto status = task->_private()._status().load(std::memory_order_relaxed);
+  if (!status.hasDeadline())
+    return false;
+#if SWIFT_CONCURRENCY_EMBEDDED
+  return true;
+#else
+  // A cancellation shield prevents finding the deadlines outside of it. A
+  // child task might have inherited the flag from a deadline of its parent that
+  // doesn't apply to it. Otherwise the flag is enough.
+  if (!status.hasCancellationShield() && !task->hasChildFragment())
+    return true;
+  return findNearestDeadline(
+             task, [](TaskDeadlineStatusRecord *) { return true; }) != nullptr;
+#endif
+}
+
+void AsyncTask::inheritDeadlineFrom(AsyncTask *parent) {
+  assert(parent && "must have a parent to inherit deadline flag from");
+
+  auto parentStatus =
+      parent->_private()._status().load(std::memory_order_relaxed);
+  if (!parentStatus.hasDeadline())
+    return;
+
+  auto &status = _private()._status();
+  auto old = status.load(std::memory_order_relaxed);
+  status.store(old.withDeadline(), std::memory_order_relaxed);
+  SWIFT_TASK_DEBUG_LOG(
+      "[Deadline] Inherited HasDeadline flag from parent:%p onto child:%p",
+      parent, this);
+}
+
+/**************************************************************************/
+/************************** CANCELLATION SCOPES **************************/
+/**************************************************************************/
+
+SWIFT_CC(swift)
+static TaskCancellationScopeRecord *
+swift_task_pushCancellationScopeImpl() {
+  auto task = swift_task_getCurrent();
+  if (!task) {
+    // No current task means no scope for the record to be attached to.
+    return nullptr;
+  }
+
+  void *allocation =
+      _swift_task_alloc_specific(task, sizeof(class TaskCancellationScopeRecord));
+  auto record = ::new (allocation) TaskCancellationScopeRecord(task);
+  SWIFT_TASK_DEBUG_LOG("[TaskCancellationScope] Create scope record:%p for task:%p",
+                       record, task);
+
+  // The scope inherits the cancellation that the code creating it observes,
+  // i.e. the cancellation of the enclosing scope or of the task. Checking this
+  // when adding the record makes sure that a concurrent cancellation either
+  // reaches the new record or is observed here.
+  addStatusRecordObservingCancellation(
+      task, record,
+      [&](std::optional<size_t> reason, ActiveTaskStatus &newStatus) {
+        if (reason)
+          record->cancel(*reason);
+        // Set the "has cancellation scope" flag so
+        // `getObservedCancellationReason` can bail out without walking the
+        // record chain when there are no scopes installed.
+        // Remember if this is the outermost scope, so that the matching pop can
+        // clear the flag again without walking the chain.
+        record->setIsOutermostScope(!newStatus.hasTaskCancellationScope());
+        newStatus = newStatus.withTaskCancellationScope();
+        return true; // always add the record
+      });
+
+  return record;
+}
+
+SWIFT_CC(swift)
+static void
+swift_task_popCancellationScopeImpl(TaskCancellationScopeRecord *record) {
+  auto task = swift_task_getCurrent();
+  if (!task || !record)
+    return;
+
+  SWIFT_TASK_DEBUG_LOG("[TaskCancellationScope] Remove scope record:%p from task:%p",
+                       record, task);
+
+  // If we're removing the outermost scope, clear the "has cancellation scope"
+  // flag, since no other scope remains.
+  bool clearHasScopeFlag = record->isOutermostScope();
+  removeStatusRecord(
+      task, record,
+      [&](ActiveTaskStatus oldStatus, ActiveTaskStatus &newStatus) {
+        if (clearHasScopeFlag) {
+          assert(oldStatus.hasTaskCancellationScope());
+          newStatus = newStatus.withoutTaskCancellationScope();
+        }
+      });
+
+  swift_task_dealloc(record);
+}
+
+// ==== Cancellation Shields --------------------------------------------------
+
+bool AsyncTask::cancellationShieldPush() {
+  // Always install a fresh shield record. The record's position in the
+  // LIFO records order is what the cancellation of the task and of its scopes
+  // consults, so nested and interleaved shields (e.g.
+  // `scope { shield { scope { shield { ... } } } }`) must each get their own
+  // record even when an outer shield's bit is already set. The
+  // `HasActiveTaskCancellationShield` bit remains a fast-path signal for "any
+  // shield present" and is only cleared once the outermost shield record has
+  // popped (see `cancellationShieldPop`).
+  void *allocation =
+      _swift_task_alloc_specific(this, sizeof(class TaskCancellationShieldRecord));
+  auto record = ::new (allocation) TaskCancellationShieldRecord();
+  SWIFT_TASK_DEBUG_LOG("[TaskCancellationShield] Create shield record:%p for task:%p",
+                       record, this);
+
+  addStatusRecord(
+      this, record,
+      [&](ActiveTaskStatus oldStatus, ActiveTaskStatus &newStatus) {
+        record->setIsOutermostShield(!oldStatus.hasCancellationShield());
+        newStatus = newStatus.withCancellationShield();
+        return true; // always add the record
+      });
+
+  return true;
+}
+
+void AsyncTask::cancellationShieldPop() {
+  // Everything inside of the shield ended before the shield, so the shield is
+  // the innermost record. Only the task itself adds records while it runs, so
+  // we can read it without the lock.
+  auto status = _private()._status().load(std::memory_order_relaxed);
+  auto record =
+      cast<TaskCancellationShieldRecord>(status.getInnermostRecord());
+
+  // If we're removing the outermost shield, clear the
+  // `HasActiveTaskCancellationShield` bit, since no other shield remains.
+  bool clearShieldFlag = record->isOutermostShield();
+  removeStatusRecord(
+      this, record, status,
+      [&](ActiveTaskStatus oldStatus, ActiveTaskStatus &newStatus) {
+        if (clearShieldFlag) {
+          assert(oldStatus.hasCancellationShield());
+          newStatus = newStatus.withoutCancellationShield();
+        }
+      });
+
+  swift_task_dealloc(record);
+}
+
+
+static void cancelRecordsLocked(ActiveTaskStatus status,
+                                TaskStatusRecord *end, size_t reason);
+
+SWIFT_CC(swift)
+static void
+swift_task_cancelCancellationScopeImpl(
+    TaskCancellationScopeRecord *record, size_t flags) {
+  // Cancelling a scope doesn't cancel the task itself. It cancels everything
+  // inside of the scope, the same as cancelling a task cancels everything
+  // inside of the task.
+  //
+  // Callable from any thread/task context, so we use the record's stored
+  // `OwningTask` pointer rather than `swift_task_getCurrent()`.
+  if (!record)
+    return;
+
+  // The low 3 bits of `flags` carry `CancellationError.Reason`'s raw value;
+  // the remaining bits are reserved for future evolution and ignored here.
+  size_t reason = flags & 0b111;
+
+  auto task = record->getOwningTask();
+  if (!task)
+    return;
+
+  // A scope is only cancelled once. We cancel it and everything inside of it
+  // while holding the lock, so that a concurrent cancellation of the same
+  // scope can't cancel the things inside of it with a different reason.
+  //
+  // The chain is push-ordered (innermost first); stop when we hit the scope
+  // itself.
+  withStatusRecordLock(task, [&](ActiveTaskStatus status) {
+    if (!record->cancel(reason))
+      return;
+    cancelRecordsLocked(status, /*end=*/record, reason);
+  });
+}
+
+SWIFT_CC(swift)
+static bool
+swift_task_cancellationScopeIsCancelledImpl(TaskCancellationScopeRecord *record) {
+  // Read the record's own atomic flag directly. Safe from any thread.
+  if (!record)
+    return false;
+  return record->isCancelled();
+}
+
+std::optional<size_t>
+swift::getObservedCancellationReason(ActiveTaskStatus status) {
+  if (status.hasTaskCancellationScope()) {
+    assert(status.isStatusRecordLocked());
+    for (auto record : status.records()) {
+      switch (record->getKind()) {
+      case TaskStatusRecordKind::CancellationShield:
+        return std::nullopt;
+      case TaskStatusRecordKind::TaskCancellationScope: {
+        // The nearest scope decides, even if it isn't cancelled yet. A
+        // cancellation of the task reaches the code inside the scope only once
+        // it reached the scope.
+        auto scope = cast<TaskCancellationScopeRecord>(record);
+        if (scope->isCancelled())
+          return scope->getReason();
+        return std::nullopt;
+      }
+      default:
+        break;
+      }
+    }
+  }
+  if (status.isTaskCancelled() && !status.hasCancellationShield())
+    return status.getCancellationReason();
+  return std::nullopt;
+}
+
+std::optional<size_t> swift::getObservedCancellationReason(AsyncTask *task) {
+  assert(task == swift_task_getCurrent());
+  auto status = task->_private()._status().load(std::memory_order_relaxed);
+  if (!status.hasTaskCancellationScope())
+    return getObservedCancellationReason(status);
+
+  std::optional<size_t> reason;
+  ::withStatusRecordLock(task, [&](ActiveTaskStatus lockedStatus) {
+    reason = getObservedCancellationReason(lockedStatus);
+  });
+  return reason;
+}
+
+bool swift::addStatusRecordObservingCancellation(
+    AsyncTask *task, TaskStatusRecord *record,
+    llvm::function_ref<bool(std::optional<size_t>, ActiveTaskStatus &)>
+        testAddRecord) {
+  auto shouldAddRecord = [&](ActiveTaskStatus oldStatus,
+                             ActiveTaskStatus &newStatus) {
+    return testAddRecord(getObservedCancellationReason(oldStatus), newStatus);
+  };
+
+  // The cancellation of a scope doesn't change the status of the task. So if
+  // the task has a scope, we have to take the lock to avoid a concurrent
+  // cancellation of the scope racing with adding the record. Only the task
+  // itself pushes scopes, so the "has cancellation scope" flag can't change
+  // concurrently.
+  auto status = task->_private()._status().load(std::memory_order_relaxed);
+  if (status.hasTaskCancellationScope())
+    return addStatusRecordWithLock(task, record, status, shouldAddRecord);
+  return addStatusRecord(task, record, status, shouldAddRecord);
+}
+
 // Since the header would have incomplete declarations, we instead instantiate a concrete version of the function here
 template SWIFT_CC(swift)
 CancellationNotificationStatusRecord* swift::popStatusRecordOfType<CancellationNotificationStatusRecord>(AsyncTask *);
@@ -589,8 +1184,8 @@ void AsyncTask::pushInitialTaskExecutorPreference(
       ::new (allocation) TaskExecutorPreferenceStatusRecord(
           preferredExecutor, /*ownsExecutor=*/owned);
   SWIFT_TASK_DEBUG_LOG("[InitialTaskExecutorPreference] Create a task "
-                       "preference record %p for task:%p",
-                       record, this);
+                       "preference record:%p taskExecutor:%p for task:%p",
+                       record, preferredExecutor.getIdentity(), this);
 
   addStatusRecord(this, record,
                   [&](ActiveTaskStatus oldStatus, ActiveTaskStatus &newStatus) {
@@ -643,18 +1238,49 @@ void AsyncTask::dropInitialTaskExecutorPreferenceRecord() {
 /************************** TASK NAMING ***************************************/
 /******************************************************************************/
 
-void AsyncTask::pushInitialTaskName(const char* _taskName) {
+#if SWIFT_CONCURRENCY_EMBEDDED
+// Disabling optimizations on this function prevents LLVM from translating it
+// into a strlen() call.
+__attribute__((noinline, optnone))
+static size_t swift_strlen(const char *text) {
+  size_t count = 0;
+  for (auto p = text; *p != 0; ++p) {
+    ++count;
+  }
+  return count;
+}
+
+static void swift_strcpy(char *dst, const char *src) {
+  while (*src != 0) {
+    *dst++ = *src++;
+  }
+  *dst = 0;
+}
+
+#else
+static size_t swift_strlen(const char *text) {
+  return strlen(text);
+}
+#endif
+
+void AsyncTask::initializeTaskName(const char *_taskName) {
   assert(_taskName && "Task name must not be null!");
-  assert(hasInitialTaskNameRecord() && "Attempted pushing name but task has no initial task name flag!");
+  assert(hasTaskName() &&
+         "Attempted to initialize the task name fragment but the task has no "
+         "initial task name flag!");
 
-  void *allocation = _swift_task_alloc_specific(
-      this, sizeof(class TaskNameStatusRecord));
-
-  // TODO: Copy the string maybe into the same allocation at an offset or retain the swift string?
-  auto taskNameLen = strlen(_taskName);
-  char* taskNameCopy = reinterpret_cast<char*>(
-      _swift_task_alloc_specific(this, taskNameLen + 1/*null terminator*/));
-#if defined(_WIN32)
+  // The name fragment is tail-allocated on the task, but the actual name string
+  // we allocate on the task local allocator;
+  //
+  // The task name string therefore must respect stack discipline and must be
+  // the first allocation made on the task-local allocator, as it will be the
+  // last thing we destroy.
+  auto taskNameLen = swift_strlen(_taskName);
+  char *taskNameCopy = reinterpret_cast<char *>(
+      _swift_task_alloc_specific(this, taskNameLen + 1 /*null terminator*/));
+#if SWIFT_CONCURRENCY_EMBEDDED
+  swift_strcpy(taskNameCopy, _taskName);
+#elif defined(_WIN32)
   static_cast<void>(strncpy_s(taskNameCopy, taskNameLen + 1,
                               _taskName, _TRUNCATE));
 #else
@@ -662,58 +1288,19 @@ void AsyncTask::pushInitialTaskName(const char* _taskName) {
   taskNameCopy[taskNameLen] = '\0'; // make sure we null-terminate
 #endif
 
-  auto record =
-      ::new (allocation) TaskNameStatusRecord(taskNameCopy);
-  SWIFT_TASK_DEBUG_LOG("[TaskName] Create initial task name record %p "
-                       "for task:%p, name:%s", record, this, taskNameCopy);
-
-  addStatusRecord(this, record,
-                  [&](ActiveTaskStatus oldStatus, ActiveTaskStatus &newStatus) {
-                    return true; // always add the record
-                  });
-}
-
-void AsyncTask::dropInitialTaskNameRecord() {
-  if (!hasInitialTaskNameRecord()) {
-    return;
-  }
-
-  SWIFT_TASK_DEBUG_LOG("[TaskName] Drop initial task name record for task:%p", this);
-  TaskNameStatusRecord *record =
-      popStatusRecordOfType<TaskNameStatusRecord>(this);
-  assert(record &&
-         "hasInitialTaskNameRecord is true but we did not find a name record");
-  // Since we first allocated the record, and then the string copy, deallocate
-  // in LIFO order.
-  char *name = const_cast<char *>(record->getName());
-  _swift_task_dealloc_specific(this, name);
-  _swift_task_dealloc_specific(this, record);
+  nameFragment()->setName(taskNameCopy, taskNameLen);
+  SWIFT_TASK_DEBUG_LOG("[TaskName] Initialize name slot for task:%p, name:%s",
+                       this, taskNameCopy);
 }
 
 const char*
 AsyncTask::getTaskName() {
-  // We first check the executor preference status flag, in order to avoid
-  // having to scan through the records of the task checking if there was
-  // such record.
-  //
-  // This is an optimization in order to make the enqueue/run
-  // path of a task avoid excessive work if a task had many records.
-  if (!hasInitialTaskNameRecord()) {
+  if (!hasTaskName())
     return nullptr;
-  }
 
-  const char *data = nullptr;
-  withStatusRecordLock(this, [&](ActiveTaskStatus status) {
-    for (auto record : status.records()) {
-      if (record->getKind() == TaskStatusRecordKind::TaskName) {
-        auto nameRecord = cast<TaskNameStatusRecord>(record);
-        data = nameRecord->getName();
-        return;
-      }
-    }
-  });
-
-  return data;
+  // Reads are trivial, no locking or record walks are involved;
+  // Just get the name fragment and pointed at name string.
+  return nameFragment()->getName();
 }
 
 /**************************************************************************/
@@ -723,28 +1310,26 @@ AsyncTask::getTaskName() {
 // ==== Child tasks ------------------------------------------------------------
 
 /// Called in the path of linking a child into a parent/group synchronously with
-/// the parent task.
-//
-/// When called to link a child into a parent directly, this does not hold the
-/// parent's task status record lock. When called to link a child into a task
-/// group, this holds the parent's task status record lock.
+/// the parent task. The caller makes sure that computing `cancellationReason`
+/// and linking the child is atomic with the cancellation of the parent.
 SWIFT_CC(swift)
-void swift::updateNewChildWithParentAndGroupState(AsyncTask *child,
-                                                  ActiveTaskStatus parentStatus,
-                                                  TaskGroup *group) {
+void swift::updateNewChildWithParentState(
+    AsyncTask *child, ActiveTaskStatus parentStatus,
+    std::optional<size_t> cancellationReason) {
   // We can take the fast path of just modifying the ActiveTaskStatus in the
-  // child task since we know that it won't have any task status records and
-  // cannot be accessed by anyone else since it hasn't been linked in yet.
+  // child task since we know it cannot be accessed by anyone else yet -- it
+  // hasn't been linked in. There should be no status records yet: the task
+  // name now lives in a tail-allocated `NameFragment`, not on the chain.
   // Avoids the extra logic in `swift_task_cancel` and `swift_task_escalate`
   auto oldChildTaskStatus =
       child->_private()._status().load(std::memory_order_relaxed);
-  assert(oldChildTaskStatus.getInnermostRecord() == NULL);
+  assert(oldChildTaskStatus.getInnermostRecord() == NULL &&
+         "child task should have no records yet");
 
   auto newChildTaskStatus = oldChildTaskStatus;
 
-  if (parentStatus.isCancelled() || (group && group->isCancelled())) {
-    newChildTaskStatus = newChildTaskStatus.withCancelled();
-  }
+  if (cancellationReason)
+    newChildTaskStatus = newChildTaskStatus.withCancelled(*cancellationReason);
 
   // Propagate max priority of parent to child task's active status
   JobPriority pri = parentStatus.getStoredPriority();
@@ -769,15 +1354,15 @@ static void swift_taskGroup_attachChildImpl(TaskGroup *group,
   withStatusRecordLock(parent, [&](ActiveTaskStatus parentStatus) {
     group->addChildTask(child);
 
-    // After getting parent's status record lock, do some soundness checks to
-    // see if parent task or group has state changes that need to be
-    // propagated to the child.
-    //
-    // This is the same logic that we would do if we were adding a child
-    // task status record - see also asyncLet_addImpl. Since we attach a
-    // child task to a TaskGroupRecord instead, we synchronize on the
-    // parent's task status and then update the child.
-    updateNewChildWithParentAndGroupState(child, parentStatus, group);
+    // A child task belongs to its task group, no matter where it is added to
+    // the group. So it starts out cancelled if the group is cancelled. The
+    // cancellation of the task or of a scope reaches the child through the
+    // group. We hold the lock of the parent, so a concurrent cancellation
+    // either already cancelled the group or reaches the new child.
+    std::optional<size_t> cancellationReason;
+    if (group->isCancelled())
+      cancellationReason = group->getCancellationReason();
+    updateNewChildWithParentState(child, parentStatus, cancellationReason);
   });
 }
 
@@ -788,39 +1373,39 @@ void swift::_swift_taskGroup_detachChild(TaskGroup *group,
   // though, just that it's not concurrently running.
   auto parent = child->childFragment()->getParent();
 
-  withStatusRecordLock(parent, [&](ActiveTaskStatus unused) {
-    group->removeChildTask(child);
-  });
+  ::withStatusRecordLock(
+      parent, [&](ActiveTaskStatus unused) { group->removeChildTask(child); });
 }
 
 /// Cancel the task group and all the child tasks that belong to `group`.
 ///
 /// The caller must guarantee that this is called while holding the owning
 /// task's status record lock.
-void swift::_swift_taskGroup_cancel(TaskGroup *group) {
-  (void) group->statusCancel();
+void swift::_swift_taskGroup_cancel(TaskGroup *group, size_t reason) {
+  (void) group->statusCancel(reason);
 
   // Because only the owning task of the task group can modify the
   // child list of a task group status record, and it can only do so
   // while holding the owning task's status record lock, we do not need
   // any additional synchronization within this function.
   for (auto childTask : group->getTaskRecord()->children())
-    swift_task_cancel(childTask);
+    swift_task_cancelWithFlags(childTask, reason);
 }
 
 /// Cancel the task group and all the child tasks that belong to `group`.
 ///
 /// The caller must guarantee that this is called from the owning task.
 void swift::_swift_taskGroup_cancel_unlocked(TaskGroup *group,
-                                                        AsyncTask *owningTask) {
+                                             AsyncTask *owningTask,
+                                             size_t reason) {
   // Early out. If there are no children, there's nothing to do. We can safely
   // check this without locking, since this can only be concurrently mutated
   // from a child task. If there are no children then no more can be added.
   if (!group->getTaskRecord()->getFirstChild())
     return;
 
-  withStatusRecordLock(owningTask, [&group](ActiveTaskStatus status) {
-    _swift_taskGroup_cancel(group);
+  ::withStatusRecordLock(owningTask, [&group, reason](ActiveTaskStatus status) {
+    _swift_taskGroup_cancel(group, reason);
   });
 }
 
@@ -828,31 +1413,64 @@ void swift::_swift_taskGroup_cancel_unlocked(TaskGroup *group,
 /****************************** CANCELLATION ******************************/
 /**************************************************************************/
 
-/// Perform any cancellation actions required by the given record.
-static void performCancellationAction(TaskStatusRecord *record) {
+/// Calls `fn` for every record in `status` that comes before `end` and that is
+/// not inside a cancellation shield. Pass `nullptr` for `end` to visit the
+/// whole chain.
+///
+/// A cancellation shield prevents the cancellation of everything outside of it
+/// from reaching everything inside of it. Since the chain is innermost first,
+/// the records inside a shield are the records before the outermost shield.
+/// The caller must hold the status record lock.
+template <typename Fn>
+static void forEachRecordOutsideShieldsLocked(ActiveTaskStatus status,
+                                              TaskStatusRecord *end, Fn &&fn) {
+  assert(status.isStatusRecordLocked());
+  TaskStatusRecord *outermostShield = nullptr;
+  for (auto cur : status.records()) {
+    if (cur == end)
+      break;
+    if (cur->getKind() == TaskStatusRecordKind::CancellationShield)
+      outermostShield = cur;
+  }
+
+  bool shielded = outermostShield != nullptr;
+  for (auto cur : status.records()) {
+    if (cur == end)
+      break;
+    if (cur == outermostShield) {
+      shielded = false;
+      continue;
+    }
+    if (!shielded)
+      fn(cur);
+  }
+}
+
+/// Perform any cancellation actions required by the given record. The
+/// `reason` is threaded through so child tasks inherit the parent's
+/// cancellation reason.
+static void performCancellationAction(TaskStatusRecord *record, size_t reason) {
   switch (record->getKind()) {
   // Child tasks need to be recursively cancelled.
   case TaskStatusRecordKind::ChildTask: {
     auto childRecord = cast<ChildTaskStatusRecord>(record);
     for (AsyncTask *child: childRecord->children())
-      swift_task_cancel(child);
+      swift_task_cancelWithFlags(child, reason);
     return;
   }
 
-  // Task groups need their children to be cancelled.  Note that we do
-  // not want to formally cancel the task group itself; that property is
-  // under the synchronous control of the task that owns the group.
+  // Task groups need their children to be cancelled. This also cancels the
+  // group itself, so that child tasks added later start out cancelled.
   case TaskStatusRecordKind::TaskGroup: {
     auto groupRecord = cast<TaskGroupTaskStatusRecord>(record);
-    _swift_taskGroup_cancel(groupRecord->getGroup());
+    _swift_taskGroup_cancel(groupRecord->getGroup(), reason);
     return;
   }
 
   // Cancellation notifications need to be called.
   case TaskStatusRecordKind::CancellationNotification: {
-    auto notification =
-      cast<CancellationNotificationStatusRecord>(record);
-    notification->run();
+    auto notification = cast<CancellationNotificationStatusRecord>(record);
+    notification->run(reason);
     return;
   }
 
@@ -868,8 +1486,17 @@ static void performCancellationAction(TaskStatusRecord *record) {
   case TaskStatusRecordKind::TaskExecutorPreference:
     break;
 
-  // Cancellation has no impact on task names.
-  case TaskStatusRecordKind::TaskName:
+  // Deadline records themselves take no cancellation action.
+  case TaskStatusRecordKind::Deadline:
+    break;
+
+  // Scopes are cancelled before all other records, see `cancelRecordsLocked`.
+  case TaskStatusRecordKind::TaskCancellationScope:
+    break;
+
+  // Shield records take no cancellation action. The walk skips the records
+  // inside of a shield.
+  case TaskStatusRecordKind::CancellationShield:
     break;
 
   // This should never be found, but the compiler complains if we don't check.
@@ -881,19 +1508,74 @@ static void performCancellationAction(TaskStatusRecord *record) {
   // FIXME: allow dynamic extension/correction?
 }
 
+/// Returns the reason of the nearest scope around `record` that comes before
+/// `end`, or `reason` if there is none. The scopes must already be cancelled.
+static size_t getReasonOfNearestScope(TaskStatusRecord *record,
+                                      TaskStatusRecord *end, size_t reason) {
+  for (auto cur = record->getParent(); cur && cur != end;
+       cur = cur->getParent()) {
+    if (auto scope = dyn_cast<TaskCancellationScopeRecord>(cur))
+      return scope->getReason();
+  }
+  return reason;
+}
+
+/// Cancels everything in `status` that comes before `end`, except for the
+/// records inside a cancellation shield. Pass `nullptr` for `end` to cancel
+/// all records. The caller must hold the status record lock.
+///
+/// This is the same for cancelling a task and cancelling a scope, since a
+/// scope behaves like an inline child task.
+static void cancelRecordsLocked(ActiveTaskStatus status,
+                                TaskStatusRecord *end, size_t reason) {
+  // The cancellation must reach a scope before the things inside of it.
+  // Otherwise a cancellation handler inside of the scope could cancel the scope
+  // with a different reason before we reach it. So we cancel the scopes first,
+  // before we run any cancellation handler.
+  forEachRecordOutsideShieldsLocked(status, end, [&](TaskStatusRecord *cur) {
+    if (auto scope = dyn_cast<TaskCancellationScopeRecord>(cur))
+      scope->cancel(reason);
+  });
+
+  // The first cancellation that reached a scope decides the reason of
+  // everything inside of it. A cancellation handler might cancel an outer scope
+  // while we walk, which then reaches the things inside of the scopes that we
+  // cancelled above.
+  forEachRecordOutsideShieldsLocked(status, end, [&](TaskStatusRecord *cur) {
+    if (isa<TaskCancellationScopeRecord>(cur))
+      return;
+    performCancellationAction(cur,
+                              getReasonOfNearestScope(cur, end, reason));
+  });
+}
+
 SWIFT_CC(swift)
 static void swift_task_cancelImpl(AsyncTask *task) {
-  SWIFT_TASK_DEBUG_LOG("cancel task = %p", task);
+  swift_task_cancelWithFlags(task, /*unspecified=*/0);
+}
+
+SWIFT_CC(swift)
+static void swift_task_cancelWithFlagsImpl(AsyncTask *task, size_t flags) {
+  // The low 3 bits of `flags` carry `CancellationError.Reason`'s raw value;
+  // the remaining bits are reserved for future evolution and ignored here.
+  size_t reason = flags & 0b111;
+  SWIFT_TASK_DEBUG_LOG("cancel task = %p (flags=%zu, reason=%zu)", task, flags,
+                       reason);
 
   auto oldStatus = task->_private()._status().load(std::memory_order_relaxed);
   auto newStatus = oldStatus;
   while (true) {
-    if (oldStatus.isCancelled()) {
+    // Are we already cancelled? A task is only cancelled once, even if a
+    // cancellation shield is active. Otherwise a second cancellation would
+    // change the reason of the first one.
+    if (oldStatus.isTaskCancelled()) {
       return;
     }
 
-    // Set cancelled bit even if oldStatus.isStatusRecordLocked()
-    newStatus = oldStatus.withCancelled();
+    // Set cancelled bit and reason bit atomically (first cancel wins on
+    // reason). Also handle the case where the status record lock is held -
+    // the flag is set regardless.
+    newStatus = oldStatus.withCancelled(reason);
 
     // consume here pairs with the release in addStatusRecord.
     if (task->_private()._status().compare_exchange_weak(oldStatus, newStatus,
@@ -904,20 +1586,14 @@ static void swift_task_cancelImpl(AsyncTask *task) {
     }
   }
 
-  newStatus.traceStatusChanged(task, false);
+  newStatus.traceStatusChanged(task, oldStatus, false);
   if (newStatus.getInnermostRecord() == nullptr) {
-     // No records, nothing to propagate
-     return;
+    // No records, nothing to propagate
+    return;
   }
 
   withStatusRecordLock(task, newStatus, [&](ActiveTaskStatus status) {
-    for (auto cur : status.records()) {
-      // Some of the cancellation actions can cause us to recursively
-      // modify this list that is being iterated. However, cancellation is
-      // happening from outside of the task so we know that no new records will
-      // be added since that's only possible while on task.
-      performCancellationAction(cur);
-    }
+    cancelRecordsLocked(status, /*end=*/nullptr, reason);
   });
 }
 
@@ -926,7 +1602,7 @@ static void swift_task_cancelImpl(AsyncTask *task) {
 /**************************************************************************/
 
 /// Perform any escalation actions required by the given record.
-static void performEscalationAction(TaskStatusRecord *record,
+static void performEscalationAction(AsyncTask *task, TaskStatusRecord *record,
                                     JobPriority oldPriority,
                                     JobPriority newPriority) {
   switch (record->getKind()) {
@@ -958,7 +1634,7 @@ static void performEscalationAction(TaskStatusRecord *record,
     auto dependencyRecord = cast<TaskDependencyStatusRecord>(record);
     SWIFT_TASK_DEBUG_LOG("[Dependency] Escalating a task dependency record %p from %#x to %#x",
                     record, oldPriority, newPriority);
-    dependencyRecord->performEscalationAction(oldPriority, newPriority);
+    dependencyRecord->performEscalationAction(task, oldPriority, newPriority);
     return;
   }
 
@@ -968,8 +1644,14 @@ static void performEscalationAction(TaskStatusRecord *record,
   /// Executor preference we can ignore.
   case TaskStatusRecordKind::TaskExecutorPreference:
     return;
-  /// Task names don't matter to priority escalation.
-  case TaskStatusRecordKind::TaskName:
+  // Deadline records do not participate in priority escalation.
+  case TaskStatusRecordKind::Deadline:
+    return;
+  // Cancellation scopes do not participate in priority escalation.
+  case TaskStatusRecordKind::TaskCancellationScope:
+    return;
+  // Cancellation shields do not participate in priority escalation.
+  case TaskStatusRecordKind::CancellationShield:
     return;
   // This should never be found, but the compiler complains if we don't check.
   case TaskStatusRecordKind::First_Reserved:
@@ -980,35 +1662,48 @@ static void performEscalationAction(TaskStatusRecord *record,
   // FIXME: allow dynamic extension/correction?
 }
 
-SWIFT_CC(swift)
-JobPriority
-static swift_task_escalateImpl(AsyncTask *task, JobPriority newPriority) {
-  SWIFT_TASK_DEBUG_LOG("Escalating %p to %#zx priority", task, newPriority);
-  auto oldStatus = task->_private()._status().load(std::memory_order_relaxed);
-  auto oldPriority = oldStatus.getStoredPriority();
-  auto newStatus = oldStatus;
+namespace {
+enum class EscalateStatusResult {
+  Escalated,
+  NothingToDo,
+  HasRecords,
+};
+} // end anonymous namespace
 
+/// Raise the priority stored in the task's status to `newPriority`. On return,
+/// `oldStatus` is the status that was replaced (or that made escalation
+/// unnecessary) and `newStatus` is the status now stored.
+///
+/// With `lockFreeOnly`, give up when the task has status records, because
+/// the caller must hold the status record lock to escalate it.
+static EscalateStatusResult escalateStatus(AsyncTask *task,
+                                           ActiveTaskStatus &oldStatus,
+                                           ActiveTaskStatus &newStatus,
+                                           JobPriority newPriority,
+                                           bool lockFreeOnly) {
   while (true) {
-    // Ensure oldPriority is up to date if we retry the compare_exchange.
-    oldPriority = oldStatus.getStoredPriority();
+    auto oldPriority = oldStatus.getStoredPriority();
 
     // Fast path: check that the stored priority is already at least
     // as high as the desired priority.
     if (oldPriority >= newPriority) {
       SWIFT_TASK_DEBUG_LOG("Task is already at %#zx priority", oldPriority);
-      return oldPriority;
+      return EscalateStatusResult::NothingToDo;
     }
 
-    if (oldStatus.isRunning() || oldStatus.isEnqueued()) {
+    if (lockFreeOnly && oldStatus.getInnermostRecord() != nullptr)
+      return EscalateStatusResult::HasRecords;
+
+    if (oldStatus.isRunning()) {
       // Regardless of whether status record is locked or not, update the
       // priority and RO bit on the task status
       newStatus = oldStatus.withEscalatedPriority(newPriority);
     } else if (oldStatus.isComplete()) {
       // We raced with concurrent completion, nothing to escalate
       SWIFT_TASK_DEBUG_LOG("Escalated a task %p which had completed, do nothing", task);
-      return oldStatus.getStoredPriority();
+      return EscalateStatusResult::NothingToDo;
     } else {
-      // Task is suspended.
+      // Task is suspended or enqueued.
       newStatus = oldStatus.withNewPriority(newPriority);
     }
 
@@ -1017,10 +1712,14 @@ static swift_task_escalateImpl(AsyncTask *task, JobPriority newPriority) {
             /* success */ SWIFT_MEMORY_ORDER_CONSUME,
             /* failure */ std::memory_order_relaxed)) {
       _swift_tsan_consume(task);
-      break;
+      return EscalateStatusResult::Escalated;
     }
   }
+}
 
+static void overrideRunningTask(AsyncTask *task, ActiveTaskStatus newStatus,
+                                JobPriority oldPriority,
+                                JobPriority newPriority) {
   if (newStatus.isRunning()) {
 #if SWIFT_CONCURRENCY_ENABLE_PRIORITY_ESCALATION
     // The task is running, escalate the thread that is running it.
@@ -1036,41 +1735,77 @@ static swift_task_escalateImpl(AsyncTask *task, JobPriority newPriority) {
     swift_dispatch_lock_override_start_with_debounce(
         executionLock, newStatus.currentExecutionLockOwner(), (qos_class_t) newPriority);
 #endif
-  } else if (newStatus.isEnqueued()) {
-    //  Task is not running, it's enqueued somewhere waiting to be run
+  } else {
+    //  Task is not running, it's either enqueued waiting to run or suspended
     //
-    // TODO (rokhinip): Add a stealer to escalate the thread request for
-    //  the task. Still mark the task has having been escalated so that the
-    //  thread will self override when it starts draining the task
-    //
-    // TODO (rokhinip): Add a signpost to flag that this is a potential
-    //  priority inversion
-    SWIFT_TASK_DEBUG_LOG("[Override] Escalating %p which is enqueued", task);
-
+    // When tasks are enqueued on any executor, they will have an
+    // EnqueuedOnExecutor TaskDependencyStatusRecord which will have
+    // performEscalationAction called on it. This will call
+    // swift_executor_escalate which will enqueue a stealer if needed.
+    SWIFT_TASK_DEBUG_LOG("[Override] Escalating %p which isn't running", task);
   }
+}
 
-  if (newStatus.getInnermostRecord() == NULL) {
+SWIFT_CC(swift)
+JobPriority
+static swift_task_escalateImpl(AsyncTask *task, JobPriority newPriority) {
+  SWIFT_TASK_DEBUG_LOG("Escalating %p to %#zx priority", task, newPriority);
+  auto oldStatus = task->_private()._status().load(std::memory_order_relaxed);
+  auto newStatus = oldStatus;
+
+  switch (escalateStatus(task, oldStatus, newStatus, newPriority,
+                         /*lockFreeOnly=*/true)) {
+  case EscalateStatusResult::NothingToDo:
+    return oldStatus.getStoredPriority();
+  case EscalateStatusResult::Escalated:
+    overrideRunningTask(task, newStatus, oldStatus.getStoredPriority(),
+                        newPriority);
     return newStatus.getStoredPriority();
+  case EscalateStatusResult::HasRecords:
+    break;
   }
 
-  SWIFT_TASK_DEBUG_LOG("[Override] Escalating %p which is suspended from %#x to %#x",
-                       task, oldPriority, newPriority);
-  // We must have at least one record - the task dependency one.
-  assert(newStatus.getInnermostRecord() != NULL);
+  // The task has status records. Raise the priority while holding the status
+  // record lock, so the records notified are exactly the ones present when the
+  // priority changed. Otherwise the task can see the new priority and add a
+  // record that is then notified of an escalation that predates it, or remove
+  // one before it hears about an escalation within its scope.
+  JobPriority result;
+  withStatusRecordLock(task, oldStatus, [&](ActiveTaskStatus status) {
+    oldStatus = status;
+    if (escalateStatus(task, oldStatus, newStatus, newPriority,
+                       /*lockFreeOnly=*/false) !=
+        EscalateStatusResult::Escalated) {
+      result = oldStatus.getStoredPriority();
+      return;
+    }
 
-  withStatusRecordLock(task, newStatus, [&](ActiveTaskStatus status) {
+    auto oldPriority = oldStatus.getStoredPriority();
+    overrideRunningTask(task, newStatus, oldPriority, newPriority);
+
+    SWIFT_TASK_DEBUG_LOG(
+        "[Override] Escalating %p which has status records from %#x to %#x",
+        task, oldPriority, newPriority);
+
+    // Notify with the priority as of taking the lock rather than the one we
+    // escalated to, so that the last notification a record receives always
+    // carries the task's current priority.
+    auto notifiedPriority =
+        std::max(newPriority, newStatus.getStoredPriority());
+
     // We know that none of the escalation actions will recursively
     // modify the task status record list by adding or removing task records
-    for (auto cur: status.records()) {
-      performEscalationAction(cur, oldPriority, newPriority);
+    for (auto cur: newStatus.records()) {
+      performEscalationAction(task, cur, oldPriority, notifiedPriority);
     }
+    result = newStatus.getStoredPriority();
   });
 
-  return newStatus.getStoredPriority();
+  return result;
 }
 
 void TaskDependencyStatusRecord::performEscalationAction(
-    JobPriority oldPriority, JobPriority newPriority) {
+    AsyncTask *task, JobPriority oldPriority, JobPriority newPriority) {
   switch (this->DependencyKind) {
     case WaitingOnTask:
       SWIFT_TASK_DEBUG_LOG("[Dependency] Escalate dependent task %p noted in %p record",
@@ -1092,11 +1827,23 @@ void TaskDependencyStatusRecord::performEscalationAction(
         this->DependentOn.TaskGroup, this);
       break;
     case EnqueuedOnExecutor:
-      SWIFT_TASK_DEBUG_LOG("[Dependency] Escalate dependent executor %p noted in %p record from %#x to %#x",
-        this->DependentOn.Executor, this, oldPriority, newPriority);
-      swift_executor_escalate(this->DependentOn.Executor, this->WaitingTask, newPriority);
+      SWIFT_TASK_DEBUG_LOG("[Dependency] Escalate dependent executor %p noted "
+                           "in %p record from %#x to %#x",
+                           (void *)this->DependentOn.Executor.getIdentity(),
+                           (void *)this, oldPriority, newPriority);
+      swift_executor_escalate(this->DependentOn.Executor, task, newPriority);
       break;
   }
+}
+
+AsyncTask *TaskDependencyStatusRecord::getNextWaitingTask() {
+  assert(this->DependencyKind == WaitingOnTask);
+  return this->NextWaitingTask;
+}
+
+void TaskDependencyStatusRecord::setNextWaitingTask(AsyncTask *task) {
+  assert(this->DependencyKind == WaitingOnTask);
+  this->NextWaitingTask = task;
 }
 
 #define OVERRIDE_TASK_STATUS COMPATIBILITY_OVERRIDE

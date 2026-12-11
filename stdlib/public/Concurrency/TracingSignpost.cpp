@@ -14,21 +14,26 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if SWIFT_STDLIB_CONCURRENCY_TRACING
+#if SWIFT_STDLIB_TRACING
 
 #include "TracingSignpost.h"
+#include "swift/Runtime/EnvironmentVariables.h"
 #include <stdio.h>
 
 #define SWIFT_LOG_CONCURRENCY_SUBSYSTEM "com.apple.swift.concurrency"
-#define SWIFT_LOG_ACTOR_CATEGORY "Actor"
+// Signposts that need backtraces from go in Task. Everything else goes in a
+// .Compact category, which is configured to omit backtraces.
 #define SWIFT_LOG_TASK_CATEGORY "Task"
+#define SWIFT_LOG_TASK_COMPACT_CATEGORY "Task.Compact"
+#define SWIFT_LOG_ACTOR_COMPACT_CATEGORY "Actor.Compact"
 
 namespace swift {
 namespace concurrency {
 namespace trace {
 
-os_log_t ActorLog;
 os_log_t TaskLog;
+os_log_t TaskCompactLog;
+os_log_t ActorCompactLog;
 swift::once_t LogsToken;
 bool TracingEnabled;
 
@@ -39,10 +44,16 @@ void setupLogs(void *unused) {
   }
 
   TracingEnabled = true;
-  ActorLog = os_log_create(SWIFT_LOG_CONCURRENCY_SUBSYSTEM,
-                           SWIFT_LOG_ACTOR_CATEGORY);
-  TaskLog = os_log_create(SWIFT_LOG_CONCURRENCY_SUBSYSTEM,
-                          SWIFT_LOG_TASK_CATEGORY);
+
+  const char *subsystem = SWIFT_LOG_CONCURRENCY_SUBSYSTEM;
+  const char *envSubsystem =
+      runtime::environment::concurrencyTracingSubsystem();
+  if (envSubsystem && envSubsystem[0] != '\0')
+    subsystem = envSubsystem;
+
+  TaskLog = os_log_create(subsystem, SWIFT_LOG_TASK_CATEGORY);
+  TaskCompactLog = os_log_create(subsystem, SWIFT_LOG_TASK_COMPACT_CATEGORY);
+  ActorCompactLog = os_log_create(subsystem, SWIFT_LOG_ACTOR_COMPACT_CATEGORY);
 }
 
 } // namespace trace

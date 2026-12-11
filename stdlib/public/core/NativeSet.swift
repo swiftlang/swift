@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -44,6 +44,19 @@ internal struct _NativeSet<Element: Hashable> {
     }
   }
 
+  @export(implementation)
+  @unsafe
+  internal init(_ buffer: UnsafeBufferPointer<Element>) {
+    self.init(capacity: buffer.count)
+    for index in 0..<buffer.count {
+      let element = unsafe buffer[index]
+      let (bucket, found) = find(element)
+      // Keep only the first occurrence of equal elements.
+      guard !found else { continue }
+      unsafe _unsafeInsertNew(element, at: bucket)
+    }
+  }
+
 #if _runtime(_ObjC)
   @inlinable
   internal init(_ cocoa: __owned __CocoaSet) {
@@ -81,7 +94,7 @@ extension _NativeSet { // Primitive fields
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal var bucketCount: Int {
     unsafe _assumeNonNegative(_storage._bucketCount)
@@ -135,7 +148,7 @@ extension _NativeSet { // Low-level unchecked operations
     unsafe (_elements + bucket.offset).initialize(to: element)
   }
 
-  @_alwaysEmitIntoClient @inlinable // Introduced in 5.1
+  @export(implementation) // Introduced in 5.1
   @inline(__always)
   @unsafe
   internal func uncheckedAssign(
@@ -177,7 +190,7 @@ extension _NativeSet { // Low-level lookup operations
       if unsafe uncheckedElement(at: bucket) == element {
         return (bucket, true)
       }
-      unsafe bucket = unsafe hashTable.bucket(wrappedAfter: bucket)
+      bucket = unsafe hashTable.bucket(wrappedAfter: bucket)
     }
     return (bucket, false)
   }
@@ -364,7 +377,7 @@ internal func ELEMENT_TYPE_OF_SET_VIOLATES_HASHABLE_REQUIREMENTS(
   _ elementType: Any.Type
 ) -> Never {
   _assertionFailure(
-    "Fatal error",
+    kind: .fatal(),
     """
     Duplicate elements of type '\(elementType)' were found in a Set.
     This usually means either that the type violates Hashable's requirements, or
@@ -475,7 +488,7 @@ extension _NativeSet { // Insertions
 
   /// Insert an element into uniquely held storage, replacing an existing value
   /// (if any).  Storage must be uniquely referenced with adequate capacity.
-  @_alwaysEmitIntoClient @inlinable // Introduced in 5.1
+  @export(implementation) // Introduced in 5.1
   internal mutating func _unsafeUpdate(
     with element: __owned Element
   ) {
@@ -616,7 +629,7 @@ extension _NativeSet.Iterator: IteratorProtocol {
 }
 
 extension _NativeSet {
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func isSubset<S: Sequence>(of possibleSuperset: S) -> Bool
   where S.Element == Element {
     unsafe _UnsafeBitset.withTemporaryBitset(capacity: self.bucketCount) { seen in
@@ -637,7 +650,7 @@ extension _NativeSet {
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func isStrictSubset<S: Sequence>(of possibleSuperset: S) -> Bool
   where S.Element == Element {
     unsafe _UnsafeBitset.withTemporaryBitset(capacity: self.bucketCount) { seen in
@@ -665,7 +678,7 @@ extension _NativeSet {
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func isStrictSuperset<S: Sequence>(of possibleSubset: S) -> Bool
   where S.Element == Element {
     unsafe _UnsafeBitset.withTemporaryBitset(capacity: self.bucketCount) { seen in
@@ -686,7 +699,7 @@ extension _NativeSet {
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal __consuming func extractSubset(
     using bitset: _UnsafeBitset,
     count: Int
@@ -705,7 +718,7 @@ extension _NativeSet {
     return result
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal __consuming func subtracting<S: Sequence>(_ other: S) -> _NativeSet
   where S.Element == Element {
     guard count > 0 else { return _NativeSet() }
@@ -747,23 +760,41 @@ extension _NativeSet {
     }
   }
 
-  @_alwaysEmitIntoClient
-  internal __consuming func filter(
-    _ isIncluded: (Element) throws -> Bool
-  ) rethrows -> _NativeSet<Element> {
-    try unsafe _UnsafeBitset.withTemporaryBitset(capacity: bucketCount) { bitset in
+  @export(implementation)
+  internal consuming func filter<E: Error>(
+    _ isIncluded: (Element) throws(E) -> Bool
+  ) throws(E) -> _NativeSet<Element> {
+    try unsafe _UnsafeBitset.withTemporaryBitset(capacity: bucketCount) {
+      [s = consume self] bitset throws(E) -> _NativeSet<Element> in
       var count = 0
-      for unsafe bucket in unsafe hashTable {
-        if try isIncluded(unsafe uncheckedElement(at: bucket)) {
-          unsafe bitset.uncheckedInsert(bucket.offset)
-          count += 1
+      // word-major iteration so that the read-modify-write of the
+      // result bitset word happens once per word instead of once per element.
+      let hashTable = unsafe s.hashTable
+      for wordIndex in unsafe 0 ..< hashTable.wordCount {
+        var w = unsafe hashTable.words[wordIndex]
+        if unsafe hashTable.bucketCount < _UnsafeBitset.Word.capacity {
+          // `bucketCount` is a power of two, so this means there is exactly one
+          // word and it is partial. `_HashTable.clear()` sets such a word's
+          // out-of-bounds bits to *one* (so that `occupiedBucket(after:)` and
+          // `nextHole(atOrAfter:)` need no special case), so they must be masked
+          // off here. For `bucketCount >= Word.capacity` every word is full.
+          w = unsafe w.intersecting(elementsBelow: hashTable.bucketCount)
         }
+        var acc = _UnsafeBitset.Word.empty
+        while let bit = w.next() {
+          let bucket = _HashTable.Bucket(word: wordIndex, bit: bit)
+          if try isIncluded(unsafe s.uncheckedElement(at: bucket)) {
+            acc.uncheckedInsert(bit)
+            count += 1
+          }
+        }
+        unsafe bitset.words[wordIndex] = acc
       }
-      return unsafe extractSubset(using: bitset, count: count)
+      return unsafe s.extractSubset(using: bitset, count: count)
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal __consuming func intersection(
     _ other: _NativeSet<Element>
   ) -> _NativeSet<Element> {
@@ -796,7 +827,7 @@ extension _NativeSet {
     }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal __consuming func genericIntersection<S: Sequence>(
     _ other: S
   ) -> _NativeSet<Element>
@@ -815,6 +846,27 @@ extension _NativeSet {
         }
       }
       return unsafe extractSubset(using: bitset, count: count)
+    }
+  }
+
+  @export(implementation)
+  @unsafe
+  internal mutating func formUnion(
+    _ buffer: UnsafeBufferPointer<Element>,
+    isUnique: Bool
+  ) {
+    // If empty and too small, this is equivalent to `Set(buffer)`.
+    if count == 0 && capacity < buffer.count {
+      self = unsafe _NativeSet(buffer)
+      return
+    }
+    var isUnique = isUnique
+    for index in 0..<buffer.count {
+      let element = unsafe buffer[index]
+      let (bucket, found) = find(element)
+      guard !found else { continue }
+      insertNew(element, at: bucket, isUnique: isUnique)
+      isUnique = true
     }
   }
 }

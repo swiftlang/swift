@@ -24,13 +24,9 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
-#include "swift/Basic/type_traits.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/TypeLowering.h"
-#include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace swift;
@@ -51,8 +47,14 @@ SILGenFunction::emitInjectOptional(SILLocation loc,
 
   // If the value is loadable, just emit and wrap.
   // TODO: honor +0 contexts?
-  if (optTL.isLoadable() || !silConv.useLoweredAddresses()) {
+  if (optTL.isLoadableOrOpaque(F)) {
     ManagedValue objectResult = generator(SGFContext());
+    // With opaque values, an address-only payload is an object. Aggregating a
+    // borrowed one would forward it with guaranteed ownership, which is not
+    // allowed for address-only values (see "Forwarding Address-Only Values" in
+    // docs/SIL/Ownership.md), so the new enum must own a copy.
+    if (objectResult.getType().isAddressOnly(F))
+      objectResult = objectResult.ensurePlusOne(*this, loc);
     return B.createEnum(loc, objectResult, someDecl, optTy);
   }
 
@@ -113,7 +115,7 @@ void SILGenFunction::emitInjectOptionalNothingInto(SILLocation loc,
 /// works for loadable enum types.
 SILValue SILGenFunction::getOptionalNoneValue(SILLocation loc,
                                               const TypeLowering &optTL) {
-  assert((optTL.isLoadable() || !silConv.useLoweredAddresses()) &&
+  assert((optTL.isLoadableOrOpaque(F)) &&
          "Address-only optionals cannot use this");
   assert(optTL.getLoweredType().getOptionalObjectType());
 
@@ -126,7 +128,7 @@ SILValue SILGenFunction::getOptionalNoneValue(SILLocation loc,
 ManagedValue SILGenFunction::
 getOptionalSomeValue(SILLocation loc, ManagedValue value,
                      const TypeLowering &optTL) {
-  assert((optTL.isLoadable() || !silConv.useLoweredAddresses()) &&
+  assert((optTL.isLoadableOrOpaque(F)) &&
          "Address-only optionals cannot use this");
   SILType optType = optTL.getLoweredType();
   auto formalOptType = optType.getASTType();
@@ -147,6 +149,7 @@ auto SILGenFunction::emitSourceLocationArgs(SourceLoc sourceLoc,
   unsigned line = 0;
   unsigned column = 0;
   if (sourceLoc.isValid()) {
+    sourceLoc = getLocInOutermostSourceFile(ctx.SourceMgr, sourceLoc);
     filename = getMagicFileIDString(sourceLoc);
     std::tie(line, column) =
         ctx.SourceMgr.getPresumedLineAndColumnForLoc(sourceLoc);
@@ -256,7 +259,7 @@ SILGenFunction::emitPreconditionOptionalHasValue(SILLocation loc,
   if (isAddress) {
     SILType payloadType = optional.getType().getOptionalObjectType();
     result =
-        B.createUncheckedTakeEnumDataAddr(loc, optional, someDecl, payloadType);
+        B.createUncheckedInPlaceEnumDataAddr(loc, optional, someDecl, payloadType);
   } else {
     result = B.createOptionalSomeResult(switchEnum);
   }
@@ -307,9 +310,7 @@ ManagedValue SILGenFunction::emitUncheckedGetOptionalValueFrom(
     return B.createUncheckedEnumData(loc, addrOrValue, someDecl);
   }
 
-  // Cheat a bit in the +0 case--UncheckedTakeEnumData will never actually
-  // invalidate an Optional enum value. This is specific to optionals.
-  ManagedValue payload = B.createUncheckedTakeEnumDataAddr(
+  ManagedValue payload = B.createUncheckedInPlaceEnumDataAddr(
       loc, addrOrValue, someDecl, origPayloadTy);
   if (!optTL.isLoadable())
     return payload;
@@ -368,7 +369,7 @@ SILGenFunction::emitOptionalSome(SILLocation loc, SILType optTy,
 
   // If the type is loadable or we're not lowering address-only types
   // in SILGen, use a simple scalar pattern.
-  if (!silConv.useLoweredAddresses() || optTL.isLoadable()) {
+  if (optTL.isLoadableOrOpaque(F)) {
     auto value = produceValue(*this, loc, SGFContext());
     return getOptionalSomeValue(loc, value, optTL);
   }
@@ -421,7 +422,7 @@ SILGenFunction::emitOptionalToOptional(SILLocation loc,
 
   if (auto *EI = dyn_cast<EnumInst>(input.getValue())) {
     if (EI->getElement() == Ctx.getOptionalNoneDecl()) {
-      if (!(resultTL.isAddressOnly() && silConv.useLoweredAddresses())) {
+      if (resultTL.isLoadableOrOpaque(F)) {
         SILValue none = B.createEnum(loc, SILValue(), EI->getElement(),
                                      resultTy);
         return emitManagedRValueWithCleanup(none);
@@ -447,7 +448,7 @@ SILGenFunction::emitOptionalToOptional(SILLocation loc,
   // otherwise the result is the BBArgument in the merge point.
   // TODO: use the SGFContext passed in.
   ManagedValue resultAddress;
-  bool addressOnly = resultTL.isAddressOnly() && silConv.useLoweredAddresses();
+  bool addressOnly = !resultTL.isLoadableOrOpaque(F);
   if (addressOnly) {
     resultAddress = emitManagedBufferWithCleanup(
         emitTemporaryAllocation(loc, resultTy), resultTL);
@@ -460,10 +461,9 @@ SILGenFunction::emitOptionalToOptional(SILLocation loc,
         // transforming the underlying type instead of the optional type. This
         // ensures that we use the more efficient non-generic code paths when
         // possible.
-        if (getTypeLowering(input.getType()).isAddressOnly() &&
-            silConv.useLoweredAddresses()) {
+        if (!getTypeLowering(input.getType()).isLoadableOrOpaque(F)) {
           auto *someDecl = Ctx.getOptionalSomeDecl();
-          input = B.createUncheckedTakeEnumDataAddr(
+          input = B.createUncheckedInPlaceEnumDataAddr(
               loc, input, someDecl, input.getType().getOptionalObjectType());
         }
 
@@ -613,6 +613,7 @@ public:
       break;
     }
     case ExistentialRepresentation::Class:
+    case ExistentialRepresentation::COM:
     case ExistentialRepresentation::Metatype:
     case ExistentialRepresentation::None:
       llvm_unreachable("not supported");
@@ -649,10 +650,6 @@ ManagedValue SILGenFunction::emitExistentialErasure(
                             SGFContext C,
                             llvm::function_ref<ManagedValue (SGFContext)> F,
                             bool allowEmbeddedNSError) {
-  // Mark the needed conformances as used.
-  for (auto conformance : conformances)
-    SGM.useConformance(conformance);
-
   // If we're erasing to the 'Error' type, we might be able to get an NSError
   // representation more efficiently.
   auto &ctx = getASTContext();
@@ -816,10 +813,11 @@ ManagedValue SILGenFunction::emitExistentialErasure(
     assert(existentialTL.isLoadable());
 
     ManagedValue sub = F(SGFContext());
-    assert(concreteFormalType->isBridgeableObjectType());
     return B.createInitExistentialRef(loc, existentialTL.getLoweredType(),
                                       concreteFormalType, sub, conformances);
   }
+  case ExistentialRepresentation::COM:
+    llvm_unreachable("COM interface projection is not implemented");
   case ExistentialRepresentation::Boxed: {
     // We defer allocation of the box to when the address is demanded.
     // Create a stack slot to hold the box once it's allocated.
@@ -853,10 +851,9 @@ ManagedValue SILGenFunction::emitExistentialErasure(
     // If the concrete value is a pseudogeneric archetype, first erase it to
     // its upper bound.
     auto anyObjectTy = getASTContext().getAnyObjectType();
-    auto eraseToAnyObject =
-    [&, concreteFormalType, F](SGFContext C) -> ManagedValue {
+    auto eraseToAnyObject = [&, concreteFormalType,
+                             F](SGFContext C) -> ManagedValue {
       auto concreteValue = F(SGFContext());
-      assert(concreteFormalType->isBridgeableObjectType());
       return B.createInitExistentialRef(
           loc, SILType::getPrimitiveObjectType(anyObjectTy), concreteFormalType,
           concreteValue, conformances);
@@ -962,6 +959,46 @@ ManagedValue SILGenFunction::emitProtocolMetatypeToObject(SILLocation loc,
   return emitManagedRValueWithCleanup(value);
 }
 
+ManagedValue SILGenFunction::emitDoubleToCGFloat(SILLocation loc,
+                                                 SILValue doubleValue, SGFContext C) {
+  // Call CGFloat.init(_:)
+  ASTContext &ctx = getASTContext();
+  auto init = ctx.getCGFloatInitDecl();
+  auto argType = CanType(ctx.getDoubleType());
+  RValue arg(*this,
+             ManagedValue::forObjectRValueWithoutOwnership(doubleValue),
+             argType);
+
+  PreparedArguments args((AnyFunctionType::Param::bodyAccess(argType)));
+  args.add(loc, std::move(arg));
+
+  auto result =
+    emitApplyAllocatingInitializer(loc, ConcreteDeclRef(init),
+                                   std::move(args), Type(), C);
+
+  return std::move(result).getScalarValue();
+}
+
+ManagedValue SILGenFunction::emitCGFloatToDouble(SILLocation loc,
+                                                 SILValue cgfloatValue, SGFContext C) {
+  // Call Double.init(_:)
+  ASTContext &ctx = getASTContext();
+  auto init = ctx.getDoubleInitDecl();
+  auto argType = CanType(ctx.getCGFloatType());
+  RValue arg(*this,
+             ManagedValue::forObjectRValueWithoutOwnership(cgfloatValue),
+             argType);
+
+  PreparedArguments args((AnyFunctionType::Param::bodyAccess(argType)));
+  args.add(loc, std::move(arg));
+
+  auto result =
+    emitApplyAllocatingInitializer(loc, ConcreteDeclRef(init),
+                                   std::move(args), Type(), C);
+
+  return std::move(result).getScalarValue();
+}
+
 ManagedValue
 SILGenFunction::emitOpenExistential(
        SILLocation loc,
@@ -972,6 +1009,9 @@ SILGenFunction::emitOpenExistential(
 
   SILType existentialType = existentialValue.getType();
   switch (existentialType.getPreferredExistentialRepresentation()) {
+  case ExistentialRepresentation::COM:
+    assert(existentialType.isObject());
+    return B.createOpenCOMExistential(loc, existentialValue, loweredOpenedType);
   case ExistentialRepresentation::Opaque: {
     // With CoW existentials we can't consume the boxed value inside of
     // the existential. (We could only do so after a uniqueness check on
@@ -1348,10 +1388,9 @@ Conversion::adjustForInitialOptionalInjection() const {
   case BridgeFromObjC:
   case BridgeResultFromObjC:
     return OptionalInjectionConversion::forInjection(
-      getBridging(getKind(), getSourceType().getOptionalObjectType(),
-                  getResultType(), getLoweredResultType(),
-                  isBridgingExplicit())
-    );
+        getBridging(getKind(), getSourceType().getOptionalObjectType(),
+                    getResultType(), getLoweredResultType(),
+                    getBridgingOriginalInputType(), isBridgingExplicit()));
   }
   llvm_unreachable("bad kind");
 }
@@ -1373,9 +1412,9 @@ Conversion::adjustForInitialOptionalConversions(CanType newSourceType) const {
   case BridgeToObjC:
   case BridgeFromObjC:
   case BridgeResultFromObjC:
-    return Conversion::getBridging(getKind(), newSourceType,
-                                   getResultType(), getLoweredResultType(),
-                                   isBridgingExplicit());
+    return Conversion::getBridging(
+        getKind(), newSourceType, getResultType(), getLoweredResultType(),
+        getBridgingOriginalInputType(), isBridgingExplicit());
   }
   llvm_unreachable("bad kind");
 }
@@ -1394,9 +1433,9 @@ std::optional<Conversion> Conversion::adjustForInitialForceValue() const {
 
   case BridgeToObjC: {
     auto sourceOptType = getSourceType().wrapInOptionalType();
-    return Conversion::getBridging(ForceAndBridgeToObjC,
-                                   sourceOptType, getResultType(),
-                                   getLoweredResultType(),
+    return Conversion::getBridging(ForceAndBridgeToObjC, sourceOptType,
+                                   getResultType(), getLoweredResultType(),
+                                   getBridgingOriginalInputType(),
                                    isBridgingExplicit());
   }
   }

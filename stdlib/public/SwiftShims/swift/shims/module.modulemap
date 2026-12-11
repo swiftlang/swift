@@ -1,4 +1,4 @@
-module SwiftShims {
+module SwiftShims [system] {
   header "AssertionReporting.h"
   header "CoreFoundationShims.h"
   header "ObjCShims.h"
@@ -8,6 +8,7 @@ module SwiftShims {
   header "HeapObject.h"
   header "KeyPath.h"
   header "LibcShims.h"
+  header "Metadata.h"
   header "MetadataSections.h"
   header "Random.h"
   header "RefCount.h"
@@ -20,21 +21,25 @@ module SwiftShims {
   header "System.h"
   header "Target.h"
   header "ThreadLocalStorage.h"
-  header "UnicodeData.h"
   header "Visibility.h"
   export *
 }
 
-module _SwiftConcurrencyShims {
+module _SwiftConcurrencyShims [system] {
   header "_SwiftConcurrency.h"
 }
 
-module SwiftOverlayShims {
+module SwiftOverlayShims [system] {
   header "LibcOverlayShims.h"
   export *
 }
 
-module _SynchronizationShims {
+module _SynchronizationShims [system] {
   header "_SynchronizationShims.h"
+  export *
+}
+
+module _SwiftCOMShims [system] {
+  header "_SwiftCOMShims.h"
   export *
 }

@@ -13,26 +13,14 @@
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/NameLookup.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/SourceManager.h"
-#include "swift/Frontend/Frontend.h"
-#include "swift/Frontend/PrintingDiagnosticConsumer.h"
-#include "swift/IDE/CommentConversion.h"
 #include "swift/IDE/Utils.h"
 #include "swift/Markup/XMLUtils.h"
 #include "swift/Subsystems.h"
 
-#include "clang/AST/ASTContext.h"
-#include "clang/AST/DeclObjC.h"
 #include "clang/Basic/Module.h"
-#include "clang/Basic/SourceManager.h"
-#include "clang/Index/USRGeneration.h"
-#include "clang/Lex/Lexer.h"
-#include "clang/Basic/CharInfo.h"
 
-#include "llvm/Support/MemoryBuffer.h"
 
-#include <numeric>
 
 using namespace swift;
 using namespace swift::ide;
@@ -70,7 +58,8 @@ void XMLEscapingPrinter::printXML(StringRef Text) {
   OS << Text;
 }
 
-void ResolvedRangeInfo::print(llvm::raw_ostream &OS) const {
+void ResolvedRangeInfo::print(llvm::raw_ostream &OS,
+                              const PrintOptions &PO) const {
   OS << "<Kind>";
   switch (Kind) {
   case RangeKind::SingleExpression: OS << "SingleExpression"; break;
@@ -87,7 +76,7 @@ void ResolvedRangeInfo::print(llvm::raw_ostream &OS) const {
 
   if (auto Ty = getType()) {
     OS << "<Type>";
-    Ty->print(OS);
+    Ty->print(OS, PO);
     OS << "</Type>";
     switch(exit()) {
     case ExitState::Positive: OS << "<Exit>true</Exit>"; break;
@@ -147,7 +136,7 @@ void ResolvedRangeInfo::print(llvm::raw_ostream &OS) const {
   for (auto &RD : ReferencedDecls) {
     OS << "<Referenced>" << RD.VD->getBaseName() << "</Referenced>";
     OS << "<Type>";
-    RD.Ty->print(OS);
+    RD.Ty->print(OS, PO);
     OS << "</Type>\n";
   }
 

@@ -20,7 +20,6 @@
 #include "swift/Basic/Compiler.h"
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/LLVM.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PointerUnion.h"
 #include <optional>
 
@@ -70,15 +69,15 @@ public:
   }
 
   CaptureInfo getCaptureInfo() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD->getCaptureInfo();
-    return TheFunction.get<AbstractClosureExpr *>()->getCaptureInfo();
+    return cast<AbstractClosureExpr *>(TheFunction)->getCaptureInfo();
   }
 
   ParameterList *getParameters() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD->getParameters();
-    return TheFunction.get<AbstractClosureExpr *>()->getParameters();
+    return cast<AbstractClosureExpr *>(TheFunction)->getParameters();
   }
 
   bool hasExternalPropertyWrapperParameters() const {
@@ -88,18 +87,18 @@ public:
   }
 
   Type getType() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD->getInterfaceType();
-    return TheFunction.get<AbstractClosureExpr *>()->getType();
+    return cast<AbstractClosureExpr *>(TheFunction)->getType();
   }
 
   Type getBodyResultType() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       if (auto *FD = dyn_cast<FuncDecl>(AFD))
-        return FD->mapTypeIntoContext(FD->getResultInterfaceType());
+        return FD->mapTypeIntoEnvironment(FD->getResultInterfaceType());
       return TupleType::getEmpty(AFD->getASTContext());
     }
-    return TheFunction.get<AbstractClosureExpr *>()->getResultType();
+    return cast<AbstractClosureExpr *>(TheFunction)->getResultType();
   }
 
   ArrayRef<AnyFunctionType::Yield>
@@ -113,21 +112,21 @@ public:
   }
 
   BraceStmt *getBody() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD->getBody();
-    auto *ACE = TheFunction.get<AbstractClosureExpr *>();
+    auto *ACE = cast<AbstractClosureExpr *>(TheFunction);
     if (auto *CE = dyn_cast<ClosureExpr>(ACE))
       return CE->getBody();
     return cast<AutoClosureExpr>(ACE)->getBody();
   }
 
   void setParsedBody(BraceStmt *stmt) {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       AFD->setBody(stmt, AbstractFunctionDecl::BodyKind::Parsed);
       return;
     }
 
-    auto *ACE = TheFunction.get<AbstractClosureExpr *>();
+    auto *ACE = cast<AbstractClosureExpr *>(TheFunction);
     if (auto *CE = dyn_cast<ClosureExpr>(ACE)) {
       CE->setBody(stmt);
       CE->setBodyState(ClosureExpr::BodyState::Parsed);
@@ -138,12 +137,12 @@ public:
   }
 
   void setTypecheckedBody(BraceStmt *stmt) {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       AFD->setBody(stmt, AbstractFunctionDecl::BodyKind::TypeChecked);
       return;
     }
 
-    auto *ACE = TheFunction.get<AbstractClosureExpr *>();
+    auto *ACE = cast<AbstractClosureExpr *>(TheFunction);
     if (auto *CE = dyn_cast<ClosureExpr>(ACE)) {
       CE->setBody(stmt);
       CE->setBodyState(ClosureExpr::BodyState::TypeChecked);
@@ -166,17 +165,25 @@ public:
   void getExplicitReturnStmts(SmallVectorImpl<ReturnStmt *> &results) const;
 
   DeclContext *getAsDeclContext() const {
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>())
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl *>(TheFunction))
       return AFD;
-    return TheFunction.get<AbstractClosureExpr *>();
+    return cast<AbstractClosureExpr *>(TheFunction);
   }
   
   AbstractFunctionDecl *getAbstractFunctionDecl() const {
-    return TheFunction.dyn_cast<AbstractFunctionDecl*>();
+    return dyn_cast<AbstractFunctionDecl *>(TheFunction);
   }
   
   AbstractClosureExpr *getAbstractClosureExpr() const {
-    return TheFunction.dyn_cast<AbstractClosureExpr*>();
+    return dyn_cast<AbstractClosureExpr *>(TheFunction);
+  }
+
+  AccessorDecl *getAccessorDecl() const {
+    if (auto *accessor = dyn_cast_or_null<AccessorDecl>(
+            dyn_cast<AbstractFunctionDecl *>(TheFunction))) {
+      return accessor;
+    }
+    return nullptr;
   }
 
   /// Whether this function is @Sendable.
@@ -187,11 +194,20 @@ public:
     return false;
   }
 
+  /// Whether this function is `async`.
+  bool isAsync() const {
+    auto type = getType();
+    if (!type)
+      return false;
+    auto *fnType = type->getAs<AnyFunctionType>();
+    return fnType && fnType->isAsync();
+  }
+
   bool isObjC() const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->isObjC();
     }
-    if (TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       // Closures are never @objc.
       return false;
     }
@@ -199,10 +215,10 @@ public:
   }
   
   SourceLoc getLoc(bool SerializedOK = true) const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->getLoc(SerializedOK);
     }
-    if (auto ce = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto ce = dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       return ce->getLoc();
     }
     llvm_unreachable("unexpected AnyFunctionRef representation");
@@ -224,31 +240,31 @@ public:
   }
   
   GenericEnvironment *getGenericEnvironment() const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->getGenericEnvironment();
     }
-    if (auto ce = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto ce = dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       return ce->getGenericEnvironmentOfContext();
     }
     llvm_unreachable("unexpected AnyFunctionRef representation");
   }
 
   GenericSignature getGenericSignature() const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->getGenericSignature();
     }
-    if (auto ce = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto ce = dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       return ce->getGenericSignatureOfContext();
     }
     llvm_unreachable("unexpected AnyFunctionRef representation");
   }
 
   DeclAttributes getDeclAttributes() const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
+    if (auto afd = dyn_cast<AbstractFunctionDecl *>(TheFunction)) {
       return afd->getExpandedAttrs();
     }
 
-    if (auto ace = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
+    if (auto ace = dyn_cast<AbstractClosureExpr *>(TheFunction)) {
       if (auto *ce = dyn_cast<ClosureExpr>(ace)) {
         return ce->getAttrs();
       }
@@ -257,34 +273,15 @@ public:
     return DeclAttributes();
   }
 
-  MacroDecl *getResolvedMacro(CustomAttr *attr) const {
-    if (auto afd = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
-      return afd->getResolvedMacro(attr);
-    }
-
-    if (auto ace = TheFunction.dyn_cast<AbstractClosureExpr *>()) {
-      if (auto *ce = dyn_cast<ClosureExpr>(ace)) {
-        return ce->getResolvedMacro(attr);
-      }
-    }
-
-    return nullptr;
-  }
-
   using MacroCallback = llvm::function_ref<void(CustomAttr *, MacroDecl *)>;
 
   void
   forEachAttachedMacro(MacroRole role,
                        MacroCallback macroCallback) const {
     auto attrs = getDeclAttributes();
-    for (auto customAttrConst : attrs.getAttributes<CustomAttr>()) {
-      auto customAttr = const_cast<CustomAttr *>(customAttrConst);
-      auto *macroDecl = getResolvedMacro(customAttr);
-
-      if (!macroDecl)
-        continue;
-
-      if (!macroDecl->getMacroRoles().contains(role))
+    for (auto *customAttr : attrs.getAttributes<CustomAttr>()) {
+      auto *macroDecl = customAttr->getResolvedMacro();
+      if (!macroDecl || !macroDecl->getMacroRoles().contains(role))
         continue;
 
       macroCallback(customAttr, macroDecl);
@@ -311,25 +308,7 @@ public:
 private:
   ArrayRef<AnyFunctionType::Yield>
   getYieldResultsImpl(SmallVectorImpl<AnyFunctionType::Yield> &buffer,
-                      bool mapIntoContext) const {
-    assert(buffer.empty());
-    if (auto *AFD = TheFunction.dyn_cast<AbstractFunctionDecl *>()) {
-      if (auto *AD = dyn_cast<AccessorDecl>(AFD)) {
-        if (AD->isCoroutine()) {
-          auto valueTy = AD->getStorage()->getValueInterfaceType()
-                                         ->getReferenceStorageReferent();
-          if (mapIntoContext)
-            valueTy = AD->mapTypeIntoContext(valueTy);
-          YieldTypeFlags flags(isYieldingMutableAccessor(AD->getAccessorKind())
-                                   ? ParamSpecifier::InOut
-                                   : ParamSpecifier::LegacyShared);
-          buffer.push_back(AnyFunctionType::Yield(valueTy, flags));
-          return buffer;
-        }
-      }
-    }
-    return {};
-  }
+                      bool mapIntoContext) const;
 };
 #if SWIFT_COMPILER_IS_MSVC
 #pragma warning(pop)
@@ -347,12 +326,6 @@ struct DenseMapInfo<swift::AnyFunctionRef> {
   using PointerUnionTraits = DenseMapInfo<PointerUnion>;
   using AnyFunctionRef = swift::AnyFunctionRef;
 
-  static inline AnyFunctionRef getEmptyKey() {
-    return AnyFunctionRef(PointerUnionTraits::getEmptyKey());
-  }
-  static inline AnyFunctionRef getTombstoneKey() {
-    return AnyFunctionRef(PointerUnionTraits::getTombstoneKey());
-  }
   static inline unsigned getHashValue(AnyFunctionRef ref) {
     return PointerUnionTraits::getHashValue(ref.TheFunction);
   }

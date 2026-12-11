@@ -19,8 +19,7 @@ func g<each T>(_: repeat each T) {
   _ = ((Int, repeat Array<each T>) -> ()).self
 
   _ = (repeat each Int).self
-  // expected-error@-1 {{pack expansion 'Int' must contain at least one pack reference}}
-  // expected-error@-2 {{'each' cannot be applied to non-pack type 'Int'}}{{15-19=}}
+  // expected-error@-1 {{'each' cannot be applied to non-pack type 'Int'}}{{15-19=}}
 }
 
 struct MissingMemberError<each T> {
@@ -123,4 +122,32 @@ do {
 
   _ = Foo(nil) // expected-error {{'nil' requires a contextual type}}
   _ = Foo(nil, 1) // expected-error {{'nil' requires a contextual type}}
+}
+
+// rdar://193982788 - for-in over a sequence whose element type is a tuple of
+// pack expansions, where the pack is inferred from the sequence expression.
+do {
+  struct S<each T: Sequence>: Sequence, IteratorProtocol {
+    init(_ t: repeat each T) {}
+    mutating func next() -> (repeat (each T).Element)? { nil }
+  }
+
+  for x in S([1], ["a"]) { let _: (Int, String) = x }
+  for (x, y) in S([1], ["a"]) { let _: Int = x; let _: String = y }
+
+  // Same as above, but the element type is reached through a member reference
+  // on the sequence rather than a for-in loop.
+  let _: [(Int, String)] = S([1], ["a"]).map { $0 }
+  let _ = S([1], ["a"]).map { (x: (Int, String)) in x }
+}
+
+// The pack is only inferable from the for-in pattern type, so the element
+// type must be computed before the pack itself is resolved.
+do {
+  struct S<each T>: Sequence, IteratorProtocol {
+    init() {}
+    mutating func next() -> (repeat each T)? { nil }
+  }
+
+  for x: (Int, String) in S() { let _: (Int, String) = x }
 }

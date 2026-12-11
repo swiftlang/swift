@@ -27,6 +27,7 @@
 #include "swift/Runtime/Debug.h"
 #include "swift/Runtime/CustomRRABI.h"
 #include "swift/Runtime/InstrumentsSupport.h"
+#include "swift/Threading/ThreadSanitizer.h"
 #include "swift/shims/GlobalObjects.h"
 #include "swift/shims/RuntimeShims.h"
 #include <algorithm>
@@ -59,6 +60,35 @@ using namespace swift;
 // some platforms and silently fail.
 #if !__has_attribute(swiftcall)
 #error "The runtime must be built with a compiler that supports swiftcall."
+#endif
+
+#if SWIFT_REFCOUNT_CC_PRESERVEMOST
+// These assembly definitions support the retain/release fast paths in the
+// swiftSwiftDirectRuntime library which is currently implemented for ARM64 Mach-O.
+#if __arm64__ && __LP64__ && defined(__APPLE__) && defined(__MACH__)
+asm(R"(
+// Define a mask used by swift_retain/releaseDirect in the SwiftDirectRuntime
+// library to determine when it must call into the runtime. The symbol's address
+// is used as the mask, rather than its contents, to eliminate one load
+// instruction when using it. This is imported weakly, which makes its address
+// zero when running against older runtimes. SwiftDirectRuntime references it using
+// an addend of 0x8000000000000000, which produces the appropriate mask in that
+// case. Since the mask is still unchanged in this version of the runtime, we
+// export this symbol as zero. If a different mask is ever needed, the address
+// of this symbol needs to be set to 0x8000000000000000 less than that value so
+// that it comes out right in SwiftDirectRuntime.
+  .globl __swift_retainRelease_slowpath_mask_v1
+  .set __swift_retainRelease_slowpath_mask_v1, 0
+
+// Define aliases for swift_retain/release that indicate they use preservemost.
+// SwiftDirectRuntime will reference these so that it can fall back to a
+// register-preserving shim on older runtimes.
+  .globl _swift_retain_preservemost
+  .set _swift_retain_preservemost, _swift_retain
+  .globl _swift_release_preservemost
+  .set _swift_release_preservemost, _swift_release
+)");
+#endif
 #endif
 
 /// Returns true if the pointer passed to a native retain or release is valid.
@@ -116,6 +146,20 @@ static HeapObject *_swift_tryRetain_(HeapObject *object)
   return _ ## name ## _ args; \
 } while(0)
 
+// SWIFT_REFCOUNT_CC functions make the call to the "might be swizzled" path
+// through an adapter marked noinline and with the refcount CC. This allows the
+// fast path to avoid pushing a stack frame. Without this adapter, clang emits
+// code that pushes a stack frame right away, then does the fast path or slow
+// path.
+#define CALL_IMPL_SWIFT_REFCOUNT_CC(name, args)                                          \
+  do {                                                                                   \
+    if (SWIFT_UNLIKELY(                                                                  \
+            _swift_enableSwizzlingOfAllocationAndRefCountingFunctions_forInstrumentsOnly \
+                .load(std::memory_order_relaxed)))                                       \
+      SWIFT_MUSTTAIL return _##name##_adapter args;                                      \
+    return _##name##_ args;                                                              \
+  } while (0)
+
 #define CALL_IMPL_CHECK(name, args) do { \
   void *fptr; \
   memcpy(&fptr, (void *)&_ ## name, sizeof(fptr)); \
@@ -133,6 +177,9 @@ static HeapObject *_swift_tryRetain_(HeapObject *object)
 
 // If retain/release etc. aren't overridable, just call the real implementation.
 #define CALL_IMPL(name, args) \
+    return _ ## name ## _ args;
+
+#define CALL_IMPL_SWIFT_REFCOUNT_CC(name, args) \
     return _ ## name ## _ args;
 
 #define CALL_IMPL_CHECK(name, args) \
@@ -198,17 +245,102 @@ HeapObject *(*SWIFT_RT_DECLARE_ENTRY _swift_tryRetain)(HeapObject *object) =
 
 #endif // SWIFT_STDLIB_OVERRIDABLE_RETAIN_RELEASE
 
+namespace {
+inline size_t getInstanceAddressPoint(const HeapMetadata *metadata) {
+  return metadata->getKind() == MetadataKind::Class
+       ? static_cast<const ClassMetadata *>(metadata)->getInstanceAddressPoint()
+       : 0;
+}
+
+struct InstancePrefix {
+  const void *Template;
+  size_t TemplateSize;
+  size_t AddressPoint;
+};
+
+/// Validate and retrieve the metadata-driven prefix for a heap allocation.
+///
+/// The zero-address-point path intentionally avoids touching the class
+/// descriptor. Ordinary zero-address-point allocations therefore retain their
+/// existing metadata traffic.
+inline InstancePrefix getInstancePrefix(const HeapMetadata *metadata,
+                                        size_t requiredSize,
+                                        size_t requiredAlignmentMask) {
+  size_t offset = getInstanceAddressPoint(metadata);
+  if (offset == 0)
+    return {nullptr, 0, 0};
+
+  if (requiredSize < offset || requiredSize - offset < sizeof(HeapObject))
+    swift::fatalError(0,
+                      "invalid class instance prefix: address point %zu "
+                      "does not fit in allocation size %zu",
+                      offset, requiredSize);
+
+  // The allocation base has the requested alignment. The address point must
+  // preserve it so placement-new constructs a correctly aligned HeapObject.
+  if (offset & requiredAlignmentMask)
+    swift::fatalError(0,
+                      "invalid class instance prefix: address point %zu "
+                      "does not preserve alignment mask %zu",
+                      offset, requiredAlignmentMask);
+
+  auto *classMetadata = static_cast<const ClassMetadata *>(metadata);
+  auto *description = classMetadata->getDescription();
+  if (description == nullptr || !description->hasInstancePrefix())
+    return {nullptr, 0, offset};
+
+  auto *prefix = description->getInstancePrefixDescriptor();
+  if (prefix->Version != ClassInstancePrefixDescriptor::CurrentVersion)
+    swift::fatalError(0,
+                      "unsupported class instance prefix descriptor "
+                      "version %u",
+                      unsigned(prefix->Version));
+
+  size_t size = prefix->PrefixSizeInWords * sizeof(void *);
+  if (size == 0 || size > offset)
+    swift::fatalError(0,
+                      "class instance prefix size %zu does not fit "
+                      "metadata address point %zu",
+                      size, offset);
+
+  return {prefix->PrefixTemplate.get(), size, offset};
+}
+
+// Return a heap object's backing allocation to the allocator.
+//
+// A class instance's pointer may be interior, where the class metadata records
+// an instance address point: the number of bytes reserved before the object
+// pointer within the allocation. Funnel recovering the allocation base here
+// keeps that adjustment from being duplicated across the deinit and
+// unowned-release paths.
+inline void deallocateHeapObject(HeapObject *object, size_t size, size_t align) {
+  size_t offset = getInstanceAddressPoint(object->metadata);
+  swift_slowDealloc(reinterpret_cast<char *>(object) - offset, size, align);
+}
+}
+
 static HeapObject *_swift_allocObject_(HeapMetadata const *metadata,
                                        size_t requiredSize,
                                        size_t requiredAlignmentMask) {
   assert(isAlignmentMask(requiredAlignmentMask));
+  auto prefix =
+      getInstancePrefix(metadata, requiredSize, requiredAlignmentMask);
 #if SWIFT_STDLIB_HAS_MALLOC_TYPE
-  auto object = reinterpret_cast<HeapObject *>(swift_slowAllocTyped(
-      requiredSize, requiredAlignmentMask, getMallocTypeId(metadata)));
+  auto allocation = swift_slowAllocTyped(requiredSize, requiredAlignmentMask,
+                                          getMallocTypeId(metadata));
 #else
-  auto object = reinterpret_cast<HeapObject *>(
-      swift_slowAlloc(requiredSize, requiredAlignmentMask));
+  auto allocation = swift_slowAlloc(requiredSize, requiredAlignmentMask);
 #endif
+
+  if (prefix.TemplateSize) {
+    auto *prefixAddress = reinterpret_cast<char *>(allocation) +
+                          prefix.AddressPoint - prefix.TemplateSize;
+    memcpy(prefixAddress, prefix.Template, prefix.TemplateSize);
+  }
+
+  size_t offset = prefix.AddressPoint;
+  HeapObject *object =
+      reinterpret_cast<HeapObject *>(reinterpret_cast<char *>(allocation) + offset);
 
   // NOTE: this relies on the C++17 guaranteed semantics of no null-pointer
   // check on the placement new allocator which we have observed on Windows,
@@ -232,6 +364,11 @@ HeapObject *swift::swift_allocObject(HeapMetadata const *metadata,
 HeapObject *
 swift::swift_initStackObject(HeapMetadata const *metadata,
                              HeapObject *object) {
+  // Stack promotion currently has no storage representation for native
+  // instance prefixes. IRGen must keep such objects on the common heap path.
+  assert(getInstanceAddressPoint(metadata) == 0 &&
+         "cannot initialize a prefixed class object on the stack");
+
   object->metadata = metadata;
   object->refCounts.initForNotFreeing();
 
@@ -249,6 +386,11 @@ struct InitStaticObjectContext {
 HeapObject *
 swift::swift_initStaticObject(HeapMetadata const *metadata,
                               HeapObject *object) {
+  // Object outlining currently has no way to place the prefix template and
+  // its once token ahead of the native address point.
+  assert(getInstanceAddressPoint(metadata) == 0 &&
+         "cannot initialize a prefixed static class object");
+
   SWIFT_RT_TRACK_INVOCATION(object, swift_initStaticObject);
   // The token is located at a negative offset from the object header.
   swift_once_t *token = ((swift_once_t *)object) - 1;
@@ -292,6 +434,19 @@ HeapObject* swift_bufferAllocate(
   HeapMetadata const* bufferType, size_t size, size_t alignMask)
 {
   return swift::swift_allocObject(bufferType, size, alignMask);
+}
+
+/// Get a box's allocation size, raising a fatal error if it is not
+/// representable.
+static size_t getBoxAllocSizeOrTrap(const GenericBoxHeapMetadata *metadata) {
+  size_t allocSize;
+  if (SWIFT_UNLIKELY(!metadata->getAllocSizeCheckingOverflow(allocSize))) {
+    swift::fatalError(0,
+                      "box of type %s has an allocation size that is too large "
+                      "to be representable\n",
+                      swift_getTypeName(metadata->BoxedType, true).data);
+  }
+  return allocSize;
 }
 
 namespace {
@@ -371,7 +526,7 @@ BoxPair swift::swift_allocBox(const Metadata *type) {
   auto metadata = &Boxes.getOrInsert(type).first->Data;
 
   // Allocate and project the box.
-  auto allocation = swift_allocObject(metadata, metadata->getAllocSize(),
+  auto allocation = swift_allocObject(metadata, getBoxAllocSizeOrTrap(metadata),
                                       metadata->getAllocAlignMask());
   auto projection = metadata->project(allocation);
 
@@ -421,30 +576,71 @@ HeapObject *swift::swift_allocEmptyBox() {
 }
 
 // Forward-declare this, but define it after swift_release.
-extern "C" SWIFT_LIBRARY_VISIBILITY SWIFT_NOINLINE SWIFT_USED void
+extern "C" SWIFT_LIBRARY_VISIBILITY SWIFT_NOINLINE SWIFT_USED SWIFT_REFCOUNT_CC
+void
 _swift_release_dealloc(HeapObject *object);
 
 SWIFT_ALWAYS_INLINE
-static HeapObject *_swift_retain_(HeapObject *object) {
-  SWIFT_RT_TRACK_INVOCATION(object, swift_retain);
+static HeapObject *_swift_retain_impl(HeapObject *object, uint32_t *count) {
   if (isValidPointerForNativeRetain(object)) {
+    // swift_bridgeObjectRetain might call us with a pointer that has spare bits
+    // set, and expects us to return that unmasked value. Mask off those bits
+    // for the actual increment operation.
+    HeapObject *masked = (HeapObject *)((uintptr_t)object &
+                                        ~heap_object_abi::SwiftSpareBitsMask);
+
     // Return the result of increment() to make the eventual call to
     // incrementSlow a tail call, which avoids pushing a stack frame on the fast
     // path on ARM64.
-    return object->refCounts.increment(1);
+    return masked->refCounts.increment(object, 1, count);
   }
   return object;
 }
+
+SWIFT_ALWAYS_INLINE static HeapObject *_swift_retain_(HeapObject *object) {
+  SWIFT_RT_TRACK_INVOCATION(object, swift_retain);
+  return _swift_retain_impl(object, nullptr);
+}
+
+#ifdef SWIFT_STDLIB_OVERRIDABLE_RETAIN_RELEASE
+// We play a game with the function's asm name to hide the function body from
+// the compiler. A direct tail call to this function from swift_retain somehow
+// causes swift_retain to have a stack frame. By defining the function under a
+// different name at the C++ level, the compiler doesn't see where the call to
+// _swift_retain_adapter goes, and this prevents it from adding a stack frame.
+// The `used` attribute keeps the definition alive, otherwise the compiler would
+// see this as an unused static and eliminate it entirely.
+SWIFT_REFCOUNT_CC
+static HeapObject *_swift_retain_adapterImpl(HeapObject *object)
+    SWIFT_ASM_LABEL_WITH_PREFIX("_swift_retain_adapter");
+SWIFT_REFCOUNT_CC __attribute__((used))
+static HeapObject *_swift_retain_adapterImpl(HeapObject *object) {
+  HeapObject *masked =
+      (HeapObject *)((uintptr_t)object & ~heap_object_abi::UntaggedNonNativeBridgeObjectBits);
+  _swift_retain(masked);
+  return object;
+}
+
+extern "C" SWIFT_REFCOUNT_CC HeapObject *_swift_retain_adapter(
+    HeapObject *object);
+#endif
 
 HeapObject *swift::swift_retain(HeapObject *object) {
 #ifdef SWIFT_THREADING_NONE
   return swift_nonatomic_retain(object);
 #else
-  CALL_IMPL(swift_retain, (object));
+  CALL_IMPL_SWIFT_REFCOUNT_CC(swift_retain, (object));
 #endif
 }
 
 CUSTOM_RR_ENTRYPOINTS_DEFINE_ENTRYPOINTS(swift_retain)
+
+// Atomically increment the strong reference count and return the new count.
+size_t swift::swift_retainReturningCount(HeapObject *object) {
+  uint32_t count = 0;
+  static_cast<void>(_swift_retain_impl(object, &count));
+  return count;
+}
 
 HeapObject *swift::swift_nonatomic_retain(HeapObject *object) {
   SWIFT_RT_TRACK_INVOCATION(object, swift_nonatomic_retain);
@@ -457,7 +653,7 @@ SWIFT_ALWAYS_INLINE
 static HeapObject *_swift_retain_n_(HeapObject *object, uint32_t n) {
   SWIFT_RT_TRACK_INVOCATION(object, swift_retain_n);
   if (isValidPointerForNativeRetain(object))
-    object->refCounts.increment(n);
+    return object->refCounts.increment(object, n, nullptr);
   return object;
 }
 
@@ -476,18 +672,39 @@ HeapObject *swift::swift_nonatomic_retain_n(HeapObject *object, uint32_t n) {
   return object;
 }
 
+/// Publish a release edge to TSan; this allows it to understand
+/// synchronization when CoW occurs, or deinit runs on another thread
+SWIFT_ALWAYS_INLINE
+static void tsanPublishRelease(HeapObject *object) {
+  if (isValidPointerForNativeRetain(object))
+    tsan::release(object);
+}
+
+SWIFT_ALWAYS_INLINE
+static void _swift_release_impl(HeapObject *object, uint32_t *count) {
+  if (isValidPointerForNativeRetain(object))
+    object->refCounts.decrementAndMaybeDeinit(1, count);
+}
+
 SWIFT_ALWAYS_INLINE
 static void _swift_release_(HeapObject *object) {
   SWIFT_RT_TRACK_INVOCATION(object, swift_release);
-  if (isValidPointerForNativeRetain(object))
-    object->refCounts.decrementAndMaybeDeinit(1);
+  _swift_release_impl(object, nullptr);
 }
+
+#ifdef SWIFT_STDLIB_OVERRIDABLE_RETAIN_RELEASE
+SWIFT_REFCOUNT_CC SWIFT_NOINLINE
+static void _swift_release_adapter(HeapObject *object) {
+  tsanPublishRelease(object);
+  _swift_release(object);
+}
+#endif
 
 void swift::swift_release(HeapObject *object) {
 #ifdef SWIFT_THREADING_NONE
   swift_nonatomic_release(object);
 #else
-  CALL_IMPL(swift_release, (object));
+  CALL_IMPL_SWIFT_REFCOUNT_CC(swift_release, (object));
 #endif
 }
 
@@ -499,18 +716,40 @@ void swift::swift_nonatomic_release(HeapObject *object) {
     object->refCounts.decrementAndMaybeDeinitNonAtomic(1);
 }
 
+// Atomically decrement the strong reference count and return the new count, or
+// zero if this released the last reference.
+size_t swift::swift_releaseReturningCount(HeapObject *object) {
+  uint32_t count = 0;
+  _swift_release_impl(object, &count);
+  return count;
+}
+
 SWIFT_ALWAYS_INLINE
 static void _swift_release_n_(HeapObject *object, uint32_t n) {
   SWIFT_RT_TRACK_INVOCATION(object, swift_release_n);
   if (isValidPointerForNativeRetain(object))
-    object->refCounts.decrementAndMaybeDeinit(n);
+    object->refCounts.decrementAndMaybeDeinit(n, nullptr);
 }
+
+#ifdef SWIFT_STDLIB_OVERRIDABLE_RETAIN_RELEASE
+SWIFT_NOINLINE
+static void _swift_release_n_adapter(HeapObject *object, uint32_t n) {
+  tsanPublishRelease(object);
+  _swift_release_n(object, n);
+}
+#endif
 
 void swift::swift_release_n(HeapObject *object, uint32_t n) {
 #ifdef SWIFT_THREADING_NONE
   swift_nonatomic_release_n(object, n);
 #else
-  CALL_IMPL(swift_release_n, (object, n));
+#ifdef SWIFT_STDLIB_OVERRIDABLE_RETAIN_RELEASE
+  if (SWIFT_UNLIKELY(
+          _swift_enableSwizzlingOfAllocationAndRefCountingFunctions_forInstrumentsOnly
+              .load(std::memory_order_relaxed)))
+    return _swift_release_n_adapter(object, n);
+#endif
+  return _swift_release_n_(object, n);
 #endif
 }
 
@@ -569,9 +808,8 @@ void swift::swift_unownedRelease(HeapObject *object) {
 
   if (object->refCounts.decrementUnownedShouldFree(1)) {
     auto classMetadata = static_cast<const ClassMetadata*>(object->metadata);
-
-    swift_slowDealloc(object, classMetadata->getInstanceSize(),
-                      classMetadata->getInstanceAlignMask());
+    deallocateHeapObject(object, classMetadata->getInstanceSize(),
+                         classMetadata->getInstanceAlignMask());
   }
 #endif
 }
@@ -594,9 +832,8 @@ void swift::swift_nonatomic_unownedRelease(HeapObject *object) {
 
   if (object->refCounts.decrementUnownedShouldFreeNonAtomic(1)) {
     auto classMetadata = static_cast<const ClassMetadata*>(object->metadata);
-
-    swift_slowDealloc(object, classMetadata->getInstanceSize(),
-                       classMetadata->getInstanceAlignMask());
+    deallocateHeapObject(object, classMetadata->getInstanceSize(),
+                         classMetadata->getInstanceAlignMask());
   }
 }
 
@@ -625,8 +862,8 @@ void swift::swift_unownedRelease_n(HeapObject *object, int n) {
 
   if (object->refCounts.decrementUnownedShouldFree(n)) {
     auto classMetadata = static_cast<const ClassMetadata*>(object->metadata);
-    swift_slowDealloc(object, classMetadata->getInstanceSize(),
-                      classMetadata->getInstanceAlignMask());
+    deallocateHeapObject(object, classMetadata->getInstanceSize(),
+                         classMetadata->getInstanceAlignMask());
   }
 #endif
 }
@@ -649,8 +886,8 @@ void swift::swift_nonatomic_unownedRelease_n(HeapObject *object, int n) {
 
   if (object->refCounts.decrementUnownedShouldFreeNonAtomic(n)) {
     auto classMetadata = static_cast<const ClassMetadata*>(object->metadata);
-    swift_slowDealloc(object, classMetadata->getInstanceSize(),
-                      classMetadata->getInstanceAlignMask());
+    deallocateHeapObject(object, classMetadata->getInstanceSize(),
+                         classMetadata->getInstanceAlignMask());
   }
 }
 
@@ -782,10 +1019,9 @@ void swift::swift_deallocClassInstance(HeapObject *object,
 
     swift::fatalError(0,
                       "Object %p of class %s deallocated with non-zero retain "
-                      "count %zd. This object's deinit, or something called "
-                      "from it, may have created a strong reference to self "
-                      "which outlived deinit, resulting in a dangling "
-                      "reference.\n",
+                      "count %zd. Possible unsafe concurrent access to stored "
+                      "property containing this object, or escape of self from "
+                      "its deinit.\n",
                       object,
                       descriptor ? descriptor->Name.get() : "<unknown>",
                       retainCount);
@@ -871,7 +1107,7 @@ void swift::swift_deallocPartialClassInstance(HeapObject *object,
 #endif
 
   // The strong reference count should be +1 -- tear down the object
-  bool shouldDeallocate = object->refCounts.decrementShouldDeinit(1);
+  bool shouldDeallocate = object->refCounts.decrementShouldDeinit(1, nullptr);
   assert(shouldDeallocate);
   (void) shouldDeallocate;
   swift_deallocClassInstance(object, allocatedSize, allocatedAlignMask);
@@ -901,9 +1137,16 @@ static inline void swift_deallocObjectImpl(HeapObject *object,
   assert(object->refCounts.isDeiniting());
   SWIFT_RT_TRACK_INVOCATION(object, swift_deallocObject);
 #if SWIFT_RUNTIME_CLOBBER_FREED_OBJECTS
+  // `allocatedSize` measures the whole allocation from its base, `addressPoint`
+  // measures the prefix of the object. Clobbering
+  // `allocatedSize - sizeof(HeapObject)` bytes starting at the header would run
+  // `addressPoint` bytes past the end of the allocation and corrupt the
+  // adjacent block's allocator metadata. Only poison the stored properties that
+  // actually fit between the header and the end of the allocation.
+  size_t addressPoint = getInstanceAddressPoint(object->metadata);
   memset_pattern8((uint8_t *)object + sizeof(HeapObject),
                   "\xF0\xEF\xBE\xAD\xDE\xED\xFE\x0F", // 0x0ffeeddeadbeeff0
-                  allocatedSize - sizeof(HeapObject));
+                  allocatedSize - addressPoint - sizeof(HeapObject));
 #endif
 
   // If we are tracking leaks, stop tracking this object.
@@ -982,7 +1225,7 @@ static inline void swift_deallocObjectImpl(HeapObject *object,
 
   if (object->refCounts.canBeFreedNow()) {
     // object state DEINITING -> DEAD
-    swift_slowDealloc(object, allocatedSize, allocatedAlignMask);
+    deallocateHeapObject(object, allocatedSize, allocatedAlignMask);
   } else {
     // object state DEINITING -> DEINITED
     swift_unownedRelease(object);

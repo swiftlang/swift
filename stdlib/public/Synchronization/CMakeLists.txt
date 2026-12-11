@@ -26,6 +26,7 @@ set(SWIFT_SYNCHRONIZATION_SOURCES
   ${SWIFT_SYNCHRONIZATION_ATOMIC_SOURCES}
 
   Cell.swift
+  Disconnected.swift
 )
 
 set(SWIFT_SYNCHRONIZATION_GYB_SOURCES
@@ -80,16 +81,24 @@ set(SWIFT_SYNCHRONIZATION_WINDOWS_SOURCES
   Mutex/WindowsImpl.swift
 )
 
+# OpenBSD sources
+
+set(SWIFT_SYNCHRONIZATION_OPENBSD_SOURCES
+  Mutex/Mutex.swift
+  Mutex/OpenBSDImpl.swift
+)
+
 set(SWIFT_SYNCHRNOIZATION_SWIFT_FLAGS
   ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
   "-enable-builtin-module"
   "-enable-experimental-feature" "RawLayout"
   "-enable-experimental-feature" "StaticExclusiveOnly"
   "-enable-experimental-feature" "Extern"
+  "-enable-experimental-feature" "BackDeployFrozenValueTypes"
   "-strict-memory-safety"
 )
 
-add_swift_target_library(swiftSynchronization ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB IMPORTS_NON_OSSA 
+add_swift_target_library(swiftSynchronization ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES} IS_STDLIB
   ${SWIFT_SYNCHRONIZATION_SOURCES}
 
   GYB_SOURCES
@@ -111,10 +120,14 @@ add_swift_target_library(swiftSynchronization ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES
     ${SWIFT_SYNCHRONIZATION_LINUX_SOURCES}
   SWIFT_SOURCES_DEPENDS_WASI
     ${SWIFT_SYNCHRONIZATION_WASM_SOURCES}
+  SWIFT_SOURCES_DEPENDS_EMSCRIPTEN
+    ${SWIFT_SYNCHRONIZATION_WASM_SOURCES}
   SWIFT_SOURCES_DEPENDS_WINDOWS
     ${SWIFT_SYNCHRONIZATION_WINDOWS_SOURCES}
   SWIFT_SOURCES_DEPENDS_FREEBSD
     ${SWIFT_SYNCHRONIZATION_FREEBSD_SOURCES}
+  SWIFT_SOURCES_DEPENDS_OPENBSD
+    ${SWIFT_SYNCHRONIZATION_OPENBSD_SOURCES}
   SWIFT_SOURCES_DEPENDS_FREESTANDING
     Mutex/MutexUnavailable.swift
 
@@ -140,6 +153,8 @@ add_swift_target_library(swiftSynchronization ${SWIFT_STDLIB_LIBRARY_BUILD_TYPES
     WinSDK
   SWIFT_MODULE_DEPENDS_FREEBSD
     Glibc
+  SWIFT_MODULE_DEPENDS_OPENBSD
+    Glibc
 
   SWIFT_COMPILE_FLAGS
     ${SWIFT_SYNCHRNOIZATION_SWIFT_FLAGS}
@@ -158,46 +173,47 @@ if(SWIFT_SHOULD_BUILD_EMBEDDED_STDLIB)
   add_custom_target(embedded-synchronization)
   add_dependencies(embedded-libraries embedded-synchronization)
 
-  set(SWIFT_ENABLE_REFLECTION OFF)
-  set(SWIFT_STDLIB_SUPPORT_BACK_DEPLOYMENT OFF)
-  set(SWIFT_STDLIB_STABLE_ABI OFF)
-  set(SWIFT_STDLIB_ENABLE_OBJC_INTEROP OFF)
-  set(SWIFT_STDLIB_ENABLE_VECTOR_TYPES OFF)
+  # The SwiftPlatform module's headers annotate C declarations with Clang
+  # bounds-safety attributes (__counted_by / __sized_by), which the importer
+  # expands via the `_SwiftifyImport` macro from the SwiftMacros compiler
+  # plugin. Point at the freshly-built plugin directory (`SWIFT_HOST_PLUGINS_DIR`,
+  # computed in stdlib/public/CMakeLists.txt) so we don't fall back to a stale
+  # plugin from the host toolchain.
+  set(_embedded_synchronization_swift_flags
+    ${SWIFT_SYNCHRNOIZATION_SWIFT_FLAGS}
+    "-plugin-path" "${SWIFT_HOST_PLUGINS_DIR}"
+    -enable-experimental-feature LiteralExpressions)
 
-  foreach(entry ${EMBEDDED_STDLIB_TARGET_TRIPLES})
-    string(REGEX REPLACE "[ \t]+" ";" list "${entry}")
-    list(GET list 0 arch)
-    list(GET list 1 mod)
-    list(GET list 2 triple)
+  # wasm32 builds the full Synchronization library plus its wasm-specific
+  # mutex implementation.
+  add_embedded_swift_target_library(
+    embedded-synchronization
+    swiftSynchronization
 
-    # Disable the Synchronization library on AVR for now.
-    if("${arch}" MATCHES "avr")
-      continue()
-    endif()
+    ${SWIFT_SYNCHRONIZATION_SOURCES}
+    ${SWIFT_SYNCHRONIZATION_WASM_SOURCES}
 
-    set(SWIFT_SDK_embedded_ARCH_${arch}_MODULE "${mod}")
-    set(SWIFT_SDK_embedded_LIB_SUBDIR "embedded")
-    set(SWIFT_SDK_embedded_ARCH_${arch}_TRIPLE "${triple}")
-    add_swift_target_library_single(
-      embedded-synchronization-${mod}
-      swiftSynchronization
-      ONLY_SWIFTMODULE
-      IS_FRAGILE
-      
-      ${SWIFT_SYNCHRONIZATION_ATOMIC_SOURCES}
-      GYB_SOURCES
-        ${SWIFT_SYNCHRONIZATION_GYB_SOURCES}
+    GYB_SOURCES ${SWIFT_SYNCHRONIZATION_GYB_SOURCES}
+    SWIFT_COMPILE_FLAGS ${_embedded_synchronization_swift_flags}
+    ONLY_ARCH_REGEX "^wasm32$"
+    INSTALL_IN_COMPONENT stdlib
+  )
 
-      SWIFT_COMPILE_FLAGS
-        ${SWIFT_SYNCHRNOIZATION_SWIFT_FLAGS}
-        -Xcc -ffreestanding -enable-experimental-feature Embedded
+  # All other architectures get the full Synchronization sources plus the
+  # embedded Mutex implementation. wasm32 is handled by the previous call;
+  # avr is unsupported.
+  add_embedded_swift_target_library(
+    embedded-synchronization
+    swiftSynchronization
 
-      MODULE_DIR "${CMAKE_BINARY_DIR}/lib/swift/embedded"
-      SDK "embedded"
-      ARCHITECTURE "${arch}"
-      DEPENDS embedded-stdlib-${mod}
-      INSTALL_IN_COMPONENT stdlib
-      )
-    add_dependencies(embedded-synchronization embedded-synchronization-${mod})
-  endforeach()
+    ${SWIFT_SYNCHRONIZATION_SOURCES}
+    Mutex/EmbeddedImpl.swift
+    Mutex/Mutex.swift
+
+    GYB_SOURCES ${SWIFT_SYNCHRONIZATION_GYB_SOURCES}
+    SWIFT_COMPILE_FLAGS ${_embedded_synchronization_swift_flags}
+    DEPENDS copy_embedded_swift_platform_header
+    SKIP_ARCH_REGEX "^wasm32$" "^avr$"
+    INSTALL_IN_COMPONENT stdlib
+  )
 endif()

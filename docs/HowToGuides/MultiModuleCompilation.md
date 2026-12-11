@@ -1,107 +1,75 @@
-# Multi-Module Compilation Guide
+# Compiling Multiple Swift Modules by Hand
 
-This guide describes how to quickly compile minimal multi-module Swift projects without setting up Xcode projects or Swift packages. This is primarily useful for creating minimal reproducers for compiler issues or debugging module interactions.
+To reproduce a compiler bug across a module boundary, build a small library
+and a client in an empty directory. Run the commands below from that directory
+with the version of `swiftc` you want to test.
 
-## Basic Steps
+## Create the sources
 
-### 1. Compile Dependency Module
-```bash
-swiftc mymodule.swift -module-name MyModule -emit-library -o /path/to/mymodule.dylib -emit-module-path MyModule.swiftmodule
-```
+Save this function in `Greeting.swift`. It must be public so the client can
+call it.
 
-**Note**: The `-module-name` flag is required to specify the module name. The `-emit-module-path` can specify the exact output filename.
-
-### 2. Compile Main Executable
-```bash
-swiftc mymainmodule.swift -emit-object -o /path/to/mymainmodule.o -I /path/to/moduledir/
-```
-
-### 3. Link Executable
-```bash
-swiftc /path/to/mymainmodule.o /path/to/mymodule.dylib -emit-executable -o /path/to/myexe
-```
-
-### 4. Run with Local Runtime (Development)
-```bash
-env DYLD_LIBRARY_PATH=/path/to/libswiftCore.dylib /path/to/myexe
-```
-
-## Platform Differences
-
-- **macOS**: Use `.dylib` for dynamic libraries
-- **Linux**: Use `.so` for shared objects
-- **Windows**: Use `.dll` for dynamic link libraries
-
-## Complete Example
-
-Create the following files:
-
-**mymodule.swift**:
 ```swift
-public func greet(name: String) -> String {
-    return "Hello, \(name)!"
+public func greet(_ name: String) -> String {
+  "Hello, \(name)!"
 }
 ```
 
-**main.swift**:
+Save the client in `main.swift`.
+
 ```swift
-import MyModule
+import Greeting
 
-print(greet(name: "World"))
+print(greet("World"))
 ```
 
-**Compilation steps**:
-```bash
-# Step 1: Compile module
-swiftc mymodule.swift -module-name MyModule -emit-library -o libmymodule.dylib -emit-module-path MyModule.swiftmodule
+## Build the library and client
 
-# Step 2: Compile main
-swiftc main.swift -emit-object -o main.o -I ./
+The client needs two outputs from the library build. The compiler reads
+`Greeting.swiftmodule` to resolve the import, and the linker uses the dynamic
+library to resolve the call to `greet`.
 
-# Step 3: Link
-swiftc main.o libmymodule.dylib -emit-executable -o myexe
-
-# Step 4: Run (development)
-env DYLD_LIBRARY_PATH=/path/to/libswiftCore.dylib ./myexe
+```sh
+mkdir -p build
+case "$(uname -s)" in
+  Darwin) library=build/libGreeting.dylib ;;
+  Linux)  library=build/libGreeting.so ;;
+esac
+swiftc Greeting.swift -module-name Greeting -emit-library -o "$library" \
+  -emit-module-path build/Greeting.swiftmodule
 ```
 
-## Additional Options
+Compile the client with `-I` pointing to the directory containing the module.
+Link the resulting object file with `-L` pointing to the library directory
+and `-lGreeting` selecting the library.
 
-- Import module directories: `-I /path/to/module/directory`
-- Specify module name: `-module-name ModuleName`
-- Emit module interface: `-emit-module-interface`
+```sh
+swiftc main.swift -I build -emit-object -o build/main.o
+swiftc build/main.o -L build -lGreeting -o build/hello
+```
 
-## Use Cases
+## Run the executable
 
-This approach is particularly useful for:
-- Creating minimal reproducers for compiler issues
-- Debugging module interaction problems
-- Testing compiler features without full project setup
-- Educational purposes to understand Swift compilation
+Tell the dynamic loader where to find the library. The executable should
+print `Hello, World!`.
 
-For production development, consider using Swift Package Manager or Xcode projects instead.
+On macOS, run
 
-## Troubleshooting
+```sh
+DYLD_LIBRARY_PATH="$PWD/build" ./build/hello
+```
 
-### Module Not Found
-If you get a "module not found" error, ensure that:
-- The `-emit-module-path` directory contains the module files
-- The `-I` path points to the correct module directory
-- The module name in your import statement matches the module name
+On Linux, run
 
-### Library Not Found
-If you get a "library not found" error at runtime:
-- Ensure the library path is correct
-- On macOS, you may need to set `DYLD_LIBRARY_PATH`
-- On Linux, you may need to set `LD_LIBRARY_PATH`
+```sh
+LD_LIBRARY_PATH="$PWD/build" ./build/hello
+```
 
-### Linking Errors
-If you get linking errors:
-- Ensure all required libraries are specified in the link command
-- Check that the library architectures match your target
-- Verify that the object file and library are compatible
+To test a locally built Swift runtime, add the directory containing
+`libswiftCore.dylib` or `libswiftCore.so` to the corresponding search path.
+For example, on macOS, replace `/path/to/lib/swift/macosx` with the directory
+from your build.
 
-## Related Documentation
-
-- [Debugging The Compiler](DebuggingTheCompiler.md) - For more information about debugging Swift compiler issues
-- [Swift Driver Documentation](Driver.md) - For detailed information about the Swift compiler driver 
+```sh
+DYLD_LIBRARY_PATH="$PWD/build:/path/to/lib/swift/macosx" ./build/hello
+```

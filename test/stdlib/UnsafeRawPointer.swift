@@ -1,4 +1,5 @@
 // RUN: %target-run-simple-swiftgyb
+// RUN: %target-run-simple-swiftgyb(-language-mode 4)
 // REQUIRES: executable_test
 
 import StdlibUnittest
@@ -42,8 +43,16 @@ UnsafeMutableRawPointerExtraTestSuite.test("initializeMemory") {
     expectEqual(2, ptrM2[1].number)
     expectEqual(2, ptrM2[2].number)
 
+#if swift(<5)
     ptrM = p1.initializeMemory(
       as: Missile.self, from: (1...3).map(Missile.init))
+#else
+    let bufM = UnsafeMutableRawBufferPointer(start: p1, count: sizeInBytes)
+      .initializeMemory(as: Missile.self, from: (1...3).map(Missile.init))
+      .initialized
+    expectEqual(3, bufM.count)
+    ptrM = bufM.baseAddress!
+#endif
     defer {
       ptrM.deinitialize(count: 3)
     }
@@ -65,7 +74,11 @@ UnsafeMutableRawPointerExtraTestSuite.test("initializeMemorySingleElement")
   var p2 = p1.initializeMemory(as: Missile.self, to: Missile(1))
   expectEqual(1, p2.pointee.number)
   expectEqual(p1, p2)
+#if swift(<5)
   p2.deinitialize()
+#else
+  p2.deinitialize(count: 1)
+#endif
   expectEqual(Missile.missilesLaunched, 1)
 }
 
@@ -94,7 +107,12 @@ UnsafeMutableRawPointerExtraTestSuite.test("load/store") {
   defer {
     p1.deallocate()
   }
+#if swift(<5)
   let ptrI = p1.initializeMemory(as: Int.self, from: 1...3)
+#else
+  let ptrI = UnsafeMutableRawBufferPointer(start: p1, count: sizeInBytes)
+    .initializeMemory(as: Int.self, from: 1...3).initialized.baseAddress!
+#endif
   defer {
     ptrI.deinitialize(count: 3)
   }
@@ -126,8 +144,8 @@ UnsafeMutableRawPointerExtraTestSuite.test("load.unaligned")
   expectEqual(result, 0xffff_0000)
 }
 
-#if !os(WASI)
 UnsafeMutableRawPointerExtraTestSuite.test("load.invalid")
+.require(.crashTesting)
 .skip(.custom({ !_isDebugAssertConfiguration() },
               reason: "This tests a debug precondition.."))
 .code {
@@ -140,6 +158,7 @@ UnsafeMutableRawPointerExtraTestSuite.test("load.invalid")
 }
 
 UnsafeMutableRawPointerExtraTestSuite.test("load.invalid.mutable")
+.require(.crashTesting)
 .skip(.custom({ !_isDebugAssertConfiguration() },
               reason: "This tests a debug precondition.."))
 .code {
@@ -150,7 +169,6 @@ UnsafeMutableRawPointerExtraTestSuite.test("load.invalid.mutable")
   }
   expectUnreachable()
 }
-#endif
 
 UnsafeMutableRawPointerExtraTestSuite.test("store.unaligned")
 .require(.stdlib_5_7)
@@ -162,7 +180,11 @@ UnsafeMutableRawPointerExtraTestSuite.test("store.unaligned")
   )
   defer { p1.deallocate() }
   Array(repeating: UInt8.zero, count: count).withUnsafeBufferPointer {
+#if swift(<5)
     p1.copyBytes(from: UnsafeRawPointer($0.baseAddress!), count: $0.count)
+#else
+    p1.copyMemory(from: UnsafeRawPointer($0.baseAddress!), byteCount: $0.count)
+#endif
   }
   let value = UInt.max
   let offset = 3
@@ -178,8 +200,8 @@ UnsafeMutableRawPointerExtraTestSuite.test("store.unaligned")
               0)
 }
 
-#if !os(WASI)
 UnsafeMutableRawPointerExtraTestSuite.test("store.invalid")
+.require(.crashTesting)
 .skip(.custom({ !_isDebugAssertConfiguration() },
               reason: "This tests a debug precondition.."))
 .require(.stdlib_5_7)
@@ -195,7 +217,6 @@ UnsafeMutableRawPointerExtraTestSuite.test("store.invalid")
   p1.storeBytes(of: m, as: Missile.self)
   expectUnreachable()
 }
-#endif
 
 UnsafeMutableRawPointerExtraTestSuite.test("copyMemory") {
   let sizeInBytes = 4 * MemoryLayout<Int>.stride
@@ -303,9 +324,9 @@ func checkPtr(
   }
 }
 
-#if !os(WASI)
-// Trap tests aren't available on WASI.
-UnsafeMutableRawPointerExtraTestSuite.test("initializeMemory:as:from:count:") {
+UnsafeMutableRawPointerExtraTestSuite.test("initializeMemory:as:from:count:")
+.require(.crashTesting)
+.code {
   let check = checkPtr(UnsafeMutableRawPointer.initializeMemory(as:from:count:))
   check(Check.Disjoint)
   // This check relies on _debugPrecondition() so will only trigger in
@@ -316,7 +337,9 @@ UnsafeMutableRawPointerExtraTestSuite.test("initializeMemory:as:from:count:") {
   }
 }
 
-UnsafeMutableRawPointerExtraTestSuite.test("initializeMemory:as:from:count:.Right") {
+UnsafeMutableRawPointerExtraTestSuite.test("initializeMemory:as:from:count:.Right")
+.require(.crashTesting)
+.code {
   let check = checkPtr(UnsafeMutableRawPointer.initializeMemory(as:from:count:))
   // This check relies on _debugPrecondition() so will only trigger in
   // -Onone mode.
@@ -325,7 +348,6 @@ UnsafeMutableRawPointerExtraTestSuite.test("initializeMemory:as:from:count:.Righ
     check(Check.RightOverlap)
   }
 }
-#endif
 
 UnsafeMutableRawPointerExtraTestSuite.test("moveInitialize:from:") {
   let check =
@@ -392,6 +414,20 @@ UnsafeMutableRawPointerExtraTestSuite.test("pointer-comparisons") {
   expectTrue(a.assumingMemoryBound(to: Int.self) != b)
   expectTrue(b.assumingMemoryBound(to: UInt.self) > UnsafeMutableRawPointer(a))
   expectTrue(a < b.assumingMemoryBound(to: Double.self))
+}
+
+UnsafeMutableRawPointerExtraTestSuite.test("zero-allocation") {
+  let a = UnsafeMutableRawPointer.allocate(byteCount: 0, alignment: 1)
+  let b = UnsafeMutableRawPointer.allocate(byteCount: 0, alignment: 16)
+  let c = UnsafeMutableRawPointer.allocate(byteCount: 0, alignment: 1024)
+  defer {
+    a.deallocate()
+    b.deallocate()
+    c.deallocate()
+  }
+  expectNotEqual(Int(bitPattern: a), 0x0)
+  expectNotEqual(Int(bitPattern: b), 0x0)
+  expectNotEqual(Int(bitPattern: c), 0x0)
 }
 
 runAllTests()

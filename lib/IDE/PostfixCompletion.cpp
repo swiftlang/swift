@@ -10,11 +10,9 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/Assertions.h"
 #include "swift/IDE/PostfixCompletion.h"
 #include "swift/IDE/CodeCompletion.h"
 #include "swift/IDE/CompletionLookup.h"
-#include "swift/Sema/CompletionContextFinder.h"
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/IDETypeChecking.h"
 
@@ -22,16 +20,14 @@ using namespace swift;
 using namespace swift::constraints;
 using namespace swift::ide;
 
-bool PostfixCompletionCallback::Result::tryMerge(const Result &Other,
-                                                 DeclContext *DC) {
+bool PostfixCompletionCallback::Result::tryMerge(const Result &Other) {
   if (BaseDecl != Other.BaseDecl)
     return false;
 
-  // These properties should match if we are talking about the same BaseDecl.
-  assert(IsBaseDeclUnapplied == Other.IsBaseDeclUnapplied);
+  // This should match if we are talking about the same BaseDecl.
   assert(BaseIsStaticMetaType == Other.BaseIsStaticMetaType);
 
-  auto baseTy = tryMergeBaseTypeForCompletionLookup(BaseTy, Other.BaseTy, DC);
+  auto baseTy = tryMergeBaseTypeForCompletionLookup(BaseTy, Other.BaseTy);
   if (!baseTy)
     return false;
 
@@ -56,46 +52,21 @@ bool PostfixCompletionCallback::Result::tryMerge(const Result &Other,
   ExpectsNonVoid &= Other.ExpectsNonVoid;
   IsImpliedResult |= Other.IsImpliedResult;
   IsInAsyncContext |= Other.IsInAsyncContext;
+
+  // Note this may differ if we pre-check multiple times since pre-checking
+  // changes the recorded apply level.
+  // FIXME: We ought to fix completion to not pre-check multiple times.
+  IsBaseDeclUnapplied |= Other.IsBaseDeclUnapplied;
+
   return true;
 }
 
 void PostfixCompletionCallback::addResult(const Result &Res) {
   for (auto idx : indices(Results)) {
-    if (Results[idx].tryMerge(Res, DC))
+    if (Results[idx].tryMerge(Res))
       return;
   }
   Results.push_back(Res);
-}
-
-void PostfixCompletionCallback::fallbackTypeCheck(DeclContext *DC) {
-  assert(!gotCallback());
-
-  // Default to checking the completion expression in isolation.
-  Expr *fallbackExpr = CompletionExpr;
-  DeclContext *fallbackDC = DC;
-
-  auto finder = CompletionContextFinder::forFallback(DC);
-  if (finder.hasCompletionExpr()) {
-    if (auto fallback = finder.getFallbackCompletionExpr()) {
-      fallbackExpr = fallback->E;
-      fallbackDC = fallback->DC;
-    }
-  }
-
-  if (isa<AbstractClosureExpr>(fallbackDC)) {
-    // If the expression is embedded in a closure, the constraint system tries
-    // to retrieve that closure's type, which will fail since we won't have
-    // generated any type variables for it. Thus, fallback type checking isn't
-    // available in this case.
-    return;
-  }
-
-  SyntacticElementTarget completionTarget(fallbackExpr, fallbackDC, CTP_Unused,
-                                          Type(),
-                                          /*isDiscared=*/true);
-
-  typeCheckForCodeCompletion(completionTarget, /*needsPrecheck*/ true,
-                             [&](const Solution &S) { sawSolution(S); });
 }
 
 static ActorIsolation
@@ -119,25 +90,27 @@ getClosureActorIsolation(const Solution &S, AbstractClosureExpr *ACE) {
                                         getClosureActorIsolationThunk);
 }
 
-/// Returns \c true if \p Choice refers to a function that hasn't been called
-/// yet.
-static bool isUnappliedFunctionRef(const OverloadChoice &Choice) {
-  if (!Choice.isDecl()) {
+/// Returns \c true if \p Choice refers to a function that has been fully
+/// applied, including the curried self if present.
+static bool isFullyAppliedFunctionRef(const Solution &S,
+                                      const OverloadChoice &Choice) {
+  auto *D = Choice.getDeclOrNull();
+  if (!D)
     return false;
-  }
-  auto fnRefKind = Choice.getFunctionRefInfo();
 
-  if (fnRefKind.isUnapplied())
+  switch (Choice.getFunctionRefInfo().getApplyLevel()) {
+  case FunctionRefInfo::ApplyLevel::Unapplied:
+    // No argument lists have been applied.
+    return false;
+  case FunctionRefInfo::ApplyLevel::SingleApply:
+    // The arguments have been applied, check to see if the curried self has
+    // been applied if present.
+    return !D->hasCurriedSelf() || hasAppliedSelf(S, Choice);
+  case FunctionRefInfo::ApplyLevel::DoubleApply:
+    // All argument lists have been applied.
     return true;
-
-  // We consider curried member calls as unapplied. E.g.
-  //   MyStruct.someInstanceFunc(theInstance)#^COMPLETE^#
-  // is unapplied.
-  if (fnRefKind.isSingleApply()) {
-    if (auto BaseTy = Choice.getBaseType())
-      return BaseTy->is<MetatypeType>() && !Choice.getDeclOrNull()->isStatic();
   }
-  return false;
+  llvm_unreachable("covered switch");
 }
 
 void PostfixCompletionCallback::sawSolutionImpl(
@@ -166,7 +139,8 @@ void PostfixCompletionCallback::sawSolutionImpl(
   bool IsBaseDeclUnapplied = false;
   if (auto SelectedOverload = S.getOverloadChoiceIfAvailable(CalleeLocator)) {
     ReferencedDecl = SelectedOverload->choice.getDeclOrNull();
-    IsBaseDeclUnapplied = isUnappliedFunctionRef(SelectedOverload->choice);
+    IsBaseDeclUnapplied = ReferencedDecl && !isFullyAppliedFunctionRef(
+                                                S, SelectedOverload->choice);
   }
 
   bool BaseIsStaticMetaType = S.isStaticallyDerivedMetatype(ParsedExpr);
@@ -284,36 +258,27 @@ getOperatorCompletionTypes(DeclContext *DC, Type LHSType, OperatorDecl *Op) {
   CodeCompletionExpr LHS(Loc);
   CodeCompletionExpr RHS(Loc);
 
-  UnresolvedDeclRefExpr UDRE(DeclNameRef(Op->getName()),
-                             getDeclRefKindOfOperator(Op), DeclNameLoc(Loc));
-  DiagnosticTransaction IgnoreDiags(DC->getASTContext().Diags);
-  Expr *OpExpr = resolveDeclRefExpr(&UDRE, DC);
-  IgnoreDiags.abort();
-  if (isa<ErrorExpr>(OpExpr)) {
-    // If we couldn't resolve the operator (e.g. because there is only an
-    // operator definition but no decls that implement it), we can't call the
-    // operator.
-    return {};
-  }
+  UnresolvedDeclRefExpr OpExpr(DeclNameRef(Op->getName()),
+                               getDeclRefKindOfOperator(Op), DeclNameLoc());
 
+  auto &ctx = CS.getASTContext();
   Expr *OpCallExpr;
   switch (Op->getKind()) {
   case DeclKind::PrefixOperator:
     // Don't insert prefix operators in postfix position.
     return {};
   case DeclKind::PostfixOperator:
-    OpCallExpr = PostfixUnaryExpr::create(DC->getASTContext(), OpExpr, &LHS);
+    OpCallExpr = PostfixUnaryExpr::create(ctx, &OpExpr, &LHS);
     break;
   case DeclKind::InfixOperator:
-    OpCallExpr = BinaryExpr::create(DC->getASTContext(), &LHS, OpExpr, &RHS,
+    OpCallExpr = BinaryExpr::create(ctx, &LHS, &OpExpr, &RHS,
                                     /*implicit*/ true);
     break;
   default:
     llvm_unreachable("unexpected operator kind");
   }
 
-  auto target = SyntacticElementTarget(OpCallExpr, DC, CTP_Unused, Type(),
-                                       /*isDiscarded*/ true);
+  auto target = SyntacticElementTarget(OpCallExpr, DC, CTP_Unused, Type());
   if (CS.preCheckTarget(target))
     return {};
   if (CS.generateConstraints(target))
@@ -445,7 +410,7 @@ void PostfixCompletionCallback::collectResults(
     // tuple. But that doesn’t really make sense so we shouldn't be suggesting
     // any operators based on `Void`.
     if (IncludeOperators && !Result.BaseIsStaticMetaType &&
-        !Result.BaseTy->isVoid() &&
+        !Result.BaseTy->isVoid() && !Result.BaseTy->hasError() &&
         !ProcessedBaseTypes.contains(Result.BaseTy)) {
       addOperatorResults(Result.BaseTy, Operators, DC, Lookup);
     }

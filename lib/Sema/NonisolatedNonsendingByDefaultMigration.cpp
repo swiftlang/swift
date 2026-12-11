@@ -27,7 +27,6 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Feature.h"
 #include "swift/Basic/TaggedUnion.h"
-#include "llvm/ADT/PointerUnion.h"
 
 using namespace swift;
 
@@ -66,15 +65,13 @@ static bool isSwiftTestingTestFunction(ValueDecl *decl) {
   if (!isa<FuncDecl>(decl))
     return false;
 
-  return llvm::any_of(decl->getAttrs(), [&decl](DeclAttribute *attr) {
-    auto customAttr = dyn_cast<CustomAttr>(attr);
-    if (!customAttr)
-      return false;
-
-    auto *macro = decl->getResolvedMacro(customAttr);
-    return macro && macro->getBaseIdentifier().is("Test") &&
-           macro->getParentModule()->getName().is("Testing");
-  });
+  return llvm::any_of(
+      decl->getAttrs().getAttributes<CustomAttr>(),
+      [](const CustomAttr *customAttr) {
+        auto *macro = customAttr->getResolvedMacro();
+        return macro && macro->getBaseIdentifier().is("Test") &&
+               macro->getParentModule()->getName().is("Testing");
+      });
 }
 
 } // end anonymous namespace
@@ -89,7 +86,7 @@ void NonisolatedNonsendingByDefaultMigrationTarget::diagnose() const {
   ClosureExpr *closure = nullptr;
   FunctionTypeRepr *functionRepr = nullptr;
 
-  if ((decl = node.dyn_cast<ValueDecl *>())) {
+  if ((decl = dyn_cast<ValueDecl *>(node))) {
     // Diagnose only explicit nodes.
     if (decl->isImplicit()) {
       return;
@@ -124,7 +121,7 @@ void NonisolatedNonsendingByDefaultMigrationTarget::diagnose() const {
         return;
       }
     }
-  } else if (auto *anyClosure = node.dyn_cast<AbstractClosureExpr *>()) {
+  } else if (auto *anyClosure = dyn_cast<AbstractClosureExpr *>(node)) {
     // Diagnose only explicit nodes.
     if (anyClosure->isImplicit()) {
       return;
@@ -133,7 +130,7 @@ void NonisolatedNonsendingByDefaultMigrationTarget::diagnose() const {
     // The only subclass that can be explicit is this one.
     closure = cast<ClosureExpr>(anyClosure);
   } else {
-    functionRepr = node.get<FunctionTypeRepr *>();
+    functionRepr = cast<FunctionTypeRepr *>(node);
   }
 
   // The execution behavior changes only for nonisolated functions.
@@ -143,7 +140,7 @@ void NonisolatedNonsendingByDefaultMigrationTarget::diagnose() const {
       isNonisolated = isolation.get<FunctionTypeIsolation>().isNonIsolated();
     } else {
       auto isolation = this->isolation.get<ActorIsolation>();
-      isNonisolated = isolation.isNonisolated() || isolation.isUnspecified();
+      isNonisolated = isolation.isNonisolatedOrConcurrent() || isolation.isUnspecified();
     }
 
     if (!isNonisolated) {

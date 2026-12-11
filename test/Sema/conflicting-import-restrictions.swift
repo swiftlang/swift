@@ -6,7 +6,7 @@
 /// Generate dependencies.
 // RUN: %target-swift-frontend -emit-module %t/Lib.swift \
 // RUN:   -module-name Lib -emit-module-path %t/Lib.swiftmodule \
-// RUN:   -swift-version 5 -enable-library-evolution
+// RUN:   -enable-library-evolution
 
 /// Build clients.
 // RUN: %target-swift-frontend -typecheck %t/SPIOnly_Exported.swift -I %t -verify \
@@ -14,6 +14,8 @@
 // RUN: %target-swift-frontend -typecheck %t/Exported_SPIOnly.swift -I %t -verify \
 // RUN:   -experimental-spi-only-imports -verify
 // RUN: %target-swift-frontend -typecheck %t/SPIOnly_IOI.swift -I %t -verify \
+// RUN:   -experimental-spi-only-imports -verify
+// RUN: %target-swift-frontend -typecheck %t/Exported_IOI.swift -I %t -verify \
 // RUN:   -experimental-spi-only-imports -verify
 // RUN: %target-swift-frontend -typecheck %t/SPIOnly_IOI_Exported.swift -I %t -verify \
 // RUN:   -experimental-spi-only-imports -verify
@@ -32,6 +34,7 @@
 
 //--- Exported_IOI.swift
 @_exported @_implementationOnly import Lib // expected-error {{module 'Lib' cannot be both exported and implementation-only}}
+// expected-warning@-1 {{safely use '@_implementationOnly' without library evolution by setting '-enable-experimental-feature CheckImplementationOnly' for 'Exported_IOI'}}
 
 //--- SPIOnly_IOI_Exported.swift
 @_spiOnly @_implementationOnly @_exported import Lib // expected-error {{module 'Lib' cannot be both exported and implementation-only}}

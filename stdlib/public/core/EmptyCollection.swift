@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -126,12 +126,32 @@ extension EmptyCollection: RandomAccessCollection, MutableCollection {
     return 0
   }
 
+  /// Returns an index that is the specified distance from the given index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  /// - Returns: An index offset by `n` from the index `i`.
   @inlinable // trivial-implementation
   public func index(_ i: Index, offsetBy n: Int) -> Index {
     _debugPrecondition(i == startIndex && n == 0, "Index out of range")
     return i
   }
 
+  /// Returns an index that is the specified distance from the given index,
+  /// unless that distance is beyond a given limiting index.
+  ///
+  /// - Parameters:
+  ///   - i: A valid index of the collection.
+  ///   - n: The distance to offset `i`. `n` must not be negative unless the
+  ///     collection conforms to `BidirectionalCollection`.
+  ///   - limit: A valid index of the collection to use as a limit. If `n > 0`,
+  ///     a limit that is less than `i` has no effect. Likewise, if `n < 0`, a
+  ///     limit that is greater than `i` has no effect.
+  /// - Returns: An index offset by `n` from the index `i`, unless that index
+  ///   would be beyond `limit` in the direction of movement. In that case, the
+  ///   method returns `nil`.
   @inlinable // trivial-implementation
   public func index(
     _ i: Index, offsetBy n: Int, limitedBy limit: Index
@@ -164,6 +184,15 @@ extension EmptyCollection: RandomAccessCollection, MutableCollection {
   }
 }
 
+extension EmptyCollection {
+  @export(implementation)
+  public func withContiguousStorageIfAvailable<R: ~Copyable, E: Error>(
+    _ body: (UnsafeBufferPointer<Element>) throws(E) -> R
+  ) throws(E) -> R? {
+    unsafe try body(UnsafeBufferPointer<Element>(start: nil, count: 0))
+  }
+}
+
 extension EmptyCollection: Equatable {
   @inlinable // trivial-implementation
   public static func == (
@@ -175,3 +204,20 @@ extension EmptyCollection: Equatable {
 
 extension EmptyCollection: Sendable { }
 extension EmptyCollection.Iterator: Sendable { }
+
+extension EmptyCollection {
+  @export(implementation)
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(0)
+  }
+
+  @export(implementation)
+  public var hashValue: Int { // Prevent compiler from synthesizing hashValue.
+    var hasher = Hasher()
+    self.hash(into: &hasher)
+    return hasher.finalize()
+  }
+}
+
+@available(StdlibDeploymentTarget 6.4, *)
+extension EmptyCollection: Hashable {}

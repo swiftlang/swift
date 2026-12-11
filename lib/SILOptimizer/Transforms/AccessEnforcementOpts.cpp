@@ -79,19 +79,17 @@
 
 #define DEBUG_TYPE "access-enforcement-opts"
 
-#include "swift/Basic/Assertions.h"
+#include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/MemAccessUtils.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SILOptimizer/Analysis/AccessStorageAnalysis.h"
-#include "swift/SILOptimizer/Analysis/DeadEndBlocksAnalysis.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Analysis/LoopRegionAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "swift/SILOptimizer/Utils/InstructionDeleter.h"
 #include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
-#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SCCIterator.h"
 
 using namespace swift;
@@ -979,6 +977,32 @@ canMergeBegin(PostDominanceInfo *postDomTree,
   auto parentSCC = parentSCCIt->getSecond();
   auto childSCC = childSCCIt->getSecond();
   if (parentSCC.id == childSCC.id) {
+    if (!parentSCC.hasLoop)
+      return true;
+    // The merged scope ends after the child. Every cycle through the parent
+    // must therefore pass through the child. Otherwise, the parent's
+    // begin_access is re-executed while the merged scope is still active.
+    SILBasicBlock *parentBB = parentIns->getParent();
+    SILBasicBlock *childBB = childIns->getParent();
+    if (parentBB == childBB)
+      return true;
+    // Walk forward from the parent within the SCC, stopping at the child.
+    BasicBlockWorklist worklist(parentBB->getParent());
+    worklist.push(childBB);
+    for (auto *succ : parentBB->getSuccessorBlocks())
+      worklist.pushIfNotVisited(succ);
+    while (SILBasicBlock *bb = worklist.pop()) {
+      if (bb == parentBB)
+        return false;
+      if (bb == childBB)
+        continue;
+      auto sccIt = blockToSCCMap.find(bb);
+      if (sccIt == blockToSCCMap.end() ||
+          sccIt->getSecond().id != parentSCC.id)
+        continue;
+      for (auto *succ : bb->getSuccessorBlocks())
+        worklist.pushIfNotVisited(succ);
+    }
     return true;
   }
   if (parentSCC.hasLoop) {
@@ -988,6 +1012,10 @@ canMergeBegin(PostDominanceInfo *postDomTree,
     return false;
   }
   return true;
+}
+
+static bool isDirectBaseAccess(BeginAccessInst *beginAccess) {
+  return beginAccess->getSource() == getAccessBase(beginAccess->getSource());
 }
 
 static bool
@@ -1000,6 +1028,17 @@ canMerge(PostDominanceInfo *postDomTree,
   if (childIns->getAccessKind() != parentIns->getAccessKind())
     return false;
 
+  // 'parentIns' and 'childIns' have the same AccessStorage, but their address
+  // operands may originate from a different chain of address projections or
+  // address casts. 'mergeAccesses()' simply replaces all uses of 'childInst'
+  // with 'parentIns' rather than rematerializing those address projections or
+  // casts. Therefore, filter out access scopes unless they directly use the
+  // access base. It is unexpected for dynamic access to be on a projection, but
+  // it can result from optimization and inlining. And even though this pass
+  // will probably convert them to static accesses, they remain in the worklist.
+  if (!isDirectBaseAccess(childIns) || !isDirectBaseAccess(parentIns))
+    return false;
+
   if (!canMergeBegin(postDomTree, blockToSCCMap, parentIns, childIns))
     return false;
 
@@ -1008,10 +1047,8 @@ canMerge(PostDominanceInfo *postDomTree,
 
 static bool extendOwnership(BeginAccessInst *parentInst,
                             BeginAccessInst *childInst,
-                            InstructionDeleter &deleter,
-                            DeadEndBlocks &deBlocks) {
-  GuaranteedOwnershipExtension extension(deleter, deBlocks,
-                                         parentInst->getFunction());
+                            InstructionDeleter &deleter) {
+  GuaranteedOwnershipExtension extension(deleter, parentInst->getFunction());
   auto status = extension.checkAddressOwnership(parentInst, childInst);
   switch (status) {
   case GuaranteedOwnershipExtension::Invalid:
@@ -1029,8 +1066,7 @@ static bool extendOwnership(BeginAccessInst *parentInst,
 /// Perform access merging.
 static bool
 mergeAccesses(SILFunction *F, PostDominanceInfo *postDomTree,
-              const AccessConflictAndMergeAnalysis::MergeablePairs &mergePairs,
-              DeadEndBlocks &deBlocks) {
+              const AccessConflictAndMergeAnalysis::MergeablePairs &mergePairs) {
 
   if (mergePairs.empty()) {
     LLVM_DEBUG(llvm::dbgs() << "Skipping SCC Analysis...\n");
@@ -1083,7 +1119,7 @@ mergeAccesses(SILFunction *F, PostDominanceInfo *postDomTree,
     if (!canMerge(postDomTree, blockToSCCMap, parentIns, childIns))
       continue;
 
-    if (!extendOwnership(parentIns, childIns, deleter, deBlocks))
+    if (!extendOwnership(parentIns, childIns, deleter))
       continue;
 
     LLVM_DEBUG(llvm::dbgs()
@@ -1130,8 +1166,6 @@ struct AccessEnforcementOpts : public SILFunctionTransform {
 
     LoopRegionFunctionInfo *LRFI = getAnalysis<LoopRegionAnalysis>()->get(F);
     PostOrderFunctionInfo *PO = getAnalysis<PostOrderAnalysis>()->get(F);
-    DeadEndBlocksAnalysis *deBlocksAnalysis =
-        PM->getAnalysis<DeadEndBlocksAnalysis>();
     AccessStorageAnalysis *ASA = getAnalysis<AccessStorageAnalysis>();
     AccessConflictAndMergeAnalysis a(LRFI, PO, ASA);
     if (!a.analyze())
@@ -1159,12 +1193,11 @@ struct AccessEnforcementOpts : public SILFunctionTransform {
       invalidateAnalysis(SILAnalysis::InvalidationKind::Instructions);
 
     // Perform the access merging
-    // The inital version of the optimization requires a postDomTree
+    // The initial version of the optimization requires a postDomTree
     PostDominanceAnalysis *postDomAnalysis =
         getAnalysis<PostDominanceAnalysis>();
     PostDominanceInfo *postDomTree = postDomAnalysis->get(F);
-    DeadEndBlocks *deBlocks = deBlocksAnalysis->get(F);
-    if (mergeAccesses(F, postDomTree, result.mergePairs, *deBlocks))
+    if (mergeAccesses(F, postDomTree, result.mergePairs))
       invalidateAnalysis(SILAnalysis::InvalidationKind::Instructions);
   }
 };

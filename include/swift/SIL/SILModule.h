@@ -42,10 +42,12 @@
 #include "swift/SIL/SILWitnessTable.h"
 #include "swift/SIL/TypeLowering.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/ilist.h"
 #include "llvm/ProfileData/InstrProfReader.h"
 #include "llvm/Support/Allocator.h"
@@ -120,7 +122,7 @@ class SILGenModule;
 } // namespace Lowering
 
 /// A stage of SIL processing.
-enum class SILStage {
+enum class SILStage : uint8_t {
   /// "Raw" SIL, emitted by SILGen, but not yet run through guaranteed
   /// optimization and diagnostic passes.
   ///
@@ -148,6 +150,17 @@ enum class SILStage {
   /// stage of SIL as "address lowering".
   Lowered,
 };
+
+/// The last SILStage. Update it when a stage is added after it: code that
+/// stores a stage in a fixed number of bits checks its width against this.
+constexpr SILStage LastSILStage = SILStage::Lowered;
+
+/// The textual spelling of \p stage, as it appears in a `sil_stage` line and in
+/// a function's `[stage=...]` attribute.
+StringRef getSILStageName(SILStage stage);
+
+/// The stage spelled \p name, or None if \p name spells no stage.
+std::optional<SILStage> getSILStageByName(StringRef name);
 
 /// A SIL module. The SIL module owns all of the SILFunctions generated
 /// when a Swift compilation context is lowered to SIL.
@@ -234,6 +247,10 @@ private:
   llvm::StringMap<SILFunction *> FunctionTable;
   llvm::StringMap<SILFunction *> ZombieFunctionTable;
 
+  /// Lookup table for SIL functions by their asmnames, for those that
+  /// have them.
+  llvm::StringMap<SILFunction *> FunctionByAsmNameTable;
+
   /// The list of SILFunctions in the module.
   FunctionListType functions;
 
@@ -260,8 +277,17 @@ private:
 
   /// Lookup table for specialized witness tables from conformances.
   /// Currently only used in embedded mode.
+  ///
+  /// Keyed by the canonical conformance (see getSpecializedWitnessTableKey),
+  /// because conformances which only differ in type sugar share a witness
+  /// table symbol.
   llvm::DenseMap<const ProtocolConformance *, SILWitnessTable *>
   specializedWitnessTableMap;
+
+  static const ProtocolConformance *
+  getSpecializedWitnessTableKey(const ProtocolConformance *C) {
+    return const_cast<ProtocolConformance *>(C)->getCanonicalConformance();
+  }
 
   /// The list of SILWitnessTables in the module.
   WitnessTableListType witnessTables;
@@ -294,8 +320,21 @@ private:
   llvm::DenseMap<const NominalTypeDecl *, SILMoveOnlyDeinit *>
       MoveOnlyDeinitMap;
 
+  /// Lookup table for specialized move only deinits from types.
+  /// Currently only used in embedded mode.
+  llvm::DenseMap<SILType, SILMoveOnlyDeinit *> SpecializedMoveOnlyDeinitMap;
+
   /// The list of move only deinits in the module.
   std::vector<SILMoveOnlyDeinit *> moveOnlyDeinits;
+
+  /// Non-copyable types declared in this module for which IRGen may emit type
+  /// metadata, recorded by SILGen as it visits them. Only used in embedded
+  /// mode: emitting a type's metadata also emits its value witnesses, whose
+  /// destroy witness calls the deinits of the type and its members, so those
+  /// deinits must be specialized before IRGen runs.
+  std::vector<SILType> noncopyableTypesWithEmittedMetadata;
+
+  std::vector<CanType> exportedTypeSpecializations;
 
   /// Declarations which are externally visible.
   ///
@@ -308,6 +347,9 @@ private:
 
   /// Lookup table for SIL Global Variables.
   llvm::StringMap<SILGlobalVariable *> GlobalVariableMap;
+
+  /// Lookup table for SIL Global Variables, indexed by their asmnames.
+  llvm::StringMap<SILGlobalVariable *> GlobalVariableByAsmNameMap;
 
   /// The list of SILGlobalVariables in the module.
   GlobalListType silGlobals;
@@ -330,14 +372,9 @@ private:
   llvm::DenseMap<std::pair<Decl *, VarDecl *>, unsigned> fieldIndices;
   llvm::DenseMap<EnumElementDecl *, unsigned> enumCaseIndices;
 
-  /// The stage of processing this module is at.
-  SILStage Stage;
-
-  /// True if SIL conventions force address-only to be passed by address.
-  ///
-  /// Used for bootstrapping the AddressLowering pass. This should eventually
-  /// be inferred from the SIL stage to be true only when Stage == Lowered.
-  bool loweredAddresses;
+  /// A lower bound on the stage of every function in the module's function
+  /// list. Erased (zombie) functions are not in the list and are not covered.
+  SILStage StageFloor;
 
   /// The set of deserialization notification handlers.
   DeserializationNotificationHandlerSet deserializationNotificationHandlers;
@@ -371,6 +408,13 @@ private:
   using LocalArchetypeKey = std::pair<GenericEnvironment *, SILFunction *>;
   llvm::DenseMap<LocalArchetypeKey, SILValue> RootLocalArchetypeDefs;
 
+  /// The keys of RootLocalArchetypeDefs whose value is a PlaceholderValue.
+  /// This lets reclaimUnresolvedLocalArchetypeDefinitions() visit only the
+  /// placeholders instead of the whole map: it is called once per function by
+  /// some clients (e.g. CrossModuleOptimization), so scanning the module-wide
+  /// map there is quadratic in the number of local archetypes in the module.
+  llvm::DenseSet<LocalArchetypeKey> UnresolvedLocalArchetypeKeys;
+
   /// The number of PlaceholderValues in RootLocalArchetypeDefs.
   int numUnresolvedLocalArchetypes = 0;
 
@@ -394,10 +438,6 @@ private:
   bool parsedAsSerializedSIL;
 
   /// Set if we have registered a deserialization notification handler for
-  /// lowering ownership in non transparent functions.
-  /// This gets set in NonTransparent OwnershipModelEliminator pass.
-  bool regDeserializationNotificationHandlerForNonTransparentFuncOME;
-  /// Set if we have registered a deserialization notification handler for
   /// lowering ownership in transparent functions.
   /// This gets set in OwnershipModelEliminator pass.
   bool regDeserializationNotificationHandlerForAllFuncOME;
@@ -416,6 +456,11 @@ private:
   // Specialization attributes which need to be added to a function once it is created.
   // The key of this map is the function name.
   llvm::StringMap<std::vector<SILSpecializeAttr *>> pendingSpecializeAttrs;
+
+  /// The exported specialized bodies, e.g. 'sum<Int>', that '@specialized'
+  /// declarations without a body or extensions ask for, in this module or in
+  /// imported ones, each with whether this module creates it.
+  llvm::StringMap<bool> exportedSpecializationsOfImportedFunctions;
 
   SILModule(llvm::PointerUnion<FileUnit *, ModuleDecl *> context,
             Lowering::TypeConverter &TC, const SILOptions &Options,
@@ -449,14 +494,8 @@ public:
     deserializationNotificationHandlers.erase(handler);
   }
 
-  bool hasRegisteredDeserializationNotificationHandlerForNonTransparentFuncOME() {
-    return regDeserializationNotificationHandlerForNonTransparentFuncOME;
-  }
   bool hasRegisteredDeserializationNotificationHandlerForAllFuncOME() {
     return regDeserializationNotificationHandlerForAllFuncOME;
-  }
-  void setRegisteredDeserializationNotificationHandlerForNonTransparentFuncOME() {
-    regDeserializationNotificationHandlerForNonTransparentFuncOME = true;
   }
   void setRegisteredDeserializationNotificationHandlerForAllFuncOME() {
     regDeserializationNotificationHandlerForAllFuncOME = true;
@@ -600,6 +639,12 @@ public:
   /// Erase a global SIL variable from the module.
   void eraseGlobalVariable(SILGlobalVariable *G);
 
+  /// Erase a differentiability witness from the module.
+  void eraseDifferentiabilityWitness(SILDifferentiabilityWitness *dw);
+
+  /// Erase all differentiability witnesses for function f.
+  void eraseAllDifferentiabilityWitnesses(SILFunction *f);
+
   /// Create and return an empty SIL module suitable for generating or parsing
   /// SIL into.
   ///
@@ -685,6 +730,28 @@ public:
   ArrayRef<SILMoveOnlyDeinit *> getMoveOnlyDeinits() const {
     return ArrayRef<SILMoveOnlyDeinit *>(moveOnlyDeinits);
   }
+
+  /// Non-copyable types declared in this module for which IRGen may emit type
+  /// metadata. Recorded by SILGen; only populated in embedded mode.
+  ArrayRef<SILType> getNonCopyableTypesWithEmittedMetadata() const {
+    return noncopyableTypesWithEmittedMetadata;
+  }
+
+  void addNonCopyableTypeWithEmittedMetadata(SILType type) {
+    noncopyableTypesWithEmittedMetadata.push_back(type);
+  }
+
+  /// The specializations that exported '@specialized' attributes on types
+  /// declared in this module declare. In Embedded Swift, this module emits
+  /// their metadata.
+  ArrayRef<CanType> getExportedTypeSpecializations() const {
+    return exportedTypeSpecializations;
+  }
+
+  void addExportedTypeSpecialization(CanType type) {
+    exportedTypeSpecializations.push_back(type);
+  }
+
   using moveonlydeinit_iterator = SILMoveOnlyDeinitListType::iterator;
   using moveonlydeinit_const_iterator =
       SILMoveOnlyDeinitListType::const_iterator;
@@ -803,7 +870,11 @@ public:
     return silRemarkStreamer.get();
   }
 
-  void installSILRemarkStreamer();
+  /// Installs a remark streamer that writes the optimization record to
+  /// \p stream, and gives IRGen \p auxStreams for the records of the other
+  /// LLVM modules in multi-threaded WMO. See SILRemarkStreamer::create().
+  void installSILRemarkStreamer(llvm::raw_ostream &stream,
+                                ArrayRef<llvm::raw_ostream *> auxStreams = {});
 
   // This is currently limited to VarDecl because the visibility of global
   // variables and class properties is straightforward, while the visibility of
@@ -825,14 +896,20 @@ public:
   /// Look for a global variable by name.
   ///
   /// \return null if this module has no such global variable
-  SILGlobalVariable *lookUpGlobalVariable(StringRef name) const {
+  SILGlobalVariable *lookUpGlobalVariable(StringRef name,
+                                          bool byAsmName = false) const {
+    if (byAsmName)
+      return GlobalVariableByAsmNameMap.lookup(name);
+
     return GlobalVariableMap.lookup(name);
   }
 
   /// Look for a function by name.
   ///
   /// \return null if this module has no such function
-  SILFunction *lookUpFunction(StringRef name) const {
+  SILFunction *lookUpFunction(StringRef name, bool byAsmName = false) const {
+    if (byAsmName)
+      return FunctionByAsmNameTable.lookup(name);
     return FunctionTable.lookup(name);
   }
 
@@ -866,6 +943,16 @@ public:
   ///
   /// Returns true if linking succeeded, false otherwise.
   bool linkFunction(SILFunction *F, LinkingMode LinkMode);
+
+  /// Attempt to deserialize witness table for protocol conformance \p PC.
+  ///
+  /// If \p referencedFromInitExistential is true, then in Embedded Swift the
+  /// witness tables of the conformances it references are deserialized as
+  /// well, as for a conformance used to form an existential.
+  ///
+  /// Returns true if linking succeeded, false otherwise.
+  bool linkWitnessTable(ProtocolConformance *PC, LinkingMode LinkMode,
+                        bool referencedFromInitExistential = false);
 
   /// Check if a given function exists in any of the modules.
   /// i.e. it can be linked by linkFunction.
@@ -923,6 +1010,16 @@ public:
   SILMoveOnlyDeinit *lookUpMoveOnlyDeinit(const NominalTypeDecl *nomDecl,
                                           bool deserializeLazily = true);
 
+  /// Look up a specialized move only deinit for the given type.
+  /// Returns null on failure.
+  SILMoveOnlyDeinit *lookUpSpecializedMoveOnlyDeinit(SILType nominalType);
+
+  /// Look up the deinit to use when destroying a value of the given type,
+  /// preferring a specialized deinit if one is available.
+  /// Returns null on failure.
+  SILMoveOnlyDeinit *lookUpMoveOnlyDeinitForType(SILType nominalType,
+                                                 bool deserializeLazily = true);
+
   /// Look up the function mapped to the given move only nominal type decl.
   /// Returns null on failure.
   SILFunction *lookUpMoveOnlyDeinitFunction(const NominalTypeDecl *nomDecl);
@@ -941,6 +1038,8 @@ public:
   /// Attempt to deserialize the SILDifferentiabilityWitness. Returns true if
   /// deserialization succeeded, false otherwise.
   bool loadDifferentiabilityWitness(SILDifferentiabilityWitness *dw);
+  SILDifferentiabilityWitness *
+  loadDifferentiabilityWitness(SILDifferentiabilityWitnessKey key);
 
   // Given a protocol, attempt to create a default witness table declaration
   // for it.
@@ -957,24 +1056,53 @@ public:
       const ClassDecl *decl, SILLinkage linkage,
       ArrayRef<SILDefaultOverrideTable::Entry> entries);
 
-  /// Return the stage of processing this module is at.
-  SILStage getStage() const { return Stage; }
+  /// Return a lower bound on the stage of every function in the function list.
+  /// SILFunction::create() seeds a new function from it and commitStage()
+  /// sweeps the list up to it.
+  ///
+  /// For a per-function query, read SILFunction::getFunctionStage(), which may
+  /// be ahead of the floor.
+  SILStage getStageFloor() const { return StageFloor; }
 
-  /// Advance the module to a further stage of processing.
-  void setStage(SILStage s) {
-    assert(s >= Stage && "regressing stage?!");
-    Stage = s;
+  /// True once the module has committed to at least Canonical, so the mandatory
+  /// pipeline will not run. It may have completed, or the input may have been
+  /// canonical already.
+  bool hasCommittedCanonical() const {
+    return StageFloor >= SILStage::Canonical;
   }
 
-  /// True if SIL conventions force address-only to be passed by address.
-  bool useLoweredAddresses() const { return loweredAddresses; }
+  /// True once the module has committed the module-wide SIL stage floor to
+  /// Lowered. Read this only for a question about the Lowered stage itself,
+  /// such as whether an instruction is legal here.
+  bool hasCommittedLowered() const { return StageFloor >= SILStage::Lowered; }
 
-  void setLoweredAddresses(bool val) {
-    loweredAddresses = val;
-    if (val) {
-      Types.setLoweredAddresses();
-    }
+  /// True once LoadableByAddress may have rewritten function types, so a
+  /// verifier type-equality check must be skipped. It changes large loadable
+  /// parameters and results to indirect, rewriting a nested function type
+  /// wherever it appears, an aggregate field included.
+  ///
+  /// This is a conservative approximation keyed to the stage floor. Under
+  /// -enable-sil-opaque-values, AddressLowering also rewrites function types,
+  /// before the floor reaches Lowered, and this still answers false then.
+  bool haveFunctionTypesBeenRewritten() const {
+    return StageFloor >= SILStage::Lowered;
   }
+
+  /// Advance the module to s and sweep every function behind it up to it.
+  /// The stage only ever moves forward.
+  void commitStage(SILStage s) {
+    assert(s >= StageFloor && "regressing stage floor?!");
+    StageFloor = s;
+    for (SILFunction &f : *this)
+      if (f.getFunctionStage() < s)
+        f.setFunctionStage(s);
+  }
+
+  /// True if -enable-sil-opaque-values was passed. Address-only types are
+  /// represented as opaque SSA values in Raw SIL rather than as raw addresses.
+  /// This is an immutable build-mode flag; use it when asking "what mode is
+  /// this compilation?" rather than "is this function in lowered form?".
+  bool usesOpaqueValues() const { return Options.EnableSILOpaqueValues; }
 
   llvm::IndexedInstrProfReader *getPGOReader() const { return PGOReader.get(); }
 
@@ -983,6 +1111,8 @@ public:
   }
 
   IndexTrieNode *getIndexTrieRoot() { return indexTrieRoot.get(); }
+
+  TypeExpansionContext getMaximalTypeExpansionContext() const;
 
   /// Can value operations (copies and destroys) on the given lowered type
   /// be performed in this module?
@@ -997,23 +1127,18 @@ public:
   /// fetched in the given module?
   bool isTypeMetadataForLayoutAccessible(SILType type);
 
-  void verify(bool isCompleteOSSA = true,
-              bool checkLinearLifetime = true) const;
+  void verify(bool checkLinearLifetime = true) const;
 
   /// Run the SIL verifier to make sure that all Functions follow
   /// invariants.
   void verify(CalleeCache *calleeCache,
-              bool isCompleteOSSA = true,
               bool checkLinearLifetime = true) const;
 
-  /// Run the SIL verifier without assuming OSSA lifetimes end at dead end
-  /// blocks.
+  /// Run the SIL verifier on SIL with incomplete OSSA lifetimes, e.g. before
+  /// SILGenCleanup. Linear lifetimes are not checked.
   void verifyIncompleteOSSA() const {
-    verify(/*isCompleteOSSA=*/false);
+    verify(/*checkLinearLifetime=*/false);
   }
-
-  /// Check linear OSSA lifetimes, assuming complete OSSA.
-  void verifyOwnership() const;
 
   /// Pretty-print the module.
   void dump(bool Verbose = false) const;
@@ -1106,6 +1231,12 @@ public:
     return !scheduledForDeletion.empty();
   }
 
+  /// The number of instructions which are removed from their basic blocks, but
+  /// not deleted for real yet. See scheduledForDeletion for details.
+  size_t getNumInstructionsScheduledForDeletion() const {
+    return scheduledForDeletion.size();
+  }
+
   /// Looks up the llvm intrinsic ID and type for the builtin function.
   ///
   /// \returns Returns llvm::Intrinsic::not_intrinsic if the function is not an
@@ -1139,6 +1270,23 @@ public:
   void addPendingSpecializeAttr(StringRef functionName, SILSpecializeAttr *attr) {
     pendingSpecializeAttrs[functionName].push_back(attr);
   }
+
+  /// Records the exported specialized body of \p target, a function of another
+  /// module, for \p specializedSig, which a '@specialized' declaration without
+  /// a body or extension asks for: in this module if \p createdHere, else in
+  /// an imported module.
+  void addExportedSpecializationOfImportedFunction(
+      SILDeclRef target, GenericSignature specializedSig, bool createdHere);
+
+  /// Whether \p name is such an exported specialized body.
+  bool isExportedSpecializationOfImportedFunction(StringRef name) const {
+    return exportedSpecializationsOfImportedFunctions.contains(name);
+  }
+
+  /// Whether this module creates \p name, such an exported specialized body.
+  bool createsExportedSpecializationOfImportedFunction(StringRef name) const {
+    return exportedSpecializationsOfImportedFunctions.lookup(name);
+  }
 };
 
 inline llvm::raw_ostream &operator<<(llvm::raw_ostream &OS, const SILModule &M){
@@ -1146,13 +1294,24 @@ inline llvm::raw_ostream &operator<<(llvm::raw_ostream &OS, const SILModule &M){
   return OS;
 }
 
-void verificationFailure(const Twine &complaint,
-              const SILInstruction *atInstruction,
-              const SILArgument *atArgument,
-              const std::function<void()> &extraContext);
+void verificationFailure(
+    const Twine &complaint, const SILWitnessTable *wtable,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext);
+void verificationFailure(
+    const Twine &complaint, const SILFunction *fn,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext);
+void verificationFailure(
+    const Twine &complaint, const SILInstruction *atInstruction,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext);
+void verificationFailure(
+    const Twine &complaint, const SILArgument *atArgument,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext);
+void verificationFailure(
+    const Twine &complaint, SILValue atValue,
+    llvm::function_ref<void(SILPrintContext &ctx)> extraContext);
 
 inline bool SILOptions::supportsLexicalLifetimes(const SILModule &mod) const {
-  switch (mod.getStage()) {
+  switch (mod.getStageFloor()) {
   case SILStage::Raw:
     // In raw SIL, lexical markers are used for diagnostics and are always
     // present.
@@ -1166,6 +1325,7 @@ inline bool SILOptions::supportsLexicalLifetimes(const SILModule &mod) const {
     // stripped as part of lowering from raw to canonical SIL.)
     return LexicalLifetimes == LexicalLifetimesOption::On;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Print a simple description of a SILModule for the request evaluator.

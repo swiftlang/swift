@@ -1,4 +1,4 @@
-// RUN: %target-swift-frontend -enable-builtin-module -module-name builtins -Xllvm -sil-disable-pass=target-constant-folding -disable-access-control -primary-file %s -emit-ir -o - -disable-objc-attr-requires-foundation-module | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-%target-runtime
+// RUN: %target-swift-frontend -enable-builtin-module -module-name builtins -Xllvm -sil-disable-pass=target-constant-folding -disable-access-control -primary-file %s -emit-ir -o - -disable-objc-attr-requires-foundation-module | %FileCheck %s --check-prefix=CHECK --check-prefix=CHECK-%target-runtime --check-prefix=CHECK-%target-arch --dump-input=always
 
 // REQUIRES: CPU=x86_64 || CPU=arm64 || CPU=arm64e
 
@@ -6,6 +6,15 @@ import Builtin
 
 typealias Int = Builtin.Int32
 typealias Bool = Builtin.Int1
+
+// The runtime authenticates handlers with fixed discriminators, see
+// SpecialPointerAuthDiscriminators. The compiler must sign with the same values.
+// CHECK-arm64e-DAG: @"$s8builtins30testTaskAddCancellationHandleryyYaFyyXEfU_.ptrauth" = {{.*}}, i64 3848 }, section "llvm.ptrauth"
+// CHECK-arm64e-DAG: @"$s8builtins30testTaskAddCancellationHandleryyYaFyyXEfU0_TA.ptrauth" = {{.*}}, i64 3848 }, section "llvm.ptrauth"
+// CHECK-arm64e-DAG: @"$s8builtins36testTaskAddPriorityEscalationHandleryyYaFys5UInt8V_ADtXEfU_.ptrauth" = {{.*}}, i64 30817 }, section "llvm.ptrauth"
+// CHECK-arm64e-DAG: @"$s8builtins36testTaskAddPriorityEscalationHandleryyYaFys5UInt8V_ADtXEfU0_TA.ptrauth" = {{.*}}, i64 30817 }, section "llvm.ptrauth"
+// CHECK-arm64e-DAG: @"$s8builtins40testTaskAddCancellationHandlerWithReasonyyYaFys5UInt8VXEfU_.ptrauth" = {{.*}}, i64 62877 }, section "llvm.ptrauth"
+// CHECK-arm64e-DAG: @"$s8builtins40testTaskAddCancellationHandlerWithReasonyyYaFys5UInt8VXEfU0_TA.ptrauth" = {{.*}}, i64 62877 }, section "llvm.ptrauth"
 
 // CHECK: call swiftcc void @swift_errorInMain(
 
@@ -162,6 +171,27 @@ func vector_bitcast_test_ii(_ src: Builtin.Int16) -> Builtin.Vec16xInt8 {
   return Builtin.sext_Vec16xInt1_Vec16xInt8(v16x1)   // CHECK: sext
 }
 
+func fmaddRelaxed_test(
+  _ a: Builtin.FPIEEE32,
+  _ b: Builtin.FPIEEE32,
+  _ c: Builtin.FPIEEE32
+) -> Builtin.FPIEEE32 {
+  // CHECK: fmul reassoc nsz contract float
+  // CHECK: fadd reassoc nsz contract float
+  Builtin.fadd_relaxed_FPIEEE32(a, Builtin.fmul_relaxed_FPIEEE32(b, c))
+}
+
+func fmaddRelaxedVector_test(
+  _ a: Builtin.Vec4xFPIEEE32,
+  _ b: Builtin.Vec4xFPIEEE32,
+  _ c: Builtin.Vec4xFPIEEE32
+) -> Builtin.Vec4xFPIEEE32 {
+  // CHECK: fmul reassoc nsz contract <4 x float>
+  // CHECK: fadd reassoc nsz contract <4 x float>
+  let p = Builtin.fmul_relaxed_Vec4xFPIEEE32(b, c)
+  return Builtin.fadd_relaxed_Vec4xFPIEEE32(a, p)
+}
+
 func shufflevector_test(_ src: Builtin.FPIEEE32) -> Builtin.Vec4xFPIEEE32 {
   // CHECK: insertelement <4 x float> zeroinitializer
   // CHECK: shufflevector <4 x float>
@@ -225,7 +255,7 @@ func deinterleave_test(
 }
 
 func intrinsic_test(_ i32: inout Builtin.Int32, i16: inout Builtin.Int16,
-                    _ v8i16: Builtin.Vec8xInt16) {
+                    _ v8i16: Builtin.Vec8xInt16, _ v4i16: Builtin.Vec4xInt16) {
   // CHECK: intrinsic_test
   i32 = Builtin.int_bswap_Int32(i32) // CHECK: llvm.bswap.i32(
 
@@ -234,6 +264,11 @@ func intrinsic_test(_ i32: inout Builtin.Int32, i16: inout Builtin.Int16,
   var x = Builtin.int_sadd_with_overflow_Int16(i16, i16) // CHECK: call { i16, i1 } @llvm.sadd.with.overflow.i16(
   
   i16 = Builtin.int_vector_reduce_smin_Vec8xInt16(v8i16) // CHECK: llvm.vector.reduce.smin.v8i16(
+  
+  #if arch(arm64)
+  let sqxtn = Builtin.int_aarch64_neon_sqxtn_Vec8xInt8(v8i16) // CHECK-arm64: llvm.aarch64.neon.sqxtn.v8i8(
+  let smull = Builtin.int_aarch64_neon_smull_Vec4xInt32(v4i16, v4i16) // CHECK-arm64: llvm.aarch64.neon.smull.v4i32(
+  #endif
   
   Builtin.int_trap() // CHECK: llvm.trap()
 }
@@ -618,6 +653,23 @@ func copyGenArray<T>(_ dest: Builtin.RawPointer, src: Builtin.RawPointer, count:
   Builtin.assignTakeArray(T.self, dest, src, count)
 }
 
+// Zero-sized trivial elements have no bytes to move, and their addresses may be
+// undef, so nothing is emitted for them.
+// CHECK-LABEL: define hidden {{.*}}void @"$s8builtins14copyEmptyArray{{[_0-9a-zA-Z]*}}F"(ptr %0, ptr %1, i64 %2) {{.*}} {
+// CHECK-NOT:     call {{.*}}@llvm.memcpy
+// CHECK-NOT:     call {{.*}}@llvm.memmove
+// CHECK-NOT:     call {{.*}}@swift_array
+// CHECK:         ret void
+func copyEmptyArray(_ dest: Builtin.RawPointer, src: Builtin.RawPointer, count: Builtin.Word) {
+  Builtin.copyArray(Empty.self, dest, src, count)
+  Builtin.takeArrayFrontToBack(Empty.self, dest, src, count)
+  Builtin.takeArrayBackToFront(Empty.self, dest, src, count)
+  Builtin.assignCopyArrayNoAlias(Empty.self, dest, src, count)
+  Builtin.assignCopyArrayFrontToBack(Empty.self, dest, src, count)
+  Builtin.assignCopyArrayBackToFront(Empty.self, dest, src, count)
+  Builtin.assignTakeArray(Empty.self, dest, src, count)
+}
+
 // CHECK-LABEL: define hidden {{.*}}void @"$s8builtins24conditionallyUnreachableyyF"
 // CHECK-NEXT:  entry
 // CHECK-NEXT:    unreachable
@@ -644,6 +696,13 @@ func return_word(_ x: Builtin.Word) -> Builtin.Word {
 func assumeNonNegative_test2(_ x: Builtin.Word) -> Builtin.Word {
   // CHECK: call {{.*}}, !range ![[R]]
   return Builtin.assumeNonNegative_Word(return_word(x))
+}
+
+// CHECK-LABEL: define hidden {{.*}}@"$s8builtins23assumeNonNegative_test3yBwBwF"
+func assumeNonNegative_test3(_ x: Builtin.Word) -> Builtin.Word {
+  // CHECK: [[C:%.*]] = icmp sge i{{[0-9]+}} %0, 0
+  // CHECK: call void @llvm.assume(i1 [[C]])
+  return Builtin.assumeNonNegative_Word(x)
 }
 
 struct Empty {}
@@ -689,11 +748,11 @@ func zeroInitializerEmpty() {
 // isUnique variants
 // ----------------------------------------------------------------------------
 
-// CHECK: define hidden {{.*}}void @"$s8builtins26acceptsBuiltinNativeObjectyyBoSgzF"(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK: define hidden {{.*}}void @"$s8builtins26acceptsBuiltinNativeObjectyyBoSgzF"(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 func acceptsBuiltinNativeObject(_ ref: inout Builtin.NativeObject?) {}
 
 // native
-// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins8isUniqueyBi1_BoSgzF"(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins8isUniqueyBi1_BoSgzF"(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-NEXT: entry:
 // CHECK:      %[[LD_RC:.+]] = load ptr, ptr %0
 // CHECK-NEXT: %[[RET:.+]] = call zeroext i1 @swift_isUniquelyReferenced_native(ptr %[[LD_RC]])
@@ -703,7 +762,7 @@ func isUnique(_ ref: inout Builtin.NativeObject?) -> Bool {
 }
 
 // native nonNull
-// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins8isUniqueyBi1_BozF"(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins8isUniqueyBi1_BozF"(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-NEXT: entry:
 // CHECK:      %[[LD_RC:.+]] = load ptr, ptr %0
 // CHECK:      %[[RET:.+]] = call zeroext i1 @swift_isUniquelyReferenced_nonNull_native(ptr %[[LD_RC]])
@@ -712,11 +771,11 @@ func isUnique(_ ref: inout Builtin.NativeObject) -> Bool {
   return Builtin.isUnique(&ref)
 }
 
-// CHECK: define hidden {{.*}}void @"$s8builtins16acceptsAnyObjectyyyXlSgzF"(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK: define hidden {{.*}}void @"$s8builtins16acceptsAnyObjectyyyXlSgzF"(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 func acceptsAnyObject(_ ref: inout Builtin.AnyObject?) {}
 
 // ObjC
-// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins8isUniqueyBi1_yXlSgzF"(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins8isUniqueyBi1_yXlSgzF"(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-NEXT: entry:
 // CHECK:      [[ADDR:%.+]] = getelementptr inbounds{{.*}} [[OPTIONAL_ANYOBJECT_TY:%.*]], ptr %0, i32 0, i32 0
 // CHECK-NEXT: [[REF:%.+]] = load ptr, ptr [[ADDR]]
@@ -729,7 +788,7 @@ func isUnique(_ ref: inout Builtin.AnyObject?) -> Bool {
 
 // ObjC nonNull
 // CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins8isUniqueyBi1_yXlzF"
-// CHECK-SAME:    (ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-SAME:    (ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-NEXT: entry:
 // CHECK:      [[ADDR:%.+]] = getelementptr inbounds{{.*}} %AnyObject, ptr %0, i32 0, i32 0
 // CHECK:      [[REF:%.+]] = load ptr, ptr [[ADDR]]
@@ -741,7 +800,7 @@ func isUnique(_ ref: inout Builtin.AnyObject) -> Bool {
 }
 
 // BridgeObject nonNull
-// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins8isUniqueyBi1_BbzF"(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins8isUniqueyBi1_BbzF"(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-NEXT: entry:
 // CHECK:      %[[LD:.+]] = load ptr, ptr %0
 // CHECK:      %[[RET:.+]] = call zeroext i1 @swift_isUniquelyReferenced{{(NonObjC)?}}_nonNull_bridgeObject(ptr %[[LD]])
@@ -757,7 +816,7 @@ func assumeTrue(_ x: Builtin.Int1) {
   Builtin.assume_Int1(x)
 }
 // BridgeObject nonNull
-// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins15isUnique_nativeyBi1_BbzF"(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins15isUnique_nativeyBi1_BbzF"(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-NEXT: entry:
 // CHECK:      %[[LD:.+]] = load ptr, ptr %0
 // CHECK-NEXT: %[[RET:.+]] = call zeroext i1 @swift_isUniquelyReferenced_nonNull_native(ptr %[[LD]])
@@ -767,7 +826,7 @@ func isUnique_native(_ ref: inout Builtin.BridgeObject) -> Bool {
 }
 
 // ImplicitlyUnwrappedOptional argument to isUnique.
-// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins11isUniqueIUOyBi1_BoSgzF"(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-LABEL: define hidden {{.*}}i1 @"$s8builtins11isUniqueIUOyBi1_BoSgzF"(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-NEXT: entry:
 // CHECK: call zeroext i1 @swift_isUniquelyReferenced_native(ptr
 // CHECK: ret i1
@@ -905,7 +964,7 @@ func getEnumTag<T>(_ x: T) -> UInt32 {
   UInt32(Builtin.getEnumTag(x))
 }
 
-// CHECK-LABEL: define {{.*}} swiftcc void @"$s8builtins13injectEnumTag_3tagyxz_s6UInt32VtlF"(ptr %0, i32 %1, ptr %T)
+// CHECK-LABEL: define {{.*}} swiftcc void @"$s8builtins13injectEnumTag_3tagyxz_s6UInt32VtlF"(ptr noalias %0, i32 %1, ptr %T)
 // CHECK: %DestructiveInjectEnumTag = load ptr, ptr {{%.*}}
 // CHECK: call void %DestructiveInjectEnumTag(ptr {{.*}} %0, i32 %1, ptr %T)
 func injectEnumTag<T>(_ x: inout T, tag: UInt32) {
@@ -919,6 +978,108 @@ func injectEnumTag<T>(_ x: inout T, tag: UInt32) {
 // CHECK:       unreachable
 func allocateVector<Element>(elementType: Element.Type, capacity: Builtin.Word) -> Builtin.RawPointer {
   return Builtin.allocVector(elementType, capacity)
+}
+
+// CHECK-LABEL: define{{.*}} void @"$s8builtins30testTaskAddCancellationHandleryyYaF"(ptr swiftasync %0, i64 %1, i64 %2)
+// CHECK: [[RESULT:%.*]] = call{{.*}} @swift_task_addCancellationHandler(ptr @"$s8builtins30testTaskAddCancellationHandleryyYaFyyXEfU_{{(.ptrauth)?}}", ptr null)
+// CHECK: [[CONTEXT:%.*]] = call{{.*}} @swift_allocObject(ptr getelementptr inbounds (%swift.full_boxmetadata, ptr @metadata, i32 0, i32 2), i64 32, i64 7)
+// CHECK: [[RESULT_2:%.*]] = call {{.*}} @swift_task_addCancellationHandler(ptr @"$s8builtins30testTaskAddCancellationHandleryyYaFyyXEfU0_TA{{(.ptrauth)?}}", ptr [[CONTEXT]])
+// CHECK: call{{.*}} void @swift_task_removeCancellationHandler(ptr [[RESULT_2]])
+// CHECK: call{{.*}} void @swift_task_removeCancellationHandler(ptr [[RESULT]])
+// CHECK: musttail call swifttailcc void {{%.*}}(ptr swiftasync {{.*}})
+nonisolated(nonsending) func testTaskAddCancellationHandler() async {
+  let result = Builtin.taskAddCancellationHandler {}
+  let x = "123" 
+  let result2 = Builtin.taskAddCancellationHandler {
+    print(x)
+  }
+  Builtin.taskRemoveCancellationHandler(record: result2)
+  Builtin.taskRemoveCancellationHandler(record: result)
+}
+
+// CHECK-LABEL: define {{.*}}void @"$s8builtins36testTaskAddPriorityEscalationHandleryyYaF"(ptr swiftasync %0, i64 %1, i64 %2)
+// CHECK: [[RESULT:%.*]] = call{{.*}} @swift_task_addPriorityEscalationHandler(ptr @"$s8builtins36testTaskAddPriorityEscalationHandleryyYaFys5UInt8V_ADtXEfU_{{(.ptrauth)?}}", ptr null)
+// CHECK: [[CONTEXT:%.*]] = call {{.*}}@swift_allocObject(ptr getelementptr inbounds (%swift.full_boxmetadata, ptr @metadata.3, i32 0, i32 2), i64 32, i64 7)
+// CHECK: [[RESULT_2:%.*]] = call{{.*}} @swift_task_addPriorityEscalationHandler(ptr @"$s8builtins36testTaskAddPriorityEscalationHandleryyYaFys5UInt8V_ADtXEfU0_TA{{(.ptrauth)?}}", ptr [[CONTEXT]])
+// CHECK: call{{.*}} @swift_task_removePriorityEscalationHandler(ptr [[RESULT_2]])
+// CHECK: call{{.*}} @swift_task_removePriorityEscalationHandler(ptr [[RESULT]])
+// CHECK: musttail call swifttailcc void {{%.*}}(ptr swiftasync {{%.*}})
+nonisolated(nonsending) func testTaskAddPriorityEscalationHandler() async {
+  let result = Builtin.taskAddPriorityEscalationHandler { (x: UInt8, y: UInt8) in
+    _ = x
+    _ = y
+  }
+  let str = "123"
+  let result2 = Builtin.taskAddPriorityEscalationHandler { (x: UInt8, y: UInt8) in
+    print(str)
+    _ = x
+    _ = y
+  }
+  Builtin.taskRemovePriorityEscalationHandler(record: result2)
+  Builtin.taskRemovePriorityEscalationHandler(record: result)
+}
+
+// CHECK-LABEL: define {{.*}}void @"$s8builtins40testTaskAddCancellationHandlerWithReasonyyYaF"(ptr swiftasync %0, i64 %1, i64 %2)
+// CHECK: [[RESULT:%.*]] = call{{.*}} @swift_task_addCancellationHandlerWithReason(ptr @"$s8builtins40testTaskAddCancellationHandlerWithReasonyyYaFys5UInt8VXEfU_{{(.ptrauth)?}}", ptr null)
+// CHECK: [[CONTEXT:%.*]] = call {{.*}}@swift_allocObject(ptr getelementptr inbounds (%swift.full_boxmetadata, ptr @metadata.6, i32 0, i32 2), i64 32, i64 7)
+// CHECK: [[RESULT_2:%.*]] = call{{.*}} @swift_task_addCancellationHandlerWithReason(ptr @"$s8builtins40testTaskAddCancellationHandlerWithReasonyyYaFys5UInt8VXEfU0_TA{{(.ptrauth)?}}", ptr [[CONTEXT]])
+// CHECK: call{{.*}} void @swift_task_removeCancellationHandler(ptr [[RESULT_2]])
+// CHECK: call{{.*}} void @swift_task_removeCancellationHandler(ptr [[RESULT]])
+// CHECK: musttail call swifttailcc void {{%.*}}(ptr swiftasync {{%.*}})
+nonisolated(nonsending) func testTaskAddCancellationHandlerWithReason() async {
+  let result = Builtin.taskAddCancellationHandlerWithReason { (reason: UInt8) in
+    _ = reason
+  }
+  let x = "123"
+  let result2 = Builtin.taskAddCancellationHandlerWithReason { (reason: UInt8) in
+    print(x)
+    _ = reason
+  }
+  Builtin.taskRemoveCancellationHandler(record: result2)
+  Builtin.taskRemoveCancellationHandler(record: result)
+}
+
+// CHECK-LABEL: define {{.*}}void @"$s8builtins22testTaskLocalValuePushyyBp_xntYalF"(ptr swiftasync %0, i64 %1, i64 %2, ptr %3, ptr noalias %4, ptr %Value)
+// CHECK: [[TASK_VAR:%.*]] = call swiftcc ptr @swift_task_alloc({{.*}}
+// CHECK: call ptr %InitializeWithTake(ptr noalias [[TASK_VAR]], ptr noalias {{%.*}}, ptr %Value)
+// CHECK: call swiftcc {} @swift_task_localValuePush(ptr %3, ptr [[TASK_VAR]], ptr %Value)
+nonisolated(nonsending) func testTaskLocalValuePush<Value>(_ key: Builtin.RawPointer, _ value: consuming Value) async {
+  Builtin.taskLocalValuePush(key, value)
+}
+
+// CHECK-LABEL: define {{.*}}void @"$s8builtins21testTaskLocalValuePopyyYaF"(ptr swiftasync %0, i64 %1, i64 %2)
+// CHECK: call swiftcc {} @swift_task_localValuePop()
+nonisolated(nonsending) func testTaskLocalValuePop() async {
+  Builtin.taskLocalValuePop()
+}
+
+// CHECK-LABEL: define {{.*}}void @"$s8builtins18testTaskLocalValueyyBp_xntYalF"(ptr swiftasync %0, i64 %1, i64 %2, ptr %3, ptr noalias %4, ptr %Value)
+// CHECK: [[TASK_VAR:%.*]] = call swiftcc ptr @swift_task_alloc({{.*}}
+// CHECK: call ptr %InitializeWithTake(ptr noalias [[TASK_VAR]], ptr noalias {{%.*}}, ptr %Value)
+// CHECK: call swiftcc {} @swift_task_localValuePush(ptr %3, ptr [[TASK_VAR]], ptr %Value)
+// CHECK: call swiftcc {} @swift_task_localValuePop()
+nonisolated(nonsending) func testTaskLocalValue<Value>(_ key: Builtin.RawPointer, _ value: consuming Value) async {
+  let binding = Builtin.addTaskLocalValue(key, value)
+  Builtin.removeTaskLocalValue(binding)
+}
+
+// CHECK-LABEL: define {{.*}}void @"$s8builtins30testTaskCancellationShieldPushyyYaF"(ptr swiftasync %0, i64 %1, i64 %2)
+// CHECK: call swiftcc i1 @swift_task_cancellationShieldPush()
+nonisolated(nonsending) func testTaskCancellationShieldPush() async {
+  Builtin.taskCancellationShieldPush()
+}
+
+// CHECK-LABEL: define {{.*}}void @"$s8builtins29testTaskCancellationShieldPopyyYaF"(ptr swiftasync %0, i64 %1, i64 %2)
+// CHECK: call swiftcc {} @swift_task_cancellationShieldPop()
+nonisolated(nonsending) func testTaskCancellationShieldPop() async {
+  Builtin.taskCancellationShieldPop()
+}  
+
+// CHECK-LABEL: define hidden {{.*}}ptr @"$s8builtins20test_dereferenceableyBpBp_BwtF"(ptr %0, i64 %1)
+func test_dereferenceable(_ ptr: Builtin.RawPointer, _ size: Builtin.Word) -> Builtin.RawPointer {
+  // CHECK: call void @llvm.assume(i1 true) [ "dereferenceable"(ptr %0, i64 %1) ]
+  // CHECK: ret ptr %0
+  return Builtin.dereferenceable(ptr, size)
 }
 
 // CHECK: ![[R]] = !{i64 0, i64 9223372036854775807}

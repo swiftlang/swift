@@ -24,7 +24,6 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/IRGen/Linking.h"
-#include "swift/Runtime/Config.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILType.h"
 #include "clang/AST/ASTContext.h"
@@ -38,7 +37,6 @@
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Function.h"
-#include "llvm/IR/GlobalPtrAuthInfo.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/Support/Compiler.h"
 #include <optional>
@@ -48,6 +46,7 @@
 #include "EntryPointArgumentEmission.h"
 #include "Explosion.h"
 #include "GenCall.h"
+#include "GenCoro.h"
 #include "GenFunc.h"
 #include "GenHeap.h"
 #include "GenKeyPath.h"
@@ -205,8 +204,7 @@ void IRGenFunction::setupAsync(unsigned asyncContextIndex) {
 
   IRBuilder builder(IGM.getLLVMContext(), IGM.DebugInfo != nullptr);
   // Insert the stores after the coro.begin.
-  builder.SetInsertPoint(getEarliestInsertionPoint()->getParent(),
-                         getEarliestInsertionPoint()->getIterator());
+  builder.SetInsertPoint(getEarliestInsertionPoint()->getIterator());
   builder.CreateStore(c, asyncContextLocation);
 }
 
@@ -220,7 +218,11 @@ IRGenFunction::getDefaultCoroutineAllocatorKind() {
     return CoroAllocatorKind::Async;
   }
   if (isCoroutine()) {
-    return CoroAllocatorKind::Malloc;
+    if (getOptions().EmitTypeMallocForCoroFrame) {
+      return CoroAllocatorKind::TypedMalloc;
+    } else {
+      return CoroAllocatorKind::Malloc;
+    }
   }
   if (IGM.SwiftCoroCC != llvm::CallingConv::SwiftCoro) {
     // If the swiftcorocc isn't available, fall back to malloc.
@@ -306,20 +308,36 @@ static void addDereferenceableAttributeToBuilder(IRGenModule &IGM,
   }
 }
 
-static void addIndirectValueParameterAttributes(IRGenModule &IGM,
-                                                llvm::AttributeList &attrs,
-                                                const TypeInfo &ti,
-                                                unsigned argIndex,
-                                                bool addressable) {
+static void addAlignmentAttributeToBuilder(IRGenModule &IGM,
+                                           llvm::AttrBuilder &b,
+                                           const TypeInfo &ti) {
+  // If we know the type to have a fixed alignment, then the pointer is
+  // guaranteed to be aligned to at least that alignment.
+  auto fixedTI = dyn_cast<FixedTypeInfo>(&ti);
+  if (!fixedTI) {
+    return;
+  }
+  auto align = fixedTI->getFixedAlignment().getValue();
+  if (align != 1) {
+    b.addAlignmentAttr(align);
+  }
+}
+
+static void addIndirectValueParameterAttributes(
+    IRGenModule &IGM, llvm::AttributeList &attrs, const TypeInfo &ti,
+    unsigned argIndex, bool mayCaptureAddress, bool aliasable = false) {
   llvm::AttrBuilder b(IGM.getLLVMContext());
-  // Value parameter pointers can't alias or be captured.
-  b.addAttribute(llvm::Attribute::NoAlias);
+  // Value parameter pointers can't alias or be captured. Values with interior
+  // mutability may be aliased while borrowed, though.
+  if (!aliasable)
+    b.addAttribute(llvm::Attribute::NoAlias);
   // Bitwise takable value types are guaranteed not to capture
   // a pointer into itself.
-  if (!addressable && ti.isBitwiseTakable(ResilienceExpansion::Maximal))
-    b.addAttribute(llvm::Attribute::NoCapture);
+  if (!mayCaptureAddress && ti.isBitwiseTakable(ResilienceExpansion::Maximal))
+    b.addCapturesAttr(llvm::CaptureInfo::none());
   // The parameter must reference dereferenceable memory of the type.
   addDereferenceableAttributeToBuilder(IGM, b, ti);
+  addAlignmentAttributeToBuilder(IGM, b, ti);
 
   attrs = attrs.addParamAttributes(IGM.getLLVMContext(), argIndex, b);
 }
@@ -330,7 +348,7 @@ static void addPackParameterAttributes(IRGenModule &IGM,
                                        unsigned argIndex) {
   llvm::AttrBuilder b(IGM.getLLVMContext());
   // Pack parameter pointers can't alias.
-  // Note: they are not marked `nocapture` as one
+  // Note: they are not marked `captures(none)` as one
   // pack parameter could be a value type (e.g. a C++ type)
   // that captures its own pointer in itself.
   b.addAttribute(llvm::Attribute::NoAlias);
@@ -345,21 +363,20 @@ static void addPackParameterAttributes(IRGenModule &IGM,
 static void addInoutParameterAttributes(IRGenModule &IGM, SILType paramSILType,
                                         llvm::AttributeList &attrs,
                                         const TypeInfo &ti, unsigned argIndex,
-                                        bool aliasable, bool addressable) {
+                                        bool aliasable, bool mayCaptureAddress) {
   llvm::AttrBuilder b(IGM.getLLVMContext());
   // Thanks to exclusivity checking, it is not possible to alias inouts except
   // those that are inout_aliasable.
-  if (!aliasable && paramSILType.getASTType()->getAnyPointerElementType()) {
-    // To ward against issues with LLVM's alias analysis, for now, only add the
-    // attribute if it's a pointer being passed inout.
+  if (!aliasable) {
     b.addAttribute(llvm::Attribute::NoAlias);
   }
   // Bitwise takable value types are guaranteed not to capture
   // a pointer into itself.
-  if (!addressable && ti.isBitwiseTakable(ResilienceExpansion::Maximal))
-    b.addAttribute(llvm::Attribute::NoCapture);
+  if (!mayCaptureAddress && ti.isBitwiseTakable(ResilienceExpansion::Maximal))
+    b.addCapturesAttr(llvm::CaptureInfo::none());
   // The inout must reference dereferenceable memory of the type.
   addDereferenceableAttributeToBuilder(IGM, b, ti);
+  addAlignmentAttributeToBuilder(IGM, b, ti);
 
   attrs = attrs.addParamAttributes(IGM.getLLVMContext(), argIndex, b);
 }
@@ -376,6 +393,13 @@ irgen::expandCallingConv(IRGenModule &IGM,
                          SILFunctionTypeRepresentation convention, bool isAsync,
                          bool isCalleeAllocatedCoro) {
   switch (convention) {
+  case SILFunctionTypeRepresentation::COMMethod:
+    if (IGM.Context.LangOpts.COMModel ==
+            LangOptions::COMInteropModel::Microsoft &&
+        IGM.Triple.getArch() == llvm::Triple::x86)
+      return llvm::CallingConv::X86_StdCall;
+    return IGM.getOptions().PlatformCCallingConvention;
+
   case SILFunctionTypeRepresentation::CFunctionPointer:
   case SILFunctionTypeRepresentation::ObjCMethod:
   case SILFunctionTypeRepresentation::CXXMethod:
@@ -411,7 +435,7 @@ static void addIndirectResultAttributes(IRGenModule &IGM,
   // Bitwise takable value types are guaranteed not to capture
   // a pointer into itself.
   if (typeInfo.isBitwiseTakable(ResilienceExpansion::Maximal))
-    b.addAttribute(llvm::Attribute::NoCapture);
+    b.addCapturesAttr(llvm::CaptureInfo::none());
   if (allowSRet) {
     assert(storageType);
     b.addStructRetAttr(storageType);
@@ -530,7 +554,7 @@ void IRGenModule::addSwiftErrorAttributes(llvm::AttributeList &attrs,
   // The error result should not be aliased, captured, or pointed at invalid
   // addresses regardless.
   b.addAttribute(llvm::Attribute::NoAlias);
-  b.addAttribute(llvm::Attribute::NoCapture);
+  b.addCapturesAttr(llvm::CaptureInfo::none());
   b.addDereferenceableAttr(getPointerSize().getValue());
 
   attrs = attrs.addParamAttributes(this->getLLVMContext(), argIndex, b);
@@ -591,6 +615,9 @@ namespace {
     /// function type.
     void expandCoroutineContinuationType();
 
+    /// Initializes the result type for borrow and mutate accessors.
+    void expandAddressResult();
+
     // Expand the components for the async continuation entrypoint of the
     // function type (the function to be called on returning).
     void expandAsyncReturnType();
@@ -608,10 +635,11 @@ namespace {
     const TypeInfo &expand(unsigned paramIdx);
     llvm::Type *addIndirectResult(SILType resultType, bool useInReg = false);
 
-    bool isAddressableParam(unsigned paramIdx);
+    bool mayCaptureParamAddress(unsigned paramIdx);
+    bool hasInteriorMutability(SILType paramSILType);
 
     SILFunctionConventions getSILFuncConventions() const {
-      return SILFunctionConventions(FnType, IGM.getSILModule());
+      return SILFunctionConventions(FnType, IGM.silConv);
     }
 
     unsigned getCurParamIndex() {
@@ -639,9 +667,7 @@ namespace {
     }
 
     /// Add a pointer to the given type as the next parameter.
-    void addPointerParameter(llvm::Type *storageType) {
-      ParamIRTypes.push_back(storageType->getPointerTo());
-    }
+    void addOpaquePointerParameter() { ParamIRTypes.push_back(IGM.PtrTy); }
 
     void addCoroutineContextParameter();
     void addCoroutineAllocatorParameter();
@@ -661,7 +687,7 @@ namespace {
     void expandCoroutineResult(bool forContinuation);
     void expandCoroutineContinuationParameters();
 
-    void addIndirectThrowingResult();
+    void maybeAddIndirectThrowingResult();
     llvm::Type *getErrorRegisterType();
   };
 } // end anonymous namespace
@@ -674,7 +700,7 @@ llvm::Type *SignatureExpansion::addIndirectResult(SILType resultType,
   auto storageTy = resultTI.getStorageType();
   addIndirectResultAttributes(IGM, Attrs, ParamIRTypes.size(), claimSRet(),
                               storageTy, resultTI, useInReg);
-  addPointerParameter(storageTy);
+  addOpaquePointerParameter();
   return IGM.VoidTy;
 }
 
@@ -695,6 +721,10 @@ void SignatureExpansion::expandResult(
   }
 
   auto fnConv = getSILFuncConventions();
+
+  if (fnConv.hasAddressResult()) {
+    return expandAddressResult();
+  }
 
   // Disable the use of sret if we have multiple indirect results.
   if (fnConv.getNumIndirectSILResults() > 1)
@@ -749,7 +779,7 @@ void SignatureExpansion::expandIndirectResults() {
     }
     addIndirectResultAttributes(IGM, Attrs, ParamIRTypes.size(), useSRet,
                                 storageTy, typeInfo);
-    addPointerParameter(storageTy);
+    addOpaquePointerParameter();
   }
 }
 
@@ -787,9 +817,9 @@ namespace {
     /// Is the yielded value formally indirect?
     bool isFormalIndirect() const { return YieldTy.isAddress(); }
 
-    llvm::PointerType *getIndirectPointerType() const {
+    llvm::PointerType *getIndirectPointerType(IRGenModule &IGM) const {
       assert(isIndirect());
-      return YieldTI.getStorageType()->getPointerTo();
+      return IGM.PtrTy;
     }
 
     const NativeConventionSchema &getDirectSchema() const {
@@ -849,7 +879,7 @@ void SignatureExpansion::expandCoroutineResult(bool forContinuation) {
 
     // If the individual value must be yielded indirectly, add a pointer.
     if (schema.isIndirect()) {
-      components.push_back(schema.getIndirectPointerType());
+      components.push_back(schema.getIndirectPointerType(IGM));
       continue;
     }
 
@@ -891,7 +921,7 @@ void SignatureExpansion::expandCoroutineResult(bool forContinuation) {
     // trusting LLVM's?
     CoroInfo.indirectResultsType =
         llvm::StructType::get(IGM.getLLVMContext(), overflowTypes);
-    components.back() = CoroInfo.indirectResultsType->getPointerTo();
+    components.back() = IGM.PtrTy;
   }
 
   ResultIRType = components.size() == 1
@@ -911,6 +941,11 @@ void SignatureExpansion::expandCoroutineContinuationParameters() {
     // Whether this is an unwind resumption.
     ParamIRTypes.push_back(IGM.Int1Ty);
   }
+}
+
+void SignatureExpansion::expandAddressResult() {
+  CanUseSRet = false;
+  ResultIRType = IGM.PtrTy;
 }
 
 void SignatureExpansion::addAsyncParameters() {
@@ -1136,6 +1171,7 @@ SignatureExpansion::expandDirectErrorType() {
     return std::make_pair(combined.combinedTy, &errorTI);
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 static const clang::FieldDecl *
@@ -1203,6 +1239,9 @@ namespace {
         llvm_unreachable("C++ type in ABI lowering?");
 
       case clang::Type::Pipe:
+#if LLVM_VERSION_MAJOR >= 24
+      case clang::Type::CooperativeMatrix:
+#endif
         llvm_unreachable("OpenCL type in ABI lowering?");
 
       case clang::Type::BitInt:
@@ -1213,8 +1252,11 @@ namespace {
       }
 
       case clang::Type::ArrayParameter:
+      case clang::Type::HLSLAttributedResource:
+      case clang::Type::HLSLInlineSpirv:
         llvm_unreachable("HLSL type in ABI lowering");
-
+      case clang::Type::OverflowBehavior:
+        llvm_unreachable("OverflowBehavior type in ABI lowering");
 
       case clang::Type::ConstantArray: {
         auto array = Ctx.getAsConstantArrayType(type);
@@ -1307,6 +1349,10 @@ namespace {
       case clang::BuiltinType::Void:
         llvm_unreachable("bare void type in ABI lowering");
 
+      // std::meta::info is a consteval-only type and is never imported.
+      case clang::BuiltinType::MetaInfo:
+        llvm_unreachable("consteval-only type in ABI lowering");
+
       // We should never see the OpenCL builtin types at all.
       case clang::BuiltinType::OCLClkEvent:
       case clang::BuiltinType::OCLEvent:
@@ -1321,7 +1367,7 @@ namespace {
 
       // We should never see ARM SVE types at all.
 #define SVE_TYPE(Name, Id, ...) case clang::BuiltinType::Id:
-#include "clang/Basic/AArch64SVEACLETypes.def"
+#include "clang/Basic/AArch64ACLETypes.def"
         llvm_unreachable("ARM SVE type in ABI lowering");
 
       // We should never see PPC MMA types at all.
@@ -1342,6 +1388,21 @@ namespace {
 #define AMDGPU_TYPE(Name, Id, ...) case clang::BuiltinType::Id:
 #include "clang/Basic/AMDGPUTypes.def"
         llvm_unreachable("AMDGPU type in ABI lowering");
+
+      // We should never see HLSL intangible types at all.
+#define HLSL_INTANGIBLE_TYPE(Name, Id, ...) case clang::BuiltinType::Id:
+#include "clang/Basic/HLSLIntangibleTypes.def"
+        llvm_unreachable("HLSL intangible type in ABI lowering");
+
+      // We should never see HLSL packed types at all.
+#define HLSL_PACKED_TYPE(Name, Id, SingletonId) case clang::BuiltinType::Id:
+#include "clang/Basic/HLSLPackedTypes.def"
+        llvm_unreachable("HLSL packed type in ABI lowering");
+
+      // We should never see SPIRV opaque types at all.
+#define SPIRV_TYPE(Name, Id, SingletonId) case clang::BuiltinType::Id:
+#include "clang/Basic/SPIRVTypes.def"
+        llvm_unreachable("SPIRV type in ABI lowering");
 
       // Handle all the integer types as opaque values.
 #define BUILTIN_TYPE(Id, SingletonId)
@@ -1523,6 +1584,41 @@ static bool doesClangExpansionMatchSchema(IRGenModule &IGM,
   return true;
 }
 
+static std::optional<clang::CallingConv>
+getNonDefaultClangCallingConvention(IRGenModule &IGM,
+                                    CanSILFunctionType fnType) {
+  auto representation = fnType->getRepresentation();
+  if (representation != SILFunctionTypeRepresentation::CFunctionPointer &&
+      representation != SILFunctionTypeRepresentation::CXXMethod)
+    return std::nullopt;
+
+  auto *clangType = fnType->getClangTypeInfo().getType();
+  if (!clangType)
+    return std::nullopt;
+
+  const clang::FunctionType *functionType = nullptr;
+  if (auto *pointer = clangType->getAs<clang::PointerType>())
+    functionType = pointer->getPointeeType()->getAs<clang::FunctionType>();
+  else if (auto *reference = clangType->getAs<clang::ReferenceType>())
+    functionType =
+        reference->getPointeeType()->getAs<clang::FunctionType>();
+  else
+    functionType = clangType->getAs<clang::FunctionType>();
+
+  ASSERT(functionType && "unexpected Clang function type");
+  auto callingConv = functionType->getCallConv();
+  // Both representations otherwise use the platform C convention. Compare
+  // against the free-function default so that a method's default thiscall
+  // convention is still preserved on 32-bit Windows.
+  auto defaultCallingConv =
+      IGM.getClangASTContext().getDefaultCallingConvention(
+          /*IsVariadic=*/false, /*IsCXXMethod=*/false);
+  if (callingConv == defaultCallingConv)
+    return std::nullopt;
+
+  return callingConv;
+}
+
 /// Expand the result and parameter types to the appropriate LLVM IR
 /// types for C, C++ and Objective-C signatures.
 void SignatureExpansion::expandExternalSignatureTypes() {
@@ -1570,6 +1666,17 @@ void SignatureExpansion::expandExternalSignatureTypes() {
     paramTys.push_back(clangCtx.VoidPtrTy);
     break;
 
+  case SILFunctionTypeRepresentation::COMMethod: {
+    // COM methods take their interface pointer first.
+
+    // The SIL self parameter is an archetype opened from the interface
+    // existential. It has no corresponding Clang type; its foreign ABI is the
+    // opaque interface pointer carried by that existential.
+    paramTys.push_back(clangCtx.VoidPtrTy);
+    params = params.drop_back();
+    break;
+  }
+
   case SILFunctionTypeRepresentation::CXXMethod: {
     // Cxx methods take their 'self' argument first.
     auto &self = params.back();
@@ -1610,18 +1717,22 @@ void SignatureExpansion::expandExternalSignatureTypes() {
     paramTys.push_back(clangTy);
   }
 
-  // Generate function info for this signature.
+  // Generate function info for this signature. Preserve the calling
+  // convention carried by an imported C or C++ function type rather than
+  // rebuilding every function as the platform-default C convention.
   auto extInfo = clang::FunctionType::ExtInfo();
+  if (auto callingConv = getNonDefaultClangCallingConvention(IGM, FnType))
+    extInfo = extInfo.withCallingConv(*callingConv);
 
   bool isCXXMethod =
       FnType->getRepresentation() == SILFunctionTypeRepresentation::CXXMethod;
   auto &FI = isCXXMethod ?
       clang::CodeGen::arrangeCXXMethodCall(IGM.ClangCodeGen->CGM(),
           clangResultTy, paramTys, extInfo, {},
-          clang::CodeGen::RequiredArgs::All) :
+          clang::CodeGen::RequiredArgs::All, /*CallerFD=*/nullptr) :
       clang::CodeGen::arrangeFreeFunctionCall(IGM.ClangCodeGen->CGM(),
           clangResultTy, paramTys, extInfo, {},
-          clang::CodeGen::RequiredArgs::All);
+          clang::CodeGen::RequiredArgs::All, /*CallerFD=*/nullptr);
   ForeignInfo.ClangInfo = &FI;
 
   assert(FI.arg_size() == paramTys.size() &&
@@ -1684,6 +1795,9 @@ void SignatureExpansion::expandExternalSignatureTypes() {
                                     paramTI.getStorageType(), paramTI);
         break;
       }
+      case clang::ParameterABI::HLSLOut:
+      case clang::ParameterABI::HLSLInOut:
+        llvm_unreachable("not implemented");
       }
 
       // If the coercion type is a struct which can be flattened, we need to
@@ -1705,6 +1819,7 @@ void SignatureExpansion::expandExternalSignatureTypes() {
       break;
     }
     case clang::CodeGen::ABIArgInfo::IndirectAliased:
+    case clang::CodeGen::ABIArgInfo::TargetSpecific:
       llvm_unreachable("not implemented");
     case clang::CodeGen::ABIArgInfo::Indirect: {
       // When `i` is 0, if the clang offset is 1, that means we mapped the last
@@ -1724,7 +1839,7 @@ void SignatureExpansion::expandExternalSignatureTypes() {
             Alignment(AI.getIndirectAlign().getQuantity()),
             paramTI.getStorageType());
       }
-      addPointerParameter(paramTI.getStorageType());
+      addOpaquePointerParameter();
       break;
     }
     case clang::CodeGen::ABIArgInfo::Expand:
@@ -1796,28 +1911,29 @@ const TypeInfo &SignatureExpansion::expand(unsigned paramIdx) {
   switch (auto conv = param.getConvention()) {
   case ParameterConvention::Indirect_In:
   case ParameterConvention::Indirect_In_Guaranteed:
-  case ParameterConvention::Indirect_In_CXX:
+  case ParameterConvention::Indirect_In_CXX: {
+    bool interiorMutable = hasInteriorMutability(paramSILType);
     addIndirectValueParameterAttributes(IGM, Attrs, ti, ParamIRTypes.size(),
-                                        isAddressableParam(paramIdx));
-    addPointerParameter(IGM.getStorageType(getSILFuncConventions().getSILType(
-        param, IGM.getMaximalTypeExpansionContext())));
+                                        mayCaptureParamAddress(paramIdx),
+                                        interiorMutable);
+    addOpaquePointerParameter();
     return ti;
+  }
 
   case ParameterConvention::Indirect_Inout:
   case ParameterConvention::Indirect_InoutAliasable:
     addInoutParameterAttributes(
-      IGM, paramSILType, Attrs, ti, ParamIRTypes.size(),
-      conv == ParameterConvention::Indirect_InoutAliasable,
-      isAddressableParam(paramIdx));
-    addPointerParameter(IGM.getStorageType(getSILFuncConventions().getSILType(
-        param, IGM.getMaximalTypeExpansionContext())));
+        IGM, paramSILType, Attrs, ti, ParamIRTypes.size(),
+        conv == ParameterConvention::Indirect_InoutAliasable,
+        mayCaptureParamAddress(paramIdx));
+    addOpaquePointerParameter();
     return ti;
 
   case ParameterConvention::Pack_Guaranteed:
   case ParameterConvention::Pack_Owned:
   case ParameterConvention::Pack_Inout:
     addPackParameterAttributes(IGM, paramSILType, Attrs, ParamIRTypes.size());
-    addPointerParameter(ti.getStorageType());
+    addOpaquePointerParameter();
     return ti;
 
   case ParameterConvention::Direct_Owned:
@@ -1833,8 +1949,8 @@ const TypeInfo &SignatureExpansion::expand(unsigned paramIdx) {
       if (nativeSchema.requiresIndirect()) {
         addIndirectValueParameterAttributes(IGM, Attrs, ti,
                                             ParamIRTypes.size(),
-                                            /*addressable*/ false);
-        ParamIRTypes.push_back(ti.getStorageType()->getPointerTo());
+                                            /*mayCaptureAddress*/ false);
+        addOpaquePointerParameter();
         return ti;
       }
       if (nativeSchema.empty()) {
@@ -1853,11 +1969,43 @@ const TypeInfo &SignatureExpansion::expand(unsigned paramIdx) {
   llvm_unreachable("bad parameter convention");
 }
 
-bool SignatureExpansion::isAddressableParam(unsigned paramIdx) {
-  return FnType->isAddressable(paramIdx, IGM.IRGen.SIL,
-                               IGM.getGenericEnvironment(),
-                               IGM.getSILTypes(),
-                               IGM.getMaximalTypeExpansionContext());
+/// Returns true if the callee may capture the address of the indirect
+/// parameter at `paramIdx`, so that the parameter must not be
+/// `captures(none)`.
+///
+/// This is the case for addressable parameters, and also for any parameter
+/// that the result or another parameter has a scoped lifetime dependence on.
+/// Even when such a dependence is not addressable, the callee can escape the
+/// parameter's address into the dependent value, for example:
+///
+///   @_lifetime(&x)
+///   func makeSpan(_ x: inout Int) -> MutableSpan<Int> {
+///     MutableSpan(ofOne: &x)
+///   }
+///
+/// This matches `ApplySite.mayEscapeAddress(of:)` in EscapeUtils.
+bool SignatureExpansion::mayCaptureParamAddress(unsigned paramIdx) {
+  if (FnType->isAddressable(paramIdx, IGM.IRGen.SIL,
+                            IGM.getGenericEnvironment(), IGM.getSILTypes(),
+                            IGM.getMaximalTypeExpansionContext()))
+    return true;
+  for (auto &depInfo : FnType->getLifetimeDependencies()) {
+    if (depInfo.checkScope(paramIdx))
+      return true;
+  }
+  return false;
+}
+
+/// Raw-layout storage (e.g. `_Cell`, `Atomic`, `Mutex`) may be mutated through
+/// pointers derived from its address while it is borrowed, so a borrowed
+/// raw-layout parameter must not be `noalias`. Inout parameters are still
+/// exclusive and can remain `noalias`.
+bool SignatureExpansion::hasInteriorMutability(SILType paramSILType) {
+  return IGM.getSILTypes()
+      .getTypeLowering(paramSILType, IGM.getMaximalTypeExpansionContext(),
+                       FnType->getInvocationGenericSignature())
+      .getRecursiveProperties()
+      .definitelyIsOrContainsRawLayout();
 }
 
 /// Does the given function type have a self parameter that should be
@@ -1868,6 +2016,9 @@ bool SignatureExpansion::isAddressableParam(unsigned paramIdx) {
 bool irgen::hasSelfContextParameter(CanSILFunctionType fnType) {
   if (!fnType->hasSelfParam())
     return false;
+
+  if (fnType->getRepresentation() == SILFunctionTypeRepresentation::COMMethod)
+    return true;
 
   SILParameterInfo param = fnType->getSelfParameter();
 
@@ -1946,6 +2097,7 @@ void SignatureExpansion::expandKeyPathAccessorParameters() {
   case SILFunctionTypeRepresentation::WitnessMethod:
   case SILFunctionTypeRepresentation::CFunctionPointer:
   case SILFunctionTypeRepresentation::Closure:
+  case SILFunctionTypeRepresentation::COMMethod:
   case SILFunctionTypeRepresentation::CXXMethod:
     llvm_unreachable("non keypath accessor convention");
   }
@@ -1989,8 +2141,8 @@ void SignatureExpansion::expandParameters(
     auto fnConv = getSILFuncConventions();
     for (auto indirectResultType : fnConv.getIndirectSILResultTypes(
            IGM.getMaximalTypeExpansionContext())) {
-      auto storageTy = IGM.getStorageType(indirectResultType);
-      addPointerParameter(storageTy);
+      (void)indirectResultType;
+      addOpaquePointerParameter();
     }
     break;
   }
@@ -2040,6 +2192,8 @@ void SignatureExpansion::expandParameters(
   } else {
     auto needsContext = [=]() -> bool {
       switch (FnType->getRepresentation()) {
+      case SILFunctionType::Representation::COMMethod:
+        llvm_unreachable("calling COM method in Swift CC expansion?");
       case SILFunctionType::Representation::Block:
         llvm_unreachable("adding block parameter in Swift CC expansion?");
 
@@ -2079,8 +2233,7 @@ void SignatureExpansion::expandParameters(
   if (FnType->hasErrorResult()) {
     if (claimError())
       IGM.addSwiftErrorAttributes(Attrs, ParamIRTypes.size());
-    llvm::Type *errorType = getErrorRegisterType();
-    ParamIRTypes.push_back(errorType->getPointerTo());
+    addOpaquePointerParameter();
     if (recordedABIDetails)
       recordedABIDetails->hasErrorResult = true;
     if (getSILFuncConventions().isTypedError()) {
@@ -2098,7 +2251,7 @@ void SignatureExpansion::expandParameters(
           getSILFuncConventions().hasIndirectSILErrorResults() ||
           native.requiresIndirect() ||
           nativeError.shouldReturnTypedErrorIndirectly()) {
-        ParamIRTypes.push_back(IGM.getStorageType(errorType)->getPointerTo());
+        addOpaquePointerParameter();
       }
     }
   }
@@ -2224,29 +2377,40 @@ void SignatureExpansion::expandAsyncReturnType() {
   addErrorResult();
 }
 
-void SignatureExpansion::addIndirectThrowingResult() {
-  if (getSILFuncConventions().funcTy->hasErrorResult() &&
-      getSILFuncConventions().isTypedError()) {
-    auto resultType = getSILFuncConventions().getSILResultType(
-        IGM.getMaximalTypeExpansionContext());
-    auto &ti = IGM.getTypeInfo(resultType);
-    auto &native = ti.nativeReturnValueSchema(IGM);
+/// Does `funcTy`'s entry signature carry a trailing indirect typed-error
+/// pointer? Used by async signature expansion
+/// (maybeAddIndirectThrowingResult) to decide whether to emit the indirect
+/// error slot.
+static bool
+hasIndirectTypedErrorResultSlot(IRGenModule &IGM, CanSILFunctionType funcTy) {
+  if (!funcTy->hasErrorResult())
+    return false;
 
-    auto errorType = getSILFuncConventions().getSILErrorType(
-        IGM.getMaximalTypeExpansionContext());
-    const TypeInfo &errorTI = IGM.getTypeInfo(errorType);
-    auto &nativeError = errorTI.nativeReturnValueSchema(IGM);
+  SILFunctionConventions fnConv(funcTy, IGM.silConv);
+  if (!fnConv.isTypedError())
+    return false;
 
-    if (getSILFuncConventions().hasIndirectSILResults() ||
-        getSILFuncConventions().hasIndirectSILErrorResults() ||
-        native.requiresIndirect() ||
-        nativeError.shouldReturnTypedErrorIndirectly()) {
-      auto errorStorageTy = errorTI.getStorageType();
-      ParamIRTypes.push_back(errorStorageTy->getPointerTo());
-    }
-  }
+  // getTypeInfo crashes on unbound type parameters without an open generic
+  // context; open one for funcTy's signature (harmless if already nested).
+  GenericContextScope scope(IGM, funcTy->getInvocationGenericSignature());
+  auto resultType =
+      fnConv.getSILResultType(IGM.getMaximalTypeExpansionContext());
+  auto errorType =
+      fnConv.getSILErrorType(IGM.getMaximalTypeExpansionContext());
+  auto &native = IGM.getTypeInfo(resultType).nativeReturnValueSchema(IGM);
+  auto &nativeError = IGM.getTypeInfo(errorType).nativeReturnValueSchema(IGM);
 
+  return fnConv.hasIndirectSILResults() ||
+         fnConv.hasIndirectSILErrorResults() ||
+         native.requiresIndirect() ||
+         nativeError.shouldReturnTypedErrorIndirectly();
 }
+
+void SignatureExpansion::maybeAddIndirectThrowingResult() {
+  if (hasIndirectTypedErrorResultSlot(IGM, FnType))
+    addOpaquePointerParameter();
+}
+
 void SignatureExpansion::expandAsyncEntryType() {
   ResultIRType = IGM.VoidTy;
 
@@ -2292,6 +2456,10 @@ void SignatureExpansion::expandAsyncEntryType() {
     ParamIRTypes.push_back(IGM.SwiftContextPtrTy);
   }
 
+  // Maintaining easy thin/thick compatibility requires the context parameter to
+  // come last, so emit the indirect typed-error result before it.
+  maybeAddIndirectThrowingResult();
+
   // Context is next.
   if (hasSelfContext) {
     auto curLength = ParamIRTypes.size();
@@ -2304,6 +2472,8 @@ void SignatureExpansion::expandAsyncEntryType() {
   } else {
     auto needsContext = [=]() -> bool {
       switch (FnType->getRepresentation()) {
+      case SILFunctionType::Representation::COMMethod:
+        llvm_unreachable("calling COM method in Swift CC expansion?");
       case SILFunctionType::Representation::Block:
         llvm_unreachable("adding block parameter in Swift CC expansion?");
 
@@ -2332,8 +2502,6 @@ void SignatureExpansion::expandAsyncEntryType() {
       ParamIRTypes.push_back(IGM.RefCountedPtrTy);
     }
   }
-
-  addIndirectThrowingResult();
 
   // For now we continue to store the error result in the context to be able to
   // reuse non throwing functions.
@@ -2424,6 +2592,9 @@ Signature SignatureExpansion::getSignature() {
   auto callingConv =
       expandCallingConv(IGM, FnType->getRepresentation(), FnType->isAsync(),
                         FnType->isCalleeAllocatedCoroutine());
+  if (getNonDefaultClangCallingConvention(IGM, FnType))
+    callingConv = static_cast<llvm::CallingConv::ID>(
+        ForeignInfo.ClangInfo->getEffectiveCallingConvention());
 
   Signature result;
   result.Type = llvmType;
@@ -2472,6 +2643,12 @@ SignatureExpansionABIDetails Signature::getUncachedABIDetails(
   expansion.expandFunctionType(&result);
   result.numParamIRTypesInSignature = expansion.ParamIRTypes.size();
   return result;
+}
+
+Signature Signature::forFunction(llvm::Function *fn) {
+  auto sig = Signature(fn->getFunctionType(), fn->getAttributes(),
+                       fn->getCallingConv());
+  return sig;
 }
 
 Signature Signature::forCoroutineContinuation(IRGenModule &IGM,
@@ -2552,9 +2729,8 @@ llvm::Value *emitIndirectAsyncFunctionPointer(IRGenFunction &IGF,
   llvm::Constant *One =
       llvm::Constant::getIntegerValue(IntPtrTy, APInt(IntPtrTy->getBitWidth(),
                                                       1));
-  llvm::Constant *NegativeOne =
-      llvm::Constant::getIntegerValue(IntPtrTy, APInt(IntPtrTy->getBitWidth(),
-                                                      -2));
+  llvm::Constant *NegativeOne = llvm::Constant::getIntegerValue(
+      IntPtrTy, APInt(IntPtrTy->getBitWidth(), -2, /*isSigned*/ true));
   swift::irgen::Alignment PointerAlignment = IGF.IGM.getPointerAlignment();
 
   llvm::Value *PtrToInt = IGF.Builder.CreatePtrToInt(pointer, IntPtrTy);
@@ -2566,8 +2742,7 @@ llvm::Value *emitIndirectAsyncFunctionPointer(IRGenFunction &IGF,
 
   llvm::Value *UntaggedPointer = IGF.Builder.CreateAnd(PtrToInt, NegativeOne);
   llvm::Value *IntToPtr =
-      IGF.Builder.CreateIntToPtr(UntaggedPointer,
-                                 AsyncFunctionPointerPtrTy->getPointerTo());
+      IGF.Builder.CreateIntToPtr(UntaggedPointer, IGF.IGM.PtrTy);
   llvm::Value *Load = IGF.Builder.CreateLoad(
       IntToPtr, AsyncFunctionPointerPtrTy, PointerAlignment);
 
@@ -2585,7 +2760,7 @@ llvm::Value *emitIndirectCoroFunctionPointer(IRGenFunction &IGF,
   llvm::Constant *One = llvm::Constant::getIntegerValue(
       IntPtrTy, APInt(IntPtrTy->getBitWidth(), 1));
   llvm::Constant *NegativeOne = llvm::Constant::getIntegerValue(
-      IntPtrTy, APInt(IntPtrTy->getBitWidth(), -2));
+      IntPtrTy, APInt(IntPtrTy->getBitWidth(), -2, /*isSigned*/ true));
   swift::irgen::Alignment PointerAlignment = IGF.IGM.getPointerAlignment();
 
   llvm::Value *PtrToInt = IGF.Builder.CreatePtrToInt(pointer, IntPtrTy);
@@ -2596,8 +2771,8 @@ llvm::Value *emitIndirectCoroFunctionPointer(IRGenFunction &IGF,
       IGF.Builder.CreateBitCast(pointer, CoroFunctionPointerPtrTy);
 
   llvm::Value *UntaggedPointer = IGF.Builder.CreateAnd(PtrToInt, NegativeOne);
-  llvm::Value *IntToPtr = IGF.Builder.CreateIntToPtr(
-      UntaggedPointer, CoroFunctionPointerPtrTy->getPointerTo());
+  llvm::Value *IntToPtr =
+      IGF.Builder.CreateIntToPtr(UntaggedPointer, IGF.IGM.PtrTy);
   llvm::Value *Load = IGF.Builder.CreateLoad(IntToPtr, CoroFunctionPointerPtrTy,
                                              PointerAlignment);
 
@@ -2686,16 +2861,13 @@ irgen::getAsyncFunctionAndSize(IRGenFunction &IGF,
   return {fn, size};
 }
 
-std::pair<llvm::Value *, llvm::Value *>
-irgen::getCoroFunctionAndSize(IRGenFunction &IGF,
-                              FunctionPointer functionPointer,
-                              std::pair<bool, bool> values) {
-  assert(values.first || values.second);
+std::tuple<llvm::Value *, llvm::Value *, llvm::Value *>
+irgen::getCoroFunctionValues(IRGenFunction &IGF,
+                             FunctionPointer functionPointer,
+                             std::tuple<bool, bool, bool> values) {
+  auto [emitFunction, emitSize, emitTypeID] = values;
+  assert(emitFunction || emitSize || emitTypeID);
   assert(functionPointer.getKind() != FunctionPointer::Kind::Function);
-
-  bool emitFunction = values.first;
-  bool emitSize = values.second;
-  assert(emitFunction || emitSize);
 
   // Ensure that the CoroFunctionPointer is not auth'd if it is not used and
   // that it is not auth'd more than once if it is needed.
@@ -2749,7 +2921,15 @@ irgen::getCoroFunctionAndSize(IRGenFunction &IGF,
     size = IGF.Builder.CreateLoad(sizePtr, IGF.IGM.Int32Ty,
                                   IGF.IGM.getPointerAlignment());
   }
-  return {fn, size};
+
+  llvm::Value *typeID = nullptr;
+  if (emitTypeID) {
+    auto *sizePtr = IGF.Builder.CreateStructGEP(IGF.IGM.CoroFunctionPointerTy,
+                                                getCoroPtr(), 2);
+    typeID = IGF.Builder.CreateLoad(sizePtr, IGF.IGM.Int64Ty,
+                                    IGF.IGM.getPointerAlignment());
+  }
+  return {fn, size, typeID};
 }
 
 namespace {
@@ -2772,7 +2952,7 @@ public:
   }
   SILType getParameterType(unsigned index) override {
     SILFunctionConventions origConv(getCallee().getOrigFunctionType(),
-                                    IGF.getSILModule());
+                                    IGF.IGM.silConv);
     return origConv.getSILArgumentType(
         index, IGF.IGM.getMaximalTypeExpansionContext());
   }
@@ -2789,16 +2969,17 @@ public:
     assert(!coroAllocator);
 
     if (IsCalleeAllocatedCoroutine) {
-      llvm::Value *bufferSize32;
-      std::tie(calleeFunction, bufferSize32) =
-          getCoroFunctionAndSize(IGF, CurCallee.getFunctionPointer());
+      auto kind = IGF.getDefaultCoroutineAllocatorKind();
+      llvm::Value *bufferSize32, *mallocTypeId;
+      std::tie(calleeFunction, bufferSize32, mallocTypeId) =
+          getCoroFunctionValues(IGF, CurCallee.getFunctionPointer());
       auto *bufferSize = IGF.Builder.CreateZExt(bufferSize32, IGF.IGM.SizeTy);
-      coroStaticFrame = emitAllocYieldOnce2CoroutineFrame(IGF, bufferSize);
+      coroStaticFrame =
+          emitAllocYieldOnce2CoroutineFrame(IGF, bufferSize, mallocTypeId);
       // TODO: CoroutineAccessors: Optimize allocator kind (e.g. async callers
       //                           only need to use the TaskAllocator if the
       //                           coroutine is suspended across an await).
-      coroAllocator = emitYieldOnce2CoroutineAllocator(
-          IGF, IGF.getDefaultCoroutineAllocatorKind());
+      coroAllocator = emitYieldOnce2CoroutineAllocator(IGF, kind);
     }
   }
   void end() override { super::end(); }
@@ -2822,7 +3003,7 @@ public:
       // The invariant is that this is always zero-initialized, so we
       // don't need to do anything extra here.
       auto substFnType = CurCallee.getSubstFunctionType();
-      SILFunctionConventions fnConv(substFnType, IGF.getSILModule());
+      SILFunctionConventions fnConv(substFnType, IGF.IGM.silConv);
       Address errorResultSlot = IGF.getCalleeErrorResultSlot(
           fnConv.getSILErrorType(IGF.IGM.getMaximalTypeExpansionContext()),
           fnConv.isTypedError());
@@ -2854,7 +3035,9 @@ public:
         }
       }
       Args[--LastArgWritten] = errorResultSlot.getAddress();
-      addParamAttribute(LastArgWritten, llvm::Attribute::NoCapture);
+      addParamAttribute(LastArgWritten, llvm::Attribute::getWithCaptureInfo(
+                                            IGF.IGM.getLLVMContext(),
+                                            llvm::CaptureInfo::none()));
       IGF.IGM.addSwiftErrorAttributes(CurCallee.getMutableAttributes(),
                                       LastArgWritten);
 
@@ -2883,7 +3066,7 @@ public:
     Explosion adjusted;
 
     auto origCalleeType = CurCallee.getOrigFunctionType();
-    SILFunctionConventions fnConv(origCalleeType, IGF.getSILModule());
+    SILFunctionConventions fnConv(origCalleeType, IGF.IGM.silConv);
 
     // Pass along the indirect result pointers.
     auto passIndirectResults = [&]() {
@@ -2916,6 +3099,12 @@ public:
       adjusted.add(getCallee().getObjCMethodReceiver());
       if (!getCallee().isDirectObjCMethod())
         adjusted.add(getCallee().getObjCMethodSelector());
+      externalizeArguments(IGF, getCallee(), original, adjusted, Temporaries,
+                           isOutlined);
+      break;
+
+    case SILFunctionTypeRepresentation::COMMethod:
+      adjusted.add(getCallee().getCOMMethodSelf());
       externalizeArguments(IGF, getCallee(), original, adjusted, Temporaries,
                            isOutlined);
       break;
@@ -2999,7 +3188,7 @@ public:
   void emitCallToUnmappedExplosion(llvm::CallBase *call,
                                    Explosion &out) override {
     SILFunctionConventions fnConv(getCallee().getOrigFunctionType(),
-                                  IGF.getSILModule());
+                                  IGF.IGM.silConv);
     bool mayReturnErrorDirectly = mayReturnTypedErrorDirectly();
 
     // Bail out immediately on a void result.
@@ -3080,7 +3269,7 @@ public:
   }
   Address getCalleeErrorSlot(SILType errorType, bool isCalleeAsync) override {
     SILFunctionConventions fnConv(getCallee().getOrigFunctionType(),
-                                  IGF.getSILModule());
+                                  IGF.IGM.silConv);
 
     return IGF.getCalleeErrorResultSlot(errorType, fnConv.isTypedError());
   };
@@ -3182,17 +3371,38 @@ public:
       }
     }
 
-    // Add the indirect typed error result if we have one.
-    SILFunctionConventions fnConv(fnType, IGF.getSILModule());
+    llvm::Value *contextPtr = CurCallee.getSwiftContext();
+    // Args[] is filled back-to-front, and swiftself is the last parameter, so
+    // write the context before the indirect error slot, or at the tail below
+    // if the callee has no indirect typed error.
+    auto maybeAddContextBeforeAsyncTypedError = [&] {
+      if (!contextPtr)
+        return;
+      assert(LastArgWritten > 0);
+      unsigned ctxIdx = --LastArgWritten;
+      Args[ctxIdx] = contextPtr;
+      IGF.IGM.addSwiftSelfAttributes(CurCallee.getMutableAttributes(), ctxIdx);
+      contextPtr = nullptr;
+    };
+
+    // Add the indirect typed error result if we have one. Use the substituted
+    // type, like SyncCallEmission does: the error edge of the try_apply reads
+    // the error back out of the slot for the substituted error type, and
+    // getCalleeTypedErrorResultSlot only reuses a slot of the same storage
+    // type.
+    auto substFnType = CurCallee.getSubstFunctionType();
+    SILFunctionConventions fnConv(substFnType, IGF.IGM.silConv);
     if (fnType->hasErrorResult() && fnConv.isTypedError()) {
       // The invariant is that this is always zero-initialized, so we
       // don't need to do anything extra here.
       assert(LastArgWritten > 0);
+
       // Return the error indirectly.
       if (fnConv.hasIndirectSILErrorResults()) {
-          // We will set the value later when lowering the arguments.
-          setIndirectTypedErrorResultSlotArgsIndex(--LastArgWritten);
-          Args[LastArgWritten] = nullptr;
+        // We will set the value later when lowering the arguments.
+        maybeAddContextBeforeAsyncTypedError();
+        setIndirectTypedErrorResultSlotArgsIndex(--LastArgWritten);
+        Args[LastArgWritten] = nullptr;
       } else {
         auto silResultTy =
             fnConv.getSILResultType(IGF.IGM.getMaximalTypeExpansionContext());
@@ -3209,13 +3419,14 @@ public:
             fnConv.hasIndirectSILResults()) {
           // Return the error indirectly.
           auto buf = IGF.getCalleeTypedErrorResultSlot(silErrorTy);
+          maybeAddContextBeforeAsyncTypedError();
           Args[--LastArgWritten] = buf.getAddress();
         }
       }
     }
 
-    llvm::Value *contextPtr = CurCallee.getSwiftContext();
-    // Add the data pointer if we have one.
+    // Add the data pointer if we have one. (Skipped when the typed-error
+    // branch above already placed it ahead of the indirect error slot.)
     if (contextPtr) {
       assert(LastArgWritten > 0);
       Args[--LastArgWritten] = contextPtr;
@@ -3236,14 +3447,13 @@ public:
                                  getCallee().getFunctionPointer().getKind());
 
     return FunctionPointer::createForAsyncCall(
-        IGF.Builder.CreateBitCast(calleeFunction,
-                                  awaitEntrySig.getType()->getPointerTo()),
-        codeAuthInfo, awaitSig, awaitEntrySig.getType());
+        IGF.Builder.CreateBitCast(calleeFunction, IGF.IGM.PtrTy), codeAuthInfo,
+        awaitSig, awaitEntrySig.getType());
   }
 
   SILType getParameterType(unsigned index) override {
     SILFunctionConventions origConv(getCallee().getOrigFunctionType(),
-                                    IGF.getSILModule());
+                                    IGF.IGM.silConv);
     return origConv.getSILArgumentType(
         index, IGF.IGM.getMaximalTypeExpansionContext());
   }
@@ -3254,7 +3464,7 @@ public:
     // convention.
 
     auto origCalleeType = CurCallee.getOrigFunctionType();
-    SILFunctionConventions fnConv(origCalleeType, IGF.getSILModule());
+    SILFunctionConventions fnConv(origCalleeType, IGF.IGM.silConv);
 
     // Pass along the indirect result pointers.
     original.transferInto(asyncExplosion, fnConv.getNumIndirectSILResults());
@@ -3284,6 +3494,7 @@ public:
     case SILFunctionTypeRepresentation::ObjCMethod:
     case SILFunctionTypeRepresentation::Block:
     case SILFunctionTypeRepresentation::CFunctionPointer:
+    case SILFunctionTypeRepresentation::COMMethod:
     case SILFunctionTypeRepresentation::CXXMethod:
     case SILFunctionTypeRepresentation::KeyPathAccessorGetter:
     case SILFunctionTypeRepresentation::KeyPathAccessorSetter:
@@ -3325,6 +3536,14 @@ public:
       break;
     }
     }
+
+    // If we're passing the continuation directly, add those implicit
+    // arguments.
+    if (getCallee().shouldPassContinuationDirectly()) {
+      asyncExplosion.add(getResumeFunctionPointer());
+      asyncExplosion.add(getAsyncContext());
+    }
+
     super::setArgs(asyncExplosion, false, witnessMetadata);
 
     auto layout = getAsyncContextLayout();
@@ -3386,7 +3605,7 @@ public:
                        suspendResultTy->element_end());
 
     auto substCalleeType = getCallee().getSubstFunctionType();
-    SILFunctionConventions substConv(substCalleeType, IGF.getSILModule());
+    SILFunctionConventions substConv(substCalleeType, IGF.IGM.silConv);
     auto hasError = substCalleeType->hasErrorResult();
     SILType errorType;
     if (hasError)
@@ -3394,7 +3613,7 @@ public:
           substConv.getSILErrorType(IGM.getMaximalTypeExpansionContext());
 
     SILFunctionConventions fnConv(getCallee().getOrigFunctionType(),
-                                  IGF.getSILModule());
+                                  IGF.IGM.silConv);
 
     // Get the natural IR type in the body of the function that makes
     // the call. This may be different than the IR type returned by the
@@ -3482,7 +3701,7 @@ public:
   }
   Address getCalleeErrorSlot(SILType errorType, bool isCalleeAsync) override {
 		SILFunctionConventions fnConv(getCallee().getOrigFunctionType(),
-                                  IGF.getSILModule());
+                                  IGF.IGM.silConv);
     return IGF.getCalleeErrorResultSlot(errorType, fnConv.isTypedError());
   }
 
@@ -3601,7 +3820,7 @@ void CallEmission::emitToUnmappedMemory(Address result) {
     assert(!isa<llvm::UndefValue>(Args[1]));
   }
   SILFunctionConventions FnConv(CurCallee.getSubstFunctionType(),
-                                IGF.getSILModule());
+                                IGF.IGM.silConv);
 
 #ifndef NDEBUG
   LastArgWritten = 0; // appease an assert
@@ -3619,7 +3838,7 @@ void CallEmission::emitToUnmappedMemory(Address result) {
         1;
 
     auto substCalleeType = CurCallee.getSubstFunctionType();
-    SILFunctionConventions substConv(substCalleeType, IGF.getSILModule());
+    SILFunctionConventions substConv(substCalleeType, IGF.IGM.silConv);
     auto hasError = substCalleeType->hasErrorResult();
     SILType errorType;
     if (hasError) {
@@ -3828,17 +4047,19 @@ void CallEmission::emitToMemory(Address addr,
   auto origResultType =
       origFnType
           ->getDirectFormalResultsType(IGF.IGM.getSILModule(),
-                                       IGF.IGM.getMaximalTypeExpansionContext())
+                                       IGF.IGM.getMaximalTypeExpansionContext(),
+                                       /*loweredAddresses=*/true)
           .getASTType();
   auto substResultType =
       substFnType
           ->getDirectFormalResultsType(IGF.IGM.getSILModule(),
-                                       IGF.IGM.getMaximalTypeExpansionContext())
+                                       IGF.IGM.getMaximalTypeExpansionContext(),
+                                       /*loweredAddresses=*/true)
           .getASTType();
 
   if (origResultType->hasTypeParameter())
     origResultType = IGF.IGM.getGenericEnvironment()
-      ->mapTypeIntoContext(origResultType)
+      ->mapTypeIntoEnvironment(origResultType)
       ->getCanonicalType();
 
   if (origResultType != substResultType) {
@@ -3907,14 +4128,15 @@ void CallEmission::emitYieldsToExplosion(Explosion &out) {
   }
 
   auto substCoroType = getCallee().getSubstFunctionType();
-  SILFunctionConventions fnConv(substCoroType, IGF.getSILModule());
+  SILFunctionConventions fnConv(substCoroType, IGF.IGM.silConv);
   for (auto yield : fnConv.getYields()) {
     YieldSchema schema(IGF.IGM, fnConv, yield);
 
     // If the schema says it's indirect, then we expect a pointer.
     if (schema.isIndirect()) {
-      auto pointer = IGF.Builder.CreateBitCast(rawYieldComponents.claimNext(),
-                                               schema.getIndirectPointerType());
+      auto pointer =
+          IGF.Builder.CreateBitCast(rawYieldComponents.claimNext(),
+                                    schema.getIndirectPointerType(IGF.IGM));
 
       // If it's formally indirect, then we should just add that pointer
       // to the output.
@@ -3941,6 +4163,11 @@ void CallEmission::emitYieldsToExplosion(Explosion &out) {
   }
 }
 
+void CallEmission::emitAddressResultToExplosion(Explosion &out) {
+  auto call = emitCallSite();
+  out.add(call);
+}
+
 /// Emit the result of this call to an explosion.
 void CallEmission::emitToExplosion(Explosion &out, bool isOutlined) {
   assert(state == State::Emitting);
@@ -3955,7 +4182,15 @@ void CallEmission::emitToExplosion(Explosion &out, bool isOutlined) {
   }
 
   SILFunctionConventions fnConv(getCallee().getSubstFunctionType(),
-                                IGF.getSILModule());
+                                IGF.IGM.silConv);
+
+  if (fnConv.hasAddressResult()) {
+    assert(LastArgWritten == 0 &&
+           "@guaranteed_address/@inout along with indirect result?");
+    emitAddressResultToExplosion(out);
+    return;
+  }
+
   SILType substResultType =
       fnConv.getSILResultType(IGF.IGM.getMaximalTypeExpansionContext());
 
@@ -4102,6 +4337,7 @@ Callee::Callee(CalleeInfo &&info, const FunctionPointer &fn,
   case SILFunctionTypeRepresentation::KeyPathAccessorHash:
     assert(!FirstData && !SecondData);
     break;
+  case SILFunctionTypeRepresentation::COMMethod:
   case SILFunctionTypeRepresentation::CXXMethod:
     assert(FirstData && !SecondData);
     break;
@@ -4117,6 +4353,7 @@ llvm::Value *Callee::getSwiftContext() const {
   case SILFunctionTypeRepresentation::CFunctionPointer:
   case SILFunctionTypeRepresentation::Thin:
   case SILFunctionTypeRepresentation::Closure:
+  case SILFunctionTypeRepresentation::COMMethod:
   case SILFunctionTypeRepresentation::CXXMethod:
   case SILFunctionTypeRepresentation::KeyPathAccessorGetter:
   case SILFunctionTypeRepresentation::KeyPathAccessorSetter:
@@ -4141,6 +4378,14 @@ llvm::Value *Callee::getBlockObject() const {
            SILFunctionTypeRepresentation::Block &&
          "not a block");
   assert(FirstData && "no block object set on callee");
+  return FirstData;
+}
+
+llvm::Value *Callee::getCOMMethodSelf() const {
+  assert(Info.OrigFnType->getRepresentation() ==
+             SILFunctionTypeRepresentation::COMMethod &&
+         "not a COM method");
+  assert(FirstData && "no interface pointer set on callee");
   return FirstData;
 }
 
@@ -4345,19 +4590,18 @@ static void emitDirectExternalArgument(IRGenFunction &IGF, SILType argType,
   }
 
   // Otherwise, we need to coerce through memory.
-  Address temporary;
-  Size tempSize;
-  std::tie(temporary, tempSize) =
-      allocateForCoercion(IGF, argTI.getStorageType(), coercedTy, "coerced-arg");
-  IGF.Builder.CreateLifetimeStart(temporary, tempSize);
+  StackAddress temporary =
+    allocateForCoercion(IGF, argTI.getStorageType(), coercedTy, "coerced-arg");
 
   // Store to a temporary.
   Address tempOfArgTy =
-      IGF.Builder.CreateElementBitCast(temporary, argTI.getStorageType());
+      IGF.Builder.CreateElementBitCast(temporary.getAddress(),
+                                       argTI.getStorageType());
   argTI.initializeFromParams(IGF, in, tempOfArgTy, argType, isOutlined);
 
   // Bitcast the temporary to the expected type.
-  Address coercedAddr = IGF.Builder.CreateElementBitCast(temporary, coercedTy);
+  Address coercedAddr =
+    IGF.Builder.CreateElementBitCast(temporary.getAddress(), coercedTy);
 
   if (IsDirectFlattened && isa<llvm::StructType>(coercedTy)) {
     // Project out individual elements if necessary.
@@ -4373,7 +4617,7 @@ static void emitDirectExternalArgument(IRGenFunction &IGF, SILType argType,
     out.add(IGF.Builder.CreateLoad(coercedAddr));
   }
 
-  IGF.Builder.CreateLifetimeEnd(temporary, tempSize);
+  IGF.emitDeallocateStaticAlloca(temporary);
 }
 
 namespace {
@@ -4494,23 +4738,28 @@ void CallEmission::externalizeArguments(IRGenFunction &IGF, const Callee &callee
   unsigned firstParam = 0;
   unsigned paramEnd = FI.arg_size();
 
-  // Handle the ObjC prefix.
-  if (callee.getRepresentation() == SILFunctionTypeRepresentation::ObjCMethod) {
+  switch (callee.getRepresentation()) {
+  case SILFunctionTypeRepresentation::ObjCMethod:
     // Ignore both the logical and the physical parameters associated
     // with self and (if not objc_direct) _cmd.
     firstParam += callee.isDirectObjCMethod() ? 1 :  2;
     params = params.drop_back();
+    break;
 
-  // Or the block prefix.
-  } else if (fnType->getRepresentation()
-                == SILFunctionTypeRepresentation::Block) {
+  case SILFunctionTypeRepresentation::Block:
     // Ignore the physical block-object parameter.
     firstParam += 1;
-  } else if (callee.getRepresentation() ==
-             SILFunctionTypeRepresentation::CXXMethod) {
-    // Skip the "self" param.
+    break;
+
+  case SILFunctionTypeRepresentation::CXXMethod:
+  case SILFunctionTypeRepresentation::COMMethod:
+    // Skip the physical and logical "self" parameters.
     firstParam += 1;
     params = params.drop_back();
+    break;
+
+  default:
+    break;
   }
 
   bool formalIndirectResult = fnType->getNumResults() > 0 &&
@@ -4554,22 +4803,6 @@ void CallEmission::externalizeArguments(IRGenFunction &IGF, const Callee &callee
         paramInfo, IGF.IGM.getMaximalTypeExpansionContext());
 
     bool isForwardableArgument = IGF.isForwardableArgument(i - firstParam);
-
-    // In Swift, values that are foreign references types will always be
-    // pointers. Additionally, we only import functions which use foreign
-    // reference types indirectly (as pointers), so we know in every case, if
-    // the argument type is a foreign reference type, the types will match up
-    // and we can simply use the input directly.
-    if (paramType.isForeignReferenceType()) {
-      auto *arg = in.claimNext();
-      if (isIndirectFormalParameter(params[i - firstParam].getConvention())) {
-        auto storageTy = IGF.IGM.getTypeInfo(paramType).getStorageType();
-        arg = IGF.Builder.CreateLoad(arg, storageTy,
-                                     IGF.IGM.getPointerAlignment());
-      }
-      out.add(arg);
-      continue;
-    }
 
     bool passIndirectToDirect = paramInfo.isIndirectInGuaranteed() && paramType.isSensitive();
     if (passIndirectToDirect) {
@@ -4626,6 +4859,7 @@ void CallEmission::externalizeArguments(IRGenFunction &IGF, const Callee &callee
       break;
     }
     case clang::CodeGen::ABIArgInfo::IndirectAliased:
+    case clang::CodeGen::ABIArgInfo::TargetSpecific:
       llvm_unreachable("not implemented");
     case clang::CodeGen::ABIArgInfo::Indirect: {
       auto &ti = cast<LoadableTypeInfo>(IGF.getTypeInfo(paramType));
@@ -4685,7 +4919,7 @@ void CallEmission::externalizeArguments(IRGenFunction &IGF, const Callee &callee
 
 bool CallEmission::mayReturnTypedErrorDirectly() const {
   SILFunctionConventions fnConv(getCallee().getOrigFunctionType(),
-                                IGF.getSILModule());
+                                IGF.IGM.silConv);
   bool mayReturnErrorDirectly = false;
   if (!convertDirectToIndirectReturn && !fnConv.hasIndirectSILResults() &&
       !fnConv.hasIndirectSILErrorResults() && fnConv.funcTy->hasErrorResult() &&
@@ -4704,7 +4938,7 @@ bool CallEmission::mayReturnTypedErrorDirectly() const {
 void CallEmission::emitToUnmappedExplosionWithDirectTypedError(
     SILType resultType, llvm::Value *result, Explosion &out) {
   SILFunctionConventions fnConv(getCallee().getOrigFunctionType(),
-                                IGF.getSILModule());
+                                IGF.IGM.silConv);
   auto &nativeSchema =
       IGF.IGM.getTypeInfo(resultType).nativeReturnValueSchema(IGF.IGM);
   auto errorType =
@@ -4890,15 +5124,12 @@ static void emitDirectForeignParameter(IRGenFunction &IGF, Explosion &in,
 
   // Otherwise, we need to traffic through memory.
   // Create a temporary.
-  Address temporary; Size tempSize;
-  std::tie(temporary, tempSize) = allocateForCoercion(IGF,
-                                          coercionTy,
-                                          paramTI.getStorageType(),
-                                          "");
-  IGF.Builder.CreateLifetimeStart(temporary, tempSize);
+  StackAddress temporary =
+    allocateForCoercion(IGF, coercionTy, paramTI.getStorageType(), "");
 
   // Write the input parameters into the temporary:
-  Address coercedAddr = IGF.Builder.CreateElementBitCast(temporary, coercionTy);
+  Address coercedAddr =
+    IGF.Builder.CreateElementBitCast(temporary.getAddress(), coercionTy);
 
   // Break down a struct expansion if necessary.
   if (IsDirectFlattened && isa<llvm::StructType>(coercionTy)) {
@@ -4916,13 +5147,14 @@ static void emitDirectForeignParameter(IRGenFunction &IGF, Explosion &in,
   }
 
   // Pull out the elements.
-  temporary =
-      IGF.Builder.CreateElementBitCast(temporary, paramTI.getStorageType());
-  paramTI.loadAsTake(IGF, temporary, out);
+  auto paramAddress =
+      IGF.Builder.CreateElementBitCast(temporary.getAddress(),
+                                       paramTI.getStorageType());
+  paramTI.loadAsTake(IGF, paramAddress, out);
 
   // Deallocate the temporary.
   // `deallocateStack` emits the lifetime.end marker for us.
-  paramTI.deallocateStack(IGF, StackAddress(temporary), paramType);
+  IGF.emitDeallocateStaticAlloca(temporary);
 }
 
 void irgen::emitForeignParameter(IRGenFunction &IGF, Explosion &params,
@@ -4953,7 +5185,8 @@ void irgen::emitForeignParameter(IRGenFunction &IGF, Explosion &params,
                                paramTI);
     return;
   case clang::CodeGen::ABIArgInfo::IndirectAliased:
-      llvm_unreachable("not implemented");
+  case clang::CodeGen::ABIArgInfo::TargetSpecific:
+    llvm_unreachable("not implemented");
   case clang::CodeGen::ABIArgInfo::Indirect: {
     Address address = paramTI.getAddressForPointer(params.claimNext());
     paramTI.loadAsTake(IGF, address, paramExplosion);
@@ -5006,7 +5239,9 @@ static void emitRetconCoroutineEntry(
     ArrayRef<llvm::Value *> extraArguments, llvm::Constant *allocFn,
     llvm::Constant *deallocFn, ArrayRef<llvm::Value *> finalArguments) {
   auto prototype =
-      IGF.IGM.getOpaquePtr(IGF.IGM.getAddrOfContinuationPrototype(fnType));
+    IGF.IGM.getOpaquePtr(
+      IGF.IGM.getAddrOfContinuationPrototype(fnType,
+                                             fnType->getInvocationGenericSignature()));
   // Call the right 'llvm.coro.id.retcon' variant.
   SmallVector<llvm::Value *, 8> arguments;
   arguments.push_back(
@@ -5125,8 +5360,13 @@ void irgen::emitYieldOnceCoroutineEntry(
   if (IGF.getOptions().EmitTypeMallocForCoroFrame) {
     auto mallocTypeId = IGF.getMallocTypeId();
     finalArgs.push_back(mallocTypeId);
-    // Use swift_coroFrameAllocStub to emit our allocator.
-    allocFn = IGF.IGM.getOpaquePtr(getCoroFrameAllocStubFn(IGF.IGM));
+    if (IGF.IGM.isTypedAllocationAvailable()) {
+      allocFn = IGF.IGM.getOpaquePtr(IGF.IGM.getCoroFrameAllocTypedFn());
+      deallocFn = IGF.IGM.getOpaquePtr(getCoroFrameDeallocTypedStubFn(IGF));
+    } else {
+      // Use swift_coroFrameAllocStub to emit our allocator.
+      allocFn = IGF.IGM.getOpaquePtr(getCoroFrameAllocStubFn(IGF.IGM));
+    }
   } else {
     // Use malloc as our allocator.
     allocFn = IGF.IGM.getOpaquePtr(IGF.IGM.getMallocFn());
@@ -5153,143 +5393,6 @@ void irgen::emitYieldManyCoroutineEntry(
                            allocFn, deallocFn, {});
 }
 
-static llvm::Constant *getCoroAllocFn(IRGenModule &IGM) {
-  auto isSwiftCoroCCAvailable = IGM.SwiftCoroCC == llvm::CallingConv::SwiftCoro;
-  return IGM.getOrCreateHelperFunction(
-      "_swift_coro_alloc", IGM.Int8PtrTy, {IGM.CoroAllocatorPtrTy, IGM.SizeTy},
-      [isSwiftCoroCCAvailable](IRGenFunction &IGF) {
-        auto parameters = IGF.collectParameters();
-        auto *allocator = parameters.claimNext();
-        auto *size = parameters.claimNext();
-        if (isSwiftCoroCCAvailable) {
-          // swiftcorocc is available, so if there's no allocator pointer,
-          // allocate storage on the stack and return a pointer to it without
-          // popping the stack.
-          auto *nullAllocator = IGF.Builder.CreateCmp(
-              llvm::CmpInst::Predicate::ICMP_EQ, allocator,
-              llvm::ConstantPointerNull::get(
-                  cast<llvm::PointerType>(allocator->getType())));
-          auto *poplessReturn = IGF.createBasicBlock("popless");
-          auto *normalReturn = IGF.createBasicBlock("normal");
-          IGF.Builder.CreateCondBr(nullAllocator, poplessReturn, normalReturn);
-          IGF.Builder.emitBlock(poplessReturn);
-          // Emit the dynamic alloca.
-          auto *alloca =
-              IGF.Builder.IRBuilderBase::CreateAlloca(IGF.IGM.Int8Ty, size);
-          alloca->setAlignment(llvm::Align(MaximumAlignment));
-          auto *retPopless = IGF.Builder.CreateIntrinsic(
-              IGF.IGM.VoidTy, llvm::Intrinsic::ret_popless, {});
-          retPopless->setTailCallKind(
-              llvm::CallInst::TailCallKind::TCK_MustTail);
-          IGF.Builder.CreateRet(alloca);
-          // Start emitting the "normal" block.
-          IGF.Builder.emitBlock(normalReturn);
-        }
-        auto *calleePtr = IGF.Builder.CreateInBoundsGEP(
-            IGF.IGM.CoroAllocatorTy, allocator,
-            {llvm::ConstantInt::get(IGF.IGM.Int32Ty, 0),
-             llvm::ConstantInt::get(IGF.IGM.Int32Ty, 1)});
-        auto *callee = IGF.Builder.CreateLoad(
-            Address(calleePtr, IGF.IGM.CoroAllocateFnTy->getPointerTo(),
-                    IGF.IGM.getPointerAlignment()),
-            "allocate_fn");
-        auto fnPtr = FunctionPointer::createUnsigned(
-            FunctionPointer::Kind::Function, callee,
-            Signature(cast<llvm::FunctionType>(IGF.IGM.CoroAllocateFnTy), {},
-                      IGF.IGM.SwiftCC));
-        auto *call = IGF.Builder.CreateCall(fnPtr, {size});
-        call->setDoesNotThrow();
-        call->setCallingConv(IGF.IGM.SwiftCC);
-        IGF.Builder.CreateRet(call);
-      },
-      /*setIsNoInline=*/true,
-      /*forPrologue=*/false,
-      /*isPerformanceConstraint=*/false,
-      /*optionalLinkageOverride=*/nullptr, IGM.SwiftCoroCC,
-      /*transformAttributes=*/
-      [&IGM](llvm::AttributeList &attrs) {
-        IGM.addSwiftCoroAttributes(attrs, 0);
-      });
-}
-
-static llvm::Constant *getCoroDeallocFn(IRGenModule &IGM) {
-  auto isSwiftCoroCCAvailable = IGM.SwiftCoroCC == llvm::CallingConv::SwiftCoro;
-  return IGM.getOrCreateHelperFunction(
-      "_swift_coro_dealloc", IGM.VoidTy,
-      {IGM.CoroAllocatorPtrTy, IGM.Int8PtrTy},
-      [isSwiftCoroCCAvailable](IRGenFunction &IGF) {
-        auto parameters = IGF.collectParameters();
-        auto *allocator = parameters.claimNext();
-        auto *ptr = parameters.claimNext();
-        if (isSwiftCoroCCAvailable) {
-          // swiftcorocc is available, so if there's no allocator pointer,
-          // storage was allocated on the stack which will be naturally cleaned
-          // up when the coroutine's frame is "freed".
-          auto *nullAllocator = IGF.Builder.CreateCmp(
-              llvm::CmpInst::Predicate::ICMP_EQ, allocator,
-              llvm::ConstantPointerNull::get(
-                  cast<llvm::PointerType>(allocator->getType())));
-          auto *bailBlock = IGF.createBasicBlock("null_allocator");
-          auto *normalBlock = IGF.createBasicBlock("nonnull_allocator");
-          IGF.Builder.CreateCondBr(nullAllocator, bailBlock, normalBlock);
-          IGF.Builder.emitBlock(bailBlock);
-          // Nothing to do here.
-          IGF.Builder.CreateRetVoid();
-          // Start emitting the "normal" block.
-          IGF.Builder.emitBlock(normalBlock);
-        }
-        auto shouldDeallocateImmediatelyFlag = CoroAllocatorFlags(0);
-        shouldDeallocateImmediatelyFlag.setShouldDeallocateImmediately(true);
-        auto *flagsPtr = IGF.Builder.CreateInBoundsGEP(
-            IGF.IGM.CoroAllocatorTy, allocator,
-            {llvm::ConstantInt::get(IGF.IGM.Int32Ty, 0),
-             llvm::ConstantInt::get(IGF.IGM.Int32Ty, 0)});
-        auto *flags = IGF.Builder.CreateLoad(
-            Address(flagsPtr, IGF.IGM.Int32Ty, Alignment(4)), "");
-        auto *deallocDeferringAllocator = IGF.Builder.CreateAnd(
-            flags,
-            llvm::APInt(IGF.IGM.Int32Ty->getBitWidth(),
-                        shouldDeallocateImmediatelyFlag.getOpaqueValue()));
-        auto *isDeallocDeferringAllocator = IGF.Builder.CreateICmpNE(
-            deallocDeferringAllocator,
-            llvm::ConstantInt::get(IGF.IGM.Int32Ty, 0));
-        auto *deferringAllocatorBlock =
-            IGF.createBasicBlock("deferring_allocator");
-        auto *normalBlock = IGF.createBasicBlock("normal");
-        IGF.Builder.CreateCondBr(isDeallocDeferringAllocator,
-                                 deferringAllocatorBlock, normalBlock);
-        IGF.Builder.emitBlock(deferringAllocatorBlock);
-        // Nothing to do here.
-        IGF.Builder.CreateRetVoid();
-        // Start emitting the "normal" block.
-        IGF.Builder.emitBlock(normalBlock);
-        auto *calleePtr = IGF.Builder.CreateInBoundsGEP(
-            IGF.IGM.CoroAllocatorTy, allocator,
-            {llvm::ConstantInt::get(IGF.IGM.Int32Ty, 0),
-             llvm::ConstantInt::get(IGF.IGM.Int32Ty, 2)});
-        auto *callee = IGF.Builder.CreateLoad(
-            Address(calleePtr, IGF.IGM.CoroDeallocateFnTy->getPointerTo(),
-                    IGF.IGM.getPointerAlignment()),
-            "deallocate_fn");
-        auto fnPtr = FunctionPointer::createUnsigned(
-            FunctionPointer::Kind::Function, callee,
-            Signature(cast<llvm::FunctionType>(IGF.IGM.CoroDeallocateFnTy), {},
-                      IGF.IGM.SwiftCC));
-        auto *call = IGF.Builder.CreateCall(fnPtr, {ptr});
-        call->setDoesNotThrow();
-        call->setCallingConv(IGF.IGM.SwiftCC);
-        IGF.Builder.CreateRetVoid();
-      },
-      /*setIsNoInline=*/true,
-      /*forPrologue=*/false,
-      /*isPerformanceConstraint=*/false,
-      /*optionalLinkageOverride=*/nullptr, IGM.SwiftCoroCC,
-      /*transformAttributes=*/
-      [&IGM](llvm::AttributeList &attrs) {
-        IGM.addSwiftCoroAttributes(attrs, 0);
-      });
-}
-
 void irgen::emitYieldOnce2CoroutineEntry(IRGenFunction &IGF,
                                          CanSILFunctionType fnType,
                                          llvm::Value *buffer,
@@ -5298,10 +5401,14 @@ void irgen::emitYieldOnce2CoroutineEntry(IRGenFunction &IGF,
   IGF.setCoroutineAllocator(allocator);
   auto allocFn = IGF.IGM.getOpaquePtr(getCoroAllocFn(IGF.IGM));
   auto deallocFn = IGF.IGM.getOpaquePtr(getCoroDeallocFn(IGF.IGM));
+  auto allocFrameFn = IGF.IGM.getOpaquePtr(getCoroAllocFrameFn(IGF.IGM));
+  auto deallocFrameFn = IGF.IGM.getOpaquePtr(getCoroDeallocFrameFn(IGF.IGM));
+  auto *typeID = IGF.getMallocTypeId();
   emitRetconCoroutineEntry(
       IGF, fnType, buffer, llvm::Intrinsic::coro_id_retcon_once_dynamic,
-      Size(-1) /*dynamic-to-IRGen size*/, IGF.IGM.getCoroStaticFrameAlignment(),
-      {cfp, allocator}, allocFn, deallocFn, {});
+      Size(uint32_t(-1)) /*dynamic-to-IRGen size*/,
+      IGF.IGM.getCoroStaticFrameAlignment(), {cfp, allocator}, allocFn,
+      deallocFn, {allocFrameFn, deallocFrameFn, typeID});
 }
 void irgen::emitYieldOnce2CoroutineEntry(
     IRGenFunction &IGF, LinkEntity coroFunction, CanSILFunctionType fnType,
@@ -5332,88 +5439,10 @@ Address irgen::emitAllocYieldManyCoroutineBuffer(IRGenFunction &IGF) {
                                  getYieldManyCoroutineBufferAlignment(IGF.IGM));
 }
 
-static llvm::Constant *getAddrOfSwiftCCMalloc(IRGenModule &IGM) {
-  auto mallocFnPtr = IGM.getMallocFunctionPointer();
-  auto sig = mallocFnPtr.getSignature();
-  if (sig.getCallingConv() == IGM.SwiftCC) {
-    return IGM.getMallocFn();
-  }
-  return IGM.getOrCreateHelperFunction(
-      "_swift_malloc", sig.getType()->getReturnType(), sig.getType()->params(),
-      [](IRGenFunction &IGF) {
-        auto parameters = IGF.collectParameters();
-        auto *size = parameters.claimNext();
-        auto malloc = IGF.IGM.getMallocFunctionPointer();
-        auto *call = IGF.Builder.CreateCall(malloc, {size});
-        IGF.Builder.CreateRet(call);
-      });
-}
-
-static llvm::Constant *getAddrOfSwiftCCFree(IRGenModule &IGM) {
-  auto freeFnPtr = IGM.getFreeFunctionPointer();
-  auto sig = freeFnPtr.getSignature();
-  if (sig.getCallingConv() == IGM.SwiftCC) {
-    return IGM.getFreeFn();
-  }
-  return IGM.getOrCreateHelperFunction(
-      "_swift_free", sig.getType()->getReturnType(), sig.getType()->params(),
-      [](IRGenFunction &IGF) {
-        auto parameters = IGF.collectParameters();
-        auto *ptr = parameters.claimNext();
-        auto free = IGF.IGM.getFreeFunctionPointer();
-        IGF.Builder.CreateCall(free, {ptr});
-        IGF.Builder.CreateRetVoid();
-      });
-}
-
-static llvm::Constant *getAddrOfGlobalCoroAllocator(
-    IRGenModule &IGM, CoroAllocatorKind kind, bool shouldDeallocateImmediately,
-    llvm::Constant *allocFn, llvm::Constant *deallocFn) {
-  auto entity = LinkEntity::forCoroAllocator(kind);
-  auto taskAllocator = IGM.getOrCreateLazyGlobalVariable(
-      entity,
-      [&](ConstantInitBuilder &builder) -> ConstantInitFuture {
-        auto allocator = builder.beginStruct(IGM.CoroAllocatorTy);
-        auto flags = CoroAllocatorFlags(kind);
-        flags.setShouldDeallocateImmediately(shouldDeallocateImmediately);
-        allocator.addInt32(flags.getOpaqueValue());
-        allocator.add(allocFn);
-        allocator.add(deallocFn);
-        return allocator.finishAndCreateFuture();
-      },
-      [&](llvm::GlobalVariable *var) { var->setConstant(true); });
-  return taskAllocator;
-}
-llvm::Constant *IRGenModule::getAddrOfGlobalCoroMallocAllocator() {
-  return getAddrOfGlobalCoroAllocator(*this, CoroAllocatorKind::Malloc,
-                                      /*shouldDeallocateImmediately=*/true,
-                                      getAddrOfSwiftCCMalloc(*this),
-                                      getAddrOfSwiftCCFree(*this));
-}
-llvm::Constant *IRGenModule::getAddrOfGlobalCoroAsyncTaskAllocator() {
-  return getAddrOfGlobalCoroAllocator(*this, CoroAllocatorKind::Async,
-                                      /*shouldDeallocateImmediately=*/false,
-                                      getTaskAllocFn(), getTaskDeallocFn());
-}
-llvm::Value *
-irgen::emitYieldOnce2CoroutineAllocator(IRGenFunction &IGF,
-                                        std::optional<CoroAllocatorKind> kind) {
-  if (!kind) {
-    return IGF.getCoroutineAllocator();
-  }
-  switch (*kind) {
-  case CoroAllocatorKind::Stack:
-    return llvm::ConstantPointerNull::get(IGF.IGM.CoroAllocatorPtrTy);
-  case CoroAllocatorKind::Async:
-    return IGF.IGM.getAddrOfGlobalCoroAsyncTaskAllocator();
-  case CoroAllocatorKind::Malloc:
-    return IGF.IGM.getAddrOfGlobalCoroMallocAllocator();
-  }
-  llvm_unreachable("unhandled case");
-}
-StackAddress irgen::emitAllocYieldOnce2CoroutineFrame(IRGenFunction &IGF,
-                                                      llvm::Value *size) {
-  return emitAllocCoroStaticFrame(IGF, size);
+StackAddress
+irgen::emitAllocYieldOnce2CoroutineFrame(IRGenFunction &IGF, llvm::Value *size,
+                                         llvm::Value *mallocTypeId) {
+  return emitAllocCoroStaticFrame(IGF, size, mallocTypeId);
 }
 
 void irgen::emitDeallocYieldOnceCoroutineBuffer(IRGenFunction &IGF,
@@ -5462,21 +5491,24 @@ void irgen::emitStaticDeallocAsyncContext(IRGenFunction &IGF, Address context,
 }
 
 StackAddress irgen::emitAllocCoroStaticFrame(IRGenFunction &IGF,
-                                             llvm::Value *size) {
+                                             llvm::Value *size,
+                                             llvm::Value *mallocTypeId) {
+  ASSERT(mallocTypeId);
   // TODO: Avoid swift_task_alloc (async) and malloc (yield_once) if the
   //       suspension doesn't span an apply of an async function or a yield
   //       respectively.
   auto retval =
       IGF.emitDynamicAlloca(IGF.IGM.Int8Ty, size, Alignment(MaximumAlignment),
-                            /*allowTaskAlloc*/ true, "caller-coro-frame");
+                            AllowsTaskAlloc, mallocTypeId, "callee-coro-frame");
   IGF.Builder.CreateLifetimeStart(retval.getAddress(),
                                   Size(-1) /*dynamic size*/);
   return retval;
 }
 void irgen::emitDeallocCoroStaticFrame(IRGenFunction &IGF, StackAddress frame) {
   IGF.Builder.CreateLifetimeEnd(frame.getAddress(), Size(-1) /*dynamic size*/);
-  IGF.emitDeallocateDynamicAlloca(frame, /*allowTaskAlloc*/ true,
-                                  /*useTaskDeallocThrough*/ true);
+  IGF.emitDeallocateDynamicAlloca(frame,
+                                  /*useTaskDeallocThrough*/ true,
+                                  /*forCalleeCoroutineFrame*/ true);
 }
 
 llvm::Value *irgen::emitYield(IRGenFunction &IGF,
@@ -5579,14 +5611,20 @@ void CallEmission::setArgs(Explosion &adjusted, bool isOutlined,
   }
 }
 
-void CallEmission::addFnAttribute(llvm::Attribute::AttrKind attr) {
+void CallEmission::addFnAttribute(llvm::Attribute::AttrKind kind) {
   assert(state == State::Emitting);
   auto &attrs = CurCallee.getMutableAttributes();
-  attrs = attrs.addFnAttribute(IGF.IGM.getLLVMContext(), attr);
+  attrs = attrs.addFnAttribute(IGF.IGM.getLLVMContext(), kind);
 }
 
 void CallEmission::addParamAttribute(unsigned paramIndex,
-                                     llvm::Attribute::AttrKind attr) {
+                                     llvm::Attribute::AttrKind kind) {
+  addParamAttribute(paramIndex,
+                    llvm::Attribute::get(IGF.IGM.getLLVMContext(), kind));
+}
+
+void CallEmission::addParamAttribute(unsigned paramIndex,
+                                     llvm::Attribute attr) {
   assert(state == State::Emitting);
   auto &attrs = CurCallee.getMutableAttributes();
   attrs = attrs.addParamAttribute(IGF.IGM.getLLVMContext(), paramIndex, attr);
@@ -5606,7 +5644,7 @@ Address IRGenFunction::createErrorResultSlot(SILType errorType, bool isAsync,
                                              bool isTypedError) {
 
   IRBuilder builder(IGM.getLLVMContext(), IGM.DebugInfo != nullptr);
-  builder.SetInsertPoint(AllocaIP->getParent(), AllocaIP->getIterator());
+  builder.SetInsertPoint(AllocaIP->getIterator());
 
   auto errorStorageType = isTypedError ? IGM.Int8PtrTy :
     cast<FixedTypeInfo>(getTypeInfo(errorType)).getStorageType();
@@ -5626,8 +5664,7 @@ Address IRGenFunction::createErrorResultSlot(SILType errorType, bool isAsync,
                            errorAlignment, "swifterror");
 
   if (!isAsync) {
-    builder.SetInsertPoint(getEarliestInsertionPoint()->getParent(),
-                           getEarliestInsertionPoint()->getIterator());
+    builder.SetInsertPoint(getEarliestInsertionPoint()->getIterator());
   }
 
   // Only add the swifterror attribute on ABIs that pass it in a register.
@@ -5792,8 +5829,7 @@ bool IRGenFunction::emitBranchToReturnBB() {
     // it into its predecessor.
   } else if (ReturnBB->hasOneUse()) {
     // return statements are never emitted as conditional branches.
-    llvm::BranchInst *Br = cast<llvm::BranchInst>(*ReturnBB->use_begin());
-    assert(Br->isUnconditional());
+    auto *Br = cast<llvm::UncondBrInst>(*ReturnBB->use_begin());
     Builder.SetInsertPoint(Br->getParent());
     Br->eraseFromParent();
     ReturnBB->eraseFromParent();
@@ -5871,11 +5907,10 @@ void IRGenFunction::emitEpilogue() {
     CurFn->insert(CurFn->end(), bb);
 }
 
-std::pair<Address, Size>
-irgen::allocateForCoercion(IRGenFunction &IGF,
-                           llvm::Type *fromTy,
-                           llvm::Type *toTy,
-                           const llvm::Twine &basename) {
+StackAddress irgen::allocateForCoercion(IRGenFunction &IGF,
+                                        llvm::Type *fromTy,
+                                        llvm::Type *toTy,
+                                        const llvm::Twine &basename) {
   auto &DL = IGF.IGM.DataLayout;
   
   auto fromSize = DL.getTypeSizeInBits(fromTy);
@@ -5887,11 +5922,12 @@ irgen::allocateForCoercion(IRGenFunction &IGF,
   llvm::Align alignment =
       std::max(DL.getABITypeAlign(fromTy), DL.getABITypeAlign(toTy));
 
-  auto buffer = IGF.createAlloca(bufferTy, Alignment(alignment.value()),
-                                 basename + ".coerced");
-  
-  Size size(std::max(fromSize, toSize));
-  return {buffer, size};
+  auto size = Size::forBits(std::max(fromSize, toSize));
+  auto buffer = IGF.emitStaticAlloca(bufferTy, size,
+                                     Alignment(alignment.value()),
+                                     basename + ".coerced");
+
+  return buffer;
 }
 
 llvm::Value* IRGenFunction::coerceValue(llvm::Value *value, llvm::Type *toTy,
@@ -5917,15 +5953,14 @@ llvm::Value* IRGenFunction::coerceValue(llvm::Value *value, llvm::Type *toTy,
   }
 
   // Otherwise we need to store, bitcast, and load.
-  Address address; Size size;
-  std::tie(address, size) = allocateForCoercion(*this, fromTy, toTy,
-                                                value->getName() + ".coercion");
-  Builder.CreateLifetimeStart(address, size);
+  StackAddress temporary = allocateForCoercion(*this, fromTy, toTy,
+                                               value->getName() + ".coercion");
+  auto address = temporary.getAddress();
   auto orig = Builder.CreateElementBitCast(address, fromTy);
   Builder.CreateStore(value, orig);
   auto coerced = Builder.CreateElementBitCast(address, toTy);
   auto loaded = Builder.CreateLoad(coerced);
-  Builder.CreateLifetimeEnd(address, size);
+  emitDeallocateStaticAlloca(temporary);
   return loaded;
 }
 
@@ -6123,20 +6158,19 @@ Explosion NativeConventionSchema::mapFromNative(IRGenModule &IGM,
                                          : overlappedCoercionTy;
 
   // Allocate a temporary for the coercion.
-  Address temporary;
-  Size tempSize;
-  std::tie(temporary, tempSize) = allocateForCoercion(
+  auto temporary = allocateForCoercion(
       IGF, largerCoercion, loadableTI.getStorageType(), "temp-coercion");
 
   // Make sure we have sufficiently large alignment.
-  adjustAllocaAlignment(DataLayout, temporary, coercionTy);
-  adjustAllocaAlignment(DataLayout, temporary, overlappedCoercionTy);
+  adjustAllocaAlignment(DataLayout, temporary.getAddress(), coercionTy);
+  adjustAllocaAlignment(DataLayout, temporary.getAddress(),
+                        overlappedCoercionTy);
 
   auto &Builder = IGF.Builder;
-  Builder.CreateLifetimeStart(temporary, tempSize);
 
   // Store the expanded type elements.
-  auto coercionAddr = Builder.CreateElementBitCast(temporary, coercionTy);
+  auto coercionAddr =
+    Builder.CreateElementBitCast(temporary.getAddress(), coercionTy);
   unsigned expandedMapIdx = 0;
 
   auto eltsArray = native.claimAll();
@@ -6161,16 +6195,18 @@ Explosion NativeConventionSchema::mapFromNative(IRGenModule &IGM,
   storeToFn(coercionTy, coercionAddr);
   if (!overlappedCoercionTy->isEmptyTy()) {
     auto overlappedCoercionAddr =
-        Builder.CreateElementBitCast(temporary, overlappedCoercionTy);
+        Builder.CreateElementBitCast(temporary.getAddress(),
+                                     overlappedCoercionTy);
     storeToFn(overlappedCoercionTy, overlappedCoercionAddr);
   }
 
   // Reload according to the types schema.
   Address storageAddr =
-      Builder.CreateElementBitCast(temporary, loadableTI.getStorageType());
+      Builder.CreateElementBitCast(temporary.getAddress(),
+                                   loadableTI.getStorageType());
   loadableTI.loadAsTake(IGF, storageAddr, nonNativeExplosion);
 
-  Builder.CreateLifetimeEnd(temporary, tempSize);
+  IGF.emitDeallocateStaticAlloca(temporary);
 
   return nonNativeExplosion;
 }
@@ -6336,25 +6372,24 @@ Explosion NativeConventionSchema::mapIntoNative(IRGenModule &IGM,
   }
 
   // Allocate a temporary for the coercion.
-  Address temporary;
-  Size tempSize;
-  std::tie(temporary, tempSize) = allocateForCoercion(
+  StackAddress temporary = allocateForCoercion(
       IGF, largerCoercion, loadableTI.getStorageType(), "temp-coercion");
 
   // Make sure we have sufficiently large alignment.
-  adjustAllocaAlignment(DataLayout, temporary, coercionTy);
-  adjustAllocaAlignment(DataLayout, temporary, overlappedCoercionTy);
+  adjustAllocaAlignment(DataLayout, temporary.getAddress(), coercionTy);
+  adjustAllocaAlignment(DataLayout, temporary.getAddress(), overlappedCoercionTy);
 
   auto &Builder = IGF.Builder;
-  Builder.CreateLifetimeStart(temporary, tempSize);
 
   // Initialize the memory of the temporary.
   Address storageAddr =
-      Builder.CreateElementBitCast(temporary, loadableTI.getStorageType());
+      Builder.CreateElementBitCast(temporary.getAddress(),
+                                   loadableTI.getStorageType());
   loadableTI.initialize(IGF, fromNonNative, storageAddr, isOutlined);
 
   // Load the expanded type elements from memory.
-  auto coercionAddr = Builder.CreateElementBitCast(temporary, coercionTy);
+  auto coercionAddr =
+    Builder.CreateElementBitCast(temporary.getAddress(), coercionTy);
 
   unsigned expandedMapIdx = 0;
   SmallVector<llvm::Value *, 8> expandedElts(expandedTys.size(), nullptr);
@@ -6378,11 +6413,12 @@ Explosion NativeConventionSchema::mapIntoNative(IRGenModule &IGM,
   loadFromFn(coercionTy, coercionAddr);
   if (!overlappedCoercionTy->isEmptyTy()) {
     auto overlappedCoercionAddr =
-        Builder.CreateElementBitCast(temporary, overlappedCoercionTy);
+        Builder.CreateElementBitCast(temporary.getAddress(),
+                                     overlappedCoercionTy);
     loadFromFn(overlappedCoercionTy, overlappedCoercionAddr);
   }
 
-  Builder.CreateLifetimeEnd(temporary, tempSize);
+  IGF.emitDeallocateStaticAlloca(temporary);
 
   // Add the values to the explosion.
   for (auto *val : expandedElts)
@@ -6412,8 +6448,7 @@ Explosion IRGenFunction::coerceValueTo(SILType fromTy, Explosion &from,
   auto temporary = toTI.allocateStack(*this, toTy, "coerce.temp");
 
   auto addr =
-      Address(Builder.CreateBitCast(temporary.getAddressPointer(),
-                                    fromTI.getStorageType()->getPointerTo()),
+      Address(Builder.CreateBitCast(temporary.getAddressPointer(), IGM.PtrTy),
               fromTI.getStorageType(), temporary.getAlignment());
   fromTI.initialize(*this, from, addr, false);
 
@@ -6549,7 +6584,7 @@ Signature irgen::emitCastOfFunctionPointer(IRGenFunction &IGF,
                             : IGF.IGM.getSignature(fnType);
 
   // Emit the cast.
-  fnPtr = IGF.Builder.CreateBitCast(fnPtr, sig.getType()->getPointerTo());
+  fnPtr = IGF.Builder.CreateBitCast(fnPtr, IGF.IGM.FunctionPtrTy);
 
   // Return the information.
   return sig;
@@ -6611,6 +6646,32 @@ Callee irgen::getCFunctionPointerCallee(IRGenFunction &IGF,
                                           fnPtr, authInfo, sig);
 
   return Callee(std::move(calleeInfo), fn);
+}
+
+Callee Callee::forBuiltinRuntimeFunction(IRGenModule &IGM,
+                                         llvm::Constant *fnPtr,
+                                         BuiltinValueKind builtin,
+                                         SubstitutionMap subs,
+                                         FunctionPointerKind fpKind) {
+  auto &ctx = IGM.Context;
+  auto builtinDecl =
+    getBuiltinValueDecl(ctx, ctx.getIdentifier(getBuiltinName(builtin)));
+
+  auto loweredFnType = IGM.getSILTypes().getConstantFunctionType(
+                         TypeExpansionContext::minimal(),
+                         SILDeclRef(builtinDecl, SILDeclRef::Kind::Func));
+  auto signature = IGM.getSignature(loweredFnType, fpKind);
+
+  auto fp = FunctionPointer::forDirect(fpKind, fnPtr, nullptr, signature);
+
+  auto substFnType = loweredFnType;
+  if (subs) {
+    substFnType = loweredFnType->substGenericArgs(IGM.getSILModule(), subs,
+                                            TypeExpansionContext::minimal());
+  }
+  CalleeInfo calleeInfo(loweredFnType, substFnType, subs);
+
+  return Callee(std::move(calleeInfo), fp);
 }
 
 FunctionPointer FunctionPointer::forDirect(IRGenModule &IGM,
@@ -6722,7 +6783,7 @@ FunctionPointer FunctionPointer::forExplosionValue(IRGenFunction &IGF,
                                                    llvm::Value *fnPtr,
                                                    CanSILFunctionType fnType) {
   // Bitcast out of an opaque pointer type.
-  assert(fnPtr->getType() == IGF.IGM.Int8PtrTy);
+  assert(fnPtr->getType() == IGF.IGM.Int8ProgramSpacePtrTy);
   auto sig = emitCastOfFunctionPointer(IGF, fnPtr, fnType);
   auto authInfo = PointerAuthInfo::forFunctionPointer(IGF.IGM, fnType);
 
@@ -6741,7 +6802,7 @@ FunctionPointer::getExplosionValue(IRGenFunction &IGF,
   }
 
   // Bitcast to an opaque pointer type.
-  fnPtr = IGF.Builder.CreateBitCast(fnPtr, IGF.IGM.Int8PtrTy);
+  fnPtr = IGF.Builder.CreateBitCast(fnPtr, IGF.IGM.Int8ProgramSpacePtrTy);
 
   return fnPtr;
 }
@@ -6826,7 +6887,7 @@ void irgen::emitAsyncReturn(
 void irgen::emitAsyncReturn(IRGenFunction &IGF, AsyncContextLayout &asyncLayout,
                             SILType funcResultTypeInContext,
                             CanSILFunctionType fnType, Explosion &result,
-                            Explosion &error) {
+                            Explosion &error, SILType funcErrorTypeInContext) {
   assert((fnType->hasErrorResult() && !error.empty()) ||
          (!fnType->hasErrorResult() && error.empty()));
 
@@ -6835,15 +6896,14 @@ void irgen::emitAsyncReturn(IRGenFunction &IGF, AsyncContextLayout &asyncLayout,
   // Map the explosion to the native result type.
   std::optional<ArrayRef<llvm::Value *>> nativeResults = std::nullopt;
   SmallVector<llvm::Value *, 16> nativeResultsStorage;
-  SILFunctionConventions conv(fnType, IGF.getSILModule());
+  SILFunctionConventions conv(fnType, IGF.IGM.silConv);
   auto &nativeSchema =
       IGM.getTypeInfo(funcResultTypeInContext).nativeReturnValueSchema(IGM);
 
   if (fnType->hasErrorResult() && !conv.hasIndirectSILResults() &&
       !conv.hasIndirectSILErrorResults() && !nativeSchema.requiresIndirect() &&
       conv.isTypedError()) {
-    auto errorType = conv.getSILErrorType(IGM.getMaximalTypeExpansionContext());
-    auto &errorTI = IGM.getTypeInfo(errorType);
+    auto &errorTI = IGM.getTypeInfo(funcErrorTypeInContext);
     auto &nativeError = errorTI.nativeReturnValueSchema(IGM);
     if (!nativeError.shouldReturnTypedErrorIndirectly()) {
       assert(!error.empty() && "Direct error return must have error value");
@@ -6995,7 +7055,7 @@ void irgen::emitYieldOnceCoroutineResult(IRGenFunction &IGF, Explosion &result,
 
     // Find coro.end intrinsic
     llvm::CallInst *coroEndCall = nullptr;
-    for (llvm::Instruction &inst : coroEndBB->instructionsWithoutDebug()) {
+    for (llvm::Instruction &inst : *coroEndBB) {
       if (auto *CI = dyn_cast<llvm::CallInst>(&inst)) {
         if (CI->getIntrinsicID() == llvm::Intrinsic::coro_end) {
           coroEndCall = CI;
@@ -7026,6 +7086,16 @@ void irgen::emitYieldOnceCoroutineResult(IRGenFunction &IGF, Explosion &result,
   }
 }
 
+void irgen::emitAddressResult(IRGenFunction &IGF, Explosion &result,
+                              SILType funcResultType,
+                              SILType returnResultType) {
+  assert(funcResultType == returnResultType);
+  assert(funcResultType.isAddress());
+  auto &Builder = IGF.Builder;
+  Builder.CreateRet(result.claimNext());
+  assert(result.empty());
+}
+
 FunctionPointer
 IRGenFunction::getFunctionPointerForResumeIntrinsic(llvm::Value *resume) {
   auto *fnTy = llvm::FunctionType::get(
@@ -7038,7 +7108,7 @@ IRGenFunction::getFunctionPointerForResumeIntrinsic(llvm::Value *resume) {
       Signature(fnTy, attrs, IGM.SwiftAsyncCC);
   auto fnPtr = FunctionPointer::createUnsigned(
       FunctionPointer::Kind::Function,
-      Builder.CreateBitOrPointerCast(resume, fnTy->getPointerTo()), signature);
+      Builder.CreateBitOrPointerCast(resume, IGM.PtrTy), signature);
   return fnPtr;
 }
 

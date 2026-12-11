@@ -14,15 +14,18 @@
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/AnyFunctionRef.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Initializer.h"
-#include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
-#include "swift/AST/SourceFile.h"
+#include "swift/AST/SwiftNameTranslation.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangModule.h"
+#include "swift/Demangling/ManglingMacros.h"
 #include "swift/SIL/SILLinkage.h"
 #include "swift/SIL/SILLocation.h"
+#include "swift/SIL/SILModule.h"
 #include "swift/SILOptimizer/Utils/SpecializationMangler.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
@@ -59,6 +62,12 @@ swift::getMethodDispatch(AbstractFunctionDecl *method) {
     if (method->isFinal())
       return MethodDispatch::Static;
 
+    // Embedded Swift cannot put a generic method in a vtable, so these are
+    // dispatched statically. The type checker rejects the cases where that
+    // would be observable (`open`, or an override).
+    if (method->mustBeStaticallyDispatchedInEmbedded())
+      return MethodDispatch::Static;
+
     // Imported class methods are dynamically dispatched.
     if (method->isObjC() && method->hasClangNode())
       return MethodDispatch::Class;
@@ -89,6 +98,11 @@ bool swift::requiresForeignToNativeThunk(ValueDecl *vd) {
     if (proto->isObjC())
       return true;
 
+  // If there is only a C entrypoint from a Swift function, we will need
+  // foreign-to-native thunks to deal with them.
+  if (vd->hasOnlyCEntryPoint())
+    return true;
+
   if (auto fd = dyn_cast<FuncDecl>(vd))
     return fd->hasClangNode();
 
@@ -111,6 +125,9 @@ bool swift::requiresForeignEntryPoint(ValueDecl *vd) {
   if (vd->hasClangNode())
     return true;
 
+  if (vd->hasOnlyCEntryPoint())
+    return true;
+
   if (auto *accessor = dyn_cast<AccessorDecl>(vd)) {
     // Property accessors should be generated alongside the property.
     if (accessor->isGetterOrSetter()) {
@@ -123,24 +140,59 @@ bool swift::requiresForeignEntryPoint(ValueDecl *vd) {
   return false;
 }
 
+/// Best effort assert that a `Kind::DistributedThunk` SILDeclRef is
+/// being constructed with `vd` pointing at a distributed_thunk, not the
+/// original 'distributed' decl.
+static void assertDistributedThunkLoc(ValueDecl *vd, SILDeclRef::Kind kind) {
+#ifndef NDEBUG
+  if (kind != SILDeclRef::Kind::DistributedThunk)
+    return;
+  auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(vd);
+  if (!afd)
+    return;
+  auto *thunk = afd->getDistributedThunk();
+  assert((!thunk || thunk == afd) &&
+         "SILDeclRef with DistributedThunk kind must be a distributed_thunk");
+#endif
+}
+
 SILDeclRef::SILDeclRef(ValueDecl *vd, SILDeclRef::Kind kind, bool isForeign,
-                       bool isDistributedThunk, bool isKnownToBeLocal,
+                       bool isKnownToBeLocal,
                        bool isRuntimeAccessible,
                        SILDeclRef::BackDeploymentKind backDeploymentKind,
                        AutoDiffDerivativeFunctionIdentifier *derivativeId)
-    : loc(vd), kind(kind), isForeign(isForeign), distributedThunk(isDistributedThunk),
+    : loc(vd), kind(kind),
+      isForeign(isForeign),
       isKnownToBeLocal(isKnownToBeLocal),
       isRuntimeAccessible(isRuntimeAccessible),
       backDeploymentKind(backDeploymentKind), defaultArgIndex(0),
-      isAsyncLetClosure(0), pointer(derivativeId) {}
+      isAsyncLetClosure(0), pointer(derivativeId) {
+  assertDistributedThunkLoc(vd, kind);
+}
+
+SILDeclRef::SILDeclRef(void *opaqueLoc, Kind kind, bool isForeign,
+                       bool isKnownToBeLocal,
+                       bool isRuntimeAccessible,
+                       BackDeploymentKind backDeploymentKind,
+                       unsigned defaultArgIndex, bool isAsyncLetClosure,
+                       AutoDiffDerivativeFunctionIdentifier *derivativeId)
+    : loc(Loc::getFromOpaqueValue(opaqueLoc)), kind(kind),
+      isForeign(isForeign),
+      isKnownToBeLocal(isKnownToBeLocal),
+      isRuntimeAccessible(isRuntimeAccessible),
+      backDeploymentKind(backDeploymentKind),
+      defaultArgIndex(defaultArgIndex), isAsyncLetClosure(isAsyncLetClosure),
+      pointer(derivativeId) {
+  assertDistributedThunkLoc(dyn_cast_if_present<ValueDecl *>(loc), kind);
+}
 
 SILDeclRef::SILDeclRef(SILDeclRef::Loc baseLoc, bool asForeign,
-                       bool asDistributed, bool asDistributedKnownToBeLocal)
+                       bool asDistributedKnownToBeLocal)
     : isRuntimeAccessible(false),
       backDeploymentKind(SILDeclRef::BackDeploymentKind::None),
       defaultArgIndex(0), isAsyncLetClosure(0),
       pointer((AutoDiffDerivativeFunctionIdentifier *)nullptr) {
-  if (auto *vd = baseLoc.dyn_cast<ValueDecl*>()) {
+  if (auto *vd = dyn_cast<ValueDecl *>(baseLoc)) {
     if (auto *fd = dyn_cast<FuncDecl>(vd)) {
       // Map FuncDecls directly to Func SILDeclRefs.
       loc = fd;
@@ -168,7 +220,7 @@ SILDeclRef::SILDeclRef(SILDeclRef::Loc baseLoc, bool asForeign,
     else {
       llvm_unreachable("invalid loc decl for SILDeclRef!");
     }
-  } else if (auto *ACE = baseLoc.dyn_cast<AbstractClosureExpr *>()) {
+  } else if (auto *ACE = dyn_cast<AbstractClosureExpr *>(baseLoc)) {
     loc = ACE;
     kind = Kind::Func;
     if (ACE->getASTContext().LangOpts.hasFeature(
@@ -186,14 +238,38 @@ SILDeclRef::SILDeclRef(SILDeclRef::Loc baseLoc, bool asForeign,
   }
 
   isForeign = asForeign;
-  distributedThunk = asDistributed;
   isKnownToBeLocal = asDistributedKnownToBeLocal;
 }
 
 SILDeclRef::SILDeclRef(SILDeclRef::Loc baseLoc,
                        GenericSignature prespecializedSig)
-    : SILDeclRef(baseLoc, false, false) {
+    : SILDeclRef(baseLoc, /*asForeign=*/false) {
   pointer = prespecializedSig.getPointer();
+}
+
+SILDeclRef SILDeclRef::getDistributedThunkDeclRef() const {
+  auto opaqueLoc = loc.getOpaqueValue();
+
+  // Make sure the new 'loc' is a distributed thunk.
+  // If we're in a decl that as a distributed thunk, get it and store it as the new loc.
+  // If it already is the right decl, this still just works.
+  if (auto *afd = dyn_cast_or_null<AbstractFunctionDecl>(
+          dyn_cast_if_present<ValueDecl *>(loc))) {
+    auto *thunk = afd->getDistributedThunk();
+    assert(thunk && "decl has no synthesized distributed thunk to point at, "
+                    "this is a mistake in the compiler in how asDistributed() is used");
+    opaqueLoc = Loc(thunk).getOpaqueValue();
+  }
+
+  return SILDeclRef(opaqueLoc, Kind::DistributedThunk,
+                    /*foreign=*/false,
+                    /*knownToBeLocal=*/false, isRuntimeAccessible,
+                    backDeploymentKind, defaultArgIndex, isAsyncLetClosure,
+                    cast<AutoDiffDerivativeFunctionIdentifier *>(pointer));
+}
+
+ValueDecl *SILDeclRef::getDecl() const {
+  return dyn_cast_if_present<ValueDecl *>(loc);
 }
 
 std::optional<AnyFunctionRef> SILDeclRef::getAnyFunctionRef() const {
@@ -303,6 +379,7 @@ bool SILDeclRef::hasUserWrittenCode() const {
   // Non-implicit decls generally have user-written code.
   if (!isImplicit()) {
     switch (kind) {
+    case Kind::PropertyWrappedFieldInitAccessor:
     case Kind::PropertyWrapperBackingInitializer: {
       // Only has user-written code if any of the property wrappers have
       // arguments to apply. Otherwise, it's just a forwarding initializer for
@@ -386,9 +463,11 @@ bool SILDeclRef::hasUserWrittenCode() const {
   case Kind::IVarInitializer:
   case Kind::IVarDestroyer:
   case Kind::PropertyWrapperBackingInitializer:
+  case Kind::PropertyWrappedFieldInitAccessor:
   case Kind::PropertyWrapperInitFromProjectedValue:
   case Kind::EntryPoint:
   case Kind::AsyncEntryPoint:
+  case Kind::DistributedThunk:
     // Implicit decls for these don't splice in user-written code.
     return false;
   }
@@ -459,13 +538,16 @@ static LinkageLimit getLinkageLimit(SILDeclRef constant) {
 
   if (auto *fn = dyn_cast<AbstractFunctionDecl>(d)) {
     // Native-to-foreign thunks for top-level decls are created on-demand,
-    // unless they are marked @_cdecl, in which case they expose a dedicated
-    // entry-point with the visibility of the function.
+    // unless they use the thunk model (@_cdecl or @objc top-level with
+    // bridged types), in which case they expose a dedicated entry-point
+    // with the visibility of the function. C-compatible @objc globals use
+    // the single-symbol model and don't produce thunks.
     //
     // Native-to-foreign thunks for methods are always just private, since
     // they're anchored by Objective-C metadata.
-    auto &attrs = fn->getAttrs();
-    if (constant.isNativeToForeignThunk() && !attrs.hasAttribute<CDeclAttr>()) {
+    if (constant.isNativeToForeignThunk() &&
+        (fn->getCDeclKind() != ForeignLanguage::ObjectiveC ||
+         fn->hasOnlyCEntryPoint())) {
       auto isTopLevel = fn->getDeclContext()->isModuleScopeContext();
       return isTopLevel ? Limit::OnDemand : Limit::Private;
     }
@@ -487,21 +569,46 @@ static LinkageLimit getLinkageLimit(SILDeclRef constant) {
 
   switch (constant.kind) {
   case Kind::Func:
+  case Kind::DistributedThunk:
   case Kind::Allocator:
   case Kind::Initializer:
   case Kind::Deallocator:
   case Kind::IsolatedDeallocator:
   case Kind::Destroyer: {
-    // @_alwaysEmitIntoClient declarations are like the default arguments of
-    // public functions; they are roots for dead code elimination and have
-    // serialized bodies, but no public symbol in the generated binary.
-    if (d->getAttrs().hasAttribute<AlwaysEmitIntoClientAttr>())
+    auto isEmittedIntoClient = [&]() -> bool {
+      // Always-emit-into-client declarations are like the default arguments
+      // of public functions; they are roots for dead code elimination and
+      // have serialized bodies, but no public symbol in the generated binary.
+      if (d->isAlwaysEmittedIntoClient())
+        return true;
+      if (auto accessor = dyn_cast<AccessorDecl>(d)) {
+        auto *storage = accessor->getStorage();
+        if (storage->isAlwaysEmittedIntoClient())
+          return true;
+      }
+
+      // A transparent member of a type that is back-deployed into the client
+      // doesn't inherit back deployment.
+      if (auto *nominal = d->getDeclContext()->getSelfNominalTypeDecl()) {
+        if (nominal->isBackDeployedIntoClient()) {
+          const Decl *owner = d;
+          if (auto accessor = dyn_cast<AccessorDecl>(d))
+            owner = accessor->getStorage();
+          if (d->getAttrs().hasAttribute<TransparentAttr>() ||
+              owner->getAttrs().hasAttribute<TransparentAttr>())
+            return true;
+        }
+      }
+      return false;
+    };
+
+    // The body of an always-emit-into-client declaration is only serialized
+    // if the declaration is formally public. Otherwise, it can't be emitted
+    // into clients, so ignore the limit. This actually means that the
+    // declaration *can be ABI public* if the effective access level is public,
+    // which happens under `-enable-testing` with a member of an internal type.
+    if (isEmittedIntoClient() && constant.isSerialized())
       return Limit::AlwaysEmitIntoClient;
-    if (auto accessor = dyn_cast<AccessorDecl>(d)) {
-      auto *storage = accessor->getStorage();
-      if (storage->getAttrs().hasAttribute<AlwaysEmitIntoClientAttr>())
-        return Limit::AlwaysEmitIntoClient;
-    }
     break;
   }
   case Kind::EnumElement:
@@ -521,6 +628,7 @@ static LinkageLimit getLinkageLimit(SILDeclRef constant) {
     return constant.isSerialized() ? Limit::AlwaysEmitIntoClient : Limit::None;
 
   case Kind::PropertyWrapperBackingInitializer:
+  case Kind::PropertyWrappedFieldInitAccessor:
   case Kind::PropertyWrapperInitFromProjectedValue: {
     if (!d->getDeclContext()->isTypeContext()) {
       // If the backing initializer is to be serialized, only use non-ABI public
@@ -571,6 +679,7 @@ static LinkageLimit getLinkageLimit(SILDeclRef constant) {
   case Kind::AsyncEntryPoint:
     llvm_unreachable("Already handled");
   }
+
   return Limit::None;
 }
 
@@ -670,11 +779,7 @@ SILLinkage SILDeclRef::getDefinitionLinkage() const {
     case Limit::None:
       return SILLinkage::Package;
     case Limit::AlwaysEmitIntoClient:
-      // Drop the AEIC if the enclosing decl is not effectively public.
-      // This matches what we do in the `internal` case.
-      if (isSerialized())
-        return SILLinkage::PackageNonABI;
-      else return SILLinkage::Package;
+      return SILLinkage::PackageNonABI;
     case Limit::OnDemand:
       return SILLinkage::Shared;
     case Limit::NeverPublic:
@@ -751,17 +856,17 @@ SILDeclRef SILDeclRef::getMainFileEntryPoint(FileUnit *file) {
 }
 
 bool SILDeclRef::hasClosureExpr() const {
-  return loc.is<AbstractClosureExpr *>()
-    && isa<ClosureExpr>(getAbstractClosureExpr());
+  return isa<AbstractClosureExpr *>(loc) &&
+         isa<ClosureExpr>(getAbstractClosureExpr());
 }
 
 bool SILDeclRef::hasAutoClosureExpr() const {
-  return loc.is<AbstractClosureExpr *>()
-    && isa<AutoClosureExpr>(getAbstractClosureExpr());
+  return isa<AbstractClosureExpr *>(loc) &&
+         isa<AutoClosureExpr>(getAbstractClosureExpr());
 }
 
 bool SILDeclRef::hasFuncDecl() const {
-  return loc.is<ValueDecl *>() && isa<FuncDecl>(getDecl());
+  return isa<ValueDecl *>(loc) && isa<FuncDecl>(getDecl());
 }
 
 ClosureExpr *SILDeclRef::getClosureExpr() const {
@@ -773,6 +878,13 @@ AutoClosureExpr *SILDeclRef::getAutoClosureExpr() const {
 
 FuncDecl *SILDeclRef::getFuncDecl() const {
   return dyn_cast_or_null<FuncDecl>(getDecl());
+}
+
+FuncDecl *SILDeclRef::getDeferBodyFuncDecl() const {
+  if (kind != Kind::Func || !hasFuncDecl())
+    return nullptr;
+  auto *FD = getFuncDecl();
+  return FD->isDeferBody() ? FD : nullptr;
 }
 
 ModuleDecl *SILDeclRef::getModuleContext() const {
@@ -800,13 +912,40 @@ AbstractFunctionDecl *SILDeclRef::getAbstractFunctionDecl() const {
   return dyn_cast_or_null<AbstractFunctionDecl>(getDecl());
 }
 
-bool SILDeclRef::isInitAccessor() const {
+AccessorDecl *SILDeclRef::getAccessorDecl() const {
   if (kind != Kind::Func || !hasDecl())
-    return false;
+    return nullptr;
+  return dyn_cast_or_null<AccessorDecl>(getDecl());
+}
 
-  if (auto accessor = dyn_cast<AccessorDecl>(getDecl()))
+bool SILDeclRef::isInitAccessor() const {
+  if (auto *accessor = getAccessorDecl())
     return accessor->getAccessorKind() == AccessorKind::Init;
 
+  return false;
+}
+
+bool SILDeclRef::isMutateAccessor() const {
+  if (auto *accessor = getAccessorDecl())
+    return accessor->getAccessorKind() == AccessorKind::Mutate;
+  return false;
+}
+
+bool SILDeclRef::isBorrowAccessor() const {
+  if (auto *accessor = getAccessorDecl())
+    return accessor->getAccessorKind() == AccessorKind::Borrow;
+  return false;
+}
+
+static bool canSerializeSynthesizedBorrowingAccessors(SILDeclRef declRef) {
+  if (!declRef.isBorrowAccessor() && !declRef.isMutateAccessor()) {
+    return true;
+  }
+  auto *decl = cast<AccessorDecl>(declRef.getDecl());
+  assert(decl->hasForcedStaticDispatch());
+  if (!decl->getStorage()->isResilient()) {
+    return true;
+  }
   return false;
 }
 
@@ -886,6 +1025,11 @@ SerializedKind_t SILDeclRef::getSerializedKind() const {
   ASSERT(ABIRoleInfo(d).providesAPI()
             && "should not get serialization info from ABI-only decl");
 
+  // A declaration marked as "never emitted into client" will not have its SIL
+  // serialized, ever.
+  if (d->isNeverEmittedIntoClient())
+    return IsNotSerialized;
+
   // Default and property wrapper argument generators are serialized if the
   // containing declaration is public.
   if (isDefaultArgGenerator() || (isPropertyWrapperBackingInitializer() &&
@@ -959,12 +1103,18 @@ SerializedKind_t SILDeclRef::getSerializedKind() const {
   if (isEnumElement())
     return IsSerialized;
 
-  // 'read' and 'modify' accessors synthesized on-demand are serialized if
-  // visible outside the module.
-  if (auto fn = dyn_cast<FuncDecl>(d))
-    if (!isClangImported() &&
-        fn->hasForcedStaticDispatch())
+  // Accessors synthesized on-demand are serialized if visible outside the
+  // module.
+  // FIXME: `FuncDecl::hasForcedStaticDispatch` is set on accessors that are
+  // synthesized because of a requirement and are not an opaque accessor for
+  // their storage. These accessors can only be accessed via protocol witnesses
+  // and should be serialized only when the protocol witness is serialized
+  // (protocol is public and we are in a non-resilient module).
+  if (auto fn = dyn_cast<FuncDecl>(d)) {
+    if (!isClangImported() && fn->hasForcedStaticDispatch() &&
+        canSerializeSynthesizedBorrowingAccessors(*this))
       return IsSerialized;
+  }
 
   if (isForeignToNativeThunk())
     return IsSerialized;
@@ -990,7 +1140,8 @@ SerializedKind_t SILDeclRef::getSerializedKind() const {
     // @objc thunks for top-level functions are serializable since they're
     // referenced from @convention(c) conversions inside inlinable
     // functions.
-    return IsSerialized;
+    if (isThunk())
+      return IsSerialized;
   }
 
   // Declarations imported from Clang modules are serialized if
@@ -998,13 +1149,15 @@ SerializedKind_t SILDeclRef::getSerializedKind() const {
   if (isClangImported())
     return IsSerialized;
 
-  // Handle back deployed functions. The original back deployed function
-  // should not be serialized, but the thunk and fallback should be since they
-  // need to be emitted into the client.
+  // Handle back deployed functions. The thunk and fallback are always
+  // emitted into the client. The original back-deployed function is only
+  // serialized when it explicitly has an attribute that implies inlinability.
   if (isBackDeployed()) {
     switch (backDeploymentKind) {
       case BackDeploymentKind::None:
-        return IsNotSerialized;
+        // Accessors inherit this from their storage declaration.
+        return d->hasAttributeWithInlinableSemantics() ? IsSerialized
+                                                       : IsNotSerialized;
       case BackDeploymentKind::Fallback:
       case BackDeploymentKind::Thunk:
         return IsSerialized;
@@ -1041,13 +1194,13 @@ bool SILDeclRef::isNoinline() const {
   return false;
 }
 
-/// True if the function has the @inline(__always) attribute.
+/// True if the function has the @inline(always) attribute.
 bool SILDeclRef::isAlwaysInline() const {
   swift::Decl *decl = nullptr;
   if (hasDecl()) {
     decl = getDecl();
   } else if (auto *ce = getAbstractClosureExpr()) {
-    // Closures within @inline(__always) functions should be always inlined, too.
+    // Closures within @inline(always) functions should be always inlined, too.
     // Note that this is different from @inline(never), because closures inside
     // @inline(never) _can_ be inlined within the inline-never function.
     decl = ce->getParent()->getInnermostDeclarationDeclContext();
@@ -1074,6 +1227,39 @@ bool SILDeclRef::isAlwaysInline() const {
   return false;
 }
 
+/// True if the function has the @inline(__always) attribute.
+bool SILDeclRef::isUnderscoredAlwaysInline() const {
+  swift::Decl *decl = nullptr;
+  if (hasDecl()) {
+    decl = getDecl();
+  } else if (auto *ce = getAbstractClosureExpr()) {
+    // Closures within @inline(__always) functions should be always inlined, too.
+    // Note that this is different from @inline(never), because closures inside
+    // @inline(never) _can_ be inlined within the inline-never function.
+    decl = ce->getParent()->getInnermostDeclarationDeclContext();
+    if (!decl)
+      return false;
+  } else {
+    return false;
+  }
+
+  ASSERT(ABIRoleInfo(decl).providesAPI()
+            && "should not get inline attr from ABI-only decl");
+
+  if (auto attr = decl->getAttrs().getAttribute<InlineAttr>())
+    if (attr->getKind() == InlineKind::AlwaysUnderscored)
+      return true;
+
+  if (auto *accessorDecl = dyn_cast<AccessorDecl>(decl)) {
+    auto *storage = accessorDecl->getStorage();
+    if (auto *attr = storage->getAttrs().getAttribute<InlineAttr>())
+      if (attr->getKind() == InlineKind::AlwaysUnderscored)
+        return true;
+  }
+
+  return false;
+}
+
 bool SILDeclRef::isBackDeployed() const {
   if (!hasDecl())
     return false;
@@ -1084,9 +1270,81 @@ bool SILDeclRef::isBackDeployed() const {
             && "should not get backDeployed from ABI-only decl");
 
   if (auto afd = dyn_cast<AbstractFunctionDecl>(decl))
-    return afd->isBackDeployed(getASTContext());
+    return afd->isBackDeployed();
 
   return false;
+}
+
+bool SILDeclRef::hasNonUniqueDefinition() const {
+  if (auto decl = getDecl())
+    return declHasNonUniqueDefinition(decl);
+
+  return false;
+}
+
+bool SILDeclRef::declExposedToForeignLanguage(const ValueDecl *decl) {
+  // @c / @_cdecl / @cxx / @objc.
+  if (decl->getAttrs().hasAttribute<CDeclAttr>() ||
+      decl->getAttrs().hasAttribute<CxxDeclAttr>() ||
+      (decl->getAttrs().hasAttribute<ObjCAttr>() &&
+       decl->getDeclContext()->isModuleScopeContext())) {
+    return true;
+  }
+
+  // @_expose that isn't negated.
+  for (auto *expose : decl->getAttrs().getAttributes<ExposeAttr>()) {
+    switch (expose->getExposureKind()) {
+      case ExposureKind::Cxx:
+      case ExposureKind::Wasm:
+        return true;
+
+      case ExposureKind::NotCxx:
+        continue;
+    }
+  }
+
+  return false;
+}
+
+bool SILDeclRef::declMayBePrintedInCxxHeader(const ValueDecl *decl,
+                                             const SILModule &M) {
+  const auto &options = M.getOptions();
+  if (!options.CxxHeaderMinAccess ||
+      decl->getModuleContext() != M.getSwiftModule())
+    return false;
+  return cxx_translation::mayBePrintedInCxxHeader(
+      decl, *options.CxxHeaderMinAccess, options.CxxHeaderRequiresExposeAttr);
+}
+
+bool SILDeclRef::mayBeCalledFromCxxHeader(const SILModule &M) const {
+  // Check the option first, as this is on the hot path of
+  // SILFunction::isPossiblyUsedExternally.
+  if (!M.getOptions().CxxHeaderMinAccess)
+    return false;
+  auto *decl = getDecl();
+  if (!decl || isForeign || isThunk() || isAutoDiffDerivativeFunction())
+    return false;
+
+  // The header calls methods, allocating initializers, and the getters and
+  // setters of properties and subscripts.
+  switch (kind) {
+  case Kind::Func:
+    if (auto *accessor = dyn_cast<AccessorDecl>(decl)) {
+      if (accessor->getAccessorKind() != AccessorKind::Get &&
+          accessor->getAccessorKind() != AccessorKind::Set)
+        return false;
+    }
+    break;
+  case Kind::Allocator:
+    break;
+  default:
+    return false;
+  }
+  return declMayBePrintedInCxxHeader(decl, M);
+}
+
+bool SILDeclRef::declHasNonUniqueDefinition(const ValueDecl *decl) {
+  return decl->hasNonUniqueDefinition();
 }
 
 bool SILDeclRef::isForeignToNativeThunk() const {
@@ -1114,6 +1372,22 @@ bool SILDeclRef::isForeignToNativeThunk() const {
   return false;
 }
 
+bool SILDeclRef::isCXXForeignReferenceInitializer() const {
+  if (!isForeign || kind != Kind::Initializer)
+    return false;
+  auto ctor = cast<ConstructorDecl>(getDecl());
+  if (!ctor->hasClangNode())
+    return false;
+  auto classDecl = ctor->getDeclContext()->getSelfClassDecl();
+  if (!classDecl || !classDecl->isForeignReferenceType())
+    return false;
+  // Only an initializer imported from a C++ constructor has an initializing
+  // entry point.
+  return ctor->getASTContext()
+             .getClangModuleLoader()
+             ->getOriginalForeignReferenceConstructor(ctor) != nullptr;
+}
+
 bool SILDeclRef::isNativeToForeignThunk() const {
   // If this isn't a foreign entry-point, it's not a native-to-foreign thunk.
   if (!isForeign)
@@ -1129,6 +1403,10 @@ bool SILDeclRef::isNativeToForeignThunk() const {
     if (getDecl()->getAttrs().hasAttribute<ExternAttr>())
       return false;
 
+    // No thunk is required if the decl directly exposes a C entry point.
+    if (getDecl()->hasOnlyCEntryPoint())
+      return false;
+
     // Only certain kinds of SILDeclRef can expose native-to-foreign thunks.
     return kind == Kind::Func || kind == Kind::Initializer ||
            kind == Kind::Deallocator;
@@ -1142,26 +1420,30 @@ bool SILDeclRef::isNativeToForeignThunk() const {
 }
 
 bool SILDeclRef::isDistributedThunk() const {
-  if (!distributedThunk)
-    return false;
-  return kind == Kind::Func;
+  return kind == Kind::DistributedThunk;
 }
+
+FuncDecl *SILDeclRef::getDistributedThunk() const {
+  if (!isDistributedThunk())
+    return nullptr;
+  // With `kind == Kind::DistributedThunk`, `loc` is the synthesized thunk
+  // itself (normalized at construction time).
+  return dyn_cast_or_null<FuncDecl>(dyn_cast_if_present<ValueDecl *>(loc));
+}
+
 bool SILDeclRef::isDistributed() const {
-  if (!hasFuncDecl())
-    return false;
-
-  if (auto decl = getFuncDecl()) {
+  if (auto decl = getFuncDecl())
     return decl->isDistributed();
-  }
-
   return false;
 }
 
 bool SILDeclRef::isBackDeploymentFallback() const {
   if (backDeploymentKind != BackDeploymentKind::Fallback)
     return false;
+  // The deinit of a back-deployed noncopyable type has a fallback so that
+  // clients can emit it, but no thunk: nothing calls it by name.
   return kind == Kind::Func || kind == Kind::Initializer ||
-         kind == Kind::Allocator;
+         kind == Kind::Allocator || kind == Kind::Deallocator;
 }
 
 bool SILDeclRef::isBackDeploymentThunk() const {
@@ -1179,7 +1461,7 @@ static void mangleClangDeclViaImporter(raw_ostream &buffer,
   importer->getMangledName(buffer, clangDecl);
 }
 
-static std::string mangleClangDecl(Decl *decl, bool isForeign) {
+static std::string mangleClangDecl(const Decl *decl, bool isForeign) {
   auto clangDecl = decl->getClangDecl();
 
   if (auto namedClangDecl = dyn_cast<clang::DeclaratorDecl>(clangDecl)) {
@@ -1235,18 +1517,6 @@ std::string SILDeclRef::mangle(ManglingKind MKind) const {
         silConfig);
   }
 
-  // As a special case, Clang functions and globals don't get mangled at all
-  // - except \c objc_direct decls.
-  if (hasDecl() && !isDefaultArgGenerator()) {
-    if (getDecl()->getClangDecl()) {
-      if (!isForeignToNativeThunk() && !isNativeToForeignThunk()) {
-        auto clangMangling = mangleClangDecl(getDecl(), isForeign);
-        if (!clangMangling.empty())
-          return clangMangling;
-      }
-    }
-  }
-
   // Mangle prespecializations.
   if (getSpecializedSignature()) {
     SILDeclRef nonSpecializedDeclRef = *this;
@@ -1292,33 +1562,15 @@ std::string SILDeclRef::mangle(ManglingKind MKind) const {
         return NameA->Name.str();
       }
 
-    if (auto *ExternA = ExternAttr::find(getDecl()->getAttrs(), ExternKind::C)) {
-      assert(isa<FuncDecl>(getDecl()) && "non-FuncDecl with @_extern should be rejected by typechecker");
-      return ExternA->getCName(cast<FuncDecl>(getDecl())).str();
-    }
-
-    // Use a given cdecl name for native-to-foreign thunks.
-    if (auto CDeclA = getDecl()->getAttrs().getAttribute<CDeclAttr>())
-      if (isNativeToForeignThunk()) {
-        // If this is an @implementation @_cdecl, mangle it like the clang
-        // function it implements.
-        if (auto objcInterface = getDecl()->getImplementedObjCDecl()) {
-          auto clangMangling = mangleClangDecl(objcInterface, isForeign);
-          if (!clangMangling.empty())
-            return clangMangling;
-        }
-        return getDecl()->getCDeclName().str();
-      }
-
-    if (SKind == ASTMangler::SymbolKind::DistributedThunk) {
-      return mangler.mangleDistributedThunk(cast<FuncDecl>(getDecl()));
-    }
-
     // Otherwise, fall through into the 'other decl' case.
     LLVM_FALLTHROUGH;
 
   case SILDeclRef::Kind::EnumElement:
     return mangler.mangleEntity(getDecl(), SKind);
+
+  case SILDeclRef::Kind::DistributedThunk:
+    assert(SKind == ASTMangler::SymbolKind::DistributedThunk);
+    return mangler.mangleDistributedThunk(cast<FuncDecl>(getDecl()));
 
   case SILDeclRef::Kind::Deallocator:
     return mangler.mangleDestructorEntity(cast<DestructorDecl>(getDecl()),
@@ -1378,12 +1630,16 @@ std::string SILDeclRef::mangle(ManglingKind MKind) const {
     return mangler.mangleBackingInitializerEntity(cast<VarDecl>(getDecl()),
                                                   SKind);
 
+  case SILDeclRef::Kind::PropertyWrappedFieldInitAccessor:
+    return mangler.manglePropertyWrappedFieldInitAccessorEntity(
+        cast<VarDecl>(getDecl()), SKind);
+
   case SILDeclRef::Kind::PropertyWrapperInitFromProjectedValue:
     return mangler.mangleInitFromProjectedValueEntity(cast<VarDecl>(getDecl()),
                                                       SKind);
 
   case SILDeclRef::Kind::AsyncEntryPoint: {
-    return "async_Main";
+    return ASYNC_MAIN_ENTRY_POINT_NAME;
   }
   case SILDeclRef::Kind::EntryPoint: {
     return getASTContext().getEntryPointFunctionName();
@@ -1392,6 +1648,66 @@ std::string SILDeclRef::mangle(ManglingKind MKind) const {
 
   llvm_unreachable("bad entity kind!");
 }
+
+std::optional<std::string> SILDeclRef::getAsmName() const {
+  if (isAutoDiffDerivativeFunction())
+    return std::nullopt;
+
+  // The initializing entry point of a constructor of a C++ foreign reference
+  // type is the base-object variant of the C++ constructor. Mangle that rather
+  // than the Clang decl of the Swift initializer, which is the static factory
+  // that the initializer was imported from.
+  if (isCXXForeignReferenceInitializer()) {
+    auto &ctx = getASTContext();
+    auto importer = static_cast<ClangImporter *>(ctx.getClangModuleLoader());
+    auto cxxCtorDecl = importer->getOriginalForeignReferenceConstructor(
+        cast<ConstructorDecl>(getDecl()));
+    std::string storage;
+    llvm::raw_string_ostream SS(storage);
+    importer->getMangledBaseObjectConstructorName(SS, cxxCtorDecl);
+    return storage;
+  }
+
+  if (hasDecl() && !isDefaultArgGenerator() &&
+      (getDecl()->getClangDecl() || getDecl()->getImplementedObjCDecl())) {
+    // If there is a Clang declaration, use its mangled name.
+    if (isNativeToForeignThunk() || isForeign) {
+      auto decl = getDecl();
+      const swift::Decl *hasClangDecl = decl;
+      if (!decl->getClangDecl()) {
+        hasClangDecl = decl->getImplementedObjCDecl();
+        // Implementing a foreign reference type's virtual method matches the
+        // importer's dispatch thunk. The body must define the underlying
+        // method's symbol.
+        if (const auto *thunk = dyn_cast<FuncDecl>(hasClangDecl))
+          if (const auto *original = decl->getASTContext()
+                                         .getClangModuleLoader()
+                                         ->getOriginalForVirtualThunk(thunk))
+            hasClangDecl = original;
+      }
+      auto clangMangling = mangleClangDecl(hasClangDecl, isForeign);
+      if (!clangMangling.empty())
+        return clangMangling;
+    }
+  }
+
+  if (isForeign && hasDecl()) {
+    // @_extern(c)
+    auto decl = getDecl();
+    if (auto *EA = ExternAttr::find(decl->getAttrs(), ExternKind::C))
+      if (auto VD = dyn_cast<ValueDecl>(decl))
+        return std::string(EA->getCName(VD));
+
+    // @c, @_cdecl, @cxx, and @objc on a top-level function (SE-0495).
+    // In all of these the C symbol name comes from getCDeclName().
+    if (auto *AFD = dyn_cast<AbstractFunctionDecl>(decl))
+      if (AFD->getCDeclKind())
+        return std::string(decl->getCDeclName());
+  }
+
+  return std::nullopt;
+}
+
 
 // Returns true if the given JVP/VJP SILDeclRef requires a new vtable entry.
 // FIXME(https://github.com/apple/swift/issues/54833): Also consider derived declaration `@derivative` attributes.
@@ -1733,6 +2049,7 @@ Expr *SILDeclRef::getInitializationExpr() const {
     }
     return init;
   }
+  case Kind::PropertyWrappedFieldInitAccessor:
   case Kind::PropertyWrapperBackingInitializer: {
     auto *var = cast<VarDecl>(getDecl());
     auto wrapperInfo = var->getPropertyWrapperInitializerInfo();
@@ -1864,6 +2181,15 @@ bool SILDeclRef::isCalleeAllocatedCoroutine() const {
   if (!hasDecl())
     return false;
 
+  // Single-yield functions always use the callee-allocated coroutine ABI.
+  if (kind == Kind::Func) {
+    if (auto *fn = dyn_cast<FuncDecl>(getDecl())) {
+      if (fn->isSingleYieldFunction()) {
+        return true;
+      }
+    }
+  }
+
   auto *accessor = dyn_cast<AccessorDecl>(getDecl());
   if (!accessor)
     return false;
@@ -1872,4 +2198,54 @@ bool SILDeclRef::isCalleeAllocatedCoroutine() const {
     return false;
 
   return getASTContext().SILOpts.CoroutineAccessorsUseYieldOnce2;
+}
+
+ActorIsolation SILDeclRef::getActorIsolation() const {
+  // Deallocating destructor is always nonisolated. Isolation of the deinit
+  // applies only to isolated deallocator and destroyer.
+  if (kind == SILDeclRef::Kind::Deallocator) {
+    return ActorIsolation::forNonisolated(false);
+  }
+
+  // Default argument generators use the isolation of the initializer,
+  // not the general isolation of the function.
+  if (isDefaultArgGenerator()) {
+    auto param = getParameterAt(getDecl(), defaultArgIndex);
+    assert(param);
+    return param->getInitializerIsolation();
+  }
+
+  // If we have a stored property initializer for a VarDecl with an explicit
+  // isolation, match that explicit isolation.
+  if (isStoredPropertyInitializer()) {
+    return cast<VarDecl>(getDecl())->getInitializerIsolation();
+  }
+
+  auto isolation = getActorIsolationOfContext(getInnermostDeclContext());
+  if (!isolation.isUnspecified())
+    return isolation;
+
+  // Local computed variable accessors get their isolation from the context.
+  //
+  // TODO: This is a narrow fix for region-based isolation, a proper fix here
+  // would be to set isolation correctly on the variable itself during
+  // type-checking, but that requires significant changes to support closures
+  // because their local declarations are currently type-checked during CSApply.
+  if (auto *accessor = getAccessorDecl()) {
+    auto *dc = accessor->getDeclContext();
+    if (dc->isLocalContext()) {
+      auto contextIsolation =
+          getActorIsolationOfContext(accessor->getDeclContext());
+
+      if (contextIsolation.isNonisolatedOrConcurrent() ||
+          contextIsolation.isNonisolatedNonsending())
+        return accessor->isAsync()
+                   ? ActorIsolation::forNonisolatedConcurrent()
+                   : ActorIsolation::forNonisolated(/*unsafe=*/false);
+
+      return contextIsolation;
+    }
+  }
+
+  return isolation;
 }

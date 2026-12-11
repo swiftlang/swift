@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-emit-silgen %s | %FileCheck %s
 // RUN: %target-swift-frontend -emit-sil -verify %s
 
@@ -73,7 +74,7 @@ public func testInterferenceRead(mut: inout M, extra: consuming M) {
     // This should cause exclusivity interference, since in order to borrow
     // the yielded result from the `_read`, we need to keep the borrow of
     // the base going.
-    borrow(mut.otherMoveOnly, andMutate: &mut) // expected-error{{}} expected-note{{}}
-    borrow(mut.otherMoveOnly, andConsume: mut) // expected-error{{}} expected-note{{}}
+    borrow(mut.otherMoveOnly, andMutate: &mut) // expected-error{{overlapping accesses to 'mut', but modification requires exclusive access}} expected-note{{conflicting access is here}}
+    borrow(mut.otherMoveOnly, andConsume: mut) // expected-error{{overlapping accesses to 'mut', but deinitialization requires exclusive access}} expected-note{{conflicting access is here}}
     mut = extra
 }

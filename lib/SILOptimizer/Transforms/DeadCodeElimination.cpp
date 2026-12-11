@@ -11,26 +11,24 @@
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "sil-dce"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/BlotSetVector.h"
 #include "swift/SIL/BasicBlockBits.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/MemAccessUtils.h"
 #include "swift/SIL/NodeBits.h"
-#include "swift/SIL/OSSALifetimeCompletion.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBasicBlock.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILUndef.h"
-#include "swift/SILOptimizer/Analysis/DeadEndBlocksAnalysis.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/BasicBlockOptUtils.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
+#include "swift/SILOptimizer/Utils/DebugOptUtils.h"
 #include "swift/SILOptimizer/Utils/InstOptUtils.h"
+#include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -51,14 +49,6 @@ namespace {
 // FIXME: Reconcile the similarities between this and
 //        isInstructionTriviallyDead.
 static bool seemsUseful(SILInstruction *I) {
-  // Even though begin_access/destroy_value/copy_value/end_lifetime have
-  // side-effects, they can be DCE'ed if they do not have useful
-  // dependencies/reverse dependencies
-  if (isa<BeginAccessInst>(I) || isa<CopyValueInst>(I) ||
-      isa<DestroyValueInst>(I) || isa<EndLifetimeInst>(I) ||
-      isa<EndBorrowInst>(I))
-    return false;
-
   if (isa<UnconditionalCheckedCastInst>(I)) {
     return false;
   }
@@ -77,28 +67,6 @@ static bool seemsUseful(SILInstruction *I) {
     return true;
   }
 
-  // Instructions which end the lifetimes of values which escape can only be
-  // deleted if compensating lifetime ends are added.  Compensating lifetime
-  // ends are added by OSSACompleteLifetime when the def block of the value
-  // is different from the parent block of the instruction.  But
-  // OSSACompleteLifetime requires that liveness be complete--that there are no
-  // pointer escapes.  So we can't delete instructions which end the lifetime
-  // of values which escape to a pointer and whose parent blocks are different.
-  if (llvm::any_of(I->getAllOperands(), [I](Operand &operand) {
-        if (!operand.isLifetimeEnding())
-          return false;
-        auto value = operand.get();
-        if (isa<SILUndef>(value))
-          return false;
-        auto *insertionPoint = value->getDefiningInsertionPoint();
-        ASSERT(insertionPoint);
-        if (insertionPoint->getParent() == I->getParent())
-          return false;
-        return findPointerEscape(value);
-      })) {
-    return true;
-  }
-
   if (auto *BI = dyn_cast<BuiltinInst>(I)) {
     // Although the onFastPath builtin has no side-effects we don't want to
     // remove it.
@@ -110,17 +78,24 @@ static bool seemsUseful(SILInstruction *I) {
   if (auto TI = dyn_cast<TermInst>(I)) {
     if (TI->isFunctionExiting())
       return true;
+    // A dead terminator, which consumes an owned value, is replaced by a
+    // destroy_value of that value. Don't do this for a value with a deinit,
+    // because the destroy_value would call the deinit.
+    for (Operand &op : TI->getAllOperands()) {
+      if (op.isLifetimeEnding() &&
+          op.get()->getOwnershipKind() == OwnershipKind::Owned &&
+          op.get()->getType().isValueTypeWithDeinit()) {
+        return true;
+      }
+    }
   }
-
-  // Is useful if it's associating with a function argument
-  // If undef, it is useful and it doesn't cost anything.
-  if (isa<DebugValueInst>(I))
-    return isa<SILFunctionArgument>(I->getOperand(0))
-      || isa<SILUndef>(I->getOperand(0));
-
 
   // Don't delete allocation instructions in DCE.
   if (isa<AllocRefInst>(I) || isa<AllocRefDynamicInst>(I)) {
+    return true;
+  }
+
+  if (!canDeleteDeadMoveOnlyOwnedDestructureInst(I)) {
     return true;
   }
 
@@ -151,10 +126,7 @@ class DCE {
   BasicBlockSet LiveBlocks;
   llvm::SmallVector<SILInstruction *, 64> Worklist;
   PostDominanceInfo *PDT;
-  DominanceInfo *DT;
-  DeadEndBlocks *deadEndBlocks;
   llvm::DenseMap<SILBasicBlock *, ControllingInfo> ControllingInfoMap;
-  SmallBlotSetVector<SILValue, 8> valuesToComplete;
 
   // Maps instructions which produce a failing condition (like overflow
   // builtins) to the actual cond_fail instructions which handle the failure.
@@ -173,29 +145,18 @@ class DCE {
   llvm::DenseMap<SILValue, SmallPtrSet<SILInstruction *, 4>>
       ReverseDependencies;
 
-  // guaranteedPhiDependencies tracks the dependency of reborrows and
-  // @guaranteed forwarding phis with its base value.
-  // If the base value is also passed along as a phi operand with the reborrow
-  // operand/GuaranteedForwardingPhi operand, we will have a new base value
-  // for the reborrow phi/@guaranteed forwarding phi.
-  using BaseValueSet = SmallPtrSet<SILValue, 8>;
-  llvm::DenseMap<SILPhiArgument *, BaseValueSet> guaranteedPhiDependencies;
-
   /// Tracks if the pass changed branches.
   bool BranchesChanged = false;
   /// Tracks if the pass changed ApplyInsts.
   bool CallsChanged = false;
 
   bool precomputeControlInfo();
-  /// Populates borrow dependencies and disables DCE if needed.
+  /// Disables DCE of the borrow scopes enclosing \p borrow if needed.
   void processBorrow(BorrowedValue borrow);
   void markLive();
   /// Record a reverse dependency from \p from to \p to meaning \p to is live
   /// if \p from is also live.
   void addReverseDependency(SILValue from, SILInstruction *to);
-  /// Starting from \p borrow find all reborrow and guaranteed phi dependencies
-  /// along with their base values.
-  void findGuaranteedPhiDependencies(BorrowedValue borrow);
   bool removeDead();
 
   void computeLevelNumbers(PostDomTreeNode *root);
@@ -206,9 +167,11 @@ class DCE {
 
   void markValueLive(SILValue V);
   void markInstructionLive(SILInstruction *Inst);
+  void markOwnedDeadValueLive(SILValue v);
   void markTerminatorArgsLive(SILBasicBlock *Pred, SILBasicBlock *Succ,
                               size_t ArgIndex);
   void markControllingTerminatorsLive(SILBasicBlock *Block);
+  void markReborrowBlocksLive(SILValue v);
   void propagateLiveBlockArgument(SILArgument *Arg);
   void propagateLiveness(SILInstruction *I);
   void collectControllingBlocksInTree(ControllingInfo &QueryInfo,
@@ -222,10 +185,8 @@ class DCE {
   void endLifetimeOfLiveValue(Operand *op, SILInstruction *insertPt);
 
 public:
-  DCE(SILFunction *F, PostDominanceInfo *PDT, DominanceInfo *DT,
-      DeadEndBlocks *deadEndBlocks)
-      : F(F), LiveArguments(F), LiveInstructions(F), LiveBlocks(F), PDT(PDT),
-        DT(DT), deadEndBlocks(deadEndBlocks) {}
+  DCE(SILFunction *F, PostDominanceInfo *PDT, DominanceInfo *DT)
+      : F(F), LiveArguments(F), LiveInstructions(F), LiveBlocks(F), PDT(PDT) {}
 
   /// The entry point to the transformation.
   bool run() {
@@ -268,6 +229,20 @@ void DCE::markInstructionLive(SILInstruction *Inst) {
   Worklist.push_back(Inst);
 }
 
+void DCE::markOwnedDeadValueLive(SILValue v) {
+  if (v->getOwnershipKind() == OwnershipKind::Owned) {
+    // When an owned value has no lifetime ending uses it means that it is in a
+    // dead-end region. We must not remove and inserting compensating destroys
+    // for it because that would potentially destroy the value too early.
+    // TODO: we can remove this once we have complete OSSA lifetimes
+    for (Operand *use : v->getUses()) {
+      if (use->isLifetimeEnding())
+        return;
+    }
+    markValueLive(v);
+  }
+}
+
 /// Gets the producing instruction of a cond_fail condition. Currently these
 /// are overflow builtins but may be extended to other instructions in the
 /// future.
@@ -286,45 +261,46 @@ static BuiltinInst *getProducer(CondFailInst *CFI) {
 }
 
 void DCE::processBorrow(BorrowedValue borrow) {
-  // Populate guaranteedPhiDependencies for this borrow
-  findGuaranteedPhiDependencies(borrow);
   if (!borrow.hasReborrow()) {
     return;
   }
 
-  // If the borrow was not computed from another
-  // borrow, return.
-  SILValue baseValue;
-  if (auto *beginBorrow = dyn_cast<BeginBorrowInst>(*borrow)) {
-    auto borrowOp = beginBorrow->getOperand();
-    if (borrowOp->getOwnershipKind() != OwnershipKind::Guaranteed) {
-      return;
-    }
-    baseValue = borrowOp;
-  } else {
-    auto *loadBorrow = cast<LoadBorrowInst>(*borrow);
-    auto accessBase = AccessBase::compute(loadBorrow->getOperand());
-    if (!accessBase.isReference()) {
-      return;
-    }
-    baseValue = accessBase.getReference();
-  }
-  // If the borrow was computed from another
-  // borrow, disable DCE of the outer borrow.
+  // If the borrow is nested in other borrow scopes, disable DCE of those outer
+  // borrows by marking their end_borrows live.
   // This is because, when a reborrow is dead, DCE has to insert
   // end_borrows in predecessor blocks and it cannot yet handle borrow
   // nesting.
   // TODO: Instead of disabling DCE of outer borrow, consider inserting
   // end_borrows inside-out.
-  SmallVector<SILValue, 4> roots;
-  findGuaranteedReferenceRoots(baseValue,
-                               /*lookThroughNestedBorrows=*/false, roots);
-  // Visit the end_borrows of all the borrow scopes that this
-  // begin_borrow could be borrowing, and mark them live.
-  for (auto root : roots) {
-    visitTransitiveEndBorrows(root, [&](EndBorrowInst *endBorrow) {
+  auto disableOuterBorrow = [&](SILValue outerBorrow) {
+    // An owned value is not a borrow scope.
+    if (outerBorrow->getOwnershipKind() != OwnershipKind::Guaranteed) {
+      return true;
+    }
+    visitTransitiveEndBorrows(outerBorrow, [&](EndBorrowInst *endBorrow) {
       markInstructionLive(endBorrow);
     });
+    return true;
+  };
+  visitEnclosingDefs(*borrow, disableOuterBorrow);
+
+  // A load_borrow of a class field, or a borrow accessor result with an
+  // @in_guaranteed self in a class field, is nested in the borrow scope of the
+  // class reference.
+  SILValue borrowedAddress;
+  if (auto *loadBorrow = dyn_cast<LoadBorrowInst>(*borrow)) {
+    borrowedAddress = loadBorrow->getAddress();
+  } else if (auto *apply = dyn_cast<ApplyInst>(*borrow)) {
+    if (auto *selfOperand =
+            apply->getSelfAddressOfGuaranteedBorrowAccessorResult()) {
+      borrowedAddress = selfOperand->get();
+    }
+  }
+  if (borrowedAddress) {
+    auto accessBase = AccessBase::compute(borrowedAddress);
+    if (accessBase.isReference()) {
+      visitBorrowIntroducers(accessBase.getReference(), disableOuterBorrow);
+    }
   }
 }
 
@@ -334,6 +310,9 @@ void DCE::markLive() {
   // to be live in the sense that they are not trivially something we
   // can delete by examining only that instruction.
   for (auto &BB : *F) {
+    for (SILArgument *arg : BB.getArguments()) {
+      markOwnedDeadValueLive(arg);
+    }
     for (auto &I : BB) {
       switch (I.getKind()) {
       case SILInstructionKind::CondFailInst: {
@@ -361,22 +340,6 @@ void DCE::markLive() {
         }
         break;
       }
-      case SILInstructionKind::EndAccessInst: {
-        // An end_access is live only if it's begin_access is also live.
-        auto *beginAccess = cast<EndAccessInst>(&I)->getBeginAccess();
-        addReverseDependency(beginAccess, &I);
-        break;
-      }
-      case SILInstructionKind::DestroyValueInst: {
-        auto phi = PhiValue(I.getOperand(0));
-        // Disable DCE of phis which are lexical or may have a pointer escape.
-        if (phi && (phi->isLexical() || findPointerEscape(phi))) {
-          markInstructionLive(&I);
-        }
-        // The instruction is live only if it's operand value is also live
-        addReverseDependency(I.getOperand(0), &I);
-        break;
-      }
       case SILInstructionKind::EndBorrowInst: {
         auto phi = PhiValue(lookThroughBorrowedFromDef(I.getOperand(0)));
         // If there is a pointer escape or phi is lexical, disable DCE.
@@ -391,16 +354,6 @@ void DCE::markLive() {
         addReverseDependency(I.getOperand(0), &I);
         break;
       }
-      case SILInstructionKind::EndLifetimeInst: {
-        if (I.getOperand(0)->getType().isAddress()) {
-          // DCE cannot reason about values in memory.
-          markInstructionLive(&I);
-          break;
-        }
-        // The instruction is live only if it's operand value is also live
-        addReverseDependency(I.getOperand(0), &I);
-        break;
-      }
       case SILInstructionKind::BeginBorrowInst: {
         auto *borrowInst = cast<BeginBorrowInst>(&I);
         processBorrow(BorrowedValue(borrowInst));
@@ -411,9 +364,17 @@ void DCE::markLive() {
         processBorrow(BorrowedValue(loadBorrowInst));
         break;
       }
+      case SILInstructionKind::ApplyInst:
+        if (auto borrow = BorrowedValue(cast<ApplyInst>(&I))) {
+          processBorrow(borrow);
+        }
+        LLVM_FALLTHROUGH;
       default:
         if (seemsUseful(&I))
           markInstructionLive(&I);
+        for (SILValue result : I.getResults()) {
+          markOwnedDeadValueLive(result);
+        }
       }
     }
   }
@@ -433,25 +394,6 @@ void DCE::addReverseDependency(SILValue from, SILInstruction *to) {
   ReverseDependencies[from].insert(to);
 }
 
-void DCE::findGuaranteedPhiDependencies(BorrowedValue borrow) {
-  assert(borrow.kind == BorrowedValueKind::BeginBorrow ||
-         borrow.kind == BorrowedValueKind::LoadBorrow);
-  LLVM_DEBUG(llvm::dbgs() << "Finding @guaranteed phi dependencies of "
-                          << borrow << "\n");
-  auto visitDependentPhiBaseValuePair = [&](SILPhiArgument *phiArg,
-                                            SILValue baseValue) {
-    guaranteedPhiDependencies[phiArg].insert(baseValue);
-  };
-  // Find all dependencies starting from \p borrowInst and populate
-  // them in guaranteedPhiDependencies
-  if (borrow.kind == BorrowedValueKind::BeginBorrow) {
-    visitExtendedReborrowPhiBaseValuePairs(cast<BeginBorrowInst>(borrow.value),
-                                           visitDependentPhiBaseValuePair);
-  }
-  visitExtendedGuaranteedForwardingPhiBaseValuePairs(
-      borrow, visitDependentPhiBaseValuePair);
-}
-
 // Mark as live the terminator argument at index ArgIndex in Pred that
 // targets Succ.
 void DCE::markTerminatorArgsLive(SILBasicBlock *Pred,
@@ -465,6 +407,7 @@ void DCE::markTerminatorArgsLive(SILBasicBlock *Pred,
 
   switch (Term->getTermKind()) {
   case TermKind::ReturnInst:
+  case TermKind::ReturnBorrowInst:
   case TermKind::ThrowInst:
   case TermKind::ThrowAddrInst:
   case TermKind::UnwindInst:
@@ -473,6 +416,7 @@ void DCE::markTerminatorArgsLive(SILBasicBlock *Pred,
   case TermKind::SwitchValueInst:
   case TermKind::SwitchEnumAddrInst:
   case TermKind::CheckedCastAddrBranchInst:
+  case TermKind::CondBranchInst:
     llvm_unreachable("Unexpected argument for terminator kind!");
     break;
 
@@ -491,21 +435,6 @@ void DCE::markTerminatorArgsLive(SILBasicBlock *Pred,
     markValueLive(cast<BranchInst>(Term)->getArg(ArgIndex));
     break;
 
-  case TermKind::CondBranchInst: {
-    auto *CondBr = cast<CondBranchInst>(Term);
-
-    if (CondBr->getTrueBB() == Succ) {
-      auto TrueArgs = CondBr->getTrueArgs();
-      markValueLive(TrueArgs[ArgIndex]);
-    }
-
-    if (CondBr->getFalseBB() == Succ) {
-      auto FalseArgs = CondBr->getFalseArgs();
-      markValueLive(FalseArgs[ArgIndex]);
-    }
-
-    break;
-  }
   case TermKind::AwaitAsyncContinuationInst:
   case TermKind::TryApplyInst: {
     assert(ArgIndex == 0 && "Expect a single argument!");
@@ -527,10 +456,13 @@ void DCE::propagateLiveBlockArgument(SILArgument *Arg) {
   for (auto *depInst : ReverseDependencies.lookup(Arg)) {
     markInstructionLive(depInst);
   }
+  markReborrowBlocksLive(Arg);
 
-  if (auto *phi = dyn_cast<SILPhiArgument>(Arg)) {
-    for (auto depVal : guaranteedPhiDependencies.lookup(phi)) {
-      markValueLive(depVal);
+  // A guaranteed phi depends on the enclosing values of its borrowed_from.
+  if (auto *borrowedFrom =
+          dyn_cast<BorrowedFromInst>(lookThroughBorrowedFromUser(Arg))) {
+    for (SILValue enclosingValue : borrowedFrom->getEnclosingValues()) {
+      markValueLive(enclosingValue);
     }
   }
 
@@ -550,13 +482,6 @@ void DCE::propagateLiveness(SILInstruction *I) {
     for (auto &O : I->getAllOperands())
       markValueLive(O.get());
 
-    // Conceptually, the dependency from a debug instruction to its definition
-    // is in reverse direction: Only if its definition is alive, also the
-    // debug_value instruction is alive.
-    for (auto result : I->getResults())
-      for (Operand *DU : getDebugUses(result))
-        markInstructionLive(DU->getUser());
-
     // Handle all other reverse-dependency instructions, like cond_fail,
     // fix_lifetime, destroy_value, etc. Only if the definition is alive, the
     // user itself is alive.
@@ -564,6 +489,7 @@ void DCE::propagateLiveness(SILInstruction *I) {
       for (auto *depInst : ReverseDependencies.lookup(res)) {
         markInstructionLive(depInst);
       }
+      markReborrowBlocksLive(res);
     }
     return;
   }
@@ -576,6 +502,7 @@ void DCE::propagateLiveness(SILInstruction *I) {
     return;
 
   case TermKind::ReturnInst:
+  case TermKind::ReturnBorrowInst:
   case TermKind::ThrowInst:
   case TermKind::CondBranchInst:
   case TermKind::SwitchEnumInst:
@@ -657,29 +584,41 @@ void DCE::endLifetimeOfLiveValue(Operand *op, SILInstruction *insertPt) {
 
   assert(op->isLifetimeEnding());
 
-  // If DCE is going to delete the block in which we have to insert a
-  // compensating lifetime end, let complete lifetimes utility handle it.
-  if (!LiveBlocks.contains(insertPt->getParent())) {
-    valuesToComplete.insert(lookThroughBorrowedFromDef(value));
-    return;
-  }
-
   SILBuilderWithScope builder(insertPt);
-  if (value->getOwnershipKind() == OwnershipKind::Owned) {
-    auto *destroy = builder.createDestroyValue(
-        RegularLocation::getAutoGeneratedLocation(), value);
-    markInstructionLive(destroy);
-  }
-  if (value->getOwnershipKind() == OwnershipKind::Guaranteed) {
-    auto *endBorrow = builder.createEndBorrow(
-        RegularLocation::getAutoGeneratedLocation(), value);
-    markInstructionLive(endBorrow);
+  auto loc = RegularLocation::getAutoGeneratedLocation();
+
+  switch (value->getOwnershipKind()) {
+  case OwnershipKind::Owned:
+    // E.g. a dead switch_enum of a non-copyable enum without payloads.
+    markInstructionLive(builder.createDestroyValue(loc, value));
+    break;
+  case OwnershipKind::Guaranteed:
+    markInstructionLive(builder.createEndBorrow(loc, value));
+    break;
+  default:
+    llvm_unreachable("unexpected ownership of lifetime ending operand");
   }
 }
 
 // Remove the instructions that are not potentially useful.
 bool DCE::removeDead() {
   bool Changed = false;
+
+  // Salvage debug info before erasing dead instructions. Collect all dead
+  // non-debug instructions, then salvage in reverse order (uses before defs)
+  // so that reconstruction blocks can reference operands still alive.
+  SmallVector<SILInstruction *, 16> toSalvage;
+  for (auto &bb : *F) {
+    for (auto &inst : bb) {
+      if (LiveInstructions.contains(&inst) || isa<BranchInst>(&inst))
+        continue;
+      if (isa<TermInst>(&inst) || isa<DebugValueInst>(&inst))
+        continue;
+      toSalvage.push_back(&inst);
+    }
+  }
+  for (auto *inst : llvm::reverse(toSalvage))
+    salvageDebugInfo(inst);
 
   for (auto &BB : *F) {
     for (unsigned i = 0; i < BB.getArguments().size();) {
@@ -692,12 +631,16 @@ bool DCE::removeDead() {
       LLVM_DEBUG(llvm::dbgs() << "Removing dead argument:\n");
       LLVM_DEBUG(arg->dump());
 
-      arg->replaceAllUsesWithUndef();
+      // Function arguments cannot be removed from the signature. Don't
+      // replace their uses with undef: debug_values should keep referencing
+      // the real arg.
+      if (!isa<SILFunctionArgument>(arg) && !arg->use_empty()) {
+        arg->replaceAllUsesWithUndef();
+        Changed = true;
+      }
 
       if (!F->hasOwnership() || arg->getOwnershipKind() == OwnershipKind::None) {
         i++;
-        Changed = true;
-        BranchesChanged = true;
         continue;
       }
 
@@ -713,10 +656,9 @@ bool DCE::removeDead() {
           SILBuilderWithScope builder(insertPt);
           auto *destroy = builder.createDestroyValue(loc, arg);
           LiveInstructions.insert(destroy);
+          Changed = true;
         }
         i++;
-        Changed = true;
-        BranchesChanged = true;
         continue;
       }
 
@@ -729,26 +671,6 @@ bool DCE::removeDead() {
       for (auto *pred : BB.getPredecessorBlocks()) {
         auto *predTerm = pred->getTerminator();
         SILInstruction *insertPt = predTerm;
-        if (phiArg->isReborrow()) {
-          // If the phiArg is dead and had reborrow dependencies, its baseValue
-          // may also have been dead and a destroy_value of its baseValue may
-          // have been inserted before the pred's terminator. Make sure to
-          // adjust the insertPt before any destroy_value.
-          //
-          // FIXME: This code currently can reorder destroys, e.g., when the
-          //        block already contains a destroy_value just before the
-          //        terminator.  Fix this by making note of the added
-          //        destroy_value insts and only moving the insertion point
-          //        before those that are newly added.
-          for (SILInstruction &predInst : llvm::reverse(*pred)) {
-            if (&predInst == predTerm)
-              continue;
-            if (!isa<DestroyValueInst>(&predInst)) {
-              break;
-            }
-            insertPt = &predInst;
-          }
-        }
         auto *predOp = phiArg->getIncomingPhiOperand(pred);
         if (predOp->isLifetimeEnding()) {
           endLifetimeOfLiveValue(predOp, insertPt);
@@ -759,12 +681,6 @@ bool DCE::removeDead() {
           InstModCallbacks()
               .onCreateNewInst([&](auto *inst) { markInstructionLive(inst); })
               .onDelete([&](auto *inst) {
-                for (auto result : inst->getResults()) {
-                  result = lookThroughBorrowedFromDef(result);
-                  if (valuesToComplete.count(result)) {
-                    valuesToComplete.erase(result);
-                  }
-                }
                 inst->replaceAllUsesOfAllResultsWithUndef();
                 if (isa<ApplyInst>(inst))
                   CallsChanged = true;
@@ -779,6 +695,12 @@ bool DCE::removeDead() {
       auto *Inst = &*I;
       ++I;
       if (LiveInstructions.contains(Inst) || isa<BranchInst>(Inst))
+        continue;
+
+      // Debug values have either already been rewritten by salvageDebugInfo,
+      // or replaceAllUsesOfAllResultsWithUndef will replace the deleted use
+      // with an undef, killing it. They should not be deleted.
+      if (isa<DebugValueInst>(Inst))
         continue;
 
       // We want to replace dead terminators with unconditional branches to
@@ -812,19 +734,6 @@ bool DCE::removeDead() {
       LLVM_DEBUG(llvm::dbgs() << "Removing dead instruction:\n");
       LLVM_DEBUG(Inst->dump());
 
-      if (F->hasOwnership()) {
-        for (auto &Op : Inst->getAllOperands()) {
-          if (Op.isLifetimeEnding()) {
-            endLifetimeOfLiveValue(&Op, Inst);
-          }
-        }
-      }
-      for (auto result : Inst->getResults()) {
-        result = lookThroughBorrowedFromDef(result);
-        if (valuesToComplete.count(result)) {
-          valuesToComplete.erase(result);
-        }
-      }
       Inst->replaceAllUsesOfAllResultsWithUndef();
 
       if (isa<ApplyInst>(Inst))
@@ -833,14 +742,6 @@ bool DCE::removeDead() {
       Inst->eraseFromParent();
       Changed = true;
     }
-  }
-
-  OSSALifetimeCompletion completion(F, DT, *deadEndBlocks);
-  for (auto value : valuesToComplete) {
-    if (!value.has_value())
-      continue;
-    completion.completeOSSALifetime(*value,
-                                    OSSALifetimeCompletion::Boundary::Liveness);
   }
 
   return Changed;
@@ -1039,6 +940,19 @@ void DCE::markControllingTerminatorsLive(SILBasicBlock *Block) {
     markInstructionLive(BB->getTerminator());
 }
 
+// If a live guaranteed value is reborrowed by a phi, which turns out to be
+// dead, an end_borrow is inserted at the branch in the predecessor block.
+// Therefore the predecessor block must stay reachable, i.e. its controlling
+// terminators must be live, too.
+void DCE::markReborrowBlocksLive(SILValue v) {
+  if (v->getOwnershipKind() != OwnershipKind::Guaranteed)
+    return;
+  for (Operand *use : v->getUses()) {
+    if (isa<BranchInst>(use->getUser()) && use->isLifetimeEnding())
+      markControllingTerminatorsLive(use->getUser()->getParent());
+  }
+}
+
 class DCEPass : public SILFunctionTransform {
 public:
   /// The entry point to the transformation.
@@ -1052,7 +966,6 @@ public:
     PostDominanceInfo *PDT = PDA->get(F);
 
     auto *DA = PM->getAnalysis<DominanceAnalysis>();
-    auto *DEA = getAnalysis<DeadEndBlocksAnalysis>();
 
     // If we have a function that consists of nothing but a
     // structurally infinite loop like:
@@ -1061,7 +974,7 @@ public:
     if (!PDT->getRootNode())
       return;
 
-    DCE dce(F, PDT, DA->get(F), DEA->get(F));
+    DCE dce(F, PDT, DA->get(F));
     if (dce.run()) {
       using InvalidationKind = SILAnalysis::InvalidationKind;
       unsigned Inv = InvalidationKind::Instructions;
@@ -1072,6 +985,12 @@ public:
         Inv |= (unsigned)InvalidationKind::Branches;
       }
       invalidateAnalysis(SILAnalysis::InvalidationKind(Inv));
+      if (dce.mustInvalidateBranches()) {
+        if (F->needBreakInfiniteLoops())
+          breakInfiniteLoops(getPassManager(), F);
+        if (F->needCompleteLifetimes())
+          completeAllLifetimes(getPassManager(), F);
+      }
     }
   }
 };

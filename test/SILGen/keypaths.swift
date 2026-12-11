@@ -1,7 +1,6 @@
-// RUN: %target-swift-emit-silgen -enable-experimental-feature KeyPathWithMethodMembers -Xllvm -sil-print-types -target %target-swift-5.1-abi-triple -parse-stdlib -module-name keypaths %s | %FileCheck %s
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -enable-experimental-feature KeyPathWithMethodMembers -Xllvm -sil-print-types -target %target-swift-5.1-abi-triple -module-name keypaths %s
+// RUN: %target-swift-emit-silgen -enable-experimental-feature KeyPathWithMethodMembers -Xllvm -sil-print-types -target %target-swift-5.1-abi-triple -module-name keypaths %s | %FileCheck %s
 // REQUIRES: swift_feature_KeyPathWithMethodMembers
-
-import Swift
 
 struct S<T> {
   var x: T
@@ -738,11 +737,11 @@ class M {
 // CHECK-LABEL: // test_metatype_keypaths()
 // CHECK-LABEL: sil hidden [ossa] @{{.*}} : $@convention(thin) () -> () {
 func test_metatype_keypaths() {
-  // CHECK: keypath $ReferenceWritableKeyPath<M.Type, Int>, (root $M.Type; settable_property $Int, id @$s8keypaths1MC10chanceRainSivgZ : $@convention(method) (@thick M.Type) -> Int, getter @$s8keypaths1MC10chanceRainSivpZACmTK : $@convention(keypath_accessor_getter) (@in_guaranteed @thick M.Type) -> @out Int, setter @$s8keypaths1MC10chanceRainSivpZACmTk : $@convention(keypath_accessor_setter) (@in_guaranteed Int, @in_guaranteed @thick M.Type) -> ())
+  // CHECK: keypath $KeyPath<M.Type, Int>, (root $M.Type; settable_property $Int, id @$s8keypaths1MC10chanceRainSivgZ : $@convention(method) (@thick M.Type) -> Int, getter @$s8keypaths1MC10chanceRainSivpZACmTK : $@convention(keypath_accessor_getter) (@in_guaranteed @thick M.Type) -> @out Int, setter @$s8keypaths1MC10chanceRainSivpZACmTk : $@convention(keypath_accessor_setter) (@in_guaranteed Int, @in_guaranteed @thick M.Type) -> ())
   let _: KeyPath<M.Type, Int> = \M.Type.chanceRain
   // CHECK: keypath $KeyPath<M.Type, Bool>, (root $M.Type; gettable_property $Bool, id @$s8keypaths1MC7isSunnySbvgZ : $@convention(method) (@thick M.Type) -> Bool, getter @$s8keypaths1MC7isSunnySbvpZACmTK : $@convention(keypath_accessor_getter) (@in_guaranteed @thick M.Type) -> @out Bool)
   let _: KeyPath<M.Type, Bool> = \M.Type.isSunny
-  // CHECK: keypath $ReferenceWritableKeyPath<M.Type, Bool>, (root $M.Type; settable_property $Bool, id @$s8keypaths1MC8isCloudySbvgZ : $@convention(method) (@thick M.Type) -> Bool, getter @$s8keypaths1MC8isCloudySbvpZACmTK : $@convention(keypath_accessor_getter) (@in_guaranteed @thick M.Type) -> @out Bool, setter @$s8keypaths1MC8isCloudySbvpZACmTk : $@convention(keypath_accessor_setter) (@in_guaranteed Bool, @in_guaranteed @thick M.Type) -> ())
+  // CHECK: keypath $KeyPath<M.Type, Bool>, (root $M.Type; settable_property $Bool, id @$s8keypaths1MC8isCloudySbvgZ : $@convention(method) (@thick M.Type) -> Bool, getter @$s8keypaths1MC8isCloudySbvpZACmTK : $@convention(keypath_accessor_getter) (@in_guaranteed @thick M.Type) -> @out Bool, setter @$s8keypaths1MC8isCloudySbvpZACmTk : $@convention(keypath_accessor_setter) (@in_guaranteed Bool, @in_guaranteed @thick M.Type) -> ())
   let _: KeyPath<M.Type, Bool> = \M.Type.isCloudy
   // CHECK: keypath $KeyPath<M.Type, String>, (root $M.Type; gettable_property $String, id @$s8keypaths1MCySSSicigZ : $@convention(method) (Int, @thick M.Type) -> @owned String, getter @$s8keypaths1MCySSSicipZACmTK : $@convention(keypath_accessor_getter) (@in_guaranteed @thick M.Type, @in_guaranteed Int) -> @out String, indices [%$0 : $Int : $Int], indices_equals @$sSiTH : $@convention(keypath_accessor_equals) (@in_guaranteed Int, @in_guaranteed Int) -> Bool, indices_hash @$sSiTh : $@convention(keypath_accessor_hash) (@in_guaranteed Int) -> Int) (%{{.*}})
   let _: KeyPath<M.Type, String> = \M.Type.[2]
@@ -825,4 +824,43 @@ class DynamicSelfTypeTestClass {
 
 func testDynamicSelfType() {
   DynamicSelfTypeTestClass.staticFunc()
+}
+
+// More regression tests
+do {
+  struct Root {}
+
+  protocol P: AnyObject {
+    var root: Root { get set }
+  }
+
+  func f1<T: P, Value>(t: T, keyPath: WritableKeyPath<Root, [Value]?>, value: Value) {
+    t.root[keyPath: keyPath]?.append(value)
+    t.root[keyPath: keyPath]?.removeLast()
+    t.root[keyPath: keyPath] = nil
+    if t.root[keyPath: keyPath]?.count == 0 {}
+    if t.root[keyPath: keyPath]?.count ?? 0 > 0 {}
+  }
+
+  func f2<T: P>(t: T, keyPath: ReferenceWritableKeyPath<T, Task<Void, any Error>?>) {
+    _ = t[keyPath: keyPath]!
+    t[keyPath: keyPath]?.cancel()
+  }
+
+  struct S {
+    func copy() -> Self { return self }
+  }
+
+  class C {
+    var root = Root()
+  }
+
+  func f3(c1: C, c2: C, keyPath: WritableKeyPath<Root, S?>) {
+      c1.root[keyPath: keyPath] = (c2.root[keyPath: keyPath]?.copy())
+  }
+
+  func f4(c: C, keyPath: ReferenceWritableKeyPath<C, Int?>) -> Int {
+    let a = c[keyPath: keyPath]!
+    return a
+  }
 }

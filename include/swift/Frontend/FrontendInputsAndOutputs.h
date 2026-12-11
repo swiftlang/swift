@@ -16,7 +16,6 @@
 #include "swift/Basic/PrimarySpecificPaths.h"
 #include "swift/Basic/SupplementaryOutputPaths.h"
 #include "swift/Frontend/InputFile.h"
-#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/StringMap.h"
 
 #include <string>
@@ -252,6 +251,9 @@ public:
   /// to tell it which primary input you wanted the outputs for.
   const PrimarySpecificPaths &
   getPrimarySpecificPathsForAtMostOnePrimary() const;
+
+  const PrimarySpecificPaths &
+  getPrimarySpecificPathsForRemaining(unsigned i) const;
 
   const PrimarySpecificPaths &
       getPrimarySpecificPathsForPrimary(StringRef) const;

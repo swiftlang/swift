@@ -109,6 +109,16 @@ internal struct _SliceBuffer<Element>
     }
   }
 
+  @export(implementation)
+  @inline(__always)
+  internal func getSubscriptBaseAddress() -> UnsafeMutablePointer<Element> {
+#if $BuiltinMarkDependence
+    return unsafe Builtin.markDependence(subscriptBaseAddress, owner)
+#else
+    return unsafe subscriptBaseAddress
+#endif
+  }
+
   @inlinable
   internal var _hasNativeBuffer: Bool {
     return (endIndexAndFlags & 1) != 0
@@ -181,7 +191,7 @@ internal struct _SliceBuffer<Element>
 
   @inlinable
   internal var firstElementAddress: UnsafeMutablePointer<Element> {
-    return unsafe subscriptBaseAddress + startIndex
+    return unsafe getSubscriptBaseAddress() + startIndex
   }
 
   @inlinable
@@ -261,7 +271,7 @@ internal struct _SliceBuffer<Element>
     _internalInvariant(bounds.upperBound >= bounds.lowerBound)
     _internalInvariant(bounds.upperBound <= endIndex)
     let c = bounds.count
-    unsafe target.initialize(from: subscriptBaseAddress + bounds.lowerBound, count: c)
+    unsafe target.initialize(from: getSubscriptBaseAddress() + bounds.lowerBound, count: c)
     return unsafe target + c
   }
 
@@ -288,7 +298,7 @@ internal struct _SliceBuffer<Element>
   @inlinable
   internal var count: Int {
     get {
-      return endIndex - startIndex
+      return _assumeNonNegative(endIndex - startIndex)
     }
     set {
       let growth = newValue - count
@@ -341,7 +351,7 @@ internal struct _SliceBuffer<Element>
   ///
   /// - Warning: It's a requirement to call `beginCOWMutation` before the buffer
   ///   is mutated.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal mutating func beginCOWMutation() -> Bool {
     if !_hasNativeBuffer {
       return false
@@ -361,7 +371,7 @@ internal struct _SliceBuffer<Element>
   ///
   /// - Warning: After a call to `endCOWMutation` the buffer must not be mutated
   ///   until the next call of `beginCOWMutation`.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal mutating func endCOWMutation() {
 #if INTERNAL_CHECKS_ENABLED && COW_CHECKS_ENABLED
@@ -374,7 +384,7 @@ internal struct _SliceBuffer<Element>
   internal func getElement(_ i: Int) -> Element {
     _internalInvariant(i >= startIndex, "slice index is out of range (before startIndex)")
     _internalInvariant(i < endIndex, "slice index is out of range")
-    return unsafe subscriptBaseAddress[i]
+    return unsafe getSubscriptBaseAddress()[i]
   }
 
   /// Access the element at `position`.
@@ -389,7 +399,7 @@ internal struct _SliceBuffer<Element>
     nonmutating set {
       _internalInvariant(position >= startIndex, "slice index is out of range (before startIndex)")
       _internalInvariant(position < endIndex, "slice index is out of range")
-      unsafe subscriptBaseAddress[position] = newValue
+      unsafe getSubscriptBaseAddress()[position] = newValue
     }
   }
 
@@ -445,7 +455,7 @@ internal struct _SliceBuffer<Element>
 
   /// Call `body(p)`, where `p` is an `UnsafeBufferPointer` over the
   /// underlying contiguous storage.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func withUnsafeBufferPointer<R, E>(
     _ body: (UnsafeBufferPointer<Element>) throws(E) -> R
   ) throws(E) -> R {
@@ -468,7 +478,7 @@ internal struct _SliceBuffer<Element>
 
   /// Call `body(p)`, where `p` is an `UnsafeMutableBufferPointer`
   /// over the underlying contiguous storage.
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal mutating func withUnsafeMutableBufferPointer<R, E>(
     _ body: (UnsafeMutableBufferPointer<Element>) throws(E) -> R
   ) throws(E) -> R {
@@ -509,5 +519,31 @@ extension _SliceBuffer {
     unsafe result.firstElementAddress.initialize(
       from: firstElementAddress, count: count)
     return ContiguousArray(_buffer: result)
+  }
+}
+
+extension _SliceBuffer {
+  @export(implementation)
+  internal func isTriviallyIdentical(to other: Self) -> Bool {
+#if $Embedded
+    if
+      self.owner == other.owner,
+      unsafe (self.subscriptBaseAddress == other.subscriptBaseAddress),
+      self.startIndex == other.startIndex,
+      self.endIndexAndFlags == other.endIndexAndFlags
+    {
+      return true
+    }
+#else
+    if
+      self.owner === other.owner,
+      unsafe (self.subscriptBaseAddress == other.subscriptBaseAddress),
+      self.startIndex == other.startIndex,
+      self.endIndexAndFlags == other.endIndexAndFlags
+    {
+      return true
+    }
+#endif
+    return false
   }
 }

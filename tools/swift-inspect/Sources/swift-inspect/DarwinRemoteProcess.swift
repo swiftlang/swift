@@ -42,6 +42,14 @@ internal final class DarwinRemoteProcess: RemoteProcess {
   private var swiftCore: CSTypeRef
   private let swiftConcurrency: CSTypeRef
 
+  /// The reference passed to the reflection context, which the context holds
+  /// until `releaseContextRef()` clears it.
+  private var contextRef: OpaqueRef?
+
+  func releaseContextRef() {
+    contextRef = nil
+  }
+
   private lazy var threadInfos = getThreadInfos()
 
   static var QueryDataLayout: QueryDataLayoutFunction {
@@ -87,15 +95,28 @@ internal final class DarwinRemoteProcess: RemoteProcess {
     return task_peek(task.value, address, mach_vm_size_t(size))
   }
 
-  func getAddr(symbolName: String) -> swift_addr_t {
+  func getAddr(symbolName: String) -> swift_addr_t? {
     // FIXME: use `__USER_LABEL_PREFIX__` instead of the hardcoded `_`.
     let fullName = "_\(symbolName)"
     var symbol = CSSymbolOwnerGetSymbolWithMangledName(swiftCore, fullName)
     if CSIsNull(symbol) {
       symbol = CSSymbolOwnerGetSymbolWithMangledName(swiftConcurrency, fullName)
     }
+    if CSIsNull(symbol) {
+      return nil
+    }
     let range = CSSymbolGetRange(symbol)
     return swift_addr_t(range.location)
+  }
+
+  private func readGlobalVariable<T>(named name: String) -> T? {
+    guard let globalPointer = getAddr(symbolName: name) else {
+      return nil
+    }
+    guard let readPointer = read(address: globalPointer, size: MemoryLayout<T>.size) else {
+      return nil
+    }
+    return readPointer.load(as: T.self)
   }
 
   static var Free: FreeFunction? { return nil }
@@ -125,7 +146,7 @@ internal final class DarwinRemoteProcess: RemoteProcess {
         let buffer = UnsafeBufferPointer(start: $0, count: Int(length))
         return String(decoding: buffer, as: UTF8.self)
       }
-      return process.getAddr(symbolName: name)
+      return process.getAddr(symbolName: name) ?? 0
     }
   }
 
@@ -153,7 +174,7 @@ internal final class DarwinRemoteProcess: RemoteProcess {
     if forkCorpse || forceForkCorpse {
       var corpse = task_t()
       let maxRetry = 6
-      for retry in 0..<maxRetry {
+      for retry in 1...maxRetry {
         let corpseResult = task_generate_corpse(task.value, &corpse)
         if corpseResult == KERN_SUCCESS {
           task.value = corpse
@@ -164,7 +185,7 @@ internal final class DarwinRemoteProcess: RemoteProcess {
             to: &Std.err)
           return nil
         }
-        sleep(UInt32(1 << retry))
+        sleep(UInt32(1 << (retry - 1)))
       }
     }
 
@@ -182,8 +203,9 @@ internal final class DarwinRemoteProcess: RemoteProcess {
 
     _ = task_start_peeking(self.task.value)
 
+    self.contextRef = OpaqueRef(self)
     guard let context =
-        swift_reflection_createReflectionContextWithDataLayout(self.toOpaqueRef(),
+        swift_reflection_createReflectionContextWithDataLayout(self.contextRef?.pointer,
                                                                Self.QueryDataLayout,
                                                                Self.Free,
                                                                Self.ReadBytes,
@@ -199,12 +221,12 @@ internal final class DarwinRemoteProcess: RemoteProcess {
     })
   }
 
-  func symbolicate(_ address: swift_addr_t) -> (module: String?, symbol: String?) {
+  func symbolicate(_ address: swift_addr_t) -> (module: String?, symbol: String?, offset: Int?) {
     let symbol =
         CSSymbolicatorGetSymbolWithAddressAtTime(self.symbolicator.value, address, kCSNow)
 
     let module = CSSymbolGetSymbolOwner(symbol)
-    return (CSSymbolOwnerGetName(module), CSSymbolGetName(symbol))
+    return (CSSymbolOwnerGetName(module), CSSymbolGetName(symbol), nil)
   }
 
   internal func iterateHeap(_ body: (swift_addr_t, UInt64) -> Void) {
@@ -221,6 +243,21 @@ internal final class DarwinRemoteProcess: RemoteProcess {
             callback(swift_addr_t(range.address), UInt64(range.size))
           }
         })
+      }
+    }
+  }
+
+  internal func iteratePotentialMetadataPages(_ body: (swift_addr_t, UInt64) -> Void) {
+    if let initialPoolPointer: UInt = readGlobalVariable(named: "_swift_debug_allocationPoolPointer"),
+       let initialPoolSize: UInt = readGlobalVariable(named: "_swift_debug_allocationPoolSize") {
+      body(swift_addr_t(initialPoolPointer), UInt64(initialPoolSize));
+    }
+
+    if let pageSize: UInt = readGlobalVariable(named: "_swift_debug_metadataAllocatorPageSize") {
+      iterateHeap { address, size in
+        if size == pageSize {
+          body(address, size)
+        }
       }
     }
   }

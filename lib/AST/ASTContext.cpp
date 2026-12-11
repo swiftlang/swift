@@ -19,14 +19,14 @@
 #include "ClangTypeConverter.h"
 #include "ForeignRepresentationInfo.h"
 #include "SubstitutionMapStorage.h"
-#include "swift/AST/ASTContextGlobalCache.h"
 #include "swift/ABI/MetadataValues.h"
+#include "swift/AST/ASTContextGlobalCache.h"
 #include "swift/AST/AvailabilityContextStorage.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/ConcreteDeclRef.h"
 #include "swift/AST/ConformanceLookup.h"
+#include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticEngine.h"
-#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/DistributedDecl.h"
 #include "swift/AST/ExistentialLayout.h"
@@ -41,7 +41,9 @@
 #include "swift/AST/KnownProtocols.h"
 #include "swift/AST/LazyResolver.h"
 #include "swift/AST/LocalArchetypeRequirementCollector.h"
+#include "swift/AST/MacroDefinition.h"
 #include "swift/AST/MacroDiscriminatorContext.h"
+#include "swift/AST/Module.h"
 #include "swift/AST/ModuleDependencies.h"
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/NameLookup.h"
@@ -54,23 +56,28 @@
 #include "swift/AST/RawComment.h"
 #include "swift/AST/RequirementMatch.h"
 #include "swift/AST/SILLayout.h"
+#include "swift/AST/ScopeRestrictions.h"
 #include "swift/AST/SearchPathOptions.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/SubstitutionMap.h"
+#include "swift/AST/SynthesizedFileUnit.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/APIntMap.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/BasicBridging.h"
 #include "swift/Basic/BlockList.h"
 #include "swift/Basic/Compiler.h"
+#include "swift/Basic/Feature.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
-#include "swift/Basic/StringExtras.h"
 #include "swift/ClangImporter/ClangModule.h"
+#include "swift/Frontend/ModuleInterfaceLoader.h"
+#include "swift/Serialization/SerializedModuleLoader.h"
 #include "swift/Strings.h"
 #include "swift/Subsystems.h"
 #include "swift/SymbolGraphGen/SymbolGraphOptions.h"
 #include "clang/AST/Type.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/STLExtras.h"
@@ -80,13 +87,11 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/Compiler.h"
-#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/VersionTuple.h"
 #include "llvm/Support/VirtualOutputBackend.h"
 #include "llvm/Support/VirtualOutputBackends.h"
 #include <algorithm>
 #include <memory>
-#include <queue>
 
 #if !defined(_WIN32)
 #include <dlfcn.h>
@@ -132,6 +137,7 @@ KnownProtocolKind swift::getKnownProtocolKind(InvertibleProtocolKind ip) {
     case InvertibleProtocolKind::Id: return KnownProtocolKind::Id;
 #include "swift/AST/KnownProtocols.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 void swift::simple_display(llvm::raw_ostream &out,
@@ -159,6 +165,7 @@ KnownProtocolKind swift::getKnownProtocolKind(RepressibleProtocolKind ip) {
     return KnownProtocolKind::Id;
 #include "swift/AST/KnownProtocols.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 void swift::simple_display(llvm::raw_ostream &out,
@@ -210,21 +217,6 @@ template <> struct DenseMapInfo<OverrideSignatureKey> {
            lhs.baseNominal == rhs.baseNominal &&
            lhs.derivedNominal == rhs.derivedNominal &&
            lhs.derivedParams == rhs.derivedParams;
-  }
-
-  static inline OverrideSignatureKey getEmptyKey() {
-    return OverrideSignatureKey(DenseMapInfo<GenericSignature>::getEmptyKey(),
-                                DenseMapInfo<NominalTypeDecl *>::getEmptyKey(),
-                                DenseMapInfo<NominalTypeDecl *>::getEmptyKey(),
-                                DenseMapInfo<GenericParamList *>::getEmptyKey());
-  }
-
-  static inline OverrideSignatureKey getTombstoneKey() {
-    return OverrideSignatureKey(
-        DenseMapInfo<GenericSignature>::getTombstoneKey(),
-        DenseMapInfo<NominalTypeDecl *>::getTombstoneKey(),
-        DenseMapInfo<NominalTypeDecl *>::getTombstoneKey(),
-        DenseMapInfo<GenericParamList *>::getTombstoneKey());
   }
 
   static unsigned getHashValue(const OverrideSignatureKey &Val) {
@@ -283,6 +275,8 @@ struct ASTContext::Implementation {
   /// DenseMap.
   llvm::MapVector<Identifier, ModuleDecl *> LoadedModules;
 
+  llvm::SmallSetVector<CanType, 4> RecoveredHiddenTypes;
+
   /// The map from a module's name to a vector of modules that share that name.
   /// The name can be either the module's real name of the module's ABI name.
   llvm::DenseMap<Identifier, llvm::SmallVector<ModuleDecl *, 1>> NameToModules;
@@ -320,6 +314,10 @@ struct ASTContext::Implementation {
   DECL_CLASS *NAME##Decl = nullptr;
 #include "swift/AST/KnownSDKTypes.def"
 
+  /// The declaration of the CGFloat struct, which is not vended by a fixed
+  /// module and so cannot live in KnownSDKTypes.def.
+  StructDecl *CGFloatDecl = nullptr;
+
   /// The declaration of '+' function for two RangeReplaceableCollection.
   FuncDecl *PlusFunctionOnRangeReplaceableCollection = nullptr;
 
@@ -332,8 +330,14 @@ struct ASTContext::Implementation {
   /// The declaration of 'AsyncSequence.makeAsyncIterator()'.
   FuncDecl *MakeAsyncIterator = nullptr;
 
+  /// The declaration of 'Iterable.makeBorrowingIterator()'.
+  FuncDecl *MakeBorrowingIterator = nullptr;
+
   /// The declaration of 'IteratorProtocol.next()'.
   FuncDecl *IteratorNext = nullptr;
+
+  /// The declaration of 'IteratorProtocol.nextSpan(maxCount:)'.
+  FuncDecl *BorrowingIteratorNextSpan = nullptr;
 
   /// The declaration of 'AsyncIteratorProtocol.next()'.
   FuncDecl *AsyncIteratorNext = nullptr;
@@ -353,7 +357,7 @@ struct ASTContext::Implementation {
 
   /// The declaration of Optional<T>.TangentVector.value
   VarDecl *OptionalTanValueDecl = nullptr;
-  
+
   /// The declaration of Swift.Void.
   TypeAliasDecl *VoidDecl = nullptr;
 
@@ -365,10 +369,10 @@ struct ASTContext::Implementation {
 
   /// The declaration of Swift.UnsafeMutablePointer<T>.memory.
   VarDecl *UnsafeMutablePointerMemoryDecl = nullptr;
-  
+
   /// The declaration of Swift.UnsafePointer<T>.memory.
   VarDecl *UnsafePointerMemoryDecl = nullptr;
-  
+
   /// The declaration of Swift.AutoreleasingUnsafeMutablePointer<T>.memory.
   VarDecl *AutoreleasingUnsafeMutablePointerMemoryDecl = nullptr;
 
@@ -385,10 +389,10 @@ struct ASTContext::Implementation {
   // Declare cached declarations for each of the known declarations.
 #define KNOWN_SDK_FUNC_DECL(Module, Name, Id) FuncDecl *Get##Name = nullptr;
 #include "swift/AST/KnownSDKDecls.def"
-  
+
   /// func <Int, Int) -> Bool
   FuncDecl *LessThanIntDecl = nullptr;
-  
+
   /// func ==(Int, Int) -> Bool
   FuncDecl *EqualIntDecl = nullptr;
 
@@ -408,6 +412,13 @@ struct ASTContext::Implementation {
   ///    -> Builtin.Int1
   FuncDecl *IsOSVersionAtLeastDecl = nullptr;
 
+  /// func _stdlib_isOSVersionAtLeast_AEIC(
+  ///   Builtin.Word,
+  ///   Builtin.Word,
+  ///   Builtin.word)
+  ///  -> Builtin.Int1
+  FuncDecl *IsOSVersionAtLeastAEICDecl = nullptr;
+
   /// func _stdlib_isVariantOSVersionAtLeast(
   ///   Builtin.Word,
   ///   Builtin.Word,
@@ -425,6 +436,13 @@ struct ASTContext::Implementation {
   ///  -> Builtin.Int1
   FuncDecl *IsOSVersionAtLeastOrVariantVersionAtLeastDecl = nullptr;
 
+  /// func _isSwiftRuntimeVersionAtLeast(
+  ///   Builtin.Word,
+  ///   Builtin.Word,
+  ///   Builtin.word)
+  ///  -> Builtin.Int1
+  FuncDecl *IsSwiftRuntimeVersionAtLeastDecl = nullptr;
+
   /// The set of known protocols, lazily populated as needed.
   ProtocolDecl *KnownProtocols[NumKnownProtocols] = { };
 
@@ -437,6 +455,9 @@ struct ASTContext::Implementation {
 
   /// Singleton used to cache the import graph.
   swift::namelookup::ImportCache TheImportCache;
+
+  /// The module loader used to load explicit Swift modules.
+  SerializedModuleLoaderBase *TheExplicitSwiftModuleLoader = nullptr;
 
   /// The module loader used to load Clang modules.
   ClangModuleLoader *TheClangModuleLoader = nullptr;
@@ -464,6 +485,12 @@ struct ASTContext::Implementation {
   /// been delayed until the conformance is fully checked.
   llvm::DenseMap<NormalProtocolConformance *, ::DelayedConformanceDiags>
     DelayedConformanceDiags;
+
+  /// Modules that were never loaded while deserializing a conformance's
+  /// witnesses, keyed by the conforming nominal type. Used to add an
+  /// "add 'import <module>'" note to the later requirement-failure diagnostic.
+  llvm::DenseMap<const NominalTypeDecl *, llvm::SmallSetVector<Identifier, 2>>
+    UnloadedModulesForConformingType;
 
   /// Stores information about lazy deserialization of various declarations.
   llvm::DenseMap<const Decl *, LazyContextData *> LazyContexts;
@@ -507,13 +534,15 @@ struct ASTContext::Implementation {
   /// Mapping from property declarations to the backing variable types.
   llvm::DenseMap<const VarDecl *, Type> PropertyWrapperBackingVarTypes;
 
-  /// A mapping from the backing storage of a property that has a wrapper
-  /// to the original property with the wrapper.
-  llvm::DenseMap<const VarDecl *, VarDecl *> OriginalWrappedProperties;
+  /// A mapping from the backing storage of a property that has a wrapper or
+  /// is `lazy` to the original property.
+  llvm::DenseMap<const VarDecl *, VarDecl *> OriginalVarsForBackingStorage;
 
   /// The builtin initializer witness for a literal. Used when building
   /// LiteralExprs in fully-checked AST.
-  llvm::DenseMap<const NominalTypeDecl *, ConcreteDeclRef> BuiltinInitWitness;
+  llvm::DenseMap<std::pair<const NominalTypeDecl *, KnownProtocolKind>,
+                 ConcreteDeclRef>
+      BuiltinInitWitness;
 
   /// Mapping from the function decl to its original body's source range. This
   /// is populated if the body is reparsed from other source buffers.
@@ -526,6 +555,15 @@ struct ASTContext::Implementation {
   /// Local and closure discriminators per context.
   llvm::DenseMap<const DeclContext *, unsigned> NextDiscriminator;
 
+  uint64_t NextGenericEnvironmentID = 0;
+
+  /// Cached generic signatures for generic builtin types.
+  static const unsigned NumBuiltinGenericTypes
+    = unsigned(TypeKind::Last_BuiltinGenericType)
+        - unsigned(TypeKind::First_BuiltinGenericType) + 1;
+  std::array<GenericSignature, NumBuiltinGenericTypes>
+  BuiltinGenericTypeSignatures = {};
+
   /// Structure that captures data that is segregated into different
   /// arenas.
   struct Arena {
@@ -534,7 +572,7 @@ struct ASTContext::Implementation {
                MetatypeRepresentation::Last_MetatypeRepresentation) + 1,
                "Use std::pair for MetatypeTypes and ExistentialMetatypeTypes.");
 
-    using OpenedExistentialKey = std::pair<SubstitutionMap, UUID>;
+    using OpenedExistentialKey = std::pair<SubstitutionMap, uint64_t>;
 
     llvm::DenseMap<Type, ErrorType *> ErrorTypesWithOriginal;
     llvm::FoldingSet<TypeAliasType> TypeAliasTypes;
@@ -558,15 +596,14 @@ struct ASTContext::Implementation {
     llvm::DenseMap<std::pair<Type, void*>, DependentMemberType *>
       DependentMemberTypes;
     llvm::FoldingSet<ErrorUnionType> ErrorUnionTypes;
-    llvm::DenseMap<void *, PlaceholderType *> PlaceholderTypes;
+    llvm::DenseMap<Type, HoleType *> HoleTypes;
     llvm::DenseMap<Type, DynamicSelfType *> DynamicSelfTypes;
-    llvm::DenseMap<std::pair<EnumDecl*, Type>, EnumType*> EnumTypes;
-    llvm::DenseMap<std::pair<StructDecl*, Type>, StructType*> StructTypes;
-    llvm::DenseMap<std::pair<ClassDecl*, Type>, ClassType*> ClassTypes;
     llvm::DenseMap<std::pair<ProtocolDecl*, Type>, ProtocolType*> ProtocolTypes;
     llvm::DenseMap<Type, ExistentialType *> ExistentialTypes;
     llvm::FoldingSet<UnboundGenericType> UnboundGenericTypes;
-    llvm::FoldingSet<BoundGenericType> BoundGenericTypes;
+    llvm::FoldingSet<NominalType> NominalTypes;
+    llvm::FoldingSet<BuiltinFixedArrayType> BuiltinFixedArrayTypes;
+    llvm::FoldingSet<BuiltinBorrowType> BuiltinBorrowTypes;
     llvm::FoldingSet<ProtocolCompositionType> ProtocolCompositionTypes;
     llvm::FoldingSet<ParameterizedProtocolType> ParameterizedProtocolTypes;
     llvm::FoldingSet<LayoutConstraintInfo> LayoutConstraints;
@@ -629,12 +666,14 @@ struct ASTContext::Implementation {
   llvm::DenseMap<CanType, SILMoveOnlyWrappedType *> SILMoveOnlyWrappedTypes;
   llvm::FoldingSet<SILBoxType> SILBoxTypes;
   llvm::FoldingSet<IntegerType> IntegerTypes;
+  llvm::FoldingSet<HiddenType> HiddenTypes;
+  llvm::DenseMap<PlaceholderTypeRepr *, PlaceholderType *> PlaceholderTypes;
   llvm::DenseMap<BuiltinIntegerWidth, BuiltinIntegerType*> BuiltinIntegerTypes;
   llvm::DenseMap<unsigned, BuiltinUnboundGenericType*> BuiltinUnboundGenericTypes;
   llvm::FoldingSet<BuiltinVectorType> BuiltinVectorTypes;
-  llvm::FoldingSet<BuiltinFixedArrayType> BuiltinFixedArrayTypes;
   llvm::FoldingSet<DeclName::CompoundDeclName> CompoundNames;
-  llvm::DenseMap<UUID, GenericEnvironment *> OpenedElementEnvironments;
+  llvm::FoldingSet<DeclNameRef::SelectiveDeclNameRef> SelectiveNameRefs;
+  llvm::DenseMap<uint64_t, GenericEnvironment *> OpenedElementEnvironments;
   llvm::FoldingSet<IndexSubset> IndexSubsets;
   llvm::FoldingSet<AutoDiffDerivativeFunctionIdentifier>
       AutoDiffDerivativeFunctionIdentifiers;
@@ -648,6 +687,10 @@ struct ASTContext::Implementation {
 
   /// The set of unique custom availability domains.
   llvm::FoldingSet<CustomAvailabilityDomain> CustomAvailabilityDomains;
+
+  /// The most specific platform AvailabilityDomain that corresponds to the
+  /// compilation's `-target`.
+  std::optional<AvailabilityDomain> TargetAvailabilityDomain;
 
   /// A cache of information about whether particular nominal types
   /// are representable in a foreign language.
@@ -665,10 +708,10 @@ struct ASTContext::Implementation {
   /// Temporary arena used for a constraint solver.
   struct ConstraintSolverArena : public Arena {
     /// The allocator used for all allocations within this arena.
-    llvm::BumpPtrAllocator &Allocator;
+    ConstraintSolverAllocator &Allocator;
 
-    ConstraintSolverArena(llvm::BumpPtrAllocator &allocator)
-      : Allocator(allocator) { }
+    ConstraintSolverArena(ConstraintSolverAllocator &allocator)
+        : Allocator(allocator) {}
 
     ConstraintSolverArena(const ConstraintSolverArena &) = delete;
     ConstraintSolverArena(ConstraintSolverArena &&) = delete;
@@ -690,7 +733,7 @@ struct ASTContext::Implementation {
     }
     llvm_unreachable("bad AllocationArena");
   }
-  
+
   llvm::FoldingSet<SILLayout> SILLayouts;
 
   llvm::DenseMap<OverrideSignatureKey, GenericSignature> overrideSigCache;
@@ -716,6 +759,11 @@ struct ASTContext::Implementation {
 
   std::array<ProtocolDecl *, NumInvertibleProtocols> InvertibleProtocolDecls = {};
 
+  /// Builtin derived-conformance macro decls cache
+  std::array<MacroDecl *,
+             static_cast<size_t>(BuiltinDerivedConformanceMacroKind::NumKinds)>
+      BuiltinDerivedConformanceMacroDecls = {};
+
   void dump(llvm::raw_ostream &out) const;
 };
 
@@ -730,10 +778,9 @@ ASTContext::Implementation::~Implementation() {
     cleanup();
 }
 
-ConstraintCheckerArenaRAII::
-ConstraintCheckerArenaRAII(ASTContext &self, llvm::BumpPtrAllocator &allocator)
-  : Self(self), Data(self.getImpl().CurrentConstraintSolverArena.release())
-{
+ConstraintCheckerArenaRAII::ConstraintCheckerArenaRAII(
+    ASTContext &self, ConstraintSolverAllocator &allocator)
+    : Self(self), Data(self.getImpl().CurrentConstraintSolverArena.release()) {
   Self.getImpl().CurrentConstraintSolverArena.reset(
     new ASTContext::Implementation::ConstraintSolverArena(allocator));
 }
@@ -808,37 +855,41 @@ ASTContext::ASTContext(
       StdlibModuleName(getIdentifier(STDLIB_NAME)),
       SwiftShimsModuleName(getIdentifier(SWIFT_SHIMS_NAME)),
       blockListConfig(SourceMgr),
-      TheErrorType(new(*this, AllocationArena::Permanent) ErrorType(
-          *this, Type(), RecursiveTypeProperties::HasError)),
-      TheUnresolvedType(new(*this, AllocationArena::Permanent)
-                            UnresolvedType(*this)),
+      TheErrorType(new (*this, AllocationArena::Permanent)
+                       ErrorType(*this, Type())),
       TheEmptyTupleType(TupleType::get(ArrayRef<TupleTypeElt>(), *this)),
       TheEmptyPackType(PackType::get(*this, {})),
       TheAnyType(ProtocolCompositionType::theAnyType(*this)),
       TheUnconstrainedAnyType(
           ProtocolCompositionType::theUnconstrainedAnyType(*this)),
-      TheSelfType(CanGenericTypeParamType(
-          GenericTypeParamType::getType(0, 0, *this))),
+      TheSelfType(
+          CanGenericTypeParamType(GenericTypeParamType::getType(0, 0, *this))),
 #define SINGLETON_TYPE(SHORT_ID, ID) \
     The##SHORT_ID##Type(new (*this, AllocationArena::Permanent) \
                           ID##Type(*this)),
 #include "swift/AST/TypeNodes.def"
-      TheIEEE32Type(new(*this, AllocationArena::Permanent)
+      TheIEEE32Type(new (*this, AllocationArena::Permanent)
                         BuiltinFloatType(BuiltinFloatType::IEEE32, *this)),
-      TheIEEE64Type(new(*this, AllocationArena::Permanent)
+      TheIEEE64Type(new (*this, AllocationArena::Permanent)
                         BuiltinFloatType(BuiltinFloatType::IEEE64, *this)),
-      TheIEEE16Type(new(*this, AllocationArena::Permanent)
+      TheIEEE16Type(new (*this, AllocationArena::Permanent)
                         BuiltinFloatType(BuiltinFloatType::IEEE16, *this)),
-      TheIEEE80Type(new(*this, AllocationArena::Permanent)
+      TheIEEE80Type(new (*this, AllocationArena::Permanent)
                         BuiltinFloatType(BuiltinFloatType::IEEE80, *this)),
-      TheIEEE128Type(new(*this, AllocationArena::Permanent)
+      TheIEEE128Type(new (*this, AllocationArena::Permanent)
                          BuiltinFloatType(BuiltinFloatType::IEEE128, *this)),
-      ThePPC128Type(new(*this, AllocationArena::Permanent)
+      ThePPC128Type(new (*this, AllocationArena::Permanent)
                         BuiltinFloatType(BuiltinFloatType::PPC128, *this)) {
 
   // Initialize all of the known identifiers.
 #define IDENTIFIER_WITH_NAME(Name, IdStr) Id_##Name = getIdentifier(IdStr);
 #include "swift/AST/KnownIdentifiers.def"
+
+  Identifier stdlibOverlayNames[] = {
+    Id_Concurrency,
+    Id_StringProcessing
+  };
+  StdlibOverlayNames = AllocateCopy(stdlibOverlayNames);
 
   // Record the initial set of search paths.
   for (const auto &path : SearchPathOpts.getImportSearchPaths())
@@ -865,7 +916,7 @@ ASTContext::ASTContext(
 
 void ASTContext::Implementation::dump(llvm::raw_ostream &os) const {
   os << "-------------------------------------------------\n";
-  os << "Arena\t0\t" << Allocator.getBytesAllocated() << "\n";
+  os << "Arena\t0\t" << Allocator.getTotalMemory() << "\n";
   Permanent.dump(os);
 
 #define SIZE(Name) os << #Name << "\t" << Name.size() << "\t0\n"
@@ -874,6 +925,7 @@ void ASTContext::Implementation::dump(llvm::raw_ostream &os) const {
                                 << llvm::capacity_in_bytes(Name) << "\n"
 
   SIZE(LoadedModules);
+  SIZE(RecoveredHiddenTypes);
   SIZE(NameToModules);
   SIZE(IdentifierTable);
   SIZE(Cleanups);
@@ -883,6 +935,7 @@ void ASTContext::Implementation::dump(llvm::raw_ostream &os) const {
   SIZE_AND_BYTES(ForeignAsyncConventions);
   SIZE_AND_BYTES(AssociativityCache);
   SIZE_AND_BYTES(DelayedConformanceDiags);
+  SIZE_AND_BYTES(UnloadedModulesForConformingType);
   SIZE_AND_BYTES(LazyContexts);
   SIZE_AND_BYTES(ElementSignatures);
   SIZE_AND_BYTES(Overrides);
@@ -891,7 +944,7 @@ void ASTContext::Implementation::dump(llvm::raw_ostream &os) const {
   SIZE_AND_BYTES(DefaultAssociatedConformanceWitnesses);
   SIZE_AND_BYTES(DefaultTypeRequestCaches);
   SIZE_AND_BYTES(PropertyWrapperBackingVarTypes);
-  SIZE_AND_BYTES(OriginalWrappedProperties);
+  SIZE_AND_BYTES(OriginalVarsForBackingStorage);
   SIZE_AND_BYTES(BuiltinInitWitness);
   SIZE_AND_BYTES(OriginalBodySourceRanges);
   SIZE_AND_BYTES(NextMacroDiscriminator);
@@ -900,6 +953,7 @@ void ASTContext::Implementation::dump(llvm::raw_ostream &os) const {
   SIZE_AND_BYTES(SILBlockStorageTypes);
   SIZE_AND_BYTES(SILMoveOnlyWrappedTypes);
   SIZE_AND_BYTES(BuiltinIntegerTypes);
+  SIZE_AND_BYTES(PlaceholderTypes);
   SIZE_AND_BYTES(OpenedElementEnvironments);
   SIZE(NormalConformances);
   SIZE(SelfConformances);
@@ -969,7 +1023,7 @@ void ASTContext::setStatsReporter(UnifiedStatsReporter *stats) {
   Stats = stats;
 
   stats->getFrontendCounters().NumASTBytesAllocated =
-      getAllocator().getBytesAllocated();
+      getAllocator().getTotalMemory();
 
   if (stats->fineGrainedTimers())
     evaluator.setStatsReporter(stats);
@@ -1068,9 +1122,6 @@ static FuncDecl *lookupRequirement(ProtocolDecl *proto,
       continue;
 
     if (auto func = dyn_cast<FuncDecl>(result)) {
-      if (func->getParameters()->size() != 0)
-        continue;
-
       return func;
     }
   }
@@ -1089,6 +1140,23 @@ FuncDecl *ASTContext::getSequenceMakeIterator() const {
 
   if (auto *func = lookupRequirement(proto, Id_makeIterator)) {
     getImpl().MakeIterator = func;
+    return func;
+  }
+
+  return nullptr;
+}
+
+FuncDecl *ASTContext::getIterableMakeBorrowingIterator() const {
+  if (getImpl().MakeBorrowingIterator) {
+    return getImpl().MakeBorrowingIterator;
+  }
+
+  auto proto = getProtocol(KnownProtocolKind::Iterable);
+  if (!proto)
+    return nullptr;
+
+  if (auto *func = lookupRequirement(proto, Id_makeBorrowingIterator)) {
+    getImpl().MakeBorrowingIterator = func;
     return func;
   }
 
@@ -1123,6 +1191,19 @@ FuncDecl *ASTContext::getIteratorNext() const {
 
   if (auto *func = lookupRequirement(proto, Id_next)) {
     getImpl().IteratorNext = func;
+    return func;
+  }
+
+  return nullptr;
+}
+
+FuncDecl *ASTContext::getBorrowingIteratorNextSpan() const {
+  auto proto = getProtocol(KnownProtocolKind::BorrowingIteratorProtocol);
+  if (!proto)
+    return nullptr;
+
+  if (auto *func = lookupRequirement(proto, Id_nextSpan)) {
+    getImpl().BorrowingIteratorNextSpan = func;
     return func;
   }
 
@@ -1355,7 +1436,7 @@ DECLTYPE *ASTContext::get##NAME##Decl() const { \
        * and the Clang module it imports. */ \
       SmallVector<ValueDecl *, 1> decls; \
       M->lookupQualified(M, DeclNameRef(getIdentifier(#NAME)), SourceLoc(), \
-                         NL_OnlyTypes, decls); \
+                         (NLFlags::OnlyTypes), decls); \
       if (decls.size() == 1 && isa<DECLTYPE>(decls[0])) { \
         auto decl = cast<DECLTYPE>(decls[0]); \
         if (isa<ProtocolDecl>(decl) \
@@ -1393,6 +1474,25 @@ ASTContext::synthesizeInvertibleProtocolDecl(InvertibleProtocolKind ip) const {
       Diags.diagnose(SourceLoc(), diag::serialization_load_failed, "Swift");
   }
 
+  auto identifier = getIdentifier(getProtocolName(getKnownProtocolKind(ip)));
+
+  // A stdlib that was built from source serializes the protocols that were
+  // synthesized into it. Use the deserialized protocol instead of synthesizing
+  // a duplicate, so that references to the protocol in the Builtin module
+  // (from modules built without the stdlib) and in the stdlib resolve to the
+  // same declaration.
+  if (stdlib) {
+    SmallVector<ValueDecl *, 1> results;
+    stdlib->lookupValue(identifier, NLKind::QualifiedLookup,
+                        ModuleLookupFlags::ExcludeMacroExpansions, results);
+    for (auto *result : results) {
+      if (auto *protocol = dyn_cast<ProtocolDecl>(result)) {
+        getImpl().InvertibleProtocolDecls[index] = protocol;
+        return protocol;
+      }
+    }
+  }
+
   FileUnit *file = nullptr;
   if (stdlib) {
     file = &stdlib->getFiles()[0]->getOrCreateSynthesizedFile();
@@ -1400,19 +1500,23 @@ ASTContext::synthesizeInvertibleProtocolDecl(InvertibleProtocolKind ip) const {
     file = &TheBuiltinModule->getMainFile(FileUnitKind::Builtin);
   }
 
-  // No need to form an inheritance clause; invertible protocols do not
-  // implicitly inherit from other invertible protocols.
-  auto identifier = getIdentifier(getProtocolName(getKnownProtocolKind(ip)));
-  ProtocolDecl *protocol = new (*this) ProtocolDecl(file,
-                                                  SourceLoc(), SourceLoc(),
-                                                  identifier,
-                                                  /*primaryAssocTypes=*/{},
-                                                  /*inherited=*/{},
-                                                  /*whereClause=*/nullptr);
+  ArrayRef<InheritedEntry> inherited;
+  if (ip == InvertibleProtocolKind::Copyable) {
+    auto *deinitable =
+        synthesizeInvertibleProtocolDecl(InvertibleProtocolKind::Deinitable);
+    InheritedEntry entry(
+        TypeLoc::withoutLoc(deinitable->getDeclaredInterfaceType()));
+    inherited = AllocateCopy(llvm::ArrayRef(entry));
+  }
+
+  ProtocolDecl *protocol =
+      new (*this) ProtocolDecl(file, SourceLoc(), SourceLoc(), identifier,
+                               /*primaryAssocTypes=*/{}, inherited,
+                               /*whereClause=*/nullptr);
   protocol->setImplicit(true);
 
   // @_marker
-  protocol->getAttrs().add(new (*this) MarkerAttr(/*implicit=*/true));
+  protocol->addAttribute(new (*this) MarkerAttr(/*implicit=*/true));
 
   // public
   protocol->setAccess(AccessLevel::Public);
@@ -1425,6 +1529,109 @@ ASTContext::synthesizeInvertibleProtocolDecl(InvertibleProtocolKind ip) const {
 
   getImpl().InvertibleProtocolDecls[index] = protocol;
   return protocol;
+}
+
+MacroDecl *ASTContext::getBuiltinDerivedConformanceMacroDecl(
+    BuiltinDerivedConformanceMacroKind kind) const {
+  auto &ctx = const_cast<ASTContext &>(*this);
+  unsigned index = static_cast<unsigned>(kind);
+  if (auto *macro = getImpl().BuiltinDerivedConformanceMacroDecls[index])
+    return macro;
+
+  FileUnit &file = TheBuiltinModule->getMainFile(FileUnitKind::Builtin);
+
+  auto param = [&](StringRef label, StringRef name, Type type) {
+    Identifier argumentName =
+        label.empty() ? Identifier() : getIdentifier(label);
+    return ParamDecl::createImplicit(ctx, argumentName, getIdentifier(name),
+                                     type, &file);
+  };
+  auto stringParam = [&](StringRef label, StringRef name) {
+    return param(label, name, getStringType());
+  };
+  auto boolParam = [&](StringRef label, StringRef name) {
+    return param(label, name, getBoolType());
+  };
+
+  auto makeMacro = [&](StringRef name, StringRef externalMacroTypeName,
+                       ArrayRef<ParamDecl *> params,
+                       MacroIntroducedDeclName introducedNames) {
+    auto *paramList = ParameterList::create(ctx, params);
+    SmallVector<Identifier, 3> argumentNames;
+    for (auto *param : params)
+      argumentNames.push_back(param->getArgumentName());
+    auto macroName = DeclName(ctx, getIdentifier(name), argumentNames);
+
+    auto *macro = new (ctx) MacroDecl(
+        /*macroLoc=*/SourceLoc(), macroName, /*nameLoc=*/SourceLoc(),
+        /*genericParams=*/nullptr, paramList, /*arrowLoc=*/SourceLoc(),
+        /*resultType=*/nullptr, /*definition=*/nullptr, &file);
+    macro->setImplicit();
+    macro->setAccess(AccessLevel::Public);
+
+    auto *roleAttr = MacroRoleAttr::create(
+        ctx, SourceLoc(), SourceRange(), MacroSyntax::Freestanding, SourceLoc(),
+        MacroRole::Declaration, {introducedNames},
+        /*conformances=*/{}, SourceLoc(), /*implicit=*/true);
+    macro->getAttrs().add(roleAttr);
+
+    macro->setDefinition(MacroDefinition::forExternal(
+        getIdentifier("SwiftMacros"), getIdentifier(externalMacroTypeName)));
+    return macro;
+  };
+
+  MacroDecl *macro = nullptr;
+  switch (kind) {
+  case BuiltinDerivedConformanceMacroKind::DeriveEquatable:
+    macro = makeMacro(
+        "_deriveEquatable", "DeriveEquatableMacro",
+        {stringParam("", "infos"), boolParam("isResilient", "isResilient")},
+        MacroIntroducedDeclName::getArbitrary());
+    break;
+  case BuiltinDerivedConformanceMacroKind::DeriveHashable:
+    macro = makeMacro("_deriveHashable", "DeriveHashableMacro",
+                      {stringParam("", "infos")},
+                      MacroIntroducedDeclName::getArbitrary());
+    break;
+  case BuiltinDerivedConformanceMacroKind::DeriveError:
+    macro = makeMacro("_deriveError", "DeriveErrorMacro",
+                      {stringParam("", "infos")},
+                      MacroIntroducedDeclName::getNamed(
+                          DeclName(getIdentifier("_nsErrorDomain"))));
+    break;
+  case BuiltinDerivedConformanceMacroKind::DeriveComparable:
+    macro = makeMacro("_deriveComparable", "DeriveComparableMacro",
+                      {stringParam("", "infos"),
+                       boolParam("isResilient", "isResilient"),
+                       boolParam("isNoncopyable", "isNoncopyable")},
+                      MacroIntroducedDeclName::getArbitrary());
+    break;
+  case BuiltinDerivedConformanceMacroKind::DeriveCaseIterable:
+    macro = makeMacro("_deriveCaseIterable", "DeriveCaseIterableMacro",
+                      {stringParam("", "infos")},
+                      MacroIntroducedDeclName::getArbitrary());
+    break;
+  case BuiltinDerivedConformanceMacroKind::DeriveEncodable:
+    macro = makeMacro("_deriveEncodable", "DeriveEncodableMacro",
+                      {stringParam("", "infos")},
+                      MacroIntroducedDeclName::getArbitrary());
+    break;
+  case BuiltinDerivedConformanceMacroKind::DeriveDecodable:
+    macro = makeMacro("_deriveDecodable", "DeriveDecodableMacro",
+                      {stringParam("", "infos")},
+                      MacroIntroducedDeclName::getArbitrary());
+    break;
+  case BuiltinDerivedConformanceMacroKind::DeriveRawRepresentable:
+    macro = makeMacro("_deriveRawRepresentable", "DeriveRawRepresentableMacro",
+                      {stringParam("", "infos"), stringParam("", "witness")},
+                      MacroIntroducedDeclName::getArbitrary());
+    break;
+  case BuiltinDerivedConformanceMacroKind::NumKinds:
+    llvm_unreachable("not a real kind");
+  }
+
+  getImpl().BuiltinDerivedConformanceMacroDecls[index] = macro;
+  return macro;
 }
 
 ProtocolDecl *ASTContext::getProtocol(KnownProtocolKind kind) const {
@@ -1459,9 +1666,11 @@ ProtocolDecl *ASTContext::getProtocol(KnownProtocolKind kind) const {
   case KnownProtocolKind::TaskExecutor:
   case KnownProtocolKind::SerialExecutor:
   case KnownProtocolKind::ExecutorFactory:
+  case KnownProtocolKind::Clock:
     M = getLoadedModule(Id_Concurrency);
     break;
   case KnownProtocolKind::DistributedActor:
+  case KnownProtocolKind::DistributedActorStub:
   case KnownProtocolKind::DistributedActorSystem:
   case KnownProtocolKind::DistributedTargetInvocationEncoder:
   case KnownProtocolKind::DistributedTargetInvocationDecoder:
@@ -1477,6 +1686,7 @@ ProtocolDecl *ASTContext::getProtocol(KnownProtocolKind kind) const {
   case KnownProtocolKind::CxxMutableRandomAccessCollection:
   case KnownProtocolKind::CxxSet:
   case KnownProtocolKind::CxxSequence:
+  case KnownProtocolKind::CxxIterable:
   case KnownProtocolKind::CxxUniqueSet:
   case KnownProtocolKind::CxxVector:
   case KnownProtocolKind::CxxSpan:
@@ -1491,6 +1701,7 @@ ProtocolDecl *ASTContext::getProtocol(KnownProtocolKind kind) const {
     break;
   case KnownProtocolKind::Copyable:
   case KnownProtocolKind::Escapable:
+  case KnownProtocolKind::Deinitable:
     // If there's no stdlib, do qualified lookup in the Builtin module,
     // which will trigger the correct synthesis of the protocols in that module.
     M = getStdlibModule();
@@ -1498,6 +1709,15 @@ ProtocolDecl *ASTContext::getProtocol(KnownProtocolKind kind) const {
       NameLookupKind = NLKind::QualifiedLookup;
       M = TheBuiltinModule;
     }
+    break;
+  case KnownProtocolKind::IUnknown:
+  case KnownProtocolKind::ISwiftObject:
+  case KnownProtocolKind::COMInterface:
+  case KnownProtocolKind::COMActivatable:
+  case KnownProtocolKind::COMAggregatable:
+    M = getLoadedModule(Id_COM);
+    if (!M)
+      M = MainModule;
     break;
   default:
     M = getStdlibModule();
@@ -1662,11 +1882,12 @@ ASTContext::getStringBuiltinInitDecl(NominalTypeDecl *stringDecl) const {
   return getBuiltinInitDecl(stringDecl, builtinProtocolKind, fn);
 }
 
-ConcreteDeclRef
-ASTContext::getBuiltinInitDecl(NominalTypeDecl *decl,
-                               KnownProtocolKind builtinProtocolKind,
-               llvm::function_ref<DeclName (ASTContext &ctx)> initName) const {
-  auto &witness = getImpl().BuiltinInitWitness[decl];
+ConcreteDeclRef ASTContext::getBuiltinInitDecl(
+    NominalTypeDecl *decl, KnownProtocolKind builtinProtocolKind,
+    llvm::function_ref<DeclName(ASTContext &ctx)> initName) const {
+  // Note the initializer name is expected to be unique for each protocol kind
+  // so we don't need it to be part of the key.
+  auto &witness = getImpl().BuiltinInitWitness[{decl, builtinProtocolKind}];
   if (witness)
     return witness;
 
@@ -1674,7 +1895,6 @@ ASTContext::getBuiltinInitDecl(NominalTypeDecl *decl,
   auto builtinProtocol = getProtocol(builtinProtocolKind);
   auto builtinConformance = lookupConformance(type, builtinProtocol);
   if (builtinConformance.isInvalid()) {
-    assert(false && "Missing required conformance");
     witness = ConcreteDeclRef();
     return witness;
   }
@@ -1682,7 +1902,6 @@ ASTContext::getBuiltinInitDecl(NominalTypeDecl *decl,
   auto *ctx = const_cast<ASTContext *>(this);
   witness = builtinConformance.getWitnessByName(initName(*ctx));
   if (!witness) {
-    assert(false && "Missing required witness");
     witness = ConcreteDeclRef();
     return witness;
   }
@@ -1697,12 +1916,98 @@ ConcreteDeclRef ASTContext::getRegexInitDecl(Type regexType) const {
                 {Id_regexString, Id_version});
   SmallVector<ValueDecl *, 1> results;
   spModule->lookupQualified(getRegexType(), DeclNameRef(name),
-                            SourceLoc(), NL_IncludeUsableFromInline,
+                            SourceLoc(), NLFlags::IncludeUsableFromInline,
                             results);
   assert(results.size() == 1);
   auto *foundDecl = cast<ConstructorDecl>(results[0]);
   auto subs = regexType->getMemberSubstitutionMap(foundDecl);
   return ConcreteDeclRef(foundDecl, subs);
+}
+
+StructDecl *ASTContext::getCGFloatDecl() const {
+  if (getImpl().CGFloatDecl)
+    return getImpl().CGFloatDecl;
+
+  // CGFloat is declared by the CoreFoundation overlay on Darwin, and by
+  // Foundation on other platforms. Keep this list in sync with
+  // TypeBase::isCGFloat().
+  const Identifier moduleNames[] = {Id_CoreFoundation, Id_Foundation,
+                                    Id_CoreGraphics};
+
+  for (auto moduleName : moduleNames) {
+    ModuleDecl *M = getLoadedModule(moduleName);
+    if (!M)
+      continue;
+
+    // Note: lookupQualified() will search both the Swift overlay and the
+    // Clang module it imports. On platforms where CGFloat is a C typedef
+    // rather than a Swift struct, we skip the result and try the next
+    // module.
+    SmallVector<ValueDecl *, 2> decls;
+    M->lookupQualified(M, DeclNameRef(Id_CGFloat), SourceLoc(),
+                       NLFlags::OnlyTypes, decls);
+
+    for (auto *found : decls) {
+      auto *decl = dyn_cast<StructDecl>(found);
+      if (!decl || !decl->getDeclContext()->isModuleScopeContext())
+        continue;
+
+      getImpl().CGFloatDecl = decl;
+      return decl;
+    }
+  }
+
+  return nullptr;
+}
+
+Type ASTContext::getCGFloatType() const {
+  auto *decl = getCGFloatDecl();
+  if (!decl)
+    return Type();
+
+  return decl->getDeclaredInterfaceType();
+}
+
+static ConcreteDeclRef getCGFloatOrDoubleInitDecl(
+    ASTContext &ctx, Type fromType, Type toType) {
+  if (!toType || !fromType)
+    return ConcreteDeclRef();
+
+  // OK: Implicit conversion, no module selector to drop here.
+  DeclNameRef initRef(ctx, /*module selector=*/Identifier(),
+                      DeclBaseName::createConstructor(), { Identifier() });
+
+  auto *toDecl = toType->getAnyNominal();
+  SmallVector<ValueDecl *, 2> candidates;
+
+  // Using the nominal type as the declaration context bypasses access
+  // control. But there is only going to be one overload that exactly
+  // with no label and the right argument type.
+  toDecl->lookupQualified(toDecl, initRef, SourceLoc(),
+                          NLFlags::QualifiedDefault, candidates);
+
+  for (auto *candidate : candidates) {
+    auto *ctor = cast<ConstructorDecl>(candidate);
+    auto fnType = ctor->getMethodInterfaceType()->castTo<FunctionType>();
+    if (fnType->getNumParams() == 1 &&
+        fnType->getParams()[0] ==
+            AnyFunctionType::Param::bodyAccess(fromType) &&
+        fnType->getResult()->isEqual(toType)) {
+      return ConcreteDeclRef(ctor);
+    }
+  }
+
+  return ConcreteDeclRef();
+}
+
+ConcreteDeclRef ASTContext::getCGFloatInitDecl() const {
+  return getCGFloatOrDoubleInitDecl(const_cast<ASTContext &>(*this),
+                                    getDoubleType(), getCGFloatType());
+}
+
+ConcreteDeclRef ASTContext::getDoubleInitDecl() const {
+  return getCGFloatOrDoubleInitDecl(const_cast<ASTContext &>(*this),
+                                    getCGFloatType(), getDoubleType());
 }
 
 static
@@ -1883,37 +2188,58 @@ ConstructorDecl *ASTContext::getMakeUTF8StringDecl() const {
   return nullptr;
 }
 
-FuncDecl *ASTContext::getIsOSVersionAtLeastDecl() const {
-  if (getImpl().IsOSVersionAtLeastDecl)
-    return getImpl().IsOSVersionAtLeastDecl;
-
-  // Look for the function.
-  auto decl =
-      findLibraryIntrinsic(*this, "_stdlib_isOSVersionAtLeast");
-  if (!decl)
-    return nullptr;
-
+/// Returns true if `decl` has the signature that the OS version query
+/// functions which take a single version share:
+/// `(Builtin.Word, Builtin.Word, Builtin.Word) -> Builtin.Int1`.
+static bool hasOSVersionQuerySignature(FuncDecl *decl) {
   auto *fnType = getIntrinsicCandidateType(decl, /*allowTypeMembers=*/false);
   if (!fnType)
-    return nullptr;
+    return false;
 
   // Input must be (Builtin.Word, Builtin.Word, Builtin.Word)
   auto intrinsicsParams = fnType->getParams();
   if (intrinsicsParams.size() != 3)
-    return nullptr;
+    return false;
 
   if (llvm::any_of(intrinsicsParams, [](AnyFunctionType::Param param) {
     return (param.isVariadic() || param.isInOut() ||
             !isBuiltinWordType(param.getPlainType()));
   })) {
-    return nullptr;
+    return false;
   }
 
   // Output must be Builtin.Int1
-  if (!isBuiltinInt1Type(fnType->getResult()))
+  return isBuiltinInt1Type(fnType->getResult());
+}
+
+FuncDecl *ASTContext::getIsOSVersionAtLeastDecl() const {
+  if (getImpl().IsOSVersionAtLeastDecl)
+    return getImpl().IsOSVersionAtLeastDecl;
+
+  // Look for the function.
+  auto decl = findLibraryIntrinsic(*this, "_stdlib_isOSVersionAtLeast");
+  if (!decl)
+    return nullptr;
+
+  if (!hasOSVersionQuerySignature(decl))
     return nullptr;
 
   getImpl().IsOSVersionAtLeastDecl = decl;
+  return decl;
+}
+
+FuncDecl *ASTContext::getIsOSVersionAtLeastAEICDecl() const {
+  if (getImpl().IsOSVersionAtLeastAEICDecl)
+    return getImpl().IsOSVersionAtLeastAEICDecl;
+
+  auto decl = findLibraryIntrinsic(*this, "_stdlib_isOSVersionAtLeast_AEIC");
+  if (!decl)
+    return nullptr;
+
+  if (!hasOSVersionQuerySignature(decl))
+    return nullptr;
+
+  getImpl().IsOSVersionAtLeastAEICDecl = decl;
   return decl;
 }
 
@@ -1930,7 +2256,7 @@ FuncDecl *ASTContext::getIsVariantOSVersionAtLeastDecl() const {
 }
 
 FuncDecl *ASTContext::getIsOSVersionAtLeastOrVariantVersionAtLeast() const {
-if (getImpl().IsOSVersionAtLeastOrVariantVersionAtLeastDecl)
+  if (getImpl().IsOSVersionAtLeastOrVariantVersionAtLeastDecl)
     return getImpl().IsOSVersionAtLeastOrVariantVersionAtLeastDecl;
 
   auto decl = findLibraryIntrinsic(*this,
@@ -1939,6 +2265,18 @@ if (getImpl().IsOSVersionAtLeastOrVariantVersionAtLeastDecl)
     return nullptr;
 
   getImpl().IsOSVersionAtLeastOrVariantVersionAtLeastDecl = decl;
+  return decl;
+}
+
+FuncDecl *ASTContext::getIsSwiftRuntimeVersionAtLeast() const {
+  if (getImpl().IsSwiftRuntimeVersionAtLeastDecl)
+    return getImpl().IsSwiftRuntimeVersionAtLeastDecl;
+
+  auto decl = findLibraryIntrinsic(*this, "_isSwiftRuntimeVersionAtLeast");
+  if (!decl)
+    return nullptr;
+
+  getImpl().IsSwiftRuntimeVersionAtLeastDecl = decl;
   return decl;
 }
 
@@ -2136,14 +2474,54 @@ void ASTContext::addSearchPath(StringRef searchPath, bool isFramework,
     clangLoader->addSearchPath(searchPath, isFramework, isSystem);
 }
 
+ExplicitSwiftModuleMap *ASTContext::getExplicitSwiftModuleMap() {
+  if (getImpl().TheExplicitSwiftModuleLoader)
+    return getImpl().TheExplicitSwiftModuleLoader->getExplicitSwiftModuleMap();
+  return nullptr;
+}
+ExplicitClangModuleMap *ASTContext::getExplicitClangModuleMap() {
+  if (getImpl().TheExplicitSwiftModuleLoader)
+    return getImpl().TheExplicitSwiftModuleLoader->getExplicitClangModuleMap();
+  return nullptr;
+}
+
+std::optional<LibraryLevel>
+ASTContext::getExplicitModuleLibraryLevel(StringRef moduleName, bool isClang) {
+  auto getLevelStr = [&](auto *map) -> const std::optional<std::string> * {
+    if (!map)
+      return nullptr;
+    auto it = map->find(moduleName);
+    if (it == map->end())
+      return nullptr;
+    return &it->getValue().libraryLevel;
+  };
+
+  const std::optional<std::string> *levelStr =
+      isClang ? getLevelStr(getExplicitClangModuleMap())
+              : getLevelStr(getExplicitSwiftModuleMap());
+
+  if (!levelStr || !*levelStr)
+    return std::nullopt;
+
+  return llvm::StringSwitch<LibraryLevel>(**levelStr)
+      .Case("api", LibraryLevel::API)
+      .Case("spi", LibraryLevel::SPI)
+      .Case("ipi", LibraryLevel::IPI)
+      .Default(LibraryLevel::Other);
+}
+
 void ASTContext::addModuleLoader(std::unique_ptr<ModuleLoader> loader,
-                                 bool IsClang, bool IsDwarf, bool IsInterface) {
+                                 bool IsClang, bool IsDwarf, bool IsInterface,
+                                 bool IsExplicit) {
   if (IsClang && !IsDwarf && !getImpl().TheClangModuleLoader)
     getImpl().TheClangModuleLoader =
         static_cast<ClangModuleLoader *>(loader.get());
   if (IsClang && IsDwarf && !getImpl().TheDWARFModuleLoader)
     getImpl().TheDWARFModuleLoader =
         static_cast<ClangModuleLoader *>(loader.get());
+  if (IsExplicit && !getImpl().TheExplicitSwiftModuleLoader)
+    getImpl().TheExplicitSwiftModuleLoader =
+        static_cast<SerializedModuleLoaderBase *>(loader.get());
   getImpl().ModuleLoaders.push_back(std::move(loader));
 }
 
@@ -2227,7 +2605,7 @@ void ASTContext::loadObjCMethods(
 
 ConstructorDecl *ASTContext::getOptionalTanInitDecl(CanType optionalTanType) {
   if (!getImpl().OptionalTanInitDecl) {
-    auto *optionalTanDecl = optionalTanType.getNominalOrBoundGenericNominal();
+    auto *optionalTanDecl = optionalTanType.getNominalDecl();
     // Look up the `Optional<T>.TangentVector.init` declaration.
     auto initLookup =
       optionalTanDecl->lookupDirect(DeclBaseName::createConstructor());
@@ -2255,14 +2633,14 @@ VarDecl *ASTContext::getOptionalTanValueDecl(CanType optionalTanType) {
   if (!getImpl().OptionalTanValueDecl) {
     // TODO: Maybe it would be better to have getters / setters here that we
     // can call and hide this implementation detail?
-    StructDecl *optStructDecl = optionalTanType.getStructOrBoundGenericStruct();
+    StructDecl *optStructDecl = optionalTanType.getStructDecl();
     assert(optStructDecl && "Unexpected type of Optional.TangentVector");
 
     ArrayRef<VarDecl *> properties = optStructDecl->getStoredProperties();
     assert(properties.size() == 1 && "Unexpected type of Optional.TangentVector");
     VarDecl *wrappedValueVar = properties[0];
 
-    assert(wrappedValueVar->getTypeInContext()->getEnumOrBoundGenericEnum() ==
+    assert(wrappedValueVar->getTypeInContext()->getEnumDecl() ==
            getOptionalDecl() && "Unexpected type of Optional.TangentVector");
 
     getImpl().OptionalTanValueDecl = wrappedValueVar;
@@ -2291,24 +2669,33 @@ unsigned ASTContext::getNextMacroDiscriminator(
   return getImpl().NextMacroDiscriminator[key]++;
 }
 
+static const DeclContext *getContextForDiscriminator(const DeclContext *dc) {
+  // Autoclosures don't start a new sequence.
+  while (auto *ACE = dyn_cast<AutoClosureExpr>(dc))
+    dc = ACE->getParent();
+
+  // Top-level code declarations don't have their own discriminators.
+  if (auto *TLCD = dyn_cast<TopLevelCodeDecl>(dc))
+    dc = TLCD->getParentModule();
+
+  return dc;
+}
+
 /// Get the next discriminator within the given declaration context.
 unsigned ASTContext::getNextDiscriminator(const DeclContext *dc) {
-  // Top-level code declarations don't have their own discriminators.
-  if (auto tlcd = dyn_cast<TopLevelCodeDecl>(dc))
-    dc = tlcd->getParent();
-
-  return getImpl().NextDiscriminator[dc];
+  return getImpl().NextDiscriminator[getContextForDiscriminator(dc)];
 }
 
 /// Set the maximum assigned discriminator within the given declaration context.
 void ASTContext::setMaxAssignedDiscriminator(
     const DeclContext *dc, unsigned discriminator) {
-  // Top-level code declarations don't have their own discriminators.
-  if (auto tlcd = dyn_cast<TopLevelCodeDecl>(dc))
-    dc = tlcd->getParent();
-
+  dc = getContextForDiscriminator(dc);
   assert(discriminator >= getImpl().NextDiscriminator[dc]);
   getImpl().NextDiscriminator[dc] = discriminator;
+}
+
+uint64_t ASTContext::getNextGenericEnvironmentID() {
+  return ++getImpl().NextGenericEnvironmentID;
 }
 
 void ASTContext::verifyAllLoadedModules() const {
@@ -2359,6 +2746,15 @@ ASTContext::getLoadedModules() const {
   return {getImpl().LoadedModules.begin(), getImpl().LoadedModules.end()};
 }
 
+void ASTContext::recordRecoveredHiddenType(CanType type) {
+  assert(isa<HiddenType>(type));
+  getImpl().RecoveredHiddenTypes.insert(type);
+}
+
+ArrayRef<CanType> ASTContext::getRecoveredHiddenTypes() const {
+  return getImpl().RecoveredHiddenTypes.getArrayRef();
+}
+
 ModuleDecl *ASTContext::getLoadedModule(Identifier ModuleName) const {
   // Look up a loaded module using an actual module name (physical name
   // on disk). If the -module-alias option is used, the module name that
@@ -2380,16 +2776,35 @@ void ASTContext::addLoadedModule(ModuleDecl *M) {
   // For example, if '-module-alias Foo=Bar' is passed in to the frontend,
   // and a source file has 'import Foo', a module called Bar (real name)
   // will be loaded and added to the map.
-  getImpl().LoadedModules[M->getRealName()] = M;
+
+  auto RealName = M->getRealName();
+  auto ABIName = M->getABIName();
+
+  auto &LoadedModules = getImpl().LoadedModules;
+  auto &NameToModules = getImpl().NameToModules;
+
+  // If a module with the same name has been loaded before, remove it from the
+  // list of modules that share the same name.
+  if (auto *current = LoadedModules.lookup(RealName)) {
+    auto isCurrentModule = [&](ModuleDecl *module) {
+      return module == current;
+    };
+    llvm::erase_if(NameToModules[RealName], isCurrentModule);
+
+    if (RealName != ABIName)
+      llvm::erase_if(NameToModules[ABIName], isCurrentModule);
+  }
+
+  LoadedModules[RealName] = M;
 
   // Add the module to the mapping from module name to list of modules that
   // share that name.
-  getImpl().NameToModules[M->getRealName()].push_back(M);
+  NameToModules[RealName].push_back(M);
 
   // If the ABI name differs from the real name, also add the module to the list
   // that share that ABI name.
-  if (M->getRealName() != M->getABIName())
-    getImpl().NameToModules[M->getABIName()].push_back(M);
+  if (RealName != ABIName)
+    NameToModules[ABIName].push_back(M);
 }
 
 void ASTContext::removeLoadedModule(Identifier RealName) {
@@ -2499,8 +2914,7 @@ void OverriddenDeclsRequest::cacheResult(
 
   // Record the overrides in the context.
   auto &ctx = decl->getASTContext();
-  auto overriddenCopy =
-    ctx.AllocateCopy(value.operator ArrayRef<ValueDecl *>());
+  auto overriddenCopy = ctx.AllocateCopy(ArrayRef<ValueDecl *>(value));
   (void)ctx.getImpl().Overrides.insert({decl, overriddenCopy});
 }
 
@@ -2599,6 +3013,7 @@ static bool isClangModuleVersion(const ModuleLoader::ModuleVersionInfo &info) {
   case ModuleLoader::ModuleVersionSourceKind::SwiftInterface:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 void ASTContext::addSucceededCanImportModule(
@@ -2617,7 +3032,7 @@ void ASTContext::addSucceededCanImportModule(
 
 bool ASTContext::canImportModuleImpl(
     ImportPath::Module ModuleName, SourceLoc loc, llvm::VersionTuple version,
-    bool underlyingVersion, bool isSourceCanImport,
+    bool isUnderlyingVersion, bool isSourceCanImport,
     llvm::VersionTuple &foundVersion,
     llvm::VersionTuple &foundUnderlyingClangVersion) const {
   SmallString<64> FullModuleName;
@@ -2625,20 +3040,37 @@ bool ASTContext::canImportModuleImpl(
   auto ModuleNameStr = FullModuleName.str().str();
 
   // If we've failed loading this module before, don't look for it again.
-  if (FailedModuleImportNames.count(ModuleNameStr))
+  // For versioned source `canImport` queries, fall through anyway so that the
+  // missing-module diagnostic still fires at every use site.
+  if (FailedModuleImportNames.count(ModuleNameStr) &&
+      !(isSourceCanImport && !version.empty()))
     return false;
 
-  auto missingVersion = [this, &loc, &ModuleName,
-                                 &underlyingVersion]() -> bool {
+  auto missingVersion =
+      [this, &loc, &ModuleName, &isUnderlyingVersion, isSourceCanImport](
+          const llvm::VersionTuple &underlyingClangVersion) -> bool {
     // The module version could not be parsed from the preferred source for
-    // this query. Diagnose and return `true` to indicate that the unversioned module
-    // will satisfy the query.
-    auto mID = ModuleName[0];
-    auto diagLoc = mID.Loc;
-    if (mID.Loc.isInvalid())
-      diagLoc = loc;
-    Diags.diagnose(diagLoc, diag::cannot_find_project_version, mID.Item.str(),
-                   underlyingVersion);
+    // this query. Diagnose (only for source-level `#if canImport` queries) and
+    // return `true` to indicate that the unversioned module will satisfy the
+    // query.
+    if (isSourceCanImport) {
+      auto mID = ModuleName[0];
+      auto diagLoc = mID.Loc;
+      if (mID.Loc.isInvalid())
+        diagLoc = loc;
+      Diags.diagnoseWithNotes(
+          Diags.diagnose(diagLoc, diag::cannot_find_module_version,
+                         mID.Item.str(), isUnderlyingVersion),
+          [&]() {
+            // A `_version` query has no user version to compare against, but
+            // the underlying Clang module does carry one. Attach a note that
+            // points the user at `_underlyingVersion`, which can check it.
+            if (!isUnderlyingVersion && !underlyingClangVersion.empty())
+              Diags.diagnose(diagLoc,
+                             diag::cannot_find_module_version_use_underlying,
+                             mID.Item.str(), underlyingClangVersion);
+          });
+    }
     return true;
   };
 
@@ -2650,13 +3082,13 @@ bool ASTContext::canImportModuleImpl(
     if (version.empty())
       return true;
 
-    const auto &foundComparisonVersion = underlyingVersion
-                                      ? Found->second.UnderlyingVersion
-                                      : Found->second.Version;
+    const auto &foundComparisonVersion = isUnderlyingVersion
+                                             ? Found->second.UnderlyingVersion
+                                             : Found->second.Version;
     if (!foundComparisonVersion.empty())
       return version <= foundComparisonVersion;
     else
-      return missingVersion();
+      return missingVersion(Found->second.UnderlyingVersion);
   }
 
   // When looking up a module, each module importer will report back
@@ -2688,7 +3120,9 @@ bool ASTContext::canImportModuleImpl(
           ModuleLoader::ModuleVersionInfo &bestUnderlyingVersionInfo) -> bool {
     for (auto &importer : getImpl().ModuleLoaders) {
       ModuleLoader::ModuleVersionInfo versionInfo;
-      if (!importer->canImportModule(ModuleName, loc, &versionInfo))
+      if (!importer->canImportModule(ModuleName, loc, &versionInfo,
+                                     /*isTestableImport=*/false,
+                                     isSourceCanImport))
         continue; // The loader can't find the module.
 
       if (validateVersion(bestVersionInfo, versionInfo,
@@ -2699,10 +3133,10 @@ bool ASTContext::canImportModuleImpl(
         bestUnderlyingVersionInfo = versionInfo;
     }
 
-    if (!underlyingVersion && !bestVersionInfo.isValid())
+    if (!isUnderlyingVersion && !bestVersionInfo.isValid())
       return false;
 
-    if (underlyingVersion && !bestUnderlyingVersionInfo.isValid())
+    if (isUnderlyingVersion && !bestUnderlyingVersionInfo.isValid())
       return false;
 
     foundVersion = bestVersionInfo.getVersion();
@@ -2716,7 +3150,9 @@ bool ASTContext::canImportModuleImpl(
   auto lookupModule = [&]() -> bool {
     for (auto &importer : getImpl().ModuleLoaders) {
       ModuleLoader::ModuleVersionInfo versionInfo;
-      if (!importer->canImportModule(ModuleName, loc, &versionInfo))
+      if (!importer->canImportModule(ModuleName, loc, &versionInfo,
+                                     /*isTestableImport=*/false,
+                                     isSourceCanImport))
         continue; // The loader can't find the module.
       return true;
     }
@@ -2727,7 +3163,7 @@ bool ASTContext::canImportModuleImpl(
     // If this module has already been successfully imported, it is importable.
     if (getLoadedModule(ModuleName) != nullptr)
       return true;
-    
+
     if (!isSourceCanImport)
       return lookupModule();
 
@@ -2748,12 +3184,20 @@ bool ASTContext::canImportModuleImpl(
   // Retrieve a module version from each module loader that can find the module
   // and use the best source available for the query.
   ModuleLoader::ModuleVersionInfo versionInfo, underlyingVersionInfo;
-  if (!lookupVersionedModule(versionInfo, underlyingVersionInfo))
+  if (!lookupVersionedModule(versionInfo, underlyingVersionInfo)) {
+    if (isSourceCanImport) {
+      // Diagnose the missing module in case it is a typo.
+      auto mID = ModuleName[0];
+      auto diagLoc = mID.Loc.isValid() ? mID.Loc : loc;
+      Diags.diagnose(diagLoc, diag::canimport_missing_module, mID.Item.str());
+    }
     return false;
+  }
 
-  const auto &queryVersion = underlyingVersion ? underlyingVersionInfo : versionInfo;
+  const auto &queryVersion =
+      isUnderlyingVersion ? underlyingVersionInfo : versionInfo;
   if (queryVersion.getVersion().empty())
-    return missingVersion();
+    return missingVersion(underlyingVersionInfo.getVersion());
 
   return version <= queryVersion.getVersion();
 }
@@ -2771,15 +3215,19 @@ bool ASTContext::canImportModule(ImportPath::Module moduleName, SourceLoc loc,
                                  bool underlyingVersion) {
   llvm::VersionTuple versionInfo;
   llvm::VersionTuple underlyingVersionInfo;
-  if (!canImportModuleImpl(moduleName, loc, version, underlyingVersion, true,
-                           versionInfo, underlyingVersionInfo))
-    return false;
+  bool canImport =
+      canImportModuleImpl(moduleName, loc, version, underlyingVersion, true,
+                          versionInfo, underlyingVersionInfo);
 
-  SmallString<64> fullModuleName;
-  moduleName.getString(fullModuleName);
-  
-  addSucceededCanImportModule(fullModuleName, versionInfo, underlyingVersionInfo);
-  return true;
+  // If found an import or resolved an version, recorded the module.
+  if (canImport || !versionInfo.empty() || !underlyingVersionInfo.empty()) {
+    SmallString<64> fullModuleName;
+    moduleName.getString(fullModuleName);
+
+    addSucceededCanImportModule(fullModuleName, versionInfo,
+                                underlyingVersionInfo);
+  }
+  return canImport;;
 }
 
 bool ASTContext::testImportModule(ImportPath::Module ModuleName,
@@ -2917,21 +3365,22 @@ ASTContext::getNormalConformance(Type conformingType,
                                  DeclContext *dc,
                                  ProtocolConformanceState state,
                                  ProtocolConformanceOptions options) {
-  assert(dc->isTypeContext());
+  ASSERT(dc->isTypeContext());
+  ASSERT(!conformingType->is<ProtocolType>());
 
   llvm::FoldingSetNodeID id;
   NormalProtocolConformance::Profile(id, protocol, dc);
 
   // Did we already record the normal conformance?
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &normalConformances = getImpl().NormalConformances;
-  if (auto result = normalConformances.FindNodeOrInsertPos(id, insertPos))
+  if (auto result = normalConformances.lookup(id, insertToken))
     return result;
 
   // Build a new normal protocol conformance.
   auto result = new (*this) NormalProtocolConformance(
       conformingType, protocol, loc, inheritedTypeRepr, dc, state, options);
-  normalConformances.InsertNode(result, insertPos);
+  normalConformances.insert(result, insertToken);
 
   return result;
 }
@@ -2948,18 +3397,39 @@ ASTContext::getSelfConformance(ProtocolDecl *protocol) {
   return entry;
 }
 
+BuiltinProtocolConformance *
+BuiltinProtocolConformance::get(Type type, ProtocolDecl *protocol,
+                                BuiltinConformanceKind kind,
+                                ArrayRef<Requirement> condReqs) {
+  auto &ctx = type->getASTContext();
+
+  AllocationArena arena = getArena(type->getRecursiveProperties());
+  auto size = totalSizeToAlloc<Requirement>(condReqs.size());
+  auto mem = ctx.Allocate(size, alignof(BuiltinProtocolConformance), arena);
+
+  return new (mem) BuiltinProtocolConformance(type, protocol,
+                                              kind, condReqs);
+}
+
 /// Produce the builtin conformance for some non-nominal to some protocol.
 BuiltinProtocolConformance *
 ASTContext::getBuiltinConformance(Type type, ProtocolDecl *protocol,
-                                  BuiltinConformanceKind kind) {
+                                  BuiltinConformanceKind kind,
+                                  ArrayRef<Requirement> condReqs) {
+  // The conditional requirements are not part of the key, because they're
+  // derived from the conforming type.
+  //
+  // FIXME: If this ever changes, make them part of the key.
   auto key = std::make_pair(type, protocol);
   AllocationArena arena = getArena(type->getRecursiveProperties());
   auto &builtinConformances = getImpl().getArena(arena).BuiltinConformances;
 
   auto &entry = builtinConformances[key];
   if (!entry) {
-    entry = new (*this) BuiltinProtocolConformance(type, protocol, kind);
+    entry = BuiltinProtocolConformance::get(type, protocol,
+                                            kind, condReqs);
   }
+
   return entry;
 }
 
@@ -2997,9 +3467,9 @@ ASTContext::getSpecializedConformance(Type type,
   AllocationArena arena = getArena(type->getRecursiveProperties());
 
   // Did we already record the specialized conformance?
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &specializedConformances = getImpl().getArena(arena).SpecializedConformances;
-  if (auto result = specializedConformances.FindNodeOrInsertPos(id, insertPos))
+  if (auto result = specializedConformances.lookup(id, insertToken))
     return result;
 
   // Vanishing tuple conformances must be handled by the caller.
@@ -3013,10 +3483,10 @@ ASTContext::getSpecializedConformance(Type type,
   auto result
     = new (*this, arena) SpecializedProtocolConformance(type, generic,
                                                         substitutions);
-  auto node = specializedConformances.FindNodeOrInsertPos(id, insertPos);
+  auto node = specializedConformances.lookup(id, insertToken);
   (void)node;
   assert(!node);
-  specializedConformances.InsertNode(result, insertPos);
+  specializedConformances.insert(result, insertToken);
   return result;
 }
 
@@ -3046,15 +3516,14 @@ ASTContext::getInheritedConformance(Type type, ProtocolConformance *inherited) {
   AllocationArena arena = getArena(type->getRecursiveProperties());
 
   // Did we already record the inherited protocol conformance?
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &inheritedConformances = getImpl().getArena(arena).InheritedConformances;
-  if (auto result
-        = inheritedConformances.FindNodeOrInsertPos(id, insertPos))
+  if (auto result = inheritedConformances.lookup(id, insertToken))
     return result;
 
   // Build a new inherited protocol conformance.
   auto result = new (*this, arena) InheritedProtocolConformance(type, inherited);
-  inheritedConformances.InsertNode(result, insertPos);
+  inheritedConformances.insert(result, insertToken);
   return result;
 }
 
@@ -3080,9 +3549,9 @@ PackConformance *PackConformance::get(PackType *conformingType,
   AllocationArena arena = getArena(properties);
 
   // Did we already record the pack conformance?
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &packConformances = ctx.getImpl().getArena(arena).PackConformances;
-  if (auto result = packConformances.FindNodeOrInsertPos(id, insertPos))
+  if (auto result = packConformances.lookup(id, insertToken))
     return result;
 
   // Build a new pack conformance.
@@ -3092,10 +3561,10 @@ PackConformance *PackConformance::get(PackType *conformingType,
   auto result
     = new (mem) PackConformance(conformingType, protocol,
                                 conformances);
-  auto node = packConformances.FindNodeOrInsertPos(id, insertPos);
+  auto node = packConformances.lookup(id, insertToken);
   (void)node;
   assert(!node);
-  packConformances.InsertNode(result, insertPos);
+  packConformances.insert(result, insertToken);
 
   return result;
 }
@@ -3109,20 +3578,22 @@ ASTContext::getOrCreateLazyContextData(const Decl *decl,
                                        LazyMemberLoader *lazyLoader) {
   if (auto *data = getLazyContextData(decl)) {
     // Make sure we didn't provide an incompatible lazy loader.
-    assert(!lazyLoader || lazyLoader == data->loader);
+    ASSERT(!lazyLoader || lazyLoader == data->loader);
     return data;
   }
 
   LazyContextData *&entry = getImpl().LazyContexts[decl];
 
   // Create new lazy context data with the given loader.
-  assert(lazyLoader && "Queried lazy data for non-lazy iterable context");
+  ASSERT(lazyLoader && "Queried lazy data for non-lazy iterable context");
   if (isa<ProtocolDecl>(decl)) {
     entry = Allocate<LazyProtocolData>();
   } else if (isa<NominalTypeDecl>(decl) || isa<ExtensionDecl>(decl)) {
     entry = Allocate<LazyIterableDeclContextData>();
+  } else if (isa<OpaqueTypeDecl>(decl)) {
+    entry = Allocate<LazyOpaqueTypeData>();
   } else {
-    assert(isa<AssociatedTypeDecl>(decl));
+    ASSERT(isa<AssociatedTypeDecl>(decl));
     entry = Allocate<LazyAssociatedTypeData>();
   }
 
@@ -3153,7 +3624,7 @@ bool ASTContext::hasDelayedConformanceErrors(
 
     return false; // unknown conformance, so no delayed diags either.
   }
-  
+
   // check all conformances for any delayed errors
   for (const auto &entry : getImpl().DelayedConformanceDiags) {
     auto const& diagnostics = entry.getSecond();
@@ -3263,6 +3734,19 @@ ASTContext::takeDelayedConformanceDiags(NormalProtocolConformance const* cnfrm){
   return result;
 }
 
+void ASTContext::recordUnloadedModuleForConformingType(
+    const NominalTypeDecl *nominal, Identifier moduleName) {
+  getImpl().UnloadedModulesForConformingType[nominal].insert(moduleName);
+}
+
+ArrayRef<Identifier> ASTContext::getUnloadedModulesForConformingType(
+    const NominalTypeDecl *nominal) const {
+  auto known = getImpl().UnloadedModulesForConformingType.find(nominal);
+  if (known == getImpl().UnloadedModulesForConformingType.end())
+    return {};
+  return known->second.getArrayRef();
+}
+
 size_t ASTContext::getTotalMemory() const {
   size_t Size = sizeof(*this) +
     // LoadedModules ?
@@ -3278,6 +3762,7 @@ size_t ASTContext::getTotalMemory() const {
     // getImpl().SILFunctionTypes ?
     llvm::capacity_in_bytes(getImpl().SILBlockStorageTypes) +
     llvm::capacity_in_bytes(getImpl().BuiltinIntegerTypes) +
+    llvm::capacity_in_bytes(getImpl().PlaceholderTypes) +
     // getImpl().ProtocolCompositionTypes ?
     // getImpl().BuiltinVectorTypes ?
     // getImpl().GenericSignatures ?
@@ -3288,19 +3773,19 @@ size_t ASTContext::getTotalMemory() const {
     // getImpl().AvailabilityContexts
     getImpl().Permanent.getTotalMemory();
 
-    Size += getSolverMemory();
+  Size += getSolverMemory();
 
-    return Size;
+  return Size;
 }
 
 size_t ASTContext::getSolverMemory() const {
   size_t Size = 0;
-  
+
   if (getImpl().CurrentConstraintSolverArena) {
     Size += getImpl().CurrentConstraintSolverArena->getTotalMemory();
-    Size += getImpl().CurrentConstraintSolverArena->Allocator.getBytesAllocated();
+    Size += getImpl().CurrentConstraintSolverArena->Allocator.getTotalMemory();
   }
-  
+
   return Size;
 }
 
@@ -3314,19 +3799,17 @@ size_t ASTContext::Implementation::Arena::getTotalMemory() const {
     llvm::capacity_in_bytes(OptionalTypes) +
     llvm::capacity_in_bytes(VariadicSequenceTypes) +
     llvm::capacity_in_bytes(ReferenceStorageTypes) +
+    llvm::capacity_in_bytes(HoleTypes) +
     llvm::capacity_in_bytes(LValueTypes) +
     llvm::capacity_in_bytes(InOutTypes) +
     llvm::capacity_in_bytes(DependentMemberTypes) +
-    llvm::capacity_in_bytes(EnumTypes) +
-    llvm::capacity_in_bytes(StructTypes) +
-    llvm::capacity_in_bytes(ClassTypes) +
     llvm::capacity_in_bytes(ProtocolTypes) +
     llvm::capacity_in_bytes(DynamicSelfTypes) +
     OpaqueArchetypeEnvironments.getMemorySize() +
     OpenedExistentialEnvironments.getMemorySize();
     // FunctionTypes ?
     // UnboundGenericTypes ?
-    // BoundGenericTypes ?
+    // NominalTypes ?
     // SpecializedConformances ?
     // InheritedConformances ?
     // BuiltinConformances ?
@@ -3356,15 +3839,12 @@ void ASTContext::Implementation::Arena::dump(llvm::raw_ostream &os) const {
     SIZE_AND_BYTES(InOutTypes);
     SIZE_AND_BYTES(DependentMemberTypes);
     SIZE(ErrorUnionTypes);
-    SIZE_AND_BYTES(PlaceholderTypes);
+    SIZE_AND_BYTES(HoleTypes);
     SIZE_AND_BYTES(DynamicSelfTypes);
-    SIZE_AND_BYTES(EnumTypes);
-    SIZE_AND_BYTES(StructTypes);
-    SIZE_AND_BYTES(ClassTypes);
     SIZE_AND_BYTES(ProtocolTypes);
     SIZE_AND_BYTES(ExistentialTypes);
     SIZE(UnboundGenericTypes);
-    SIZE(BoundGenericTypes);
+    SIZE(NominalTypes);
     SIZE(ProtocolCompositionTypes);
     SIZE(ParameterizedProtocolTypes);
     SIZE(LayoutConstraints);
@@ -3450,10 +3930,11 @@ TypeAliasType::TypeAliasType(TypeAliasDecl *typealias, Type parent,
                              RecursiveTypeProperties properties)
     : SugarType(TypeKind::TypeAlias, underlying, properties),
       typealias(typealias) {
+  ASSERT(isValidParent(parent));
   // Record the parent (or absence of a parent).
   if (parent) {
     Bits.TypeAliasType.HasParent = true;
-    *getTrailingObjects<Type>() = parent;
+    *getTrailingObjects() = parent;
   } else {
     Bits.TypeAliasType.HasParent = false;
   }
@@ -3465,9 +3946,10 @@ TypeAliasType::TypeAliasType(TypeAliasDecl *typealias, Type parent,
   if (count > 0) {
     ASSERT(params->size() == count);
     Bits.TypeAliasType.GenericArgCount = count;
+    ASSERT(Bits.TypeAliasType.GenericArgCount == count &&
+           "Too many generic arguments");
     std::uninitialized_copy(genericArgs.begin(), genericArgs.end(),
-                            getTrailingObjects<Type>() +
-                            (parent ? 1 : 0));
+                            getTrailingObjects() + (parent ? 1 : 0));
   } else {
     ASSERT(params == nullptr);
     Bits.TypeAliasType.GenericArgCount = 0;
@@ -3501,9 +3983,9 @@ TypeAliasType *TypeAliasType::get(TypeAliasDecl *typealias, Type parent,
   TypeAliasType::Profile(id, typealias, parent, genericArgs, underlying);
 
   // Did we already record this type?
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &types = ctx.getImpl().getArena(arena).TypeAliasTypes;
-  if (auto result = types.FindNodeOrInsertPos(id, insertPos))
+  if (auto result = types.lookup(id, insertToken))
     return result;
 
   // Build a new type.
@@ -3511,7 +3993,7 @@ TypeAliasType *TypeAliasType::get(TypeAliasDecl *typealias, Type parent,
   auto mem = ctx.Allocate(size, alignof(TypeAliasType), arena);
   auto result = new (mem) TypeAliasType(typealias, parent, genericArgs,
                                         underlying, properties);
-  types.InsertNode(result, insertPos);
+  types.insert(result, insertToken);
   return result;
 }
 
@@ -3533,6 +4015,23 @@ void TypeAliasType::Profile(
   id.AddPointer(underlying.getPointer());
 }
 
+bool TypeAliasType::isValidParent(Type ty) {
+  // Top-level is always fine.
+  if (!ty)
+    return true;
+
+  // Typealiases on protocols should be desugared.
+  if (ty->isAnyExistentialType())
+    return false;
+
+  // Parents with unbound generics cannot be represented. We diagnose any cases
+  // where a parent generic parameter is used in the underlying type.
+  if (ty->hasUnboundGenericType())
+    return false;
+
+  return true;
+}
+
 LocatableType::LocatableType(SourceLoc loc, Type underlying,
                              RecursiveTypeProperties properties)
     : SugarType(TypeKind::Locatable, underlying, properties), Loc(loc) {
@@ -3551,14 +4050,14 @@ LocatableType *LocatableType::get(SourceLoc loc, Type underlying) {
   LocatableType::Profile(id, loc, underlying);
 
   // Did we already record this type?
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &types = ctx.getImpl().getArena(arena).LocatableTypes;
-  if (auto result = types.FindNodeOrInsertPos(id, insertPos))
+  if (auto result = types.lookup(id, insertToken))
     return result;
 
   // Build a new type.
   auto result = new (ctx, arena) LocatableType(loc, underlying, properties);
-  types.InsertNode(result, insertPos);
+  types.insert(result, insertToken);
   return result;
 }
 
@@ -3575,33 +4074,13 @@ void LocatableType::Profile(llvm::FoldingSetNodeID &id, SourceLoc loc,
 // Simple accessors.
 Type ErrorType::get(const ASTContext &C) { return C.TheErrorType; }
 
-static Type replacingTypeVariablesAndPlaceholders(Type ty) {
-  if (!ty || !ty->hasTypeVariableOrPlaceholder())
-    return ty;
-
-  auto &ctx = ty->getASTContext();
-
-  return ty.transformRec([&](Type ty) -> std::optional<Type> {
-    if (!ty->hasTypeVariableOrPlaceholder())
-      return ty;
-
-    // Match the logic in `Solution::simplifyType` and use UnresolvedType.
-    // FIXME: Ideally we'd get rid of UnresolvedType and just use a fresh
-    // PlaceholderType, but we don't currently support placeholders with no
-    // originators.
-    auto *typePtr = ty.getPointer();
-    if (isa<TypeVariableType>(typePtr) || isa<PlaceholderType>(typePtr))
-      return ctx.TheUnresolvedType;
-
-    return std::nullopt;
-  });
-}
-
 Type ErrorType::get(Type originalType) {
   // The original type is only used for printing/debugging, and we don't support
-  // solver-allocated ErrorTypes. As such, fold any type variables and
-  // placeholders into UnresolvedTypes, which print as placeholders.
-  originalType = replacingTypeVariablesAndPlaceholders(originalType);
+  // solver-allocated ErrorTypes. As such, fold any type variables and holes
+  // into ErrorTypes. If we have a top-level one, we can return that directly.
+  originalType = originalType->replaceTypeVariablesAndHolesWithErrors();
+  if (isa<ErrorType>(originalType.getPointer()))
+    return originalType;
 
   ASSERT(originalType);
   ASSERT(!originalType->getRecursiveProperties().isSolverAllocated() &&
@@ -3616,8 +4095,7 @@ Type ErrorType::get(Type originalType) {
 
   void *mem = ctx.Allocate(sizeof(ErrorType) + sizeof(Type),
                            alignof(ErrorType), arena);
-  return entry = new (mem) ErrorType(ctx, originalType,
-                                     RecursiveTypeProperties::HasError);
+  return entry = new (mem) ErrorType(ctx, originalType);
 }
 
 void ErrorUnionType::Profile(llvm::FoldingSetNodeID &id, ArrayRef<Type> terms) {
@@ -3648,11 +4126,11 @@ Type ErrorUnionType::get(const ASTContext &ctx, ArrayRef<Type> terms) {
 
   // Check whether we've seen this type before.
   auto arena = getArena(properties);
-  void *insertPos = nullptr;
+  llvm::FoldingSetInsertToken insertToken;
   llvm::FoldingSetNodeID id;
   ErrorUnionType::Profile(id, terms);
-  if (auto knownTy = ctx.getImpl().getArena(arena).ErrorUnionTypes
-          .FindNodeOrInsertPos(id, insertPos))
+  if (auto knownTy =
+          ctx.getImpl().getArena(arena).ErrorUnionTypes.lookup(id, insertToken))
     return knownTy;
 
   // Use trailing objects for term storage.
@@ -3660,37 +4138,38 @@ Type ErrorUnionType::get(const ASTContext &ctx, ArrayRef<Type> terms) {
   auto mem = ctx.Allocate(size, alignof(ErrorUnionType), arena);
   auto unionTy = new (mem) ErrorUnionType(isCanonical ? &ctx : nullptr,
                                           terms, properties);
-  ctx.getImpl().getArena(arena).ErrorUnionTypes.InsertNode(unionTy, insertPos);
+  ctx.getImpl().getArena(arena).ErrorUnionTypes.insert(unionTy, insertToken);
   return unionTy;
 }
 
-Type PlaceholderType::get(ASTContext &ctx, Originator originator) {
-  assert(originator);
-
-  auto originatorProps = [&]() -> RecursiveTypeProperties {
-    if (auto *tv = originator.dyn_cast<TypeVariableType *>())
-      return tv->getRecursiveProperties();
-
-    if (auto *depTy = originator.dyn_cast<DependentMemberType *>())
-      return depTy->getRecursiveProperties();
-
-    return RecursiveTypeProperties();
-  }();
-  auto arena = getArena(originatorProps);
-
-  auto &cache = ctx.getImpl().getArena(arena).PlaceholderTypes;
-  auto &entry = cache[originator.getOpaqueValue()];
+Type PlaceholderType::get(ASTContext &ctx, PlaceholderTypeRepr *repr) {
+  auto &entry = ctx.getImpl().PlaceholderTypes[repr];
   if (entry)
     return entry;
 
-  RecursiveTypeProperties properties = RecursiveTypeProperties::HasPlaceholder;
+  entry = new (ctx) PlaceholderType(ctx, repr);
+  return entry;
+}
+
+Type HoleType::get(Type origTy) {
+  ASSERT(origTy);
+
+  auto originatorProps = origTy->getRecursiveProperties();
+  auto arena = getArena(originatorProps);
+
+  auto &ctx = origTy->getASTContext();
+  auto &entry = ctx.getImpl().getArena(arena).HoleTypes[origTy];
+  if (entry)
+    return entry;
+
+  RecursiveTypeProperties properties = RecursiveTypeProperties::HasHole;
 
   // We need to preserve the solver allocated bit, to ensure any wrapping
   // types are solver allocated too.
   if (originatorProps.isSolverAllocated())
     properties |= RecursiveTypeProperties::SolverAllocated;
 
-  entry = new (ctx, arena) PlaceholderType(ctx, originator, properties);
+  entry = new (ctx, arena) HoleType(ctx, origTy, properties);
   return entry;
 }
 
@@ -3699,8 +4178,8 @@ IntegerType *IntegerType::get(StringRef value, bool isNegative,
   llvm::FoldingSetNodeID id;
   IntegerType::Profile(id, value, isNegative);
 
-  void *insertPos;
-  if (auto intType = ctx.getImpl().IntegerTypes.FindNodeOrInsertPos(id, insertPos)) {
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto intType = ctx.getImpl().IntegerTypes.lookup(id, insertToken)) {
     return intType;
   }
 
@@ -3709,8 +4188,37 @@ IntegerType *IntegerType::get(StringRef value, bool isNegative,
   auto intType = new (ctx, AllocationArena::Permanent)
       IntegerType(strCopy, isNegative, ctx);
 
-  ctx.getImpl().IntegerTypes.InsertNode(intType, insertPos);
+  ctx.getImpl().IntegerTypes.insert(intType, insertToken);
   return intType;
+}
+
+IntegerType *IntegerType::get(const APSInt &value, const ASTContext &ctx) {
+  bool isNegative = value.isNegative();
+
+  SmallString<16> countBuf;
+  (isNegative ? -value : value).toStringUnsigned(countBuf);
+
+  return IntegerType::get(countBuf, isNegative, ctx);
+}
+
+HiddenType *HiddenType::get(const ASTContext &ctx, StringRef mangledName,
+                            HiddenTypeLayoutInfoDecl *layoutInfoDecl,
+                            CanType parent) {
+  llvm::FoldingSetNodeID id;
+  HiddenType::Profile(id, mangledName, layoutInfoDecl, parent);
+
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *hidden = ctx.getImpl().HiddenTypes.lookup(id, insertToken)) {
+    return hidden;
+  }
+
+  auto nameCopy = ctx.AllocateCopy(mangledName);
+
+  auto *hidden = new (ctx, AllocationArena::Permanent)
+      HiddenType(nameCopy, layoutInfoDecl, parent, ctx);
+
+  ctx.getImpl().HiddenTypes.insert(hidden, insertToken);
+  return hidden;
 }
 
 BuiltinIntegerType *BuiltinIntegerType::get(BuiltinIntegerWidth BitWidth,
@@ -3727,7 +4235,7 @@ BuiltinUnboundGenericType::get(TypeKind genericTypeKind,
                                const ASTContext &C) {
   BuiltinUnboundGenericType *&Result
     = C.getImpl().BuiltinUnboundGenericTypes[unsigned(genericTypeKind)];
-  
+
   if (Result == nullptr) {
     Result = new (C, AllocationArena::Permanent)
       BuiltinUnboundGenericType(C, genericTypeKind);
@@ -3737,21 +4245,49 @@ BuiltinUnboundGenericType::get(TypeKind genericTypeKind,
 
 BuiltinFixedArrayType *BuiltinFixedArrayType::get(CanType Size,
                                                   CanType ElementType) {
+  RecursiveTypeProperties properties;
+  properties |= Size->getRecursiveProperties();
+  properties |= ElementType->getRecursiveProperties();
+
+  AllocationArena arena = getArena(properties);
+
   llvm::FoldingSetNodeID id;
   BuiltinFixedArrayType::Profile(id, Size, ElementType);
-  auto &context = Size->getASTContext();
+  auto &ctx = Size->getASTContext();
 
-  void *insertPos;
-  if (BuiltinFixedArrayType *vecType
-        = context.getImpl().BuiltinFixedArrayTypes
-                 .FindNodeOrInsertPos(id, insertPos))
-    return vecType;
+  llvm::FoldingSetInsertToken insertToken;
+  if (BuiltinFixedArrayType *faTy =
+          ctx.getImpl().getArena(arena).BuiltinFixedArrayTypes.lookup(
+              id, insertToken))
+    return faTy;
 
   BuiltinFixedArrayType *faTy
-    = new (context, AllocationArena::Permanent)
-        BuiltinFixedArrayType(Size, ElementType);
-  context.getImpl().BuiltinFixedArrayTypes.InsertNode(faTy, insertPos);
+    = new (ctx, arena) BuiltinFixedArrayType(Size, ElementType, properties);
+  ctx.getImpl().getArena(arena).BuiltinFixedArrayTypes.insert(faTy,
+                                                              insertToken);
   return faTy;
+}
+
+CanBuiltinBorrowType BuiltinBorrowType::get(CanType Referent) {
+  RecursiveTypeProperties properties;
+  properties |= Referent->getRecursiveProperties();
+
+  AllocationArena arena = getArena(properties);
+
+  llvm::FoldingSetNodeID id;
+  BuiltinBorrowType::Profile(id, Referent);
+  auto &ctx = Referent->getASTContext();
+
+  llvm::FoldingSetInsertToken insertToken;
+  if (BuiltinBorrowType *faTy =
+          ctx.getImpl().getArena(arena).BuiltinBorrowTypes.lookup(id,
+                                                                  insertToken))
+    return CanBuiltinBorrowType(faTy);
+
+  BuiltinBorrowType *faTy
+    = new (ctx, arena) BuiltinBorrowType(Referent, properties);
+  ctx.getImpl().getArena(arena).BuiltinBorrowTypes.insert(faTy, insertToken);
+  return CanBuiltinBorrowType(faTy);
 }
 
 BuiltinVectorType *BuiltinVectorType::get(const ASTContext &context,
@@ -3760,17 +4296,35 @@ BuiltinVectorType *BuiltinVectorType::get(const ASTContext &context,
   llvm::FoldingSetNodeID id;
   BuiltinVectorType::Profile(id, elementType, numElements);
 
-  void *insertPos;
-  if (BuiltinVectorType *vecType
-        = context.getImpl().BuiltinVectorTypes.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (BuiltinVectorType *vecType =
+          context.getImpl().BuiltinVectorTypes.lookup(id, insertToken))
     return vecType;
 
   assert(elementType->isCanonical() && "Non-canonical builtin vector?");
   BuiltinVectorType *vecTy
     = new (context, AllocationArena::Permanent)
        BuiltinVectorType(context, elementType, numElements);
-  context.getImpl().BuiltinVectorTypes.InsertNode(vecTy, insertPos);
+  context.getImpl().BuiltinVectorTypes.insert(vecTy, insertToken);
   return vecTy;
+}
+
+BuiltinVectorType *BuiltinVectorType::getExtended(const ASTContext &C) const {
+  auto intTy = elementType->getAs<BuiltinIntegerType>();
+  assert(intTy && "ExtendVector element must have integer type.");
+  unsigned eltWidth = intTy->getFixedWidth();
+  auto doubleWidth = BuiltinIntegerWidth::fixed(eltWidth*2);
+  auto extendedTy = BuiltinIntegerType::get(doubleWidth, C);
+  return BuiltinVectorType::get(C, extendedTy, numElements);
+}
+
+BuiltinVectorType *BuiltinVectorType::getTruncated(const ASTContext &C) const {
+  auto intTy = elementType->getAs<BuiltinIntegerType>();
+  assert(intTy && "TruncVector element must have integer type.");
+  unsigned eltWidth = intTy->getFixedWidth();
+  auto halfWidth = BuiltinIntegerWidth::fixed(eltWidth/2);
+  auto truncatedTy = BuiltinIntegerType::get(halfWidth, C);
+  return BuiltinVectorType::get(C, truncatedTy, numElements);
 }
 
 CanTupleType TupleType::getEmpty(const ASTContext &C) {
@@ -3797,13 +4351,13 @@ TupleType *TupleType::get(ArrayRef<TupleTypeElt> Fields, const ASTContext &C) {
 
   auto arena = getArena(properties);
 
-  void *InsertPos = nullptr;
+  llvm::FoldingSetInsertToken InsertToken;
   // Check to see if we've already seen this tuple before.
   llvm::FoldingSetNodeID ID;
   TupleType::Profile(ID, Fields);
 
-  if (TupleType *TT
-        = C.getImpl().getArena(arena).TupleTypes.FindNodeOrInsertPos(ID,InsertPos))
+  if (TupleType *TT =
+          C.getImpl().getArena(arena).TupleTypes.lookup(ID, InsertToken))
     return TT;
 
   bool IsCanonical = true;   // All canonical elts means this is canonical.
@@ -3819,7 +4373,7 @@ TupleType *TupleType::get(ArrayRef<TupleTypeElt> Fields, const ASTContext &C) {
   void *mem = C.Allocate(bytes, alignof(TupleType), arena);
   auto New = new (mem) TupleType(Fields, IsCanonical ? &C : nullptr,
                                  properties);
-  C.getImpl().getArena(arena).TupleTypes.InsertNode(New, InsertPos);
+  C.getImpl().getArena(arena).TupleTypes.insert(New, InsertToken);
   return New;
 }
 
@@ -3855,10 +4409,10 @@ PackExpansionType *PackExpansionType::get(Type patternType, Type countType) {
   llvm::FoldingSetNodeID id;
   PackExpansionType::Profile(id, patternType, countType);
 
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   if (PackExpansionType *expType =
-        context.getImpl().getArena(arena)
-          .PackExpansionTypes.FindNodeOrInsertPos(id, insertPos))
+          context.getImpl().getArena(arena).PackExpansionTypes.lookup(
+              id, insertToken))
     return expType;
 
   // The canonical pack expansion type uses the canonical shape.
@@ -3878,8 +4432,8 @@ PackExpansionType *PackExpansionType::get(Type patternType, Type countType) {
   PackExpansionType *expansionType =
       new (context, arena) PackExpansionType(patternType, countType, properties,
                                              canCtx);
-  context.getImpl().getArena(arena).PackExpansionTypes.InsertNode(expansionType,
-                                                                  insertPos);
+  context.getImpl().getArena(arena).PackExpansionTypes.insert(expansionType,
+                                                              insertToken);
   return expansionType;
 }
 
@@ -3913,10 +4467,10 @@ PackElementType *PackElementType::get(Type packType, unsigned level) {
   llvm::FoldingSetNodeID id;
   PackElementType::Profile(id, packType, level);
 
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   if (PackElementType *elementType =
-        context.getImpl().getArena(arena)
-          .PackElementTypes.FindNodeOrInsertPos(id, insertPos))
+          context.getImpl().getArena(arena).PackElementTypes.lookup(
+              id, insertToken))
     return elementType;
 
   const ASTContext *canCtx = packType->isCanonical()
@@ -3924,8 +4478,8 @@ PackElementType *PackElementType::get(Type packType, unsigned level) {
   PackElementType *elementType =
       new (context, arena) PackElementType(packType, level, properties,
                                            canCtx);
-  context.getImpl().getArena(arena).PackElementTypes.InsertNode(elementType,
-                                                                insertPos);
+  context.getImpl().getArena(arena).PackElementTypes.insert(elementType,
+                                                            insertToken);
   return elementType;
 }
 
@@ -3970,13 +4524,13 @@ PackType *PackType::get(const ASTContext &C, ArrayRef<Type> elements) {
 
   auto arena = getArena(properties);
 
-  void *InsertPos = nullptr;
+  llvm::FoldingSetInsertToken InsertToken;
   // Check to see if we've already seen this pack before.
   llvm::FoldingSetNodeID ID;
   PackType::Profile(ID, elements);
 
-  if (PackType *TT
-        = C.getImpl().getArena(arena).PackTypes.FindNodeOrInsertPos(ID,InsertPos))
+  if (PackType *TT =
+          C.getImpl().getArena(arena).PackTypes.lookup(ID, InsertToken))
     return TT;
 
   size_t bytes = totalSizeToAlloc<Type>(elements.size());
@@ -3984,7 +4538,7 @@ PackType *PackType::get(const ASTContext &C, ArrayRef<Type> elements) {
   void *mem = C.Allocate(bytes, alignof(PackType), arena);
   auto New =
       new (mem) PackType(elements, isCanonical ? &C : nullptr, properties);
-  C.getImpl().getArena(arena).PackTypes.InsertNode(New, InsertPos);
+  C.getImpl().getArena(arena).PackTypes.insert(New, InsertToken);
   return New;
 }
 
@@ -4006,19 +4560,18 @@ CanSILPackType SILPackType::get(const ASTContext &C, ExtInfo info,
   assert(getArena(properties) == AllocationArena::Permanent &&
          "SILPackType has elements requiring temporary allocation?");
 
-  void *insertPos = nullptr;
+  llvm::FoldingSetInsertToken insertToken;
   // Check to see if we've already seen this pack before.
   llvm::FoldingSetNodeID ID;
   SILPackType::Profile(ID, info, elements);
 
-  if (SILPackType *existing
-        = C.getImpl().SILPackTypes.FindNodeOrInsertPos(ID, insertPos))
+  if (SILPackType *existing = C.getImpl().SILPackTypes.lookup(ID, insertToken))
     return CanSILPackType(existing);
 
   size_t bytes = totalSizeToAlloc<CanType>(elements.size());
   void *mem = C.Allocate(bytes, alignof(SILPackType));
   auto builtType = new (mem) SILPackType(C, properties, info, elements);
-  C.getImpl().SILPackTypes.InsertNode(builtType, insertPos);
+  C.getImpl().SILPackTypes.insert(builtType, insertToken);
   return CanSILPackType(builtType);
 }
 
@@ -4041,16 +4594,16 @@ AnyFunctionType::Param swift::computeSelfParam(AbstractFunctionDecl *AFD,
                                                bool wantDynamicSelf) {
   auto *dc = AFD->getDeclContext();
   auto &Ctx = dc->getASTContext();
-  
+
   // Determine the type of the container.
   auto containerTy = dc->getDeclaredInterfaceType();
   if (!containerTy || containerTy->hasError())
-    return AnyFunctionType::Param(ErrorType::get(Ctx));
+    return AnyFunctionType::Param::bodyAccess(ErrorType::get(Ctx));
 
   // Determine the type of 'self' inside the container.
   auto selfTy = dc->getSelfInterfaceType();
   if (!selfTy || selfTy->hasError())
-    return AnyFunctionType::Param(ErrorType::get(Ctx));
+    return AnyFunctionType::Param::bodyAccess(ErrorType::get(Ctx));
 
   bool isStatic = false;
   SelfAccessKind selfAccess = SelfAccessKind::NonMutating;
@@ -4069,7 +4622,7 @@ AnyFunctionType::Param swift::computeSelfParam(AbstractFunctionDecl *AFD,
     // Methods returning 'Self' have a dynamic 'self'.
     //
     // FIXME: All methods of non-final classes should have this.
-    else if (wantDynamicSelf && FD->hasDynamicSelfResult())
+    else if (wantDynamicSelf && FD->getResultInterfaceType()->hasDynamicSelfType())
       isDynamicSelf = true;
 
   } else if (auto *CD = dyn_cast<ConstructorDecl>(AFD)) {
@@ -4109,18 +4662,22 @@ AnyFunctionType::Param swift::computeSelfParam(AbstractFunctionDecl *AFD,
     // NOTE: it's important that we check if it's a convenience init only after
     // confirming it's not semantically final, or else there can be a request
     // evaluator cycle to determine the init kind for actors, which are final.
-    if (Ctx.isSwiftVersionAtLeast(5)) {
+    if (Ctx.isLanguageModeAtLeast(LanguageMode::v5)) {
       if (wantDynamicSelf)
-        if (auto *classDecl = selfTy->getClassOrBoundGenericClass())
+        if (auto *classDecl = selfTy->getClassDecl())
           if (!classDecl->isSemanticallyFinal() && CD->isConvenienceInit())
             isDynamicSelf = true;
     }
   } else if (isa<DestructorDecl>(AFD)) {
-    // Destructors only correctly appear on classes today. (If move-only types
-    // have destructors, they probably would want to consume self.)
-    // Note that we can't assert(containerTy->hasReferenceSemantics()) here
-    // since incorrect or incomplete code could have deinit decls in invalid
-    // contexts, and we need to recover gracefully in those cases.
+    if (Ctx.LangOpts.hasFeature(Feature::MutateAndConsumeInDeinit)) {
+      // In a noncopyable type, the `self` declaration behaves like a
+      // `consuming` binding.
+      auto nomTy = selfTy->getAnyNominal();
+
+      if (nomTy && (isa<StructDecl>(nomTy) || isa<EnumDecl>(nomTy))) {
+        selfAccess = SelfAccessKind::Consuming;
+      }
+    }
   }
 
   if (isDynamicSelf)
@@ -4128,7 +4685,7 @@ AnyFunctionType::Param swift::computeSelfParam(AbstractFunctionDecl *AFD,
 
   // 'static' functions have 'self' of type metatype<T>.
   if (isStatic)
-    return AnyFunctionType::Param(MetatypeType::get(selfTy, Ctx));
+    return AnyFunctionType::Param::bodyAccess(MetatypeType::get(selfTy, Ctx));
 
   // `self` is isolated if typechecker says the function is isolated to it.
   bool isIsolated =
@@ -4152,12 +4709,12 @@ AnyFunctionType::Param swift::computeSelfParam(AbstractFunctionDecl *AFD,
     // The default flagless state.
     break;
   }
-  
+
   if (AFD->getAttrs().hasAttribute<AddressableSelfAttr>()) {
     flags = flags.withAddressable(true);
   }
 
-  return AnyFunctionType::Param(selfTy, Identifier(), flags);
+  return AnyFunctionType::Param::bodyAccess(selfTy, Identifier(), flags);
 }
 
 void UnboundGenericType::Profile(llvm::FoldingSetNodeID &ID,
@@ -4193,13 +4750,11 @@ static RecursiveTypeProperties getRecursivePropertiesAsParent(Type type) {
   // Check generic arguments of parent types.
   while (type) {
     // Merge from the generic arguments.
-    if (auto boundGeneric = type->getAs<BoundGenericType>()) {
-      for (auto genericArg : boundGeneric->getGenericArgs())
+    if (auto nominal = type->getAs<NominalType>()) {
+      for (auto genericArg : nominal->getGenericArgs())
         properties |= genericArg->getRecursiveProperties();
-    }
 
-    if (auto nominalOrBound = type->getAs<NominalOrBoundGenericNominalType>()) {
-      type = nominalOrBound->getParent();
+      type = nominal->getParent();
       continue;
     }
 
@@ -4218,7 +4773,7 @@ UnboundGenericType *UnboundGenericType::
 get(GenericTypeDecl *TheDecl, Type Parent, const ASTContext &C) {
   llvm::FoldingSetNodeID ID;
   UnboundGenericType::Profile(ID, TheDecl, Parent);
-  void *InsertPos = nullptr;
+  llvm::FoldingSetInsertToken InsertToken;
   RecursiveTypeProperties properties;
   if (TheDecl->getExplicitSafety() == ExplicitSafety::Unsafe)
     properties |= RecursiveTypeProperties::IsUnsafe;
@@ -4226,184 +4781,210 @@ get(GenericTypeDecl *TheDecl, Type Parent, const ASTContext &C) {
 
   auto arena = getArena(properties);
 
-  if (auto unbound = C.getImpl().getArena(arena).UnboundGenericTypes
-                        .FindNodeOrInsertPos(ID, InsertPos))
+  if (auto unbound = C.getImpl().getArena(arena).UnboundGenericTypes.lookup(
+          ID, InsertToken))
     return unbound;
 
   auto result = new (C, arena) UnboundGenericType(TheDecl, Parent, C,
                                                   properties);
-  C.getImpl().getArena(arena).UnboundGenericTypes.InsertNode(result, InsertPos);
+  C.getImpl().getArena(arena).UnboundGenericTypes.insert(result, InsertToken);
   return result;
 }
 
-void BoundGenericType::Profile(llvm::FoldingSetNodeID &ID,
-                               NominalTypeDecl *TheDecl, Type Parent,
-                               ArrayRef<Type> GenericArgs) {
-  ID.AddPointer(TheDecl);
-  ID.AddPointer(Parent.getPointer());
-  ID.AddInteger(GenericArgs.size());
-  for (Type Arg : GenericArgs) {
-    ID.AddPointer(Arg.getPointer());
+void NominalType::Profile(llvm::FoldingSetNodeID &ID,
+                          NominalTypeDecl *D, Type parent,
+                          ArrayRef<Type> genericArgs,
+                          ArrayRef<ScopeRef> scopeArgs) {
+  ID.AddPointer(D);
+  ID.AddPointer(parent.getPointer());
+  ID.AddInteger(genericArgs.size());
+  for (Type arg : genericArgs) {
+    ID.AddPointer(arg.getPointer());
+  }
+  ID.AddInteger(scopeArgs.size());
+  for (ScopeRef scope : scopeArgs)
+    ID.AddInteger(scope.getOpaqueValue());
+}
+
+NominalType::NominalType(TypeKind theKind,
+                         NominalTypeDecl *theDecl,
+                         Type parent,
+                         ArrayRef<Type> genericArgs,
+                         const ASTContext *context,
+                         RecursiveTypeProperties properties,
+                         ArrayRef<ScopeRef> scopeArgs)
+    : AnyGenericType(theDecl, parent, theKind, context, properties) {
+  Bits.NominalType.GenericArgCount = genericArgs.size();
+  ASSERT(Bits.NominalType.GenericArgCount == genericArgs.size() &&
+         "Truncation");
+  if (!genericArgs.empty()) {
+    // Subtypes are required to provide storage for the generic arguments
+    std::uninitialized_copy(genericArgs.begin(), genericArgs.end(),
+                            getTrailingObjectsPointer());
+  }
+  Bits.NominalType.ScopeArgCount = scopeArgs.size();
+  ASSERT(Bits.NominalType.ScopeArgCount == scopeArgs.size() && "Truncation");
+  if (!scopeArgs.empty()) {
+    // Subtypes are required to provide storage for the scope arguments
+    std::uninitialized_copy(scopeArgs.begin(), scopeArgs.end(),
+                            getScopeArgsPointer());
   }
 }
 
-BoundGenericType::BoundGenericType(TypeKind theKind,
-                                   NominalTypeDecl *theDecl,
-                                   Type parent,
-                                   ArrayRef<Type> genericArgs,
-                                   const ASTContext *context,
-                                   RecursiveTypeProperties properties)
-    : NominalOrBoundGenericNominalType(theDecl, parent, theKind, context,
-                                       properties) {
-  Bits.BoundGenericType.GenericArgCount = genericArgs.size();
-  // Subtypes are required to provide storage for the generic arguments
-  std::uninitialized_copy(genericArgs.begin(), genericArgs.end(),
-                          getTrailingObjectsPointer());
-}
+NominalType *NominalType::get(NominalTypeDecl *D,
+                              Type parent,
+                              ArrayRef<Type> genericArgs,
+                              const ASTContext &C,
+                              ArrayRef<ScopeRef> scopeArgs) {
+  ASSERT((scopeArgs.empty() || isa<EnumDecl>(D) || isa<StructDecl>(D)) &&
+         "only structs and enums can be non-escapable");
 
-BoundGenericType *BoundGenericType::get(NominalTypeDecl *TheDecl,
-                                        Type Parent,
-                                        ArrayRef<Type> GenericArgs) {
-  assert(TheDecl->getGenericParams() && "must be a generic type decl");
-  assert((!Parent || Parent->is<NominalType>() ||
-          Parent->is<BoundGenericType>() ||
-          Parent->is<UnboundGenericType>()) &&
-         "parent must be a nominal type");
+  switch (D->getKind()) {
+  case DeclKind::Enum:
+  case DeclKind::Struct:
+  case DeclKind::Class:
+    break;
 
-  ASTContext &C = TheDecl->getDeclContext()->getASTContext();
+  case DeclKind::Protocol:
+    ASSERT(genericArgs.empty());
+    return ProtocolType::get(cast<ProtocolDecl>(D), parent);
+
+  case DeclKind::BuiltinTuple:
+    ABORT("should not end up here with BuiltinTuple");
+
+  default:
+    ABORT("not a nominal type declaration");
+  }
+
+  if (CONDITIONAL_ASSERT_enabled()) {
+    {
+      auto genericParams = D->getGenericParams();
+      ASSERT(genericArgs.empty() == (genericParams == nullptr) &&
+             "params and args must match in presence");
+      if (genericParams) {
+        ASSERT(genericArgs.size() == genericParams->getParams().size() &&
+               "params and args must match in number");
+      }
+    }
+    ASSERT((!parent || parent->is<NominalType>() ||
+            parent->is<UnboundGenericType>()) &&
+           "parent must be a nominal type");
+  }
+
   llvm::FoldingSetNodeID ID;
-  BoundGenericType::Profile(ID, TheDecl, Parent, GenericArgs);
+  NominalType::Profile(ID, D, parent, genericArgs, scopeArgs);
   RecursiveTypeProperties properties;
-  if (TheDecl->getExplicitSafety() == ExplicitSafety::Unsafe)
+  if (D->getExplicitSafety() == ExplicitSafety::Unsafe)
     properties |= RecursiveTypeProperties::IsUnsafe;
-  properties |= getRecursivePropertiesAsParent(Parent);
-  for (Type Arg : GenericArgs) {
-    properties |= Arg->getRecursiveProperties();
+  properties |= getRecursivePropertiesAsParent(parent);
+  for (Type arg : genericArgs) {
+    properties |= arg->getRecursiveProperties();
+  }
+  for (ScopeRef arg : scopeArgs) {
+    properties |= arg.getRecursiveProperties();
   }
 
   auto arena = getArena(properties);
 
-  void *InsertPos = nullptr;
-  if (BoundGenericType *BGT =
-        C.getImpl().getArena(arena).BoundGenericTypes.FindNodeOrInsertPos(ID,
-                                                                     InsertPos))
-    return BGT;
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto *existingType =
+          C.getImpl().getArena(arena).NominalTypes.lookup(ID, insertToken))
+    return existingType;
 
-  bool IsCanonical = !Parent || Parent->isCanonical();
-  if (IsCanonical) {
-    for (Type Arg : GenericArgs) {
-      if (!Arg->isCanonical()) {
-        IsCanonical = false;
+  ASSERT((scopeArgs.empty() ||
+          scopeArgs.size() == D->getScopeSignature().getNumParams()) &&
+         "a scoped type must be saturated");
+
+  bool isCanonical = !parent || parent->isCanonical();
+  if (isCanonical) {
+    for (Type arg : genericArgs) {
+      if (!arg->isCanonical()) {
+        isCanonical = false;
         break;
       }
     }
   }
 
-  BoundGenericType *newType;
-  if (auto theClass = dyn_cast<ClassDecl>(TheDecl)) {
-    auto sz = BoundGenericClassType::totalSizeToAlloc<Type>(GenericArgs.size());
-    auto mem = C.Allocate(sz, alignof(BoundGenericClassType), arena);
-    newType = new (mem) BoundGenericClassType(
-        theClass, Parent, GenericArgs, IsCanonical ? &C : nullptr, properties);
-  } else if (auto theStruct = dyn_cast<StructDecl>(TheDecl)) {
-    auto sz = BoundGenericStructType::totalSizeToAlloc<Type>(GenericArgs.size());
-    auto mem = C.Allocate(sz, alignof(BoundGenericStructType), arena);
-    newType = new (mem) BoundGenericStructType(
-        theStruct, Parent, GenericArgs, IsCanonical ? &C : nullptr, properties);
-  } else if (auto theEnum = dyn_cast<EnumDecl>(TheDecl)) {
-    auto sz = BoundGenericEnumType::totalSizeToAlloc<Type>(GenericArgs.size());
-    auto mem = C.Allocate(sz, alignof(BoundGenericEnumType), arena);
-    newType = new (mem) BoundGenericEnumType(
-        theEnum, Parent, GenericArgs, IsCanonical ? &C : nullptr, properties);
+  NominalType *newType;
+  if (auto theClass = dyn_cast<ClassDecl>(D)) {
+    auto sz = ClassType::totalSizeToAlloc<Type>(genericArgs.size());
+    auto mem = C.Allocate(sz, alignof(ClassType), arena);
+    newType = new (mem) ClassType(
+        theClass, parent, genericArgs, isCanonical ? &C : nullptr, properties);
+  } else if (auto theStruct = dyn_cast<StructDecl>(D)) {
+    auto sz = StructType::totalSizeToAlloc<Type, ScopeRef>(genericArgs.size(),
+                                                           scopeArgs.size());
+    auto mem = C.Allocate(sz, alignof(StructType), arena);
+    newType = new (mem) StructType(theStruct, parent, genericArgs, scopeArgs,
+                                   isCanonical ? &C : nullptr, properties);
+  } else if (auto theEnum = dyn_cast<EnumDecl>(D)) {
+    auto sz = EnumType::totalSizeToAlloc<Type, ScopeRef>(genericArgs.size(),
+                                                         scopeArgs.size());
+    auto mem = C.Allocate(sz, alignof(EnumType), arena);
+    newType = new (mem) EnumType(theEnum, parent, genericArgs, scopeArgs,
+                                 isCanonical ? &C : nullptr, properties);
   } else {
     llvm_unreachable("Unhandled NominalTypeDecl");
   }
-  C.getImpl().getArena(arena).BoundGenericTypes.InsertNode(newType, InsertPos);
+  C.getImpl().getArena(arena).NominalTypes.insert(newType, insertToken);
 
   return newType;
 }
 
-NominalType *NominalType::get(NominalTypeDecl *D, Type Parent, const ASTContext &C) {
-  assert((isa<ProtocolDecl>(D) ||
-          isa<BuiltinTupleDecl>(D) ||
-          !D->getGenericParams()) &&
-         "must be a non-generic type decl");
-  assert((!Parent || Parent->is<NominalType>() ||
-          Parent->is<BoundGenericType>() ||
-          Parent->is<UnboundGenericType>()) &&
-         "parent must be a nominal type");
-
-  switch (D->getKind()) {
-  case DeclKind::Enum:
-    return EnumType::get(cast<EnumDecl>(D), Parent, C);
-  case DeclKind::Struct:
-    return StructType::get(cast<StructDecl>(D), Parent, C);
-  case DeclKind::Class:
-    return ClassType::get(cast<ClassDecl>(D), Parent, C);
-  case DeclKind::Protocol: {
-    return ProtocolType::get(cast<ProtocolDecl>(D), Parent, C);
-  case DeclKind::BuiltinTuple:
-    return BuiltinTupleType::get(cast<BuiltinTupleDecl>(D), Parent, C);
-  }
-
-  default:
-    llvm_unreachable("Not a nominal declaration!");
-  }
+CanEnumType CanEnumType::get(EnumDecl *D, CanType parent,
+                             ArrayRef<CanType> args,
+                             const ASTContext &C) {
+  SmallVector<Type> ncArgs(args.begin(), args.end());
+  return CanEnumType(EnumType::get(D, parent, ncArgs, C));
 }
 
-EnumType::EnumType(EnumDecl *TheDecl, Type Parent, const ASTContext &C,
-                     RecursiveTypeProperties properties)
-  : NominalType(TypeKind::Enum, &C, TheDecl, Parent, properties) { }
-
-EnumType *EnumType::get(EnumDecl *D, Type Parent, const ASTContext &C) {
-  RecursiveTypeProperties properties;
-  if (D->getExplicitSafety() == ExplicitSafety::Unsafe)
-    properties |= RecursiveTypeProperties::IsUnsafe;
-  properties |= getRecursivePropertiesAsParent(Parent);
-  auto arena = getArena(properties);
-
-  auto *&known = C.getImpl().getArena(arena).EnumTypes[{D, Parent}];
-  if (!known) {
-    known = new (C, arena) EnumType(D, Parent, C, properties);
-  }
-  return known;
+EnumType *EnumType::get(EnumDecl *D, Type parent,
+                        ArrayRef<Type> genericArgs,
+                        const ASTContext &C) {
+  return cast<EnumType>(NominalType::get(D, parent, genericArgs, C));
 }
 
-StructType::StructType(StructDecl *TheDecl, Type Parent, const ASTContext &C,
+EnumType::EnumType(EnumDecl *D, Type parent, ArrayRef<Type> args,
+                   ArrayRef<ScopeRef> scopeArgs, const ASTContext *ctx,
+                   RecursiveTypeProperties properties)
+  : NominalType(TypeKind::Enum, D, parent, args, ctx, properties, scopeArgs) {}
+
+CanStructType CanStructType::get(StructDecl *D, CanType parent,
+                                 ArrayRef<CanType> args,
+                                 const ASTContext &C) {
+  SmallVector<Type> ncArgs(args.begin(), args.end());
+  return CanStructType(StructType::get(D, parent, ncArgs, C));
+}
+
+StructType *StructType::get(StructDecl *D, Type parent,
+                            ArrayRef<Type> genericArgs,
+                            const ASTContext &C) {
+  return cast<StructType>(NominalType::get(D, parent, genericArgs, C));
+}
+
+StructType::StructType(StructDecl *D, Type parent, ArrayRef<Type> args,
+                       ArrayRef<ScopeRef> scopeArgs, const ASTContext *ctx,
                        RecursiveTypeProperties properties)
-  : NominalType(TypeKind::Struct, &C, TheDecl, Parent, properties) { }
+  : NominalType(TypeKind::Struct, D, parent, args, ctx, properties,
+                scopeArgs) {}
 
-StructType *StructType::get(StructDecl *D, Type Parent, const ASTContext &C) {
-  RecursiveTypeProperties properties;
-  if (D->getExplicitSafety() == ExplicitSafety::Unsafe)
-    properties |= RecursiveTypeProperties::IsUnsafe;
-  properties |= getRecursivePropertiesAsParent(Parent);
-  auto arena = getArena(properties);
-
-  auto *&known = C.getImpl().getArena(arena).StructTypes[{D, Parent}];
-  if (!known) {
-    known = new (C, arena) StructType(D, Parent, C, properties);
-  }
-  return known;
+CanClassType CanClassType::get(ClassDecl *D, CanType parent,
+                               ArrayRef<CanType> args,
+                               const ASTContext &C) {
+  SmallVector<Type> ncArgs(args.begin(), args.end());
+  return CanClassType(ClassType::get(D, parent, ncArgs, C));
 }
 
-ClassType::ClassType(ClassDecl *TheDecl, Type Parent, const ASTContext &C,
+ClassType *ClassType::get(ClassDecl *D, Type parent,
+                          ArrayRef<Type> genericArgs,
+                          const ASTContext &C) {
+  return cast<ClassType>(NominalType::get(D, parent, genericArgs, C));
+}
+
+ClassType::ClassType(ClassDecl *D, Type parent, ArrayRef<Type> args,
+                     const ASTContext *ctx,
                      RecursiveTypeProperties properties)
-  : NominalType(TypeKind::Class, &C, TheDecl, Parent, properties) { }
-
-ClassType *ClassType::get(ClassDecl *D, Type Parent, const ASTContext &C) {
-  RecursiveTypeProperties properties;
-  if (D->getExplicitSafety() == ExplicitSafety::Unsafe)
-    properties |= RecursiveTypeProperties::IsUnsafe;
-  properties |= getRecursivePropertiesAsParent(Parent);
-  auto arena = getArena(properties);
-
-  auto *&known = C.getImpl().getArena(arena).ClassTypes[{D, Parent}];
-  if (!known) {
-    known = new (C, arena) ClassType(D, Parent, C, properties);
-  }
-  return known;
-}
+  : NominalType(TypeKind::Class, D, parent, args, ctx, properties) {}
 
 ProtocolCompositionType *
 ProtocolCompositionType::build(const ASTContext &C, ArrayRef<Type> Members,
@@ -4412,7 +4993,7 @@ ProtocolCompositionType::build(const ASTContext &C, ArrayRef<Type> Members,
   assert(Members.size() != 1 || HasExplicitAnyObject || !Inverses.empty());
 
   // Check to see if we've already seen this protocol composition before.
-  void *InsertPos = nullptr;
+  llvm::FoldingSetInsertToken InsertToken;
   llvm::FoldingSetNodeID ID;
   ProtocolCompositionType::Profile(ID, Members, Inverses, HasExplicitAnyObject);
 
@@ -4427,9 +5008,8 @@ ProtocolCompositionType::build(const ASTContext &C, ArrayRef<Type> Members,
   // Create a new protocol composition type.
   auto arena = getArena(properties);
 
-  if (auto compTy
-      = C.getImpl().getArena(arena).ProtocolCompositionTypes
-          .FindNodeOrInsertPos(ID, InsertPos))
+  if (auto compTy = C.getImpl().getArena(arena).ProtocolCompositionTypes.lookup(
+          ID, InsertToken))
     return compTy;
 
   // Use trailing objects for member type storage
@@ -4440,8 +5020,8 @@ ProtocolCompositionType::build(const ASTContext &C, ArrayRef<Type> Members,
                                                   Inverses,
                                                   HasExplicitAnyObject,
                                                   properties);
-  C.getImpl().getArena(arena).ProtocolCompositionTypes.InsertNode(
-      compTy, InsertPos);
+  C.getImpl().getArena(arena).ProtocolCompositionTypes.insert(compTy,
+                                                              InsertToken);
   return compTy;
 }
 
@@ -4459,13 +5039,13 @@ ParameterizedProtocolType *ParameterizedProtocolType::get(const ASTContext &C,
 
   auto arena = getArena(properties);
 
-  void *InsertPos = nullptr;
+  llvm::FoldingSetInsertToken InsertToken;
   llvm::FoldingSetNodeID ID;
   ParameterizedProtocolType::Profile(ID, baseTy, args);
 
-  if (auto paramTy
-      = C.getImpl().getArena(arena).ParameterizedProtocolTypes
-          .FindNodeOrInsertPos(ID, InsertPos))
+  if (auto paramTy =
+          C.getImpl().getArena(arena).ParameterizedProtocolTypes.lookup(
+              ID, InsertToken))
     return paramTy;
 
   auto size = totalSizeToAlloc<Type>(args.size());
@@ -4475,16 +5055,15 @@ ParameterizedProtocolType *ParameterizedProtocolType::get(const ASTContext &C,
 
   auto paramTy = new (mem) ParameterizedProtocolType(
         isCanonical ? &C : nullptr, baseTy, args, properties);
-  C.getImpl().getArena(arena).ParameterizedProtocolTypes.InsertNode(
-      paramTy, InsertPos);
+  C.getImpl().getArena(arena).ParameterizedProtocolTypes.insert(paramTy,
+                                                                InsertToken);
   return paramTy;
 }
 
 ReferenceStorageType *ReferenceStorageType::get(Type T,
                                                 ReferenceOwnership ownership,
                                                 const ASTContext &C) {
-  assert(!T->hasTypeVariable()); // not meaningful in type-checker
-  assert(!T->hasPlaceholder());
+  assert(!T->hasTypeVariableOrHole()); // not meaningful in type-checker
   switch (optionalityOf(ownership)) {
   case ReferenceOwnershipOptionality::Disallowed:
     assert(!T->getOptionalObjectType() && "optional type is disallowed");
@@ -4531,6 +5110,7 @@ MetatypeType *MetatypeType::get(Type T,
                                 std::optional<MetatypeRepresentation> Repr,
                                 const ASTContext &Ctx) {
   auto properties = T->getRecursiveProperties();
+  properties.removeIsUnsafe();
   auto arena = getArena(properties);
 
   unsigned reprKey;
@@ -4563,6 +5143,7 @@ ExistentialMetatypeType::get(Type T, std::optional<MetatypeRepresentation> repr,
     T = existential->getConstraintType();
 
   auto properties = T->getRecursiveProperties();
+  properties.removeIsUnsafe();
   auto arena = getArena(properties);
 
   unsigned reprKey;
@@ -4609,7 +5190,7 @@ ModuleType *ModuleType::get(ModuleDecl *M) {
 DynamicSelfType *DynamicSelfType::get(Type selfType, const ASTContext &ctx) {
   assert(selfType->isMaterializable()
          && "non-materializable dynamic self?");
-  
+
   auto properties = selfType->getRecursiveProperties();
   auto arena = getArena(properties);
 
@@ -4623,25 +5204,35 @@ DynamicSelfType *DynamicSelfType::get(Type selfType, const ASTContext &ctx) {
   return result;
 }
 
-static RecursiveTypeProperties
-getFunctionRecursiveProperties(ArrayRef<AnyFunctionType::Param> params,
-                               Type result, Type globalActor,
-                               Type thrownError) {
+static RecursiveTypeProperties getFunctionRecursiveProperties(
+    ArrayRef<AnyFunctionType::Param> params,
+    ArrayRef<AnyFunctionType::Yield> yields, Type result, Type globalActor,
+    Type thrownError,
+    ArrayRef<ASTExtInfoBuilder::TypeDependency> typeDependencies) {
   RecursiveTypeProperties properties;
-  for (auto param : params)
+  for (auto param : params) {
     properties |= param.getPlainType()->getRecursiveProperties();
+    properties |= param.getAccessScope().getRecursiveProperties();
+  }
+  for (auto yield : yields)
+    properties |= yield.getType()->getRecursiveProperties();
   properties |= result->getRecursiveProperties();
   if (globalActor)
     properties |= globalActor->getRecursiveProperties();
   if (thrownError)
     properties |= thrownError->getRecursiveProperties();
-  properties &= ~RecursiveTypeProperties::IsLValue;
+  for (auto dependentType : typeDependencies) {
+    ASSERT(dependentType.getPointer()->hasTypeVariable());
+    properties |= RecursiveTypeProperties::SolverAllocated;
+    properties |= RecursiveTypeProperties::HasTypeVariable;
+  }
+  properties -= RecursiveTypeProperties::IsLValue;
   return properties;
 }
 
-static bool
-isAnyFunctionTypeCanonical(ArrayRef<AnyFunctionType::Param> params,
-                        Type result) {
+static bool isAnyFunctionTypeCanonical(ArrayRef<AnyFunctionType::Param> params,
+                                       ArrayRef<AnyFunctionType::Yield> yields,
+                                       Type result) {
   for (auto param : params) {
     if (!param.getPlainType()->isCanonical())
       return false;
@@ -4651,55 +5242,38 @@ isAnyFunctionTypeCanonical(ArrayRef<AnyFunctionType::Param> params,
     }
   }
 
+  for (auto yield : yields) {
+    if (!yield.getType()->isCanonical())
+      return false;
+  }
+
   return result->isCanonical();
 }
 
-// For now, generic function types cannot be dependent (in fact,
-// they erase dependence) or contain type variables, and they're
-// always materializable.
 static RecursiveTypeProperties
 getGenericFunctionRecursiveProperties(ArrayRef<AnyFunctionType::Param> params,
+                                      ArrayRef<AnyFunctionType::Yield> yields,
                                       Type result, Type globalActor,
                                       Type thrownError) {
-  static_assert(RecursiveTypeProperties::BitWidth == 19,
-                "revisit this if you add new recursive type properties");
-  RecursiveTypeProperties properties;
+  RecursiveTypeProperties properties =
+    getFunctionRecursiveProperties(params, yields, result, globalActor,
+                                   thrownError, /*dependencies*/ {});
 
-  for (auto param : params) {
-    if (param.getPlainType()->getRecursiveProperties().hasError())
-      properties |= RecursiveTypeProperties::HasError;
-    if (param.getPlainType()->getRecursiveProperties().isUnsafe())
-      properties |= RecursiveTypeProperties::IsUnsafe;
-  }
+  ASSERT(!properties.hasTypeVariable());
+  ASSERT(!properties.isLValue());
 
-  if (result->getRecursiveProperties().hasDynamicSelf())
-    properties |= RecursiveTypeProperties::HasDynamicSelf;
-  if (result->getRecursiveProperties().hasError())
-    properties |= RecursiveTypeProperties::HasError;
-  if (result->getRecursiveProperties().isUnsafe())
-    properties |= RecursiveTypeProperties::IsUnsafe;
-  
-  if (globalActor) {
-    if (globalActor->getRecursiveProperties().hasError())
-      properties |= RecursiveTypeProperties::HasError;
-    if (globalActor->getRecursiveProperties().isUnsafe())
-      properties |= RecursiveTypeProperties::IsUnsafe;
-  }
-
-  if (thrownError) {
-    if (thrownError->getRecursiveProperties().hasError())
-      properties |= RecursiveTypeProperties::HasError;
-    if (thrownError->getRecursiveProperties().isUnsafe())
-      properties |= RecursiveTypeProperties::IsUnsafe;
-  }
+  // For now, assume that generic function types always bind any
+  // type parameters that appear within them.
+  using Prop = RecursiveTypeProperties::Property;
+  properties -= Prop::HasTypeParameter;
+  properties -= Prop::HasParameterPack;
 
   return properties;
 }
 
-static bool
-isGenericFunctionTypeCanonical(GenericSignature sig,
-                               ArrayRef<AnyFunctionType::Param> params,
-                               Type result) {
+static bool isGenericFunctionTypeCanonical(
+    GenericSignature sig, ArrayRef<AnyFunctionType::Param> params,
+    ArrayRef<AnyFunctionType::Yield> yields, Type result) {
   if (!sig->isCanonical())
     return false;
 
@@ -4712,16 +5286,21 @@ isGenericFunctionTypeCanonical(GenericSignature sig,
     }
   }
 
+  for (auto yield : yields) {
+    if (!sig->isReducedType(yield.getType()))
+      return false;
+  }
+
   return sig->isReducedType(result);
 }
 
 AnyFunctionType *AnyFunctionType::withExtInfo(ExtInfo info) const {
   if (isa<FunctionType>(this))
-    return FunctionType::get(getParams(), getResult(), info);
+    return FunctionType::get(getParams(), getYields(), getResult(), info);
 
   auto *genFnTy = cast<GenericFunctionType>(this);
-  return GenericFunctionType::get(genFnTy->getGenericSignature(),
-                                  getParams(), getResult(), info);
+  return GenericFunctionType::get(genFnTy->getGenericSignature(), getParams(),
+                                  getYields(), getResult(), info);
 }
 
 Type AnyFunctionType::Param::getParameterType(bool forCanonical,
@@ -4735,11 +5314,34 @@ Type AnyFunctionType::Param::getParameterType(bool forCanonical,
     else if (type->is<PackType>())
       return type;
     else if (forCanonical)
-      type = BoundGenericType::get(arrayDecl, Type(), {type});
+      type = NominalType::get(arrayDecl, Type(), {type}, *ctx);
     else
       type = VariadicSequenceType::get(type);
   }
   return type;
+}
+
+bool AnyFunctionType::canComposeTuple(ArrayRef<Param> params) {
+  if (params.size() == 1)
+    return false;
+
+  for (auto &param : params) {
+    // We generally cannot handle parameter flags or access scopes, though we
+    // can carve out an exception for ownership flags such as __owned, which we
+    // can thunk, and flags that can freely dropped from a function type such as
+    // @_nonEphemeral. Note that @noDerivative can also be freely dropped, as
+    // we've already ensured that the destination function is not
+    // @differentiable.
+    auto flags = param.getParameterFlags();
+    flags = flags.withOwnershipSpecifier(
+        param.isInOut() ? ParamSpecifier::InOut : ParamSpecifier::Default);
+    flags = flags.withNonEphemeral(false)
+                 .withNoDerivative(false);
+    if (!flags.isNone() || !param.hasBodyAccess())
+      return false;
+  }
+
+  return true;
 }
 
 Type AnyFunctionType::composeTuple(ASTContext &ctx, ArrayRef<Param> params,
@@ -4790,11 +5392,23 @@ void AnyFunctionType::relabelParams(MutableArrayRef<Param> params,
   assert(params.size() == argList->size());
   for (auto i : indices(params)) {
     auto &param = params[i];
-    param = AnyFunctionType::Param(param.getPlainType(), argList->getLabel(i),
-                                   param.getParameterFlags(),
-                                   param.getInternalLabel());
+    param = param.withLabel(argList->getLabel(i));
   }
 }
+
+bool AnyFunctionType::equalYields(ArrayRef<AnyFunctionType::Yield> a,
+                                  ArrayRef<AnyFunctionType::Yield> b) {
+  if (a.size() != b.size())
+    return false;
+
+  for (unsigned i = 0, n = a.size(); i != n; ++i) {
+    if (a[i] != b[i])
+      return false;
+  }
+
+  return true;
+}
+
 
 /// Profile \p params into \p ID. In contrast to \c == on \c Param, the profile
 /// *does* take the internal label into account and *does not* canonicalize
@@ -4807,13 +5421,25 @@ static void profileParams(llvm::FoldingSetNodeID &ID,
     ID.AddPointer(param.getInternalLabel().get());
     ID.AddPointer(param.getPlainType().getPointer());
     ID.AddInteger(param.getParameterFlags().toRaw());
+    ID.AddInteger(param.getAccessScope().getOpaqueValue());
+  }
+}
+
+static void profileYields(llvm::FoldingSetNodeID &ID,
+                          ArrayRef<AnyFunctionType::Yield> yields) {
+  ID.AddInteger(yields.size());
+  for (auto yield : yields) {
+    ID.AddPointer(yield.getType().getPointer());
+    ID.AddInteger(yield.getFlags().toRaw());
   }
 }
 
 void FunctionType::Profile(llvm::FoldingSetNodeID &ID,
-                           ArrayRef<AnyFunctionType::Param> params, Type result,
+                           ArrayRef<AnyFunctionType::Param> params,
+                           ArrayRef<AnyFunctionType::Yield> yields, Type result,
                            std::optional<ExtInfo> info) {
   profileParams(ID, params);
+  profileYields(ID, yields);
   ID.AddPointer(result.getPointer());
   if (info.has_value()) {
     info->Profile(ID);
@@ -4821,16 +5447,20 @@ void FunctionType::Profile(llvm::FoldingSetNodeID &ID,
 }
 
 FunctionType *FunctionType::get(ArrayRef<AnyFunctionType::Param> params,
+                                ArrayRef<AnyFunctionType::Yield> yields,
                                 Type result, std::optional<ExtInfo> info) {
+  assert(yields.size() > 0 == (info.has_value() && info.value().isCoroutine()));
   Type thrownError;
   Type globalActor;
+  ArrayRef<ASTExtInfoBuilder::TypeDependency> typeDependencies;
   if (info.has_value()) {
     thrownError = info->getThrownError();
     globalActor = info->getGlobalActor();
+    typeDependencies = info->getTypeDependencies();
   }
 
   auto properties = getFunctionRecursiveProperties(
-      params, result, globalActor, thrownError);
+      params, yields, result, globalActor, thrownError, typeDependencies);
   auto arena = getArena(properties);
 
   if (info.has_value()) {
@@ -4844,14 +5474,14 @@ FunctionType *FunctionType::get(ArrayRef<AnyFunctionType::Param> params,
   }
 
   llvm::FoldingSetNodeID id;
-  FunctionType::Profile(id, params, result, info);
+  FunctionType::Profile(id, params, yields, result, info);
 
   const ASTContext &ctx = result->getASTContext();
 
   // Do we already have this generic function type?
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   if (auto funcTy =
-        ctx.getImpl().getArena(arena).FunctionTypes.FindNodeOrInsertPos(id, insertPos)) {
+          ctx.getImpl().getArena(arena).FunctionTypes.lookup(id, insertToken)) {
     return funcTy;
   }
 
@@ -4868,15 +5498,22 @@ FunctionType *FunctionType::get(ArrayRef<AnyFunctionType::Param> params,
       info.has_value() ? !info->getLifetimeDependencies().empty() : false;
   auto numLifetimeDependencies =
       hasLifetimeDependenceInfo ? info->getLifetimeDependencies().size() : 0;
-  size_t allocSize = totalSizeToAlloc<AnyFunctionType::Param, ClangTypeInfo,
-                                      Type, size_t, LifetimeDependenceInfo>(
-      params.size(), hasClangInfo ? 1 : 0, numTypes,
-      hasLifetimeDependenceInfo ? 1 : 0,
-      hasLifetimeDependenceInfo ? numLifetimeDependencies : 0);
+  bool hasScopeSignature =
+      info.has_value() && !info->getScopeSignature().empty();
+  size_t allocSize =
+      totalSizeToAlloc<AnyFunctionType::Param, AnyFunctionType::Yield,
+                       ClangTypeInfo, Type, uint8_t,
+                       ASTExtInfoBuilder::TypeDependency, size_t,
+                       LifetimeDependenceInfo, ScopeSignature>(
+          params.size(), yields.size(), hasClangInfo ? 1 : 0, numTypes,
+          typeDependencies.empty() ? 0 : 1, typeDependencies.size(),
+          hasLifetimeDependenceInfo ? 1 : 0,
+          hasLifetimeDependenceInfo ? numLifetimeDependencies : 0,
+          hasScopeSignature ? 1 : 0);
 
   void *mem = ctx.Allocate(allocSize, alignof(FunctionType), arena);
 
-  bool isCanonical = isAnyFunctionTypeCanonical(params, result);
+  bool isCanonical = isAnyFunctionTypeCanonical(params, yields, result);
   if (!clangTypeInfo.empty()) {
     if (ctx.LangOpts.UseClangFunctionTypes)
       isCanonical &= clangTypeInfo.getType()->isCanonicalUnqualified();
@@ -4893,10 +5530,9 @@ FunctionType *FunctionType::get(ArrayRef<AnyFunctionType::Param> params,
   if (globalActor && !globalActor->isCanonical())
     isCanonical = false;
 
-  auto funcTy = new (mem) FunctionType(params, result, info,
-                                       isCanonical ? &ctx : nullptr,
-                                       properties);
-  ctx.getImpl().getArena(arena).FunctionTypes.InsertNode(funcTy, insertPos);
+  auto funcTy = new (mem) FunctionType(
+      params, yields, result, info, isCanonical ? &ctx : nullptr, properties);
+  ctx.getImpl().getArena(arena).FunctionTypes.insert(funcTy, insertToken);
   return funcTy;
 }
 
@@ -4910,25 +5546,38 @@ isConsistentAboutIsolation(const std::optional<ASTExtInfo> &info,
 #endif
 
 // If the input and result types are canonical, then so is the result.
-FunctionType::FunctionType(ArrayRef<AnyFunctionType::Param> params, Type output,
+FunctionType::FunctionType(ArrayRef<AnyFunctionType::Param> params,
+                           ArrayRef<AnyFunctionType::Yield> yields, Type output,
                            std::optional<ExtInfo> info, const ASTContext *ctx,
                            RecursiveTypeProperties properties)
     : AnyFunctionType(TypeKind::Function, ctx, output, properties,
-                      params.size(), info) {
+                      params.size(), yields.size(), info) {
   std::uninitialized_copy(params.begin(), params.end(),
                           getTrailingObjects<AnyFunctionType::Param>());
+  std::uninitialized_copy(yields.begin(), yields.end(),
+                          getTrailingObjects<AnyFunctionType::Yield>());
   assert(isConsistentAboutIsolation(info, params));
   if (info.has_value()) {
     auto clangTypeInfo = info.value().getClangTypeInfo();
     if (!clangTypeInfo.empty())
       *getTrailingObjects<ClangTypeInfo>() = clangTypeInfo;
-    unsigned thrownErrorIndex = 0;
+    unsigned typeIdx = 0;
     if (Type globalActor = info->getGlobalActor()) {
-      getTrailingObjects<Type>()[0] = globalActor;
-      ++thrownErrorIndex;
+      getTrailingObjects<Type>()[typeIdx] = globalActor;
+      typeIdx += 1;
     }
-    if (Type thrownError = info->getThrownError())
-      getTrailingObjects<Type>()[thrownErrorIndex] = thrownError;
+    if (Type thrownError = info->getThrownError()) {
+      getTrailingObjects<Type>()[typeIdx] = thrownError;
+      typeIdx += 1;
+    }
+    auto typeDependencies = info->getTypeDependencies();
+    if (!typeDependencies.empty()) {
+      ASSERT(typeDependencies.size() <= NumTypeDependenceKinds);
+      *getTrailingObjects<uint8_t>() = typeDependencies.size();
+      std::uninitialized_copy(
+          typeDependencies.begin(), typeDependencies.end(),
+          getTrailingObjects<ASTExtInfoBuilder::TypeDependency>());
+    }
     auto lifetimeDependenceInfo = info->getLifetimeDependencies();
     if (!lifetimeDependenceInfo.empty()) {
       *getTrailingObjects<size_t>() = lifetimeDependenceInfo.size();
@@ -4936,15 +5585,20 @@ FunctionType::FunctionType(ArrayRef<AnyFunctionType::Param> params, Type output,
                               lifetimeDependenceInfo.end(),
                               getTrailingObjects<LifetimeDependenceInfo>());
     }
+    auto scopeSignature = info->getScopeSignature();
+    if (!scopeSignature.empty())
+      *getTrailingObjects<ScopeSignature>() = scopeSignature;
   }
 }
 
 void GenericFunctionType::Profile(llvm::FoldingSetNodeID &ID,
                                   GenericSignature sig,
                                   ArrayRef<AnyFunctionType::Param> params,
+                                  ArrayRef<AnyFunctionType::Yield> yields,
                                   Type result, std::optional<ExtInfo> info) {
   ID.AddPointer(sig.getPointer());
   profileParams(ID, params);
+  profileYields(ID, yields);
   ID.AddPointer(result.getPointer());
   if (info.has_value()) {
     info->Profile(ID);
@@ -4953,27 +5607,29 @@ void GenericFunctionType::Profile(llvm::FoldingSetNodeID &ID,
 
 GenericFunctionType *GenericFunctionType::get(GenericSignature sig,
                                               ArrayRef<Param> params,
+                                              ArrayRef<Yield> yields,
                                               Type result,
                                               std::optional<ExtInfo> info) {
-  assert(sig && "no generic signature for generic function type?!");
+  ASSERT(sig && "no generic signature for generic function type?!");
 
   // We do not allow type variables in GenericFunctionTypes. Note that if this
   // ever changes, we'll need to setup arena-specific allocation for
   // GenericFunctionTypes.
-  assert(llvm::none_of(params, [](Param param) {
-    return param.getPlainType()->hasTypeVariable();
+  ASSERT(llvm::none_of(params, [](Param param) {
+    return param.getPlainType()->hasTypeVariableOrHole();
   }));
-  assert(!result->hasTypeVariable());
+  ASSERT(!result->hasTypeVariableOrHole());
+  ASSERT(yields.size() > 0 == (info.has_value() && info.value().isCoroutine()));
 
   llvm::FoldingSetNodeID id;
-  GenericFunctionType::Profile(id, sig, params, result, info);
+  GenericFunctionType::Profile(id, sig, params, yields, result, info);
 
   const ASTContext &ctx = result->getASTContext();
 
   // Do we already have this generic function type?
-  void *insertPos;
-  if (auto result
-        = ctx.getImpl().GenericFunctionTypes.FindNodeOrInsertPos(id, insertPos)) {
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto result =
+          ctx.getImpl().GenericFunctionTypes.lookup(id, insertToken)) {
     return result;
   }
 
@@ -4981,13 +5637,14 @@ GenericFunctionType *GenericFunctionType::get(GenericSignature sig,
   // it's canonical.  Unfortunately, isReducedType() can cause
   // new GenericFunctionTypes to be created and thus invalidate our insertion
   // point.
-  bool isCanonical = isGenericFunctionTypeCanonical(sig, params, result);
+  bool isCanonical =
+      isGenericFunctionTypeCanonical(sig, params, yields, result);
 
   assert((!info.has_value() || info.value().getClangTypeInfo().empty()) &&
          "Generic functions do not have Clang types at the moment.");
 
-  if (auto funcTy
-        = ctx.getImpl().GenericFunctionTypes.FindNodeOrInsertPos(id, insertPos)) {
+  if (auto funcTy =
+          ctx.getImpl().GenericFunctionTypes.lookup(id, insertToken)) {
     return funcTy;
   }
 
@@ -4996,6 +5653,9 @@ GenericFunctionType *GenericFunctionType::get(GenericSignature sig,
   if (info.has_value()) {
     thrownError = info->getThrownError();
     globalActor = info->getGlobalActor();
+
+    // Generic functions can't currently have dependent types.
+    ASSERT(info->getTypeDependencies().empty());
   }
 
   if (thrownError) {
@@ -5018,31 +5678,39 @@ GenericFunctionType *GenericFunctionType::get(GenericSignature sig,
   auto numLifetimeDependencies =
       hasLifetimeDependenceInfo ? info->getLifetimeDependencies().size() : 0;
 
-  size_t allocSize = totalSizeToAlloc<AnyFunctionType::Param, Type, size_t,
-                                      LifetimeDependenceInfo>(
-      params.size(), numTypes, hasLifetimeDependenceInfo ? 1 : 0,
-      hasLifetimeDependenceInfo ? numLifetimeDependencies : 0);
+  bool hasScopeSignature =
+      info.has_value() && !info->getScopeSignature().empty();
+  size_t allocSize =
+      totalSizeToAlloc<AnyFunctionType::Param, AnyFunctionType::Yield, Type,
+                       size_t, LifetimeDependenceInfo, ScopeSignature>(
+          params.size(), yields.size(), numTypes,
+          hasLifetimeDependenceInfo ? 1 : 0,
+          hasLifetimeDependenceInfo ? numLifetimeDependencies : 0,
+          hasScopeSignature ? 1 : 0);
   void *mem = ctx.Allocate(allocSize, alignof(GenericFunctionType));
 
   auto properties = getGenericFunctionRecursiveProperties(
-      params, result, globalActor, thrownError);
-  auto funcTy = new (mem) GenericFunctionType(sig, params, result, info,
-                                              isCanonical ? &ctx : nullptr,
-                                              properties);
+      params, yields, result, globalActor, thrownError);
+  auto funcTy =
+      new (mem) GenericFunctionType(sig, params, yields, result, info,
+                                    isCanonical ? &ctx : nullptr, properties);
 
-  ctx.getImpl().GenericFunctionTypes.InsertNode(funcTy, insertPos);
+  ctx.getImpl().GenericFunctionTypes.insert(funcTy, insertToken);
   return funcTy;
 }
 
 GenericFunctionType::GenericFunctionType(
-    GenericSignature sig, ArrayRef<AnyFunctionType::Param> params, Type result,
+    GenericSignature sig, ArrayRef<AnyFunctionType::Param> params,
+    ArrayRef<AnyFunctionType::Yield> yields, Type result,
     std::optional<ExtInfo> info, const ASTContext *ctx,
     RecursiveTypeProperties properties)
     : AnyFunctionType(TypeKind::GenericFunction, ctx, result, properties,
-                      params.size(), info),
+                      params.size(), yields.size(), info),
       Signature(sig) {
   std::uninitialized_copy(params.begin(), params.end(),
                           getTrailingObjects<AnyFunctionType::Param>());
+  std::uninitialized_copy(yields.begin(), yields.end(),
+                          getTrailingObjects<AnyFunctionType::Yield>());
   assert(isConsistentAboutIsolation(info, params));
   if (info) {
     unsigned thrownErrorIndex = 0;
@@ -5060,6 +5728,9 @@ GenericFunctionType::GenericFunctionType(
                               lifetimeDependenceInfo.end(),
                               getTrailingObjects<LifetimeDependenceInfo>());
     }
+    auto scopeSignature = info->getScopeSignature();
+    if (!scopeSignature.empty())
+      *getTrailingObjects<ScopeSignature>() = scopeSignature;
   }
 }
 
@@ -5072,8 +5743,8 @@ GenericTypeParamType *GenericTypeParamType::get(Identifier name,
   GenericTypeParamType::Profile(id, paramKind, depth, index, /*weight=*/0,
                                 valueType, name);
 
-  void *insertPos;
-  if (auto gpTy = ctx.getImpl().GenericParamTypes.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto gpTy = ctx.getImpl().GenericParamTypes.lookup(id, insertToken))
     return gpTy;
 
   RecursiveTypeProperties props = RecursiveTypeProperties::HasTypeParameter;
@@ -5085,7 +5756,7 @@ GenericTypeParamType *GenericTypeParamType::get(Identifier name,
 
   auto result = new (ctx, AllocationArena::Permanent)
       GenericTypeParamType(name, canType, ctx);
-  ctx.getImpl().GenericParamTypes.InsertNode(result, insertPos);
+  ctx.getImpl().GenericParamTypes.insert(result, insertToken);
   return result;
 }
 
@@ -5106,8 +5777,8 @@ GenericTypeParamType *GenericTypeParamType::get(GenericTypeParamKind paramKind,
   GenericTypeParamType::Profile(id, paramKind, depth, index, weight, valueType,
                                 Identifier());
 
-  void *insertPos;
-  if (auto gpTy = ctx.getImpl().GenericParamTypes.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto gpTy = ctx.getImpl().GenericParamTypes.lookup(id, insertToken))
     return gpTy;
 
   RecursiveTypeProperties props = RecursiveTypeProperties::HasTypeParameter;
@@ -5116,7 +5787,7 @@ GenericTypeParamType *GenericTypeParamType::get(GenericTypeParamKind paramKind,
 
   auto result = new (ctx, AllocationArena::Permanent)
       GenericTypeParamType(paramKind, depth, index, weight, valueType, props, ctx);
-  ctx.getImpl().GenericParamTypes.InsertNode(result, insertPos);
+  ctx.getImpl().GenericParamTypes.insert(result, insertToken);
   return result;
 }
 
@@ -5265,9 +5936,9 @@ SILFunctionType::SILFunctionType(
 
   if (!ext.getLifetimeDependencies().empty()) {
     NumLifetimeDependencies = ext.getLifetimeDependencies().size();
-    memcpy(getMutableLifetimeDependenceInfo().data(),
-           ext.getLifetimeDependencies().data(),
-           NumLifetimeDependencies * sizeof(LifetimeDependenceInfo));
+    auto src = ext.getLifetimeDependencies();
+    std::uninitialized_copy(src.begin(), src.end(),
+                            getMutableLifetimeDependenceInfo().begin());
   }
 #ifndef NDEBUG
   if (ext.getRepresentation() == Representation::WitnessMethod)
@@ -5280,15 +5951,15 @@ SILFunctionType::SILFunctionType(
   // Make sure the type follows invariants.
   assert((!invocationSubs || genericSig)
          && "can only have substitutions with a generic signature");
-        
+
   if (invocationSubs) {
     assert(invocationSubs.getGenericSignature().getCanonicalSignature() ==
                genericSig.getCanonicalSignature() &&
            "substitutions must match generic signature");
   }
-        
+
   if (genericSig) {
-    assert(!genericSig->areAllParamsConcrete() &&
+    assert(genericSig->isEffectivelyGeneric() &&
            "If all generic parameters are concrete, SILFunctionType should "
            "not have a generic signature at all");
 
@@ -5344,8 +6015,13 @@ SILFunctionType::SILFunctionType(
              "Cannot return an @noescape function type");
     }
   }
+  bool hasIsolatedParameter = false; (void) hasIsolatedParameter;
   for (auto param : getParameters()) {
-    (void)param;
+    if (param.hasOption(SILParameterInfo::Isolated)) {
+      assert(!hasIsolatedParameter &&
+             "building SIL function type with multiple isolated parameters");
+      hasIsolatedParameter = true;
+    }
     assert(!isa<PackExpansionType>(param.getInterfaceType()) &&
            "Cannot have a pack expansion directly as a parameter");
     assert(param.isPack() == isa<SILPackType>(param.getInterfaceType()) &&
@@ -5395,10 +6071,10 @@ CanSILBlockStorageType SILBlockStorageType::get(CanType captureType) {
   auto found = ctx.getImpl().SILBlockStorageTypes.find(captureType);
   if (found != ctx.getImpl().SILBlockStorageTypes.end())
     return CanSILBlockStorageType(found->second);
-  
+
   void *mem = ctx.Allocate(sizeof(SILBlockStorageType),
                            alignof(SILBlockStorageType));
-  
+
   SILBlockStorageType *storageTy = new (mem) SILBlockStorageType(captureType);
   ctx.getImpl().SILBlockStorageTypes.insert({captureType, storageTy});
   return CanSILBlockStorageType(storageTy);
@@ -5414,6 +6090,16 @@ CanSILFunctionType SILFunctionType::get(
   assert(coroutineKind != SILCoroutineKind::None || yields.empty());
   assert(!ext.isPseudogeneric() || genericSig ||
          coroutineKind != SILCoroutineKind::None);
+
+  // Make sure that the invariant that `nonisolated(nonsending)` function
+  // always has an implicit leading parameter is maintained.
+#ifndef NDEBUG
+  if (ext.hasNonisolatedNonsendingIsolation()) {
+    assert(llvm::any_of(params, [](const auto &param) {
+      return param.hasOption(SILParameterInfo::Flag::ImplicitLeading);
+    }));
+  }
+#endif
 
   patternSubs = patternSubs.getCanonical();
   invocationSubs = invocationSubs.getCanonical();
@@ -5436,7 +6122,7 @@ CanSILFunctionType SILFunctionType::get(
   // with generic parameters)
   if (isThinRepresentation(ext.getRepresentation()))
     ext = ext.intoBuilder().withNoEscape(false);
-  
+
   llvm::FoldingSetNodeID id;
   SILFunctionType::Profile(id, genericSig, ext, coroutineKind, callee, params,
                            yields, normalResults, errorResult,
@@ -5444,9 +6130,8 @@ CanSILFunctionType SILFunctionType::get(
                            patternSubs, invocationSubs);
 
   // Do we already have this generic function type?
-  void *insertPos;
-  if (auto result
-        = ctx.getImpl().SILFunctionTypes.FindNodeOrInsertPos(id, insertPos))
+  llvm::FoldingSetInsertToken insertToken;
+  if (auto result = ctx.getImpl().SILFunctionTypes.lookup(id, insertToken))
     return CanSILFunctionType(result);
 
   // All SILFunctionTypes are canonical.
@@ -5466,8 +6151,6 @@ CanSILFunctionType SILFunctionType::get(
   void *mem = ctx.Allocate(bytes, alignof(SILFunctionType));
 
   RecursiveTypeProperties properties;
-  static_assert(RecursiveTypeProperties::BitWidth == 19,
-                "revisit this if you add new recursive type properties");
   for (auto &param : params)
     properties |= param.getInterfaceType()->getRecursiveProperties();
   for (auto &yield : yields)
@@ -5476,12 +6159,12 @@ CanSILFunctionType SILFunctionType::get(
     properties |= result.getInterfaceType()->getRecursiveProperties();
   if (errorResult)
     properties |= errorResult->getInterfaceType()->getRecursiveProperties();
-  
+
   // FIXME: If we ever have first-class polymorphic values, we'll need to
   // revisit this.
   if (genericSig || patternSubs) {
-    properties.removeHasTypeParameter();
-    properties.removeHasDependentMember();
+    properties -= RecursiveTypeProperties::HasTypeParameter;
+    properties -= RecursiveTypeProperties::HasParameterPack;
   }
 
   auto outerSubs = genericSig ? invocationSubs : patternSubs;
@@ -5494,7 +6177,7 @@ CanSILFunctionType SILFunctionType::get(
                                 ctx, properties, witnessMethodConformance);
   assert(fnType->hasResultCache() == hasResultCache);
 
-  ctx.getImpl().SILFunctionTypes.InsertNode(fnType, insertPos);
+  ctx.getImpl().SILFunctionTypes.insert(fnType, insertToken);
   return CanSILFunctionType(fnType);
 }
 
@@ -5538,7 +6221,7 @@ VariadicSequenceType *VariadicSequenceType::get(Type base) {
 }
 
 DictionaryType *DictionaryType::get(Type keyType, Type valueType) {
-  auto properties = keyType->getRecursiveProperties() 
+  auto properties = keyType->getRecursiveProperties()
                   | valueType->getRecursiveProperties();
   auto arena = getArena(properties);
 
@@ -5548,7 +6231,7 @@ DictionaryType *DictionaryType::get(Type keyType, Type valueType) {
     = C.getImpl().getArena(arena).DictionaryTypes[{keyType, valueType}];
   if (entry) return entry;
 
-  return entry = new (C, arena) DictionaryType(C, keyType, valueType, 
+  return entry = new (C, arena) DictionaryType(C, keyType, valueType,
                                                properties);
 }
 
@@ -5564,25 +6247,30 @@ OptionalType *OptionalType::get(Type base) {
   return entry = new (C, arena) OptionalType(C, base, properties);
 }
 
-ProtocolType *ProtocolType::get(ProtocolDecl *D, Type Parent,
-                                const ASTContext &C) {
+ProtocolType *ProtocolType::get(ProtocolDecl *D, Type Parent) {
   RecursiveTypeProperties properties;
   if (D->getExplicitSafety() == ExplicitSafety::Unsafe)
     properties |= RecursiveTypeProperties::IsUnsafe;
   properties |= getRecursivePropertiesAsParent(Parent);
   auto arena = getArena(properties);
 
+  auto &C = D->getASTContext();
+  bool isCanonical = !Parent || Parent->isCanonical();
+
   auto *&known = C.getImpl().getArena(arena).ProtocolTypes[{D, Parent}];
   if (!known) {
-    known = new (C, arena) ProtocolType(D, Parent, C, properties);
+    known = new (C, arena) ProtocolType(D, Parent,
+                                        isCanonical ? &C : nullptr,
+                                        properties);
   }
   return known;
 }
 
 ProtocolType::ProtocolType(ProtocolDecl *TheDecl, Type Parent,
-                           const ASTContext &Ctx,
+                           const ASTContext *Ctx,
                            RecursiveTypeProperties properties)
-  : NominalType(TypeKind::Protocol, &Ctx, TheDecl, Parent, properties) { }
+  : NominalType(TypeKind::Protocol, TheDecl, Parent, /*args*/ {},
+                Ctx, properties) {}
 
 Type ExistentialType::get(Type constraint) {
   auto &C = constraint->getASTContext();
@@ -5609,8 +6297,8 @@ Type ExistentialType::get(Type constraint) {
 
 BuiltinTupleType::BuiltinTupleType(BuiltinTupleDecl *TheDecl,
                                    const ASTContext &Ctx)
-  : NominalType(TypeKind::BuiltinTuple, &Ctx, TheDecl, Type(),
-                RecursiveTypeProperties()) { }
+  : NominalType(TypeKind::BuiltinTuple, TheDecl, Type(), /*args*/{},
+                &Ctx, RecursiveTypeProperties()) { }
 
 LValueType *LValueType::get(Type objectTy) {
   assert(!objectTy->is<LValueType>() && !objectTy->is<InOutType>() &&
@@ -5651,7 +6339,6 @@ InOutType *InOutType::get(Type objectTy) {
 
 DependentMemberType *DependentMemberType::get(Type base, Identifier name) {
   auto properties = base->getRecursiveProperties();
-  properties |= RecursiveTypeProperties::HasDependentMember;
   auto arena = getArena(properties);
 
   llvm::PointerUnion<Identifier, AssociatedTypeDecl *> stored(name);
@@ -5670,7 +6357,6 @@ DependentMemberType *DependentMemberType::get(Type base,
                                               AssociatedTypeDecl *assocType) {
   assert(assocType && "Missing associated type");
   auto properties = base->getRecursiveProperties();
-  properties |= RecursiveTypeProperties::HasDependentMember;
   auto arena = getArena(properties);
 
   llvm::PointerUnion<Identifier, AssociatedTypeDecl *> stored(assocType);
@@ -5700,7 +6386,8 @@ OpaqueTypeArchetypeType *OpaqueTypeArchetypeType::getNew(
   ASTContext &ctx = interfaceType->getASTContext();
   auto mem = ctx.Allocate(size, alignof(OpaqueTypeArchetypeType), arena);
   return ::new (mem)
-      OpaqueTypeArchetypeType(environment, properties, interfaceType,
+      OpaqueTypeArchetypeType(environment->isCanonical() ? &ctx : nullptr,
+                              environment, properties, interfaceType,
                               conformsTo, superclass, layout);
 }
 
@@ -5728,6 +6415,7 @@ CanTypeWrapper<ExistentialArchetypeType> ExistentialArchetypeType::getNew(
   void *mem = ctx.Allocate(size, alignof(ExistentialArchetypeType), arena);
 
   return CanExistentialArchetypeType(::new (mem) ExistentialArchetypeType(
+      environment->isCanonical() ? &ctx : nullptr,
       environment, interfaceType, conformsTo, superclass, layout,
       properties));
 }
@@ -5738,10 +6426,10 @@ CanExistentialArchetypeType ExistentialArchetypeType::get(CanType existential) {
 
   auto *genericEnv = GenericEnvironment::forOpenedExistential(
       existentialSig.OpenedSig, existentialSig.Shape,
-      existentialSig.Generalization, UUID::fromTime());
+      existentialSig.Generalization, ctx.getNextGenericEnvironmentID());
 
   return cast<ExistentialArchetypeType>(
-    genericEnv->mapTypeIntoContext(existentialSig.SelfType)
+    genericEnv->mapTypeIntoEnvironment(existentialSig.SelfType)
       ->getCanonicalType());
 }
 
@@ -5805,9 +6493,9 @@ SubstitutionMap::Storage *SubstitutionMap::Storage::get(
 
   // Did we already record this substitution map?
   auto &ctx = genericSig->getASTContext();
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &substitutionMaps = ctx.getImpl().getArena(arena).SubstitutionMaps;
-  if (auto result = substitutionMaps.FindNodeOrInsertPos(id, insertPos))
+  if (auto result = substitutionMaps.lookup(id, insertToken))
     return result;
 
   // Allocate the appropriate amount of storage for the signature and its
@@ -5818,7 +6506,7 @@ SubstitutionMap::Storage *SubstitutionMap::Storage::get(
   auto mem = ctx.Allocate(size, alignof(Storage), arena);
 
   auto result = new (mem) Storage(genericSig, replacementTypes, conformances);
-  substitutionMaps.InsertNode(result, insertPos);
+  substitutionMaps.insert(result, insertToken);
   return result;
 }
 
@@ -5831,8 +6519,9 @@ ProtocolConformanceRef ProtocolConformanceRef::forAbstract(
   case TypeKind::GenericTypeParam:
   case TypeKind::TypeVariable:
   case TypeKind::DependentMember:
-  case TypeKind::Unresolved:
+  case TypeKind::Error:
   case TypeKind::Placeholder:
+  case TypeKind::Hole:
   case TypeKind::PrimaryArchetype:
   case TypeKind::PackArchetype:
   case TypeKind::OpaqueTypeArchetype:
@@ -5856,17 +6545,17 @@ ProtocolConformanceRef ProtocolConformanceRef::forAbstract(
   AbstractConformance::Profile(id, conformingType, proto);
 
   // Did we already record this abstract conformance?
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &abstractConformances =
       ctx.getImpl().getArena(arena).AbstractConformances;
-  if (auto result = abstractConformances.FindNodeOrInsertPos(id, insertPos))
+  if (auto result = abstractConformances.lookup(id, insertToken))
     return ProtocolConformanceRef(result);
 
   // Allocate and record this abstract conformance.
   auto mem = ctx.Allocate(sizeof(AbstractConformance),
                           alignof(AbstractConformance), arena);
   auto result = new (mem) AbstractConformance(conformingType, proto);
-  abstractConformances.InsertNode(result, insertPos);
+  abstractConformances.insert(result, insertToken);
   return ProtocolConformanceRef(result);
 }
 
@@ -5878,8 +6567,8 @@ const AvailabilityContext::Storage *AvailabilityContext::Storage::get(
                                         domainInfos);
 
   auto &foldingSet = ctx.getImpl().AvailabilityContexts;
-  void *insertPos;
-  auto *existing = foldingSet.FindNodeOrInsertPos(id, insertPos);
+  llvm::FoldingSetInsertToken insertToken;
+  auto *existing = foldingSet.lookup(id, insertToken);
   if (existing)
     return existing;
 
@@ -5889,32 +6578,32 @@ const AvailabilityContext::Storage *AvailabilityContext::Storage::get(
       ctx.Allocate(storageToAlloc, alignof(AvailabilityContext::Storage));
   auto *newNode = ::new (mem) AvailabilityContext::Storage(
       platformRange, isDeprecated, domainInfos.size());
-  std::uninitialized_copy(
-      domainInfos.begin(), domainInfos.end(),
-      newNode->getTrailingObjects<AvailabilityContext::DomainInfo>());
-  foldingSet.InsertNode(newNode, insertPos);
+  std::uninitialized_copy(domainInfos.begin(), domainInfos.end(),
+                          newNode->getTrailingObjects());
+  foldingSet.insert(newNode, insertToken);
 
   return newNode;
 }
 
 const CustomAvailabilityDomain *
 CustomAvailabilityDomain::get(StringRef name, Kind kind, ModuleDecl *mod,
-                              Decl *decl, const ASTContext &ctx) {
+                              ValueDecl *decl, FuncDecl *predicateFunc,
+                              const ASTContext &ctx) {
   auto identifier = ctx.getIdentifier(name);
   llvm::FoldingSetNodeID id;
   CustomAvailabilityDomain::Profile(id, identifier, mod);
 
   auto &foldingSet = ctx.getImpl().CustomAvailabilityDomains;
-  void *insertPos;
-  auto *existing = foldingSet.FindNodeOrInsertPos(id, insertPos);
+  llvm::FoldingSetInsertToken insertToken;
+  auto *existing = foldingSet.lookup(id, insertToken);
   if (existing)
     return existing;
 
   void *mem = ctx.Allocate(sizeof(CustomAvailabilityDomain),
                            alignof(CustomAvailabilityDomain));
-  auto *newNode =
-      ::new (mem) CustomAvailabilityDomain(identifier, kind, mod, decl);
-  foldingSet.InsertNode(newNode, insertPos);
+  auto *newNode = ::new (mem)
+      CustomAvailabilityDomain(identifier, kind, mod, decl, predicateFunc);
+  foldingSet.insert(newNode, insertToken);
 
   return newNode;
 }
@@ -5955,9 +6644,9 @@ GenericSignature::get(ArrayRef<GenericTypeParamType *> params,
   GenericSignatureImpl::Profile(ID, params, requirements);
 
   auto &ctx = getASTContext(params, requirements);
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &sigs = ctx.getImpl().GenericSignatures;
-  if (auto *sig = sigs.FindNodeOrInsertPos(ID, insertPos)) {
+  if (auto *sig = sigs.lookup(ID, insertToken)) {
     if (isKnownCanonical)
       sig->CanonicalSignatureOrASTContext = &ctx;
 
@@ -5972,8 +6661,27 @@ GenericSignature::get(ArrayRef<GenericTypeParamType *> params,
   void *mem = ctx.Allocate(bytes, alignof(GenericSignatureImpl));
   auto *newSig =
       new (mem) GenericSignatureImpl(params, requirements, isKnownCanonical);
-  ctx.getImpl().GenericSignatures.InsertNode(newSig, insertPos);
+  ctx.getImpl().GenericSignatures.insert(newSig, insertToken);
   return newSig;
+}
+
+GenericSignature
+GenericSignature::forInvalid(ArrayRef<GenericTypeParamType *> params) {
+  ASSERT(!params.empty());
+  auto &ctx = params.front()->getASTContext();
+
+  // Add same type requirements that make each of the generic parameters
+  // concrete error types. This helps avoid downstream diagnostics and is
+  // handled the same as if the user wrote e.g `<T where T == Undefined>`.
+  SmallVector<Requirement, 2> requirements;
+  for (auto *param : params) {
+    if (param->isValue())
+      continue;
+
+    requirements.emplace_back(RequirementKind::SameType, param,
+                              ErrorType::get(ctx));
+  }
+  return GenericSignature::get(params, requirements);
 }
 
 GenericEnvironment *GenericEnvironment::forPrimary(GenericSignature signature) {
@@ -5983,8 +6691,8 @@ GenericEnvironment *GenericEnvironment::forPrimary(GenericSignature signature) {
   unsigned numGenericParams = signature.getGenericParams().size();
   size_t bytes = totalSizeToAlloc<SubstitutionMap,
                                   OpaqueEnvironmentData,
-                                  OpenedExistentialEnvironmentData,
-                                  OpenedElementEnvironmentData, Type>(
+                                  ExistentialEnvironmentData,
+                                  ElementEnvironmentData, Type>(
       0, 0, 0, 0, numGenericParams);
   void *mem = ctx.Allocate(bytes, alignof(GenericEnvironment));
   return new (mem) GenericEnvironment(signature);
@@ -5994,10 +6702,10 @@ GenericEnvironment *GenericEnvironment::forPrimary(GenericSignature signature) {
 /// outer substitutions.
 GenericEnvironment *GenericEnvironment::forOpaqueType(
     OpaqueTypeDecl *opaque, SubstitutionMap subs) {
-  // TODO: We could attempt to preserve type sugar in the substitution map.
-  // Currently archetypes are assumed to be always canonical in many places,
-  // though, so doing so would require fixing those places.
-  subs = subs.getCanonical();
+  // Don't preserve sugar if we have type variables, because this leads to
+  // excessive solver arena memory usage.
+  if (subs.getRecursiveProperties().hasTypeVariable())
+    subs = subs.getCanonical();
 
   auto &ctx = opaque->getASTContext();
 
@@ -6013,9 +6721,9 @@ GenericEnvironment *GenericEnvironment::forOpaqueType(
     auto signature = opaque->getOpaqueInterfaceGenericSignature();
     unsigned numGenericParams = signature.getGenericParams().size();
     size_t bytes = totalSizeToAlloc<SubstitutionMap,
-                                  OpaqueEnvironmentData,
-                                    OpenedExistentialEnvironmentData,
-                                    OpenedElementEnvironmentData, Type>(
+                                    OpaqueEnvironmentData,
+                                    ExistentialEnvironmentData,
+                                    ElementEnvironmentData, Type>(
         1, 1, 0, 0, numGenericParams);
     void *mem = ctx.Allocate(bytes, alignof(GenericEnvironment), arena);
     env = new (mem) GenericEnvironment(signature, opaque, subs);
@@ -6028,19 +6736,19 @@ GenericEnvironment *GenericEnvironment::forOpaqueType(
 
 /// Create a new generic environment for an opened archetype.
 GenericEnvironment *
-GenericEnvironment::forOpenedExistential(Type existential, UUID uuid) {
+GenericEnvironment::forOpenedExistential(Type existential, uint64_t id) {
   auto &ctx = existential->getASTContext();
   auto existentialSig = ctx.getOpenedExistentialSignature(existential);
   return forOpenedExistential(existentialSig.OpenedSig,
                               existentialSig.Shape,
-                              existentialSig.Generalization, uuid);
+                              existentialSig.Generalization, id);
 }
 
 /// Create a new generic environment for an opened archetype.
 GenericEnvironment *
 GenericEnvironment::forOpenedExistential(
     GenericSignature signature, Type existential,
-    SubstitutionMap subs, UUID uuid) {
+    SubstitutionMap subs, uint64_t id) {
   assert(existential->isExistentialType());
 
   // TODO: We could attempt to preserve type sugar in the substitution map.
@@ -6053,11 +6761,13 @@ GenericEnvironment::forOpenedExistential(
   auto layout = existential->getExistentialLayout();
   auto properties = ArchetypeType::archetypeProperties(
       RecursiveTypeProperties::HasOpenedExistential,
-      layout.getProtocols(), layout.getSuperclass(), subs);
+      layout.getProtocols(),
+      layout.getExplicitSuperclassOrProtocolSuperclass(),
+      subs);
 
   auto arena = getArena(properties);
 
-  auto key = std::make_pair(subs, uuid);
+  auto key = std::make_pair(subs, id);
 
   auto &environments =
       ctx.getImpl().getArena(arena).OpenedExistentialEnvironments;
@@ -6068,7 +6778,7 @@ GenericEnvironment::forOpenedExistential(
     assert(existingEnv->getOpenedExistentialType()->isEqual(existential));
     assert(existingEnv->getGenericSignature().getPointer() == signature.getPointer());
     assert(existingEnv->getOuterSubstitutions() == subs);
-    assert(existingEnv->getOpenedExistentialUUID() == uuid);
+    assert(existingEnv->getOpenedExistentialID() == id);
 
     return existingEnv;
   }
@@ -6077,14 +6787,18 @@ GenericEnvironment::forOpenedExistential(
   unsigned numGenericParams = signature.getGenericParams().size();
   size_t bytes = totalSizeToAlloc<SubstitutionMap,
                                   OpaqueEnvironmentData,
-                                  OpenedExistentialEnvironmentData,
-                                  OpenedElementEnvironmentData, Type>(
+                                  ExistentialEnvironmentData,
+                                  ElementEnvironmentData, Type>(
       1, 0, 1, 0, numGenericParams);
   void *mem = ctx.Allocate(bytes, alignof(GenericEnvironment));
   auto *genericEnv =
-      new (mem) GenericEnvironment(signature, existential, subs, uuid);
+      new (mem) GenericEnvironment(signature, existential, subs, id);
 
   environments[key] = genericEnv;
+
+  // Make sure we don't reuse IDs when parsing textual SIL and so on.
+  ctx.getImpl().NextGenericEnvironmentID
+      = std::max(ctx.getImpl().NextGenericEnvironmentID, id);
 
   return genericEnv;
 }
@@ -6092,20 +6806,20 @@ GenericEnvironment::forOpenedExistential(
 /// Create a new generic environment for an element archetype.
 GenericEnvironment *
 GenericEnvironment::forOpenedElement(GenericSignature signature,
-                                     UUID uuid,
+                                     uint64_t id,
                                      CanGenericTypeParamType shapeClass,
                                      SubstitutionMap outerSubs) {
   auto &ctx = signature->getASTContext();
 
   auto &openedElementEnvironments =
       ctx.getImpl().OpenedElementEnvironments;
-  auto found = openedElementEnvironments.find(uuid);
+  auto found = openedElementEnvironments.find(id);
 
   if (found != openedElementEnvironments.end()) {
     auto *existingEnv = found->second;
     assert(existingEnv->getGenericSignature().getPointer() == signature.getPointer());
     assert(existingEnv->getOpenedElementShapeClass()->isEqual(shapeClass));
-    assert(existingEnv->getOpenedElementUUID() == uuid);
+    assert(existingEnv->getOpenedElementID() == id);
 
     return existingEnv;
   }
@@ -6115,16 +6829,20 @@ GenericEnvironment::forOpenedElement(GenericSignature signature,
   unsigned numOpenedParams = signature.getInnermostGenericParams().size();
   size_t bytes = totalSizeToAlloc<SubstitutionMap,
                                   OpaqueEnvironmentData,
-                                  OpenedExistentialEnvironmentData,
-                                  OpenedElementEnvironmentData,
+                                  ExistentialEnvironmentData,
+                                  ElementEnvironmentData,
                                   Type>(
       1, 0, 0, 1, numGenericParams + numOpenedParams);
   void *mem = ctx.Allocate(bytes, alignof(GenericEnvironment));
   auto *genericEnv = new (mem) GenericEnvironment(signature,
-                                                  uuid, shapeClass,
+                                                  id, shapeClass,
                                                   outerSubs);
 
-  openedElementEnvironments[uuid] = genericEnv;
+  openedElementEnvironments[id] = genericEnv;
+
+  // Make sure we don't reuse IDs when parsing textual SIL and so on.
+  ctx.getImpl().NextGenericEnvironmentID
+      = std::max(ctx.getImpl().NextGenericEnvironmentID, id);
 
   return genericEnv;
 }
@@ -6143,9 +6861,9 @@ void DeclName::initialize(ASTContext &C, DeclBaseName baseName,
   llvm::FoldingSetNodeID id;
   CompoundDeclName::Profile(id, baseName, argumentNames);
 
-  void *insert = nullptr;
-  if (CompoundDeclName *compoundName
-        = C.getImpl().CompoundNames.FindNodeOrInsertPos(id, insert)) {
+  llvm::FoldingSetInsertToken insertToken;
+  if (CompoundDeclName *compoundName =
+          C.getImpl().CompoundNames.lookup(id, insertToken)) {
     BaseNameOrCompound = compoundName;
     return;
   }
@@ -6157,7 +6875,7 @@ void DeclName::initialize(ASTContext &C, DeclBaseName baseName,
   std::uninitialized_copy(argumentNames.begin(), argumentNames.end(),
                           compoundName->getArgumentNames().begin());
   BaseNameOrCompound = compoundName;
-  C.getImpl().CompoundNames.InsertNode(compoundName, insert);
+  C.getImpl().CompoundNames.insert(compoundName, insertToken);
 }
 
 /// Build a compound value name given a base name and a set of argument names
@@ -6165,14 +6883,47 @@ void DeclName::initialize(ASTContext &C, DeclBaseName baseName,
 DeclName::DeclName(ASTContext &C, DeclBaseName baseName,
                    ParameterList *paramList) {
   SmallVector<Identifier, 4> names;
-  
+
   for (auto P : *paramList)
     names.push_back(P->getArgumentName());
   initialize(C, baseName, names);
 }
 
+void DeclNameRef::SelectiveDeclNameRef::Profile(llvm::FoldingSetNodeID &id,
+                                                Identifier moduleSelector,
+                                                DeclName fullName) {
+  ASSERT(!moduleSelector.empty() &&
+         "Looking up SelectiveDeclNameRef with empty module?");
+  id.AddPointer(moduleSelector.getAsOpaquePointer());
+  id.AddPointer(fullName.getOpaqueValue());
+}
+
+void DeclNameRef::initialize(ASTContext &C, Identifier moduleSelector,
+                             DeclName fullName) {
+  if (moduleSelector.empty()) {
+    storage = fullName;
+    return;
+  }
+
+  llvm::FoldingSetNodeID id;
+  SelectiveDeclNameRef::Profile(id, moduleSelector, fullName);
+
+  llvm::FoldingSetInsertToken insertToken;
+  if (SelectiveDeclNameRef *selectiveRef =
+          C.getImpl().SelectiveNameRefs.lookup(id, insertToken)) {
+    storage = selectiveRef;
+    return;
+  }
+
+  auto buf = C.Allocate(sizeof(SelectiveDeclNameRef),
+                        alignof(SelectiveDeclNameRef));
+  auto selectiveRef = new (buf) SelectiveDeclNameRef(moduleSelector, fullName);
+  storage = selectiveRef;
+  C.getImpl().SelectiveNameRefs.insert(selectiveRef, insertToken);
+}
+
 /// Find the implementation of the named type in the given module.
-static NominalTypeDecl *findUnderlyingTypeInModule(ASTContext &ctx, 
+static NominalTypeDecl *findUnderlyingTypeInModule(ASTContext &ctx,
                                                    Identifier name,
                                                    ModuleDecl *module) {
   // Find all of the declarations with this name in the Swift module.
@@ -6242,6 +6993,9 @@ ASTContext::getForeignRepresentationInfo(NominalTypeDecl *nominal,
     if (auto stdlib = getStdlibModule()) {
       addTrivial(getIdentifier("OpaquePointer"), stdlib, true);
 
+      // CVaListPointer is the Swift stand-in for C's `va_list`.
+      addTrivial(getIdentifier("CVaListPointer"), stdlib);
+
       // Builtin types
       // FIXME: Layering violation to use the ClangImporter's define.
 #define MAP_BUILTIN_TYPE(CLANG_BUILTIN_KIND, SWIFT_TYPE_NAME) \
@@ -6254,6 +7008,20 @@ ASTContext::getForeignRepresentationInfo(NominalTypeDecl *nominal,
       // or UInt to a C type.
       addTrivial(getIdentifier("Int"), stdlib);
       addTrivial(getIdentifier("UInt"), stdlib);
+
+      // Register Unicode.Scalar as foreign-representable on all platforms.
+      if (auto *unicodeEnum =
+              dyn_cast_or_null<EnumDecl>(findUnderlyingTypeInModule(
+                  *this, getIdentifier("Unicode"), stdlib))) {
+        for (auto *result :
+             unicodeEnum->lookupDirect(getIdentifier("Scalar"))) {
+          if (auto *scalarDecl = dyn_cast<StructDecl>(result)) {
+            getImpl().ForeignRepresentableCache.insert(
+                {scalarDecl, ForeignRepresentationInfo::forTrivial()});
+            break;
+          }
+        }
+      }
     }
 
     if (auto darwin = getLoadedModule(Id_Darwin)) {
@@ -6296,7 +7064,7 @@ ASTContext::getForeignRepresentationInfo(NominalTypeDecl *nominal,
           addTrivial(getIdentifier(name), simd);                        \
         }                                                               \
       }
-#include "swift/ClangImporter/SIMDMappedTypes.def"      
+#include "swift/ClangImporter/SIMDMappedTypes.def"
     }
   }
 
@@ -6373,12 +7141,12 @@ ASTContext::getForeignRepresentationInfo(NominalTypeDecl *nominal,
     // If we didn't find anything, mark the result as "None".
     if (!result)
       result = ForeignRepresentationInfo::forNone(CurrentGeneration);
-    
+
     // Cache the result.
     known = getImpl().ForeignRepresentableCache.insert({ nominal, *result }).first;
   }
 
-  // Map a cache entry to a result for this specific 
+  // Map a cache entry to a result for this specific
   auto entry = known->second;
   if (entry.getKind() == ForeignRepresentableKind::None)
     return entry;
@@ -6393,13 +7161,14 @@ ASTContext::getForeignRepresentationInfo(NominalTypeDecl *nominal,
   // Language-specific filtering.
   switch (language) {
   case ForeignLanguage::C:
-    // Ignore _ObjectiveCBridgeable conformances in C.
+  case ForeignLanguage::Cxx:
+    // Ignore _ObjectiveCBridgeable conformances in C and C++.
     if (conformance &&
         conformance->getProtocol()->isSpecificProtocol(
           KnownProtocolKind::ObjectiveCBridgeable))
       return ForeignRepresentationInfo::forNone();
 
-    // Ignore error bridging in C.
+    // Ignore error bridging in C and C++.
     if (entry.getKind() == ForeignRepresentableKind::BridgedError)
       return ForeignRepresentationInfo::forNone();
 
@@ -6454,17 +7223,17 @@ bool ASTContext::isTypeBridgedInExternalModule(
 }
 
 bool ASTContext::isObjCClassWithMultipleSwiftBridgedTypes(Type t) {
-  auto clazz = t->getClassOrBoundGenericClass();
+  auto clazz = t->getClassDecl();
   if (!clazz)
     return false;
-  
+
   if (clazz == getNSErrorDecl())
     return true;
   if (clazz == getNSNumberDecl())
     return true;
   if (clazz == getNSValueDecl())
     return true;
-  
+
   return false;
 }
 
@@ -6661,7 +7430,7 @@ ASTContext::getOpenedExistentialSignature(Type type) {
   collector.addOpenedExistential(gen.Shape);
   existentialSig.OpenedSig = buildGenericSignature(
       *this, collector.OuterSig, collector.Params, collector.Requirements,
-      /*allowInverses=*/true).getCanonicalSignature();
+      ExpandDefaults).getCanonicalSignature();
 
   // Stash the `Self` type.
   existentialSig.SelfType =
@@ -6689,13 +7458,13 @@ ASTContext::getOpenedElementSignature(CanGenericSignature baseGenericSig,
   collector.addOpenedElement(shapeClass);
   auto elementSig = buildGenericSignature(
       *this, collector.OuterSig, collector.Params, collector.Requirements,
-      /*allowInverses=*/false).getCanonicalSignature();
+      DefaultRequirementOptions()).getCanonicalSignature();
 
   sigs[key] = elementSig;
   return elementSig;
 }
 
-GenericSignature 
+GenericSignature
 ASTContext::getOverrideGenericSignature(const ValueDecl *base,
                                         const ValueDecl *derived) {
   assert(isa<AbstractFunctionDecl>(base) || isa<SubscriptDecl>(base));
@@ -6764,7 +7533,7 @@ ASTContext::getOverrideGenericSignature(const NominalTypeDecl *baseNominal,
   auto genericSig = buildGenericSignature(*this, derivedNominalSig,
                                           std::move(addedGenericParams),
                                           std::move(addedRequirements),
-                                          /*allowInverses=*/false);
+                                          DefaultRequirementOptions());
   getImpl().overrideSigCache.insert(std::make_pair(key, genericSig));
   return genericSig;
 }
@@ -6775,10 +7544,10 @@ bool ASTContext::overrideGenericSignatureReqsSatisfied(
   auto *baseCtx = base->getAsGenericContext();
   auto *derivedCtx = derived->getAsGenericContext();
 
-  if (baseCtx->isGeneric() != derivedCtx->isGeneric())
+  if (baseCtx->hasGenericParamList() != derivedCtx->hasGenericParamList())
     return false;
 
-  if (baseCtx->isGeneric() &&
+  if (baseCtx->hasGenericParamList() &&
       (baseCtx->getGenericParams()->size() !=
        derivedCtx->getGenericParams()->size()))
     return false;
@@ -6826,29 +7595,44 @@ SILLayout *SILLayout::get(ASTContext &C,
                           bool CapturesGenericEnvironment) {
   // The "captures generic environment" flag is meaningless if there are
   // no generic arguments to capture.
-  if (!Generics || Generics->areAllParamsConcrete()) {
+  if (!Generics.isEffectivelyGeneric()) {
     CapturesGenericEnvironment = false;
   }
-  
+
   // Profile the layout parameters.
   llvm::FoldingSetNodeID id;
   Profile(id, Generics, Fields, CapturesGenericEnvironment);
-  
+
   // Return an existing layout if there is one.
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &Layouts = C.getImpl().SILLayouts;
-  
-  if (auto existing = Layouts.FindNodeOrInsertPos(id, insertPos))
+
+  if (auto existing = Layouts.lookup(id, insertToken))
     return existing;
-  
+
   // Allocate a new layout.
   void *memory = C.Allocate(totalSizeToAlloc<SILField>(Fields.size()),
                             alignof(SILLayout));
-  
+
   auto newLayout = ::new (memory) SILLayout(Generics, Fields,
                                             CapturesGenericEnvironment);
-  Layouts.InsertNode(newLayout, insertPos);
+  Layouts.insert(newLayout, insertToken);
   return newLayout;
+}
+
+SILLayout *
+SILLayout::withMutable(ASTContext &ctx,
+                       std::initializer_list<std::pair<unsigned, bool>>
+                           fieldIndexMutabilityUpdatePairs) const {
+  // Copy the fields, setting the mutable field to newMutable.
+  SmallVector<SILField, 8> newFields;
+  llvm::copy(getFields(), std::back_inserter(newFields));
+  for (auto p : fieldIndexMutabilityUpdatePairs) {
+    newFields[p.first].setIsMutable(p.second);
+  }
+
+  return SILLayout::get(ctx, getGenericSignature(), newFields,
+                        capturesGenericEnvironment());
 }
 
 CanSILBoxType SILBoxType::get(ASTContext &C,
@@ -6858,16 +7642,16 @@ CanSILBoxType SILBoxType::get(ASTContext &C,
   Substitutions = Substitutions.getCanonical();
 
   // Return an existing layout if there is one.
-  void *insertPos;
+  llvm::FoldingSetInsertToken insertToken;
   auto &SILBoxTypes = C.getImpl().SILBoxTypes;
   llvm::FoldingSetNodeID id;
   Profile(id, Layout, Substitutions);
-  if (auto existing = SILBoxTypes.FindNodeOrInsertPos(id, insertPos))
+  if (auto existing = SILBoxTypes.lookup(id, insertToken))
     return CanSILBoxType(existing);
 
   auto newBox = new (C, AllocationArena::Permanent) SILBoxType(C, Layout,
                                                                Substitutions);
-  SILBoxTypes.InsertNode(newBox, insertPos);
+  SILBoxTypes.insert(newBox, insertToken);
   return CanSILBoxType(newBox);
 }
 
@@ -6882,16 +7666,26 @@ CanSILBoxType SILBoxType::get(CanType boxedType) {
                                         /*mutable*/ true),
                                /*captures generic env*/ false);
 
-  auto subMap =
-    SubstitutionMap::get(
-      singleGenericParamSignature,
-      [&](SubstitutableType *type) -> Type {
-        if (type->isEqual(genericParam)) return boxedType;
-
-        return nullptr;
-      },
-      MakeAbstractConformanceForGenericType());
+  auto subMap = SubstitutionMap::get(singleGenericParamSignature, boxedType,
+                                     LookUpConformanceInModule());
   return get(boxedType->getASTContext(), layout, subMap);
+}
+
+CanSILBoxType
+SILBoxType::withMutable(ASTContext &ctx,
+                        std::initializer_list<std::pair<unsigned, bool>>
+                            fieldIndexMutabilityUpdatePairs) const {
+  return SILBoxType::get(
+      ctx, getLayout()->withMutable(ctx, fieldIndexMutabilityUpdatePairs),
+      getSubstitutions());
+}
+
+ArrayRef<SILField> SILBoxType::getFields() const {
+  return getLayout()->getFields();
+}
+
+bool SILBoxType::isFieldMutable(unsigned index) const {
+  return getFields()[index].isMutable();
 }
 
 LayoutConstraint
@@ -6915,10 +7709,11 @@ LayoutConstraint LayoutConstraint::getLayoutConstraint(LayoutConstraintKind Kind
   llvm::FoldingSetNodeID ID;
   LayoutConstraintInfo::Profile(ID, Kind, SizeInBits, Alignment);
 
-  void *InsertPos = nullptr;
+  llvm::FoldingSetInsertToken InsertToken;
   if (LayoutConstraintInfo *Layout =
-          C.getImpl().getArena(AllocationArena::Permanent)
-              .LayoutConstraints.FindNodeOrInsertPos(ID, InsertPos))
+          C.getImpl()
+              .getArena(AllocationArena::Permanent)
+              .LayoutConstraints.lookup(ID, InsertToken))
     return LayoutConstraint(Layout);
 
   LayoutConstraintInfo *New =
@@ -6926,8 +7721,9 @@ LayoutConstraint LayoutConstraint::getLayoutConstraint(LayoutConstraintKind Kind
           ? new (C, AllocationArena::Permanent)
                 LayoutConstraintInfo(Kind, SizeInBits, Alignment)
           : new (C, AllocationArena::Permanent) LayoutConstraintInfo(Kind);
-  C.getImpl().getArena(AllocationArena::Permanent)
-      .LayoutConstraints.InsertNode(New, InsertPos);
+  C.getImpl()
+      .getArena(AllocationArena::Permanent)
+      .LayoutConstraints.insert(New, InsertToken);
   return LayoutConstraint(New);
 }
 
@@ -6953,9 +7749,8 @@ VarDecl *VarDecl::getOriginalWrappedProperty(
   if (!Bits.VarDecl.IsPropertyWrapperBackingProperty)
     return nullptr;
 
-  ASTContext &ctx = getASTContext();
-  assert(ctx.getImpl().OriginalWrappedProperties.count(this) > 0);
-  auto original = ctx.getImpl().OriginalWrappedProperties[this];
+  auto *original = getOriginalVarForBackingStorage();
+  ASSERT(original);
   if (!kind)
     return original;
 
@@ -6973,8 +7768,24 @@ VarDecl *VarDecl::getOriginalWrappedProperty(
 void VarDecl::setOriginalWrappedProperty(VarDecl *originalProperty) {
   Bits.VarDecl.IsPropertyWrapperBackingProperty = true;
   ASTContext &ctx = getASTContext();
-  assert(ctx.getImpl().OriginalWrappedProperties.count(this) == 0);
-  ctx.getImpl().OriginalWrappedProperties[this] = originalProperty;
+  assert(ctx.getImpl().OriginalVarsForBackingStorage.count(this) == 0);
+  ctx.getImpl().OriginalVarsForBackingStorage[this] = originalProperty;
+}
+
+void VarDecl::setLazyStorageFor(VarDecl *VD) {
+  Bits.VarDecl.IsLazyStorageProperty = true;
+  ASTContext &ctx = getASTContext();
+  ASSERT(ctx.getImpl().OriginalVarsForBackingStorage.count(this) == 0);
+  ctx.getImpl().OriginalVarsForBackingStorage[this] = VD;
+}
+
+VarDecl *VarDecl::getOriginalVarForBackingStorage() const {
+  const auto &map = getASTContext().getImpl().OriginalVarsForBackingStorage;
+  auto iter = map.find(this);
+  if (iter == map.end())
+    return nullptr;
+
+  return iter->second;
 }
 
 #ifndef NDEBUG
@@ -7015,8 +7826,8 @@ IndexSubset::get(ASTContext &ctx, const SmallBitVector &indices) {
   id.AddInteger(capacity);
   for (unsigned index : indices.set_bits())
     id.AddInteger(index);
-  void *insertPos = nullptr;
-  auto *existing = foldingSet.FindNodeOrInsertPos(id, insertPos);
+  llvm::FoldingSetInsertToken insertToken;
+  auto *existing = foldingSet.lookup(id, insertToken);
   if (existing)
     return existing;
   auto sizeToAlloc = sizeof(IndexSubset) +
@@ -7024,7 +7835,7 @@ IndexSubset::get(ASTContext &ctx, const SmallBitVector &indices) {
   auto *buf = reinterpret_cast<IndexSubset *>(
       ctx.Allocate(sizeToAlloc, alignof(IndexSubset)));
   auto *newNode = new (buf) IndexSubset(indices);
-  foldingSet.InsertNode(newNode, insertPos);
+  foldingSet.insert(newNode, insertToken);
   return newNode;
 }
 
@@ -7039,8 +7850,8 @@ AutoDiffDerivativeFunctionIdentifier *AutoDiffDerivativeFunctionIdentifier::get(
   auto derivativeCanGenSig = derivativeGenericSignature.getCanonicalSignature();
   id.AddPointer(derivativeCanGenSig.getPointer());
 
-  void *insertPos;
-  auto *existing = foldingSet.FindNodeOrInsertPos(id, insertPos);
+  llvm::FoldingSetInsertToken insertToken;
+  auto *existing = foldingSet.lookup(id, insertToken);
   if (existing)
     return existing;
 
@@ -7048,7 +7859,7 @@ AutoDiffDerivativeFunctionIdentifier *AutoDiffDerivativeFunctionIdentifier::get(
                          alignof(AutoDiffDerivativeFunctionIdentifier));
   auto *newNode = ::new (mem) AutoDiffDerivativeFunctionIdentifier(
       kind, parameterIndices, derivativeGenericSignature);
-  foldingSet.InsertNode(newNode, insertPos);
+  foldingSet.insert(newNode, insertToken);
 
   return newNode;
 }
@@ -7079,28 +7890,12 @@ clang::DarwinSDKInfo *ASTContext::getDarwinSDKInfo() const {
     } else if (!*SDKInfoOrErr) {
       getImpl().SDKInfo.emplace();
     } else {
-      getImpl().SDKInfo.emplace(std::make_unique<clang::DarwinSDKInfo>(**SDKInfoOrErr));
+      getImpl().SDKInfo.emplace(
+          std::make_unique<clang::DarwinSDKInfo>(**SDKInfoOrErr));
     }
   }
 
   return getImpl().SDKInfo->get();
-}
-
-const clang::DarwinSDKInfo::RelatedTargetVersionMapping
-*ASTContext::getAuxiliaryDarwinPlatformRemapInfo(clang::DarwinSDKInfo::OSEnvPair Kind) const {
-  if (SearchPathOpts.PlatformAvailabilityInheritanceMapPath) {
-    auto SDKInfoOrErr = clang::parseDarwinSDKInfo(
-            *llvm::vfs::getRealFileSystem(),
-            *SearchPathOpts.PlatformAvailabilityInheritanceMapPath);
-    if (!SDKInfoOrErr || !*SDKInfoOrErr) {
-      llvm::handleAllErrors(SDKInfoOrErr.takeError(),
-                            [](const llvm::ErrorInfoBase &) {
-        // Ignore the error for now..
-      });
-    }
-    return (*SDKInfoOrErr)->getVersionMapping(Kind);
-  }
-  return nullptr;
 }
 
 /// The special Builtin.TheTupleType, which parents tuple extensions and
@@ -7161,6 +7956,9 @@ BuiltinTupleDecl *ASTContext::getBuiltinTupleDecl() {
     buildFakeExtension(proto);
 
   if (auto *proto = getProtocol(KnownProtocolKind::Escapable))
+    buildFakeExtension(proto);
+
+  if (auto *proto = getProtocol(KnownProtocolKind::Deinitable))
     buildFakeExtension(proto);
 
   if (auto *proto = getProtocol(KnownProtocolKind::BitwiseCopyable))
@@ -7246,11 +8044,29 @@ ValueOwnership swift::asValueOwnership(ParameterOwnership o) {
   llvm_unreachable("exhaustive switch");
 }
 
-AvailabilityDomain ASTContext::getTargetAvailabilityDomain() const {
-  auto platform = swift::targetPlatform(LangOpts);
-  if (platform != PlatformKind::none)
-    return AvailabilityDomain::forPlatform(platform);
+static AvailabilityDomain
+targetAvailabilityDomainForPlatform(std::optional<PlatformKind> platform) {
+  if (platform)
+    return AvailabilityDomain::forPlatform(*platform);
 
   // Fall back to the universal domain for triples without a platform.
   return AvailabilityDomain::forUniversal();
+}
+
+AvailabilityDomain ASTContext::getTargetAvailabilityDomain() const {
+  if (!getImpl().TargetAvailabilityDomain) {
+    getImpl().TargetAvailabilityDomain =
+        targetAvailabilityDomainForPlatform(swift::targetPlatform(LangOpts));
+  }
+  return *getImpl().TargetAvailabilityDomain;
+}
+
+GenericSignature &
+ASTContext::getCachedBuiltinGenericTypeSignature(TypeKind kind) {
+  ASSERT(kind >= TypeKind::First_BuiltinGenericType
+         && kind <= TypeKind::Last_BuiltinGenericType
+         && "not a builtin generic type kind");
+
+  return getImpl().BuiltinGenericTypeSignatures
+    [unsigned(kind) - unsigned(TypeKind::First_BuiltinGenericType)];
 }

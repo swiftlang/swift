@@ -14,13 +14,18 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/STLExtras.h"
+#include "swift/SILOptimizer/Differentiation/Common.h"
+#include "swift/SIL/SILDifferentiabilityWitness.h"
+
 #define DEBUG_TYPE "differentiation"
 
-#include "swift/SIL/ApplySite.h"
-#include "swift/SILOptimizer/Differentiation/Common.h"
+#include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/STLExtras.h"
+#include "swift/SIL/ApplySite.h"
+#include "swift/SILOptimizer/Analysis/ArraySemantic.h"
+#include "swift/SILOptimizer/Analysis/DifferentiableActivityAnalysis.h"
 #include "swift/SILOptimizer/Differentiation/ADContext.h"
 
 namespace swift {
@@ -32,20 +37,31 @@ raw_ostream &getADDebugStream() { return llvm::dbgs() << "[AD] "; }
 // Helpers
 //===----------------------------------------------------------------------===//
 
+static SILValue getArrayValueOfElementAddress(SILValue v) {
+  while (true) {
+    switch (v->getKind()) {
+    case ValueKind::IndexAddrInst:
+    case ValueKind::RefTailAddrInst:
+    case ValueKind::UncheckedRefCastInst:
+    case ValueKind::StructExtractInst:
+    case ValueKind::BeginBorrowInst:
+      v = cast<SingleValueInstruction>(v)->getOperand(0);
+      break;
+    default:
+      return v;
+    }
+  }
+}
+
 ApplyInst *getAllocateUninitializedArrayIntrinsicElementAddress(SILValue v) {
-  // Find the `pointer_to_address` result, peering through `index_addr`.
-  auto *ptai = dyn_cast<PointerToAddressInst>(v);
-  if (auto *iai = dyn_cast<IndexAddrInst>(v))
-    ptai = dyn_cast<PointerToAddressInst>(iai->getOperand(0));
-  if (!ptai)
+  SILValue arr = getArrayValueOfElementAddress(v);
+
+  auto *mvir = dyn_cast<MultipleValueInstructionResult>(arr);
+  if (!mvir)
     return nullptr;
-  auto *mdi = dyn_cast<MarkDependenceInst>(
-      ptai->getOperand()->getDefiningInstruction());
-  if (!mdi)
-    return nullptr;
+
   // Return the `array.uninitialized_intrinsic` application, if it exists.
-  if (auto *dti = dyn_cast<DestructureTupleInst>(
-          mdi->getValue()->getDefiningInstruction()))
+  if (auto *dti = dyn_cast<DestructureTupleInst>(mvir->getParent()))
     return ArraySemanticsCall(dti->getOperand(),
                               semantics::ARRAY_UNINITIALIZED_INTRINSIC);
   return nullptr;
@@ -61,10 +77,10 @@ bool isSemanticMemberAccessor(SILFunction *original) {
   auto *accessor = dyn_cast<AccessorDecl>(decl);
   if (!accessor)
     return false;
-  // Currently, only getters and setters are supported.
-  // TODO(https://github.com/apple/swift/issues/55084): Support `modify` accessors.
+  // Currently, only getters, setters and _modify accessors are supported.
   if (accessor->getAccessorKind() != AccessorKind::Get &&
-      accessor->getAccessorKind() != AccessorKind::Set)
+      accessor->getAccessorKind() != AccessorKind::Set &&
+      accessor->getAccessorKind() != AccessorKind::Modify)
     return false;
   // Accessor must come from a `var` declaration.
   auto *varDecl = dyn_cast<VarDecl>(accessor->getStorage());
@@ -122,8 +138,7 @@ void forEachApplyDirectResult(
 
 void collectAllFormalResultsInTypeOrder(SILFunction &function,
                                         SmallVectorImpl<SILValue> &results) {
-  SILFunctionConventions convs(function.getLoweredFunctionType(),
-                               function.getModule());
+  SILFunctionConventions convs = function.getConventions();
   auto indResults = function.getIndirectResults();
   auto *retInst = cast<ReturnInst>(function.findReturnBB()->getTerminator());
   auto retVal = retInst->getOperand();
@@ -136,8 +151,8 @@ void collectAllFormalResultsInTypeOrder(SILFunction &function,
     dirResults.push_back(retVal);
   unsigned indResIdx = 0, dirResIdx = 0;
   for (auto &resInfo : convs.getResults())
-    results.push_back(resInfo.isFormalDirect() ? dirResults[dirResIdx++]
-                                               : indResults[indResIdx++]);
+    results.push_back(convs.isSILIndirect(resInfo) ? indResults[indResIdx++]
+                                                   : dirResults[dirResIdx++]);
   // Treat semantic result parameters as semantic results.
   // Append them` parameters after formal results.
   for (auto i : range(convs.getNumParameters())) {
@@ -165,8 +180,6 @@ void collectAllFormalResultsInTypeOrder(SILFunction &function,
 
 void collectAllDirectResultsInTypeOrder(SILFunction &function,
                                         SmallVectorImpl<SILValue> &results) {
-  SILFunctionConventions convs(function.getLoweredFunctionType(),
-                               function.getModule());
   auto *retInst = cast<ReturnInst>(function.findReturnBB()->getTerminator());
   auto retVal = retInst->getOperand();
   if (auto *tupleInst = dyn_cast<TupleInst>(retVal))
@@ -182,9 +195,9 @@ void collectAllActualResultsInTypeOrder(
   auto calleeConvs = fai.getSubstCalleeConv();
   unsigned indResIdx = 0, dirResIdx = 0;
   for (auto &resInfo : calleeConvs.getResults()) {
-    results.push_back(resInfo.isFormalDirect()
-                          ? extractedDirectResults[dirResIdx++]
-                          : fai.getIndirectSILResults()[indResIdx++]);
+    results.push_back(calleeConvs.isSILIndirect(resInfo)
+                          ? fai.getIndirectSILResults()[indResIdx++]
+                          : extractedDirectResults[dirResIdx++]);
   }
 }
 
@@ -220,7 +233,7 @@ void collectMinimalIndicesForFunctionCall(
   for (const auto &resAndIdx : enumerate(calleeConvs.getResults())) {
     const auto &res = resAndIdx.value();
     unsigned idx = resAndIdx.index();
-    if (res.isFormalDirect()) {
+    if (!calleeConvs.isSILIndirect(res)) {
       results.push_back(directResults[dirResIdx]);
       if (auto dirRes = directResults[dirResIdx])
         if (dirRes && activityInfo.isActive(dirRes, parentConfig))
@@ -240,7 +253,7 @@ void collectMinimalIndicesForFunctionCall(
     const auto &param = paramAndIdx.value();
     if (!param.isAutoDiffSemanticResult())
       continue;
-    unsigned idx = paramAndIdx.index() + calleeFnTy->getNumIndirectFormalResults();
+    unsigned idx = paramAndIdx.index() + calleeConvs.getNumIndirectSILResults();
     results.push_back(ai.getArgument(idx));
     resultIndices.push_back(semanticResultParamResultIndex++);
   }
@@ -268,6 +281,8 @@ std::optional<std::pair<SILDebugLocation, SILDebugVariable>>
 findDebugLocationAndVariable(SILValue originalValue) {
   if (auto *asi = dyn_cast<AllocStackInst>(originalValue))
     return swift::transform(asi->getVarInfo(false),  [&](SILDebugVariable var) {
+      // The variable's scope belongs to the original function.
+      var.Scope = nullptr;
       return std::make_pair(asi->getDebugLocation(), var);
     });
   for (auto *use : originalValue->getUses()) {
@@ -278,6 +293,8 @@ findDebugLocationAndVariable(SILValue originalValue) {
         // into alloc_stack (which describes the location)
         if (var.DIExpr.startsWithDeref())
           var.DIExpr.eraseElement(var.DIExpr.element_begin());
+        // The variable's scope belongs to the original function.
+        var.Scope = nullptr;
         return std::make_pair(dvi->getDebugLocation(), var);
       });
   }
@@ -441,7 +458,7 @@ SILValue emitProjectTopLevelSubcontext(
 
 /// Returns the AbstractFunctionDecl corresponding to `F`. If there isn't one,
 /// returns `nullptr`.
-static AbstractFunctionDecl *findAbstractFunctionDecl(SILFunction *F) {
+AbstractFunctionDecl *findAbstractFunctionDecl(SILFunction *F) {
   auto *DC = F->getDeclContext();
   if (!DC)
     return nullptr;
@@ -537,15 +554,20 @@ SILDifferentiabilityWitness *getOrCreateMinimalASTDifferentiabilityWitness(
          "SILGen should create differentiability witnesses for all function "
          "definitions with explicit differentiable attributes");
 
+  bool isDefaultDerivative =
+      isa<ProtocolDecl>(originalAFD->getDeclContext()) &&
+      !originalAFD->getAttrs().hasAttribute<DifferentiableAttr>();
+
   return SILDifferentiabilityWitness::createDeclaration(
       module,
       // Witness for @_alwaysEmitIntoClient original function must be emitted,
       // otherwise a linker error would occur due to undefined reference to the
       // witness symbol.
-      original->markedAsAlwaysEmitIntoClient() ? SILLinkage::PublicNonABI
-                                               : SILLinkage::PublicExternal,
+      original->isAlwaysEmitIntoClient() ? SILLinkage::PublicNonABI
+                                         : SILLinkage::PublicExternal,
       original, kind, minimalConfig->parameterIndices,
-      minimalConfig->resultIndices, minimalConfig->derivativeGenericSignature);
+      minimalConfig->resultIndices, minimalConfig->derivativeGenericSignature,
+      isDefaultDerivative);
 }
 
 } // end namespace autodiff

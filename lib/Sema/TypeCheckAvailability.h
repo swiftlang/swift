@@ -14,15 +14,16 @@
 #define SWIFT_SEMA_TYPE_CHECK_AVAILABILITY_H
 
 #include "swift/AST/Attr.h"
-#include "swift/AST/AvailabilityConstraint.h"
 #include "swift/AST/AvailabilityContext.h"
+#include "swift/AST/AvailabilityRestriction.h"
 #include "swift/AST/DeclContext.h"
+#include "swift/AST/DeclExportabilityVisitor.h"
 #include "swift/AST/Identifier.h"
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/OptionSet.h"
 #include "swift/Basic/SourceLoc.h"
-#include "llvm/ADT/ArrayRef.h"
 #include <optional>
+#include "llvm/ADT/ArrayRef.h"
 
 namespace swift {
   class ApplyExpr;
@@ -38,13 +39,15 @@ namespace swift {
   class TypeRepr;
   class UnsafeUse;
   class ValueDecl;
+  enum class DisallowedOriginKind : uint8_t;
 
 enum class DeclAvailabilityFlag : uint8_t {
   /// Do not diagnose uses of protocols in versions before they were introduced.
   /// We allow a type to conform to a protocol that is less available than the
   /// type itself. This enables a type to retroactively model or directly conform
   /// to a protocol only available on newer OSes and yet still be used on older
-  /// OSes.
+  /// OSes. This exception only applies to platform domains; potential
+  /// unavailability in other domains, like custom domains, is still diagnosed.
   AllowPotentiallyUnavailableProtocol = 1 << 0,
 
   /// Diagnose uses of declarations in versions before they were introduced, but
@@ -68,16 +71,28 @@ enum class DeclAvailabilityFlag : uint8_t {
 };
 using DeclAvailabilityFlags = OptionSet<DeclAvailabilityFlag>;
 
-// This enum must be kept in sync with
-// diag::decl_from_hidden_module and
-// diag::conformance_from_implementation_only_module.
+// Classification of the kind of declaration visible to clients that is
+// restricting references to some decls.
+//
+// This enum must be kept in sync with diag's `EXPORTABILITY_REASON_SELECT`,
+// and fit in the size of `ExportContext.Reason`.
 enum class ExportabilityReason : unsigned {
   General,
   PropertyWrapper,
   ResultBuilder,
   ExtensionWithPublicMembers,
   ExtensionWithConditionalConformances,
-  Inheritance
+  Inheritance,
+  ImplicitlyPublicInheritance,
+  AvailableAttribute,
+  PublicVarDecl,
+  ImplicitlyPublicVarDecl,
+  ImplicitlyPublicVarDeclOpenClass,
+  ImplicitlyPublicVarDeclMissingAttribute,
+  ImplicitlyPublicVarDeclMissingDeinit,
+  ImplicitlyPublicVarDeclMissingAttributeAndDeinit,
+  AssociatedValue,
+  ImplicitlyPublicAssociatedValue,
 };
 
 /// A description of the restrictions on what declarations can be referenced
@@ -111,14 +126,14 @@ class ExportContext {
   FragileFunctionKind FragileKind;
   llvm::SmallVectorImpl<UnsafeUse> *UnsafeUses;
   unsigned SPI : 1;
-  unsigned Exported : 1;
+  unsigned Exported : 2;
   unsigned Implicit : 1;
-  unsigned Reason : 3;
+  unsigned Reason : 4;
 
   ExportContext(DeclContext *DC, AvailabilityContext availability,
                 FragileFunctionKind kind,
                 llvm::SmallVectorImpl<UnsafeUse> *unsafeUses,
-                bool spi, bool exported, bool implicit);
+                bool spi, ExportedLevel exported, bool implicit);
 
 public:
 
@@ -180,14 +195,23 @@ public:
   /// If true, the context is SPI and can reference SPI declarations.
   bool isSPI() const { return SPI; }
 
-  /// If true, the context is exported and cannot reference SPI declarations
-  /// or declarations from `@_implementationOnly` imports.
-  bool isExported() const { return Exported; }
+  /// If true, the context is exported explicitly and cannot reference
+  /// restricted decls.
+  bool isExported() const { return Exported != unsigned(ExportedLevel::None); }
+
+  /// Get the export level of the context.
+  ExportedLevel getExportedLevel() const { return ExportedLevel(Exported); }
 
   /// If true, the context can only reference exported declarations, either
   /// because it is the signature context of an exported declaration, or
   /// because it is the function body context of an inlinable function.
   bool mustOnlyReferenceExportedDecls() const;
+
+  /// Level of restriction to references from the context to an \p originKind.
+  /// This check is shared by different diagnostics.
+  DiagnosticBehavior
+  behaviorForReferenceToOrigin(const ValueDecl *D,
+                               DisallowedOriginKind originKind) const;
 
   /// Get the ExportabilityReason for diagnostics. If this is 'None', there
   /// are no restrictions on referencing unexported declarations.
@@ -202,8 +226,9 @@ void diagnoseExprAvailability(const Expr *E, DeclContext *DC);
 void diagnoseStmtAvailability(const Stmt *S, DeclContext *DC);
 
 /// Checks both a TypeRepr and a Type, but avoids emitting duplicate
-/// diagnostics by only checking the Type if the TypeRepr succeeded.
-void diagnoseTypeAvailability(const TypeRepr *TR, Type T, SourceLoc loc,
+/// diagnostics by only checking the Type if the TypeRepr succeeded. Returns
+/// true if the TypeRepr was diagnosed as unavailable.
+bool diagnoseTypeAvailability(const TypeRepr *TR, Type T, SourceLoc loc,
                               const ExportContext &context,
                               DeclAvailabilityFlags flags = std::nullopt);
 
@@ -215,6 +240,16 @@ diagnoseConformanceAvailability(SourceLoc loc,
                                 Type replacementTy=Type(),
                                 bool warnIfConformanceUnavailablePreSwift6 = false,
                                 bool preconcurrency = false);
+
+/// Resolve the conformance of \p type to \p proto and diagnose its
+/// availability. This is for a conformance that a declaration's interface
+/// requires implicitly, and that therefore has no `TypeRepr` of its own; the
+/// thrown error type of a typed throws clause is one. Does nothing if \p proto
+/// is null or if the conformance cannot be resolved in this context. Returns
+/// true if a diagnostic was emitted.
+bool diagnoseConformanceAvailability(SourceLoc loc, Type type,
+                                     ProtocolDecl *proto,
+                                     const ExportContext &where);
 
 /// Diagnose uses of unavailable declarations. Returns true if a diagnostic
 /// was emitted.
@@ -230,9 +265,9 @@ void diagnoseOverrideOfUnavailableDecl(ValueDecl *override,
 
 /// Checks whether a declaration should be considered unavailable when referred
 /// to at the given source location in the given decl context and, if so,
-/// returns a result that describes the unsatisfied constraint.
+/// returns a result that describes the unsatisfied restriction.
 /// Returns `std::nullopt` if the declaration is available.
-std::optional<AvailabilityConstraint> getUnsatisfiedAvailabilityConstraint(
+std::optional<AvailabilityRestriction> getUnsatisfiedAvailabilityRestriction(
     const Decl *decl, const DeclContext *referenceDC, SourceLoc referenceLoc);
 
 /// Diagnose uses of the runtime support of the given type, such as
@@ -245,7 +280,25 @@ bool checkTypeMetadataAvailability(Type type, SourceRange loc,
 /// Check if \p decl has a introduction version required by -require-explicit-availability
 void checkExplicitAvailability(Decl *decl);
 
+/// Emit suggested Fix-Its for a reference to an unavailable symbol requiring
+/// the given availability range in the given domain.
+void fixAvailability(SourceRange ReferenceRange, const DeclContext *ReferenceDC,
+                     const AvailabilityDomainAndRange &DomainAndRange,
+                     ASTContext &Context);
+
+/// If \p candidate is not available in all contexts in which \p requirement is
+/// available, returns the primary availability restriction that makes
+/// \p candidate less available.
+///
+/// If \p baseAvailability is given, the availability of \p requirement is
+/// further constrained by it, so that \p candidate may be restricted to that
+/// range without being considered less available.
+std::optional<AvailabilityRestriction>
+getRequirementMatchAvailabilityRestriction(
+    const Decl *requirement, const Decl *candidate,
+    AvailabilityRestrictionFlags flags = std::nullopt,
+    std::optional<AvailabilityContext> baseAvailability = std::nullopt);
+
 } // namespace swift
 
 #endif // SWIFT_SEMA_TYPE_CHECK_AVAILABILITY_H
-

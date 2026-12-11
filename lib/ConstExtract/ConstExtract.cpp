@@ -21,18 +21,18 @@
 #include "swift/AST/Evaluator.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/TypeCheckRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/TypeID.h"
 #include "swift/ConstExtract/ConstExtractRequests.h"
 #include "swift/Subsystems.h"
 #include "llvm/ADT/PointerUnion.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/PrefixMapper.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/YAMLParser.h"
 #include "llvm/Support/YAMLTraits.h"
 
-#include <set>
-#include <sstream>
 #include <string>
 
 using namespace swift;
@@ -77,7 +77,8 @@ public:
   visitAuxiliaryDecls:
     // Visit peers expanded from macros
     D->visitAuxiliaryDecls([&](Decl *decl) { decl->walk(*this); },
-                           /*visitFreestandingExpanded=*/false);
+                           /*visitFreestandingExpanded=*/false,
+                           /*visitExtensions*/ true);
     return Action::Continue();
   }
 
@@ -112,7 +113,7 @@ std::string toFullyQualifiedProtocolNameString(const swift::ProtocolDecl &Protoc
 std::string toMangledTypeNameString(const swift::Type &Type) {
   auto PrintingType = Type;
   if (Type->hasArchetype())
-    PrintingType = Type->mapTypeOutOfContext();
+    PrintingType = Type->mapTypeOutOfEnvironment();
   return Mangle::ASTMangler(Type->getASTContext()).mangleTypeWithoutPrefix(PrintingType->getCanonicalType());
 }
 
@@ -123,10 +124,10 @@ namespace swift {
 bool
 parseProtocolListFromFile(StringRef protocolListFilePath,
                           DiagnosticEngine &diags,
+                          llvm::vfs::FileSystem &fs,
                           std::unordered_set<std::string> &protocols) {
   // Load the input file.
-  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> FileBufOrErr =
-      llvm::MemoryBuffer::getFile(protocolListFilePath);
+  auto FileBufOrErr = fs.getBufferForFile(protocolListFilePath);
   if (!FileBufOrErr) {
     diags.diagnose(SourceLoc(),
                    diag::const_extract_protocol_list_input_file_missing,
@@ -302,10 +303,8 @@ extractCompileTimeValue(Expr *expr, const DeclContext *declContext) {
 
     case ExprKind::Call: {
       auto callExpr = cast<CallExpr>(expr);
-      auto functionKind = callExpr->getFn()->getKind();
 
-      if (functionKind == ExprKind::DeclRef) {
-        auto declRefExpr = cast<DeclRefExpr>(callExpr->getFn());
+      if (auto declRefExpr = dyn_cast<DeclRefExpr>(callExpr->getFn())) {
         auto identifier =
             declRefExpr->getDecl()->getName().getBaseIdentifier().str().str();
 
@@ -314,17 +313,15 @@ extractCompileTimeValue(Expr *expr, const DeclContext *declContext) {
         return std::make_shared<FunctionCallValue>(identifier, parameters);
       }
 
-      if (functionKind == ExprKind::ConstructorRefCall) {
+      if (isa<ConstructorRefCallExpr>(callExpr->getFn())) {
         std::vector<FunctionParameter> parameters =
             extractFunctionArguments(callExpr->getArgs(), declContext);
         return std::make_shared<InitCallValue>(callExpr->getType(), parameters);
       }
 
-      if (functionKind == ExprKind::DotSyntaxCall) {
-        auto dotSyntaxCallExpr = cast<DotSyntaxCallExpr>(callExpr->getFn());
+      if (auto dotSyntaxCallExpr = dyn_cast<DotSyntaxCallExpr>(callExpr->getFn())) {
         auto fn = dotSyntaxCallExpr->getFn();
-        if (fn->getKind() == ExprKind::DeclRef) {
-          auto declRefExpr = cast<DeclRefExpr>(fn);
+        if (auto declRefExpr = dyn_cast<DeclRefExpr>(fn)) {
           auto baseIdentifierName =
               declRefExpr->getDecl()->getName().getBaseIdentifier().str().str();
 
@@ -338,14 +335,17 @@ extractCompileTimeValue(Expr *expr, const DeclContext *declContext) {
           }
 
           case DeclKind::Func: {
-            auto identifier = declRefExpr->getDecl()
-                                  ->getName()
-                                  .getBaseIdentifier()
-                                  .str()
-                                  .str();
+            auto funcDecl = cast<FuncDecl>(declRef.getDecl());
+            if (funcDecl->isStatic()) {
+              return std::make_shared<StaticFunctionCallValue>(
+                  baseIdentifierName, callExpr->getType(), parameters);
+            }
 
-            return std::make_shared<StaticFunctionCallValue>(
-                identifier, callExpr->getType(), parameters);
+            return std::make_shared<MemberFunctionCallValue>(
+                baseIdentifierName,
+                extractCompileTimeValue(dotSyntaxCallExpr->getBase(),
+                                        declContext),
+                parameters);
           }
 
           default: {
@@ -355,14 +355,24 @@ extractCompileTimeValue(Expr *expr, const DeclContext *declContext) {
         }
       }
 
+      if (auto functionConversionExpr = dyn_cast<FunctionConversionExpr>(callExpr->getFn())) {
+        if (auto declRefExpr = dyn_cast<DeclRefExpr>(functionConversionExpr->getSubExpr())) {
+          auto identifier =
+              declRefExpr->getDecl()->getName().getBaseIdentifier().str().str();
+
+          std::vector<FunctionParameter> parameters =
+              extractFunctionArguments(callExpr->getArgs(), declContext);
+          return std::make_shared<FunctionCallValue>(identifier, parameters);
+        }
+      }
+
       break;
     }
 
     case ExprKind::DotSyntaxCall: {
       auto dotSyntaxCallExpr = cast<DotSyntaxCallExpr>(expr);
       auto fn = dotSyntaxCallExpr->getFn();
-      if (fn->getKind() == ExprKind::DeclRef) {
-        auto declRefExpr = cast<DeclRefExpr>(fn);
+      if (auto declRefExpr = dyn_cast<DeclRefExpr>(fn)) {
         auto caseName =
             declRefExpr->getDecl()->getName().getBaseIdentifier().str().str();
         return std::make_shared<EnumValue>(caseName, std::nullopt);
@@ -414,7 +424,7 @@ extractCompileTimeValue(Expr *expr, const DeclContext *declContext) {
       assert(!decl->hasDefaultExpr());
       switch (decl->getDefaultArgumentKind()) {
       case DefaultArgumentKind::NilLiteral:
-        return std::make_shared<RawLiteralValue>("nil");
+        return std::make_shared<NilLiteralValue>();
       case DefaultArgumentKind::EmptyArray:
         return std::make_shared<ArrayValue>(
             std::vector<std::shared_ptr<CompileTimeValue>>());
@@ -433,12 +443,16 @@ extractCompileTimeValue(Expr *expr, const DeclContext *declContext) {
         std::vector<KeyPathValue::Component> components;
 
         for (auto component: keyPathExpr->getComponents()) {
-            if (component.isResolved()) {
+            if (component.getKind() == KeyPathExpr::Component::Kind::Member) {
                 auto declRef = component.getDeclRef();
                 auto identifier = declRef.getDecl()->getBaseIdentifier().str();
                 auto type = component.getComponentType()->getRValueType();
                 components.push_back({identifier.str(), type});
             }
+        }
+
+        if (components.empty()) {
+            return std::make_shared<RuntimeValue>();
         }
 
         std::string path = "";
@@ -466,11 +480,23 @@ extractCompileTimeValue(Expr *expr, const DeclContext *declContext) {
 
     case ExprKind::MemberRef: {
       auto memberExpr = cast<MemberRefExpr>(expr);
+      auto label = memberExpr->getDecl().getDecl()->getBaseIdentifier().str();
+
       if (isa<TypeExpr>(memberExpr->getBase())) {
         auto baseTypeExpr = cast<TypeExpr>(memberExpr->getBase());
-        auto label = memberExpr->getDecl().getDecl()->getBaseIdentifier().str();
         return std::make_shared<MemberReferenceValue>(
             baseTypeExpr->getInstanceType(), label.str());
+      }
+
+      // Non-TypeExpr base: attempt to recursively extract the base and
+      // represent the chain as a ChainedMemberReferenceValue.
+      auto baseValue = extractCompileTimeValue(memberExpr->getBase(),
+                                               declContext);
+      if (!isa<RuntimeValue>(baseValue.get())) {
+        auto stepValue = std::make_shared<MemberReferenceValue>(
+            memberExpr->getBase()->getType(), label.str());
+        return std::make_shared<ChainedMemberReferenceValue>(stepValue,
+                                                             baseValue);
       }
       break;
     }
@@ -480,12 +506,18 @@ extractCompileTimeValue(Expr *expr, const DeclContext *declContext) {
       auto tapExpr = interpolatedStringExpr->getAppendingExpr();
       auto &Ctx = tapExpr->getVar()->getASTContext();
 
-      std::vector<std::shared_ptr<CompileTimeValue>> segments;
+      std::vector<InterpolatedStringSegment> segments;
       interpolatedStringExpr->forEachSegment(
           Ctx, [&](bool isInterpolation, CallExpr *segment) -> void {
-            auto arg = segment->getArgs()->get(0);
-            auto expr = arg.getExpr();
-            segments.push_back(extractCompileTimeValue(expr, declContext));
+            if (isInterpolation) {
+              auto args = extractFunctionArguments(segment->getArgs(),
+                                                  declContext);
+              segments.push_back(InterpolationSegment{args});
+            } else {
+              auto arg = segment->getArgs()->get(0);
+              auto value = extractCompileTimeValue(arg.getExpr(), declContext);
+              segments.push_back(RawStringSegment{value});
+            }
           });
 
       return std::make_shared<InterpolatedStringLiteralValue>(segments);
@@ -507,6 +539,22 @@ extractCompileTimeValue(Expr *expr, const DeclContext *declContext) {
       auto derivedExpr = cast<DerivedToBaseExpr>(expr);
       return extractCompileTimeValue(derivedExpr->getSubExpr(), declContext);
     }
+
+    case ExprKind::OpenExistential: {
+      auto openExistentialExpr = cast<OpenExistentialExpr>(expr);
+      return extractCompileTimeValue(openExistentialExpr->getExistentialValue(), declContext);
+    }
+
+    case ExprKind::VarargExpansion: {
+      auto varargExpansionExpr = cast<VarargExpansionExpr>(expr);
+      return extractCompileTimeValue(varargExpansionExpr->getSubExpr(), declContext);
+    }
+
+    case ExprKind::ForceValue: {
+      auto forceValueExpr = cast<ForceValueExpr>(expr);
+      return extractCompileTimeValue(forceValueExpr->getSubExpr(), declContext);
+    }
+
     default: {
       break;
     }
@@ -564,7 +612,7 @@ extractTypePropertyInfo(VarDecl *propertyDecl) {
   if (auto accessorDecl = propertyDecl->getAccessor(AccessorKind::Get)) {
     if (auto body = accessorDecl->getTypecheckedBody()) {
       auto node = body->getFirstElement();
-      if (auto *stmt = node.dyn_cast<Stmt *>()) {
+      if (auto *stmt = dyn_cast<Stmt *>(node)) {
         if (stmt->getKind() == StmtKind::Return) {
           return {
               propertyDecl,
@@ -621,9 +669,9 @@ ConstValueTypeInfo ConstantValueInfoRequest::evaluate(
     const {
 
   auto shouldExtract = [&](DeclContext *decl) {
-    if (auto SF = extractionScope.dyn_cast<const SourceFile *>())
+    if (auto SF = dyn_cast<const SourceFile *>(extractionScope))
       return decl->getOutermostParentSourceFile() == SF;
-    return decl->getParentModule() == extractionScope.get<ModuleDecl *>();
+    return decl->getParentModule() == cast<ModuleDecl *>(extractionScope);
   };
 
   std::vector<ConstValueTypePropertyInfo> Properties;
@@ -675,12 +723,6 @@ gatherConstValuesForModule(const std::unordered_set<std::string> &Protocols,
   NominalTypeConformanceCollector ConformanceCollector(Protocols,
                                                        ConformanceDecls);
   Module->walk(ConformanceCollector);
-  // Visit macro expanded extensions
-  for (auto *FU : Module->getFiles())
-    if (auto *synthesizedSF = FU->getSynthesizedFile())
-      for (auto D : synthesizedSF->getTopLevelDecls())
-        if (isa<ExtensionDecl>(D))
-          D->walk(ConformanceCollector);
 
   for (auto *CD : ConformanceDecls)
     Result.emplace_back(evaluateOrDefault(CD->getASTContext().evaluator,
@@ -697,13 +739,8 @@ gatherConstValuesForPrimary(const std::unordered_set<std::string> &Protocols,
   std::vector<NominalTypeDecl *> ConformanceDecls;
   NominalTypeConformanceCollector ConformanceCollector(Protocols,
                                                        ConformanceDecls);
-  for (auto D : SF->getTopLevelDecls())
-    D->walk(ConformanceCollector);
-  // Visit macro expanded extensions
-  if (auto *synthesizedSF = SF->getSynthesizedFile())
-    for (auto D : synthesizedSF->getTopLevelDecls())
-      if (isa<ExtensionDecl>(D))
-        D->walk(ConformanceCollector);
+  auto *mutableSF = const_cast<SourceFile *>(SF);
+  mutableSF->walk(ConformanceCollector);
 
   for (auto *CD : ConformanceDecls)
     Result.emplace_back(evaluateOrDefault(
@@ -908,6 +945,74 @@ void writeValue(llvm::json::OStream &JSON,
     break;
   }
 
+  case CompileTimeValue::ValueKind::MemberFunctionCall: {
+    // Collect the chain: walk baseValue pointers until we reach a
+    // non-MemberFunctionCall
+    struct CallStep {
+      std::string Label;
+      std::vector<FunctionParameter> Parameters;
+    };
+    std::vector<CallStep> chain;
+    std::shared_ptr<CompileTimeValue> cursor = Value;
+    while (cursor && cursor->getKind() ==
+                         CompileTimeValue::ValueKind::MemberFunctionCall) {
+      auto *mfc = cast<MemberFunctionCallValue>(cursor.get());
+      chain.push_back({mfc->getLabel(), mfc->getParameters()});
+      cursor = mfc->getBaseValue();
+    }
+    // chain is in reverse order (outermost first), reverse so base is first
+    std::reverse(chain.begin(), chain.end());
+
+    JSON.attribute("valueKind", "MemberFunctionCall");
+    JSON.attributeObject("value", [&]() {
+      // Write the root (non-MemberFunctionCall) base once
+      JSON.attributeObject("baseValue", [&] { writeValue(JSON, cursor); });
+      // Flat list of call steps in order
+      JSON.attributeArray("calls", [&] {
+        for (auto &step : chain) {
+          JSON.object([&] {
+            JSON.attribute("memberLabel", step.Label);
+            JSON.attributeArray("arguments", [&] {
+              for (auto FP : step.Parameters) {
+                JSON.object([&] {
+                  JSON.attribute("label", FP.Label);
+                  JSON.attribute("type",
+                                 toFullyQualifiedTypeNameString(FP.Type));
+                  writeValue(JSON, FP.Value);
+                });
+              }
+            });
+          });
+        }
+      });
+    });
+    break;
+  }
+
+  case CompileTimeValue::ValueKind::ChainedMemberReference: {
+    // Walk the chain collecting member steps.
+    std::vector<std::shared_ptr<CompileTimeValue>> chain;
+    std::shared_ptr<CompileTimeValue> cursor = Value;
+    while (cursor && cursor->getKind() ==
+                         CompileTimeValue::ValueKind::ChainedMemberReference) {
+      auto *cmr = cast<ChainedMemberReferenceValue>(cursor.get());
+      chain.push_back(cmr->getStepValue());
+      cursor = cmr->getBaseValue();
+    }
+    std::reverse(chain.begin(), chain.end());
+
+    JSON.attribute("valueKind", "ChainedMemberReference");
+    JSON.attributeObject("value", [&]() {
+      JSON.attributeObject("baseValue", [&] { writeValue(JSON, cursor); });
+      JSON.attributeArray("members", [&] {
+        for (auto &step : chain) {
+          JSON.object([&] { writeValue(JSON, step); });
+        }
+      });
+    });
+    break;
+  }
+
   case CompileTimeValue::ValueKind::MemberReference: {
     auto memberReferenceValue = cast<MemberReferenceValue>(value);
     JSON.attribute("valueKind", "MemberReference");
@@ -924,9 +1029,32 @@ void writeValue(llvm::json::OStream &JSON,
     JSON.attribute("valueKind", "InterpolatedStringLiteral");
     JSON.attributeObject("value", [&]() {
       JSON.attributeArray("segments", [&] {
-        auto segments = interpolatedStringValue->getSegments();
-        for (auto s : segments) {
-          JSON.object([&] { writeValue(JSON, s); });
+        for (auto &seg : interpolatedStringValue->getSegments()) {
+          JSON.object([&] {
+            std::visit(llvm::makeVisitor(
+              [&](const RawStringSegment &raw) {
+                writeValue(JSON, raw.Value);
+              },
+              [&](const InterpolationSegment &interp) {
+                // Backwards-compatible rule: a single unlabeled argument uses the
+                // existing flat format so existing consumers are unaffected.
+                if (interp.Arguments.size() == 1 && interp.Arguments[0].Label.empty()) {
+                  writeValue(JSON, interp.Arguments[0].Value);
+                } else {
+                  JSON.attributeArray("arguments", [&] {
+                    for (auto &param : interp.Arguments) {
+                      JSON.object([&] {
+                        JSON.attribute("label", param.Label);
+                        JSON.attribute("type",
+                                       toFullyQualifiedTypeNameString(param.Type));
+                        writeValue(JSON, param.Value);
+                      });
+                    }
+                  });
+                }
+              }
+            ), seg);
+          });
         }
       });
     });
@@ -1006,7 +1134,7 @@ void writeEnumCases(
 
 std::optional<std::shared_ptr<CompileTimeValue>>
 getResultBuilderElementFromASTNode(const ASTNode node) {
-  if (auto *D = node.dyn_cast<Decl *>()) {
+  if (auto *D = dyn_cast<Decl *>(node)) {
     if (auto *patternBinding = dyn_cast<PatternBindingDecl>(D)) {
       if (auto originalInit = patternBinding->getOriginalInit(0)) {
         return extractCompileTimeValue(
@@ -1099,7 +1227,7 @@ getResultBuilderMembersFromBraceStmt(BraceStmt *braceStmt,
       ResultBuilderMembers.push_back(
           std::make_shared<BuilderValue::SingleMember>(
               resultBuilderElement.value()));
-    } else if (auto *stmt = elem.dyn_cast<Stmt *>()) {
+    } else if (auto *stmt = dyn_cast<Stmt *>(elem)) {
       if (auto *ifStmt = dyn_cast<IfStmt>(stmt)) {
         ResultBuilderMembers.push_back(
             std::make_shared<BuilderValue::ConditionalMember>(
@@ -1107,7 +1235,7 @@ getResultBuilderMembersFromBraceStmt(BraceStmt *braceStmt,
       } else if (auto *doStmt = dyn_cast<DoStmt>(stmt)) {
         if (auto body = doStmt->getBody()) {
           for (auto elem : body->getElements()) {
-            if (auto *stmt = elem.dyn_cast<Stmt *>()) {
+            if (auto *stmt = dyn_cast<Stmt *>(elem)) {
               if (auto *forEachStmt = dyn_cast<ForEachStmt>(stmt)) {
                 ResultBuilderMembers.push_back(
                     std::make_shared<BuilderValue::ArrayMember>(
@@ -1190,7 +1318,7 @@ void writeBuilderMember(
           JSON.object([&] {
             JSON.attribute(
                 "platform",
-                platformString(elem.getDomain().getPlatformKind()).str());
+                platformString(*elem.getDomain().getPlatformKind()).str());
             JSON.attribute("minVersion", elem.getVersion().getAsString());
           });
         }
@@ -1259,8 +1387,7 @@ extractBuilderValueIfExists(const swift::NominalTypeDecl *TypeDecl,
     return createBuilderCompileTimeValue(attr, VarDecl);
   }
 
-  for (ProtocolDecl *Decl :
-       TypeDecl->getLocalProtocols(ConformanceLookupKind::All)) {
+  for (ProtocolDecl *Decl : TypeDecl->getAllProtocols()) {
     // FIXME(noncopyable_generics): Should these be included?
     if (Decl->getInvertibleProtocolKind())
       continue;
@@ -1375,7 +1502,7 @@ void writeAssociatedTypeAliases(llvm::json::OStream &JSON,
                              toFullyQualifiedTypeNameString(type));
               JSON.attribute("substitutedMangledTypeName",
                              toMangledTypeNameString(type));
-              if (auto OpaqueTy = dyn_cast<OpaqueTypeArchetypeType>(type)) {
+              if (auto *OpaqueTy = type->getAs<OpaqueTypeArchetypeType>()) {
                 writeSubstitutedOpaqueTypeAliasDetails(JSON, *OpaqueTy);
               }
             });
@@ -1471,8 +1598,8 @@ void writeNominalTypeKind(llvm::json::OStream &JSON,
 }
 
 bool writeAsJSONToFile(const std::vector<ConstValueTypeInfo> &ConstValueInfos,
-                       llvm::raw_ostream &OS) {
-  llvm::json::OStream JSON(OS, 2);
+                       llvm::raw_ostream &OS, bool Compact) {
+  llvm::json::OStream JSON(OS, Compact ? 0 : 2);
   JSON.array([&] {
     for (const auto &TypeInfo : ConstValueInfos) {
       assert(isa<NominalTypeDecl>(TypeInfo.TypeDecl) &&
@@ -1499,6 +1626,80 @@ bool writeAsJSONToFile(const std::vector<ConstValueTypeInfo> &ConstValueInfos,
     }
   });
   JSON.flush();
+  return false;
+}
+
+/// Remap the "file" field in a single JSON object using the given
+/// PrefixMapper, if present.
+static void remapLocationInObject(llvm::json::Object &Obj,
+                                  llvm::PrefixMapper &Mapper) {
+  auto FilePath = Obj.getString("file");
+  if (FilePath)
+    Obj["file"] = Mapper.mapToString(*FilePath);
+}
+
+/// Iterate the "propertyWrappers" array and remap locations in each element.
+static void remapPropertyWrappers(llvm::json::Object &Property,
+                                  llvm::PrefixMapper &Mapper) {
+  auto *Wrappers = Property.getArray("propertyWrappers");
+  if (!Wrappers)
+    return;
+  for (auto &Wrapper : *Wrappers) {
+    if (auto *WrapperObj = Wrapper.getAsObject())
+      remapLocationInObject(*WrapperObj, Mapper);
+  }
+}
+
+/// Iterate the "properties" array and remap locations in each element and
+/// its nested propertyWrappers.
+static void remapProperties(llvm::json::Object &TypeEntry,
+                            llvm::PrefixMapper &Mapper) {
+  auto *Properties = TypeEntry.getArray("properties");
+  if (!Properties)
+    return;
+  for (auto &Prop : *Properties) {
+    if (auto *PropObj = Prop.getAsObject()) {
+      remapLocationInObject(*PropObj, Mapper);
+      remapPropertyWrappers(*PropObj, Mapper);
+    }
+  }
+}
+
+bool remapConstValuesJSON(
+    llvm::StringRef Input, llvm::raw_ostream &OS,
+    llvm::ArrayRef<std::pair<std::string, std::string>> PrefixMap) {
+  if (PrefixMap.empty()) {
+    OS << Input;
+    return false;
+  }
+
+  llvm::SmallVector<llvm::MappedPrefix, 4> Prefixes;
+  llvm::MappedPrefix::transformPairs(PrefixMap, Prefixes);
+  llvm::PrefixMapper Mapper;
+  Mapper.addRange(Prefixes);
+  Mapper.sort();
+
+  auto ParsedJSON = llvm::json::parse(Input);
+  if (!ParsedJSON) {
+    llvm::consumeError(ParsedJSON.takeError());
+    return true;
+  }
+
+  auto *TopLevel = ParsedJSON->getAsArray();
+  if (!TopLevel) {
+    OS << Input;
+    return false;
+  }
+
+  for (auto &Entry : *TopLevel) {
+    if (auto *TypeEntry = Entry.getAsObject()) {
+      remapLocationInObject(*TypeEntry, Mapper);
+      remapProperties(*TypeEntry, Mapper);
+    }
+  }
+
+  llvm::json::OStream JSONOut(OS, 2);
+  JSONOut.value(*ParsedJSON);
   return false;
 }
 

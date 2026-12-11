@@ -44,12 +44,13 @@ follows:
 | Key             | Default | Meaning                                          |
 +=================+=========+==================================================+
 | enable          | yes*    | Set to ``no`` to disable crash catching, or      |
-|                 |         | ``tty`` to enable only if stdin is a terminal.   |
+|                 |         | ``tty`` to enable only if stdout is a terminal.  |
 +-----------------+---------+--------------------------------------------------+
 | demangle        | yes     | Set to ``no`` to disable demangling.             |
 +-----------------+---------+--------------------------------------------------+
 | interactive     | tty     | Set to ``no`` to disable interaction, or ``yes`` |
-|                 |         | to enable always.                                |
+|                 |         | to enable always, or `tty`` to enable only if    |
+|                 |         | stdin and stdout are both a terminal.            |
 +-----------------+---------+--------------------------------------------------+
 | color           | tty     | Set to ``yes`` to enable always, or ``no`` to    |
 |                 |         | disable.  Uses ANSI escape sequences.            |
@@ -95,14 +96,21 @@ follows:
 | format          | text    | Set to ``json`` to output JSON crash logs rather |
 |                 |         | than plain text.                                 |
 +-----------------+---------+--------------------------------------------------+
-| output-to       | stdout  | Set to ``stderr`` to send the backtrace to the   |
-|                 |         | standard error instead of standard output.  This |
+| output-to       | stderr  | Set to ``stdout`` to send the backtrace to the   |
+|                 |         | standard output instead of standard error.  This |
 |                 |         | may be useful in some CI systems.                |
 |                 |         |                                                  |
 |                 |         | You may also specify a path; if this points at a |
 |                 |         | directory, the backtracer will generate unique   |
 |                 |         | filenames within that directory.  Otherwise it   |
 |                 |         | is assumed to be a filename.                     |
+|                 |         |                                                  |
+|                 |         | On Windows, ``eventlog`` writes the backtrace to |
+|                 |         | the Application event log; this is the default   |
+|                 |         | for programs without a console.  ``console``     |
+|                 |         | behaves like ``stderr``, except that if the      |
+|                 |         | program has no console, the backtracer is given  |
+|                 |         | a new console window.                            |
 +-----------------+---------+--------------------------------------------------+
 | symbolicate     | full    | Options are ``full``, ``fast``, or ``off``.      |
 |                 |         | Full means to look up source locations and       |
@@ -117,8 +125,24 @@ follows:
 |                 |         | related to the state of the backtracer.  This is |
 |                 |         | sometimes useful for testing.                    |
 +-----------------+---------+--------------------------------------------------+
+| close-fds       | false   | Close all file descriptors in the crashing       |
+|                 |         | process before starting to gather a crash log.   |
+|                 |         | (This does nothing on Windows.)                  |
++-----------------+---------+--------------------------------------------------+
+| hook-fail-fast  | false   | Windows only.  Intercept calls to                |
+|                 |         | ``RaiseFailFastException()`` so that a backtrace |
+|                 |         | is generated before the process terminates.      |
+|                 |         | Some frameworks (e.g. WinUI) use this to         |
+|                 |         | terminate the process when an exception occurs   |
+|                 |         | in an event handler, which bypasses the normal   |
+|                 |         | crash handler.  This works by patching import    |
+|                 |         | address tables, and means running code in a      |
+|                 |         | process that has asked to terminate immediately, |
+|                 |         | so it is not enabled by default.                 |
++-----------------+---------+--------------------------------------------------+
 
-(*) On macOS, this defaults to ``no`` rather than ``yes``.
+(*) On macOS 26 and later, this defaults to ``tty`` rather than ``yes``. On
+    earlier versions, the default is ``no``.
 
 Backtrace limits
 ----------------

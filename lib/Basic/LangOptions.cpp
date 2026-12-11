@@ -22,9 +22,6 @@
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/Platform.h"
 #include "swift/Basic/PlaygroundOption.h"
-#include "swift/Basic/Range.h"
-#include "swift/Config.h"
-#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/raw_ostream.h"
@@ -33,11 +30,28 @@
 
 using namespace swift;
 
+StringRef LangOptions::getCOMInteropModelConditionalCompilationFlag() const {
+  if (!EnableCOMInterop || !COMModel)
+    return {};
+
+  switch (*COMModel) {
+  case COMInteropModel::Microsoft:
+    return "$_MicrosoftCOM";
+  case COMInteropModel::CoreFoundation:
+    return "$_CoreFoundationCOM";
+  }
+  llvm_unreachable("unhandled COM interop model");
+}
+
+bool LangOptions::isCOMInteropModelConditionalCompilationFlag(StringRef Name) {
+  return Name == "$_MicrosoftCOM" || Name == "$_CoreFoundationCOM";
+}
+
 LangOptions::LangOptions() {
   // Add all promoted language features
 #define LANGUAGE_FEATURE(FeatureName, SENumber, Description)                   \
   enableFeature(Feature::FeatureName);
-#define UPCOMING_FEATURE(FeatureName, SENumber, Version)
+#define UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)
 #define EXPERIMENTAL_FEATURE(FeatureName, AvailableInProd)
 #define OPTIONAL_LANGUAGE_FEATURE(FeatureName, SENumber, Description)
 #include "swift/Basic/Features.def"
@@ -50,11 +64,6 @@ LangOptions::LangOptions() {
   disableFeature(Feature::AttachedMacros);
   disableFeature(Feature::ExtensionMacros);
 #endif
-
-  // Note: Introduce default-on language options here.
-  enableFeature(Feature::NoncopyableGenerics);
-  enableFeature(Feature::BorrowingSwitch);
-  enableFeature(Feature::MoveOnlyPartialConsumption);
 
   // Enable any playground options that are enabled by default.
 #define PLAYGROUND_OPTION(OptionName, Description, DefaultOn, HighPerfOn) \
@@ -82,6 +91,7 @@ static const SupportedConditionalValue SupportedConditionalCompilationOSs[] = {
   "iOS",
   "visionOS",
   "xrOS",
+  "Firmware",
   "Linux",
   "FreeBSD",
   "OpenBSD",
@@ -91,6 +101,10 @@ static const SupportedConditionalValue SupportedConditionalCompilationOSs[] = {
   "Cygwin",
   "Haiku",
   "WASI",
+  "WASIp1",
+  "WASIp2",
+  "WASIp3",
+  "Emscripten",
   "none",
 };
 
@@ -103,6 +117,8 @@ static const SupportedConditionalValue SupportedConditionalCompilationArches[] =
   "powerpc",
   "powerpc64",
   "powerpc64le",
+  "mipsel",
+  "mips64el",
   "s390x",
   "wasm32",
   "riscv32",
@@ -146,13 +162,20 @@ static const SupportedConditionalValue SupportedConditionalCompilationHasAtomicB
   "_128"
 };
 
+static const SupportedConditionalValue SupportedConditionalCompilationObjectFileFormats[] = {
+  "MachO",
+  "ELF",
+  "COFF",
+  "Wasm",
+};
+
 static const PlatformConditionKind AllPublicPlatformConditionKinds[] = {
 #define PLATFORM_CONDITION(LABEL, IDENTIFIER) PlatformConditionKind::LABEL,
 #define PLATFORM_CONDITION_(LABEL, IDENTIFIER)
 #include "swift/AST/PlatformConditionKinds.def"
 };
 
-ArrayRef<SupportedConditionalValue> getSupportedConditionalCompilationValues(const PlatformConditionKind &Kind) {
+static ArrayRef<SupportedConditionalValue> getSupportedConditionalCompilationValues(const PlatformConditionKind &Kind) {
   switch (Kind) {
   case PlatformConditionKind::OS:
     return SupportedConditionalCompilationOSs;
@@ -172,12 +195,14 @@ ArrayRef<SupportedConditionalValue> getSupportedConditionalCompilationValues(con
     return SupportedConditionalCompilationPtrAuthSchemes;
   case PlatformConditionKind::HasAtomicBitWidth:
     return SupportedConditionalCompilationHasAtomicBitWidths;
+  case PlatformConditionKind::ObjectFileFormat:
+    return SupportedConditionalCompilationObjectFileFormats;
   }
   llvm_unreachable("Unhandled PlatformConditionKind in switch");
 }
 
-PlatformConditionKind suggestedPlatformConditionKind(PlatformConditionKind Kind, const StringRef &V,
-                                                     std::vector<StringRef> &suggestedValues) {
+static PlatformConditionKind suggestedPlatformConditionKind(PlatformConditionKind Kind, const StringRef &V,
+                                                            std::vector<StringRef> &suggestedValues) {
   std::string lower = V.lower();
   for (const PlatformConditionKind& candidateKind : AllPublicPlatformConditionKinds) {
     if (candidateKind != Kind) {
@@ -196,8 +221,8 @@ PlatformConditionKind suggestedPlatformConditionKind(PlatformConditionKind Kind,
   return Kind;
 }
 
-bool isMatching(PlatformConditionKind Kind, const StringRef &V,
-                PlatformConditionKind &suggestedKind, std::vector<StringRef> &suggestions) {
+static bool isMatching(PlatformConditionKind Kind, const StringRef &V,
+                       PlatformConditionKind &suggestedKind, std::vector<StringRef> &suggestions) {
   // Compare against known values, ignoring case to avoid penalizing
   // characters with incorrect case.
   unsigned minDistance = std::numeric_limits<unsigned>::max();
@@ -236,6 +261,7 @@ checkPlatformConditionSupported(PlatformConditionKind Kind, StringRef Value,
   case PlatformConditionKind::TargetEnvironment:
   case PlatformConditionKind::PtrAuth:
   case PlatformConditionKind::HasAtomicBitWidth:
+  case PlatformConditionKind::ObjectFileFormat:
     return isMatching(Kind, Value, suggestedKind, suggestedValues);
   case PlatformConditionKind::CanImport:
     // All importable names are valid.
@@ -257,9 +283,8 @@ LangOptions::getPlatformConditionValue(PlatformConditionKind Kind) const {
 
 bool LangOptions::
 checkPlatformCondition(PlatformConditionKind Kind, StringRef Value) const {
-  // Check a special case that "macOS" is an alias of "OSX".
-  if (Kind == PlatformConditionKind::OS && Value == "macOS")
-    return checkPlatformCondition(Kind, "OSX");
+  // Note: BridgedLangOptions_enumerateBuildConfigurationEntries has a redundant
+  // copy of these special cases.
 
   // When compiling for iOS we consider "macCatalyst" to be a
   // synonym of "macabi". This enables the use of
@@ -326,8 +351,8 @@ LangOptions::FeatureState LangOptions::getFeatureState(Feature feature) const {
   if (state.isEnabled())
     return state;
 
-  if (auto version = feature.getLanguageVersion()) {
-    if (isSwiftVersionAtLeast(*version)) {
+  if (auto languageMode = feature.getLanguageMode()) {
+    if (isLanguageModeAtLeast(languageMode.value())) {
       return FeatureState(feature, FeatureState::Kind::Enabled);
     }
   }
@@ -340,8 +365,8 @@ bool LangOptions::hasFeature(Feature feature, bool allowMigration) const {
   if (state.isEnabled())
     return true;
 
-  if (auto version = feature.getLanguageVersion()) {
-    if (isSwiftVersionAtLeast(*version))
+  if (auto languageMode = feature.getLanguageMode()) {
+    if (isLanguageModeAtLeast(languageMode.value()))
       return true;
   }
 
@@ -390,34 +415,18 @@ void LangOptions::setHasAtomicBitWidth(llvm::Triple triple) {
   switch (triple.getArch()) {
   // ARM is only a 32 bit arch and all archs besides the microcontroller profile
   // ones have double word atomics.
+  //
+  // ARMv6-M has no lock-free atomics at all (Clang reports 0), but the
+  // Synchronization module assumes word-sized atomics on every target.
   case llvm::Triple::ArchType::arm:
   case llvm::Triple::ArchType::thumb:
-    switch (triple.getSubArch()) {
-    case llvm::Triple::SubArchType::ARMSubArch_v6m:
-    case llvm::Triple::SubArchType::ARMSubArch_v7m:
-      setMaxAtomicBitWidth(32);
-      break;
-
-    default:
-      setMaxAtomicBitWidth(64);
-      break;
-    }
+    setMaxAtomicBitWidth(triple.isArmMClass() ? 32 : 64);
     break;
 
-  // AArch64 (arm64) supports double word atomics on all archs besides the
-  // microcontroller profiles.
+  // AArch64 (arm64) supports double word atomics. There is no AArch64
+  // microcontroller profile.
   case llvm::Triple::ArchType::aarch64:
-    switch (triple.getSubArch()) {
-    case llvm::Triple::SubArchType::ARMSubArch_v8m_baseline:
-    case llvm::Triple::SubArchType::ARMSubArch_v8m_mainline:
-    case llvm::Triple::SubArchType::ARMSubArch_v8_1m_mainline:
-      setMaxAtomicBitWidth(64);
-      break;
-
-    default:
-      setMaxAtomicBitWidth(128);
-      break;
-    }
+    setMaxAtomicBitWidth(128);
     break;
 
   // arm64_32 has 32 bit pointer words, but it has the same architecture as
@@ -480,7 +489,7 @@ void LangOptions::setHasAtomicBitWidth(llvm::Triple triple) {
 }
 
 static bool isMultiThreadedRuntime(llvm::Triple triple) {
-  if (triple.getOS() == llvm::Triple::WASI) {
+  if (triple.isOSWASI() || triple.getOS() == llvm::Triple::Emscripten) {
     return triple.getEnvironmentName() == "threads";
   }
   if (triple.getOSName() == "none") {
@@ -514,24 +523,39 @@ std::pair<bool, bool> LangOptions::setTarget(llvm::Triple triple) {
 
   bool UnsupportedOS = false;
 
+  auto addAppleOSPlatformConditionValues =
+      [this](ArrayRef<StringRef> platforms) {
+        for (auto platform : platforms) {
+          addPlatformConditionValue(PlatformConditionKind::OS, platform);
+        }
+        addPlatformConditionValue(PlatformConditionKind::OS, "anyAppleOS");
+      };
+
+  auto addWASIPlatformConditionValues = [this](StringRef version) {
+    addPlatformConditionValue(PlatformConditionKind::OS, version);
+    addPlatformConditionValue(PlatformConditionKind::OS, "WASI");
+  };
+
   // Set the "os" platform condition.
   switch (Target.getOS()) {
   case llvm::Triple::Darwin:
   case llvm::Triple::MacOSX:
-    addPlatformConditionValue(PlatformConditionKind::OS, "OSX");
+    addAppleOSPlatformConditionValues({"OSX", "macOS"});
     break;
   case llvm::Triple::TvOS:
-    addPlatformConditionValue(PlatformConditionKind::OS, "tvOS");
+    addAppleOSPlatformConditionValues({"tvOS"});
     break;
   case llvm::Triple::WatchOS:
-    addPlatformConditionValue(PlatformConditionKind::OS, "watchOS");
+    addAppleOSPlatformConditionValues({"watchOS"});
     break;
   case llvm::Triple::IOS:
-    addPlatformConditionValue(PlatformConditionKind::OS, "iOS");
+    addAppleOSPlatformConditionValues({"iOS"});
     break;
   case llvm::Triple::XROS:
-    addPlatformConditionValue(PlatformConditionKind::OS, "xrOS");
-    addPlatformConditionValue(PlatformConditionKind::OS, "visionOS");
+    addAppleOSPlatformConditionValues({"xrOS", "visionOS"});
+    break;
+  case llvm::Triple::Firmware:
+    addPlatformConditionValue(PlatformConditionKind::OS, "Firmware");
     break;
   case llvm::Triple::Linux:
     if (Target.getEnvironment() == llvm::Triple::Android)
@@ -561,7 +585,17 @@ std::pair<bool, bool> LangOptions::setTarget(llvm::Triple triple) {
     addPlatformConditionValue(PlatformConditionKind::OS, "Haiku");
     break;
   case llvm::Triple::WASI:
-    addPlatformConditionValue(PlatformConditionKind::OS, "WASI");
+  case llvm::Triple::WASIp1:
+    addWASIPlatformConditionValues("WASIp1");
+    break;
+  case llvm::Triple::WASIp2:
+    addWASIPlatformConditionValues("WASIp2");
+    break;
+  case llvm::Triple::WASIp3:
+    addWASIPlatformConditionValues("WASIp3");
+    break;
+  case llvm::Triple::Emscripten:
+    addPlatformConditionValue(PlatformConditionKind::OS, "Emscripten");
     break;
   case llvm::Triple::UnknownOS:
     if (Target.getOSName() == "none") {
@@ -598,6 +632,12 @@ std::pair<bool, bool> LangOptions::setTarget(llvm::Triple triple) {
     break;
   case llvm::Triple::ArchType::ppc64le:
     addPlatformConditionValue(PlatformConditionKind::Arch, "powerpc64le");
+    break;
+  case llvm::Triple::ArchType::mipsel:
+    addPlatformConditionValue(PlatformConditionKind::Arch, "mipsel");
+    break;
+  case llvm::Triple::ArchType::mips64el:
+    addPlatformConditionValue(PlatformConditionKind::Arch, "mips64el");
     break;
   case llvm::Triple::ArchType::x86:
     addPlatformConditionValue(PlatformConditionKind::Arch, "i386");
@@ -649,6 +689,17 @@ std::pair<bool, bool> LangOptions::setTarget(llvm::Triple triple) {
     addPlatformConditionValue(PlatformConditionKind::PointerBitWidth, "_32");
   } else if (Target.isArch64Bit()) {
     addPlatformConditionValue(PlatformConditionKind::PointerBitWidth, "_64");
+  }
+
+  // Set the "objectFormat" platform condition.
+  if (Target.isOSBinFormatMachO()) {
+    addPlatformConditionValue(PlatformConditionKind::ObjectFileFormat, "MachO");
+  } else if (Target.isOSBinFormatELF()) {
+    addPlatformConditionValue(PlatformConditionKind::ObjectFileFormat, "ELF");
+  } else if (Target.isOSBinFormatCOFF()) {
+    addPlatformConditionValue(PlatformConditionKind::ObjectFileFormat, "COFF");
+  } else if (Target.isOSBinFormatWasm()) {
+    addPlatformConditionValue(PlatformConditionKind::ObjectFileFormat, "Wasm");
   }
 
   // Set the "runtime" platform condition.

@@ -6,16 +6,16 @@
 /// Generate dependencies.
 // RUN: %target-swift-frontend -emit-module %t/PublicLib.swift \
 // RUN:   -module-name PublicLib -emit-module-path %t/PublicLib.swiftmodule \
-// RUN:   -swift-version 5 -enable-library-evolution
+// RUN:   -enable-library-evolution
 // RUN: %target-swift-frontend -emit-module %t/SPIOnlyImportedLib.swift \
 // RUN:   -module-name SPIOnlyImportedLib \
 // RUN:   -emit-module-path %t/SPIOnlyImportedLib.swiftmodule \
-// RUN:   -swift-version 5 -enable-library-evolution -I %t
+// RUN:   -enable-library-evolution -I %t
 
 /// Test the client.
-// RUN: %target-swift-frontend -typecheck %t/Client.swift -I %t -verify \
+// RUN: %target-swift-frontend -typecheck %t/Client.swift -I %t -verify -verify-ignore-unrelated \
 // RUN:   -experimental-spi-only-imports
-// RUN: %target-swift-frontend -typecheck %t/Client.swift -I %t -verify \
+// RUN: %target-swift-frontend -typecheck %t/Client.swift -I %t -verify -verify-ignore-unrelated \
 // RUN:   -experimental-spi-only-imports \
 // RUN:   -enable-library-evolution
 
@@ -149,7 +149,7 @@ public func implementationDetailsUser() {
 
 public struct ClientStruct {
 #if !SKIP_ERRORS
-  public var a: SPIOnlyStruct // expected-error {{cannot use struct 'SPIOnlyStruct' here; 'SPIOnlyImportedLib' was imported for SPI only}}
+  public var a: SPIOnlyStruct // expected-error {{cannot use struct 'SPIOnlyStruct' in a property declaration marked public or in a '@frozen' or '@usableFromInline' context; 'SPIOnlyImportedLib' was imported for SPI only}}
   // expected-error@+1 {{cannot use property 'wrappedValue' here; 'SPIOnlyImportedLib' was imported for SPI only}}
   @SPIOnlyPropertyWrapper(42) public var aWrapped: Any // expected-error {{cannot use generic struct 'SPIOnlyPropertyWrapper' as property wrapper here; 'SPIOnlyImportedLib' was imported for SPI only}}
 #endif

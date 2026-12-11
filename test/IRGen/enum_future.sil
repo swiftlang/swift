@@ -227,22 +227,19 @@ sil @singleton_switch_arg : $(Singleton) -> () {
 // CHECK-32: entry:
 entry(%u : $Singleton):
 // CHECK-32:  call ptr @"$s11enum_future9SingletonOWOb"
-// CHECK-64:   br label %[[PREDEST:[0-9]+]]
-// CHECK-32:   br label %[[PREDEST:[0-9]+]]
+// CHECK-64:   br label %[[DEST:[0-9]+]]
+// CHECK-32:   br label %[[DEST:[0-9]+]]
   switch_enum %u : $Singleton, case #Singleton.value!enumelt: dest
 
-// CHECK-64: [[PREDEST]]:
-// CHECK-64:   br label %[[DEST:[0-9]+]]
 // CHECK-64: [[DEST]]:
 dest(%u2 : $(Builtin.Int64, Builtin.Int64)):
-// CHECK-64:   {{%.*}} = phi i64 [ %0, %[[PREDEST]] ]
-// CHECK-64:   {{%.*}} = phi i64 [ %1, %[[PREDEST]] ]
+// CHECK-64-NOT: phi
 // CHECK-64:   ret void
   %x = tuple ()
   return %x : $()
 }
 
-// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @singleton_switch_indirect(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @singleton_switch_indirect(ptr noalias align {{4|8}} captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK: entry:
 // CHECK:   br label %[[DEST:[0-9]+]]
 // CHECK: [[DEST]]:
@@ -278,7 +275,7 @@ entry(%0 : $Builtin.Int64, %1 : $Builtin.Int64):
   return %u : $Singleton
 }
 
-// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @singleton_inject_indirect(i64 %0, i64 %1, ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %2) {{.*}} {
+// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @singleton_inject_indirect(i64 %0, i64 %1, ptr noalias align {{4|8}} captures(none) dereferenceable({{.*}}) %2) {{.*}} {
 // CHECK: entry:
 // CHECK:   [[DATA_0_ADDR:%.*]] = getelementptr inbounds{{.*}} <{ i64, i64 }>, ptr %2, i32 0, i32 0
 // CHECK:   store i64 %0, ptr [[DATA_0_ADDR]]
@@ -353,7 +350,7 @@ end:
   return %x : $()
 }
 
-// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @no_payload_switch_indirect(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @no_payload_switch_indirect(ptr noalias captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 sil @no_payload_switch_indirect : $@convention(thin) (@inout NoPayloads) -> () {
 entry(%u : $*NoPayloads):
 // CHECK:   [[TAG_ADDR:%.*]] = getelementptr inbounds{{.*}} %T11enum_future10NoPayloadsO, ptr %0, i32 0, i32 0
@@ -402,7 +399,7 @@ entry:
   return %u : $NoPayloads
 }
 
-// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @no_payload_inject_z_indirect(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @no_payload_inject_z_indirect(ptr noalias captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK: entry:
 // CHECK:   [[TAG_ADDR:%.*]] = getelementptr inbounds{{.*}} %T11enum_future10NoPayloadsO, ptr %0, i32 0, i32 0
 // CHECK:   store i8 2, ptr [[TAG_ADDR]]
@@ -569,7 +566,7 @@ sil @single_payload_no_xi_switch_arg : $@convention(thin) (SinglePayloadNoXI2) -
 // CHECK: entry:
 entry(%u : $SinglePayloadNoXI2):
 // CHECK:  %2 = icmp eq i8 %1, 1
-// CHECK:   br i1 %2, label %[[TAGS:[0-9]+]], label %[[X_PREDEST:[0-9]+]]
+// CHECK:   br i1 %2, label %[[TAGS:[0-9]+]], label %[[X_DEST:[0-9]+]]
 // CHECK: [[TAGS]]:
 // CHECK:   switch [[WORD]] %0, label %[[DFLT:[0-9]+]] [
 // CHECK:     [[WORD]] 0, label %[[Y_DEST:[0-9]+]]
@@ -582,13 +579,11 @@ entry(%u : $SinglePayloadNoXI2):
 // CHECK:   unreachable
   switch_enum %u : $SinglePayloadNoXI2, case #SinglePayloadNoXI2.x!enumelt: x_dest, case #SinglePayloadNoXI2.y!enumelt: y_dest, case #SinglePayloadNoXI2.z!enumelt: z_dest, default default_dest
 
-// CHECK: [[X_PREDEST]]:
-// CHECK:   br label %[[X_DEST:[0-9]+]]
 // CHECK: [[X_DEST]]:
-// CHECK:   {{%.*}} = phi [[WORD]] [ %0, %[[X_PREDEST]] ]
 x_dest(%u2 : $Builtin.Word):
+// CHECK-NOT: phi
 // CHECK:   call swiftcc void @a()
-// CHECK:   br label %[[END]]
+// CHECK:   br label %[[END:[0-9]+]]
   %a = function_ref @a : $@convention(thin) () -> ()
   apply %a() : $@convention(thin) () -> ()
   br end
@@ -633,7 +628,7 @@ entry(%0 : $Builtin.Word):
   return %u : $SinglePayloadNoXI2
 }
 
-// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_no_xi_inject_x_indirect([[WORD]] %0, ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %1) {{.*}} {
+// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_no_xi_inject_x_indirect([[WORD]] %0, ptr noalias align {{4|8}} captures(none) dereferenceable({{.*}}) %1) {{.*}} {
 // CHECK: entry:
 // CHECK:   store [[WORD]] %0, ptr %1
 // CHECK:   [[T0:%.*]] = getelementptr inbounds{{.*}} %T11enum_future18SinglePayloadNoXI2O, ptr %1, i32 0, i32 1
@@ -659,7 +654,7 @@ entry:
   return %u : $SinglePayloadNoXI2
 }
 
-// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_no_xi_inject_y_indirect(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_no_xi_inject_y_indirect(ptr noalias align {{4|8}} captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK: entry:
 // CHECK:   store [[WORD]] 0, ptr %0
 // CHECK:   [[T0:%.*]] = getelementptr inbounds{{.*}} %T11enum_future18SinglePayloadNoXI2O, ptr %0, i32 0, i32 1
@@ -701,10 +696,9 @@ sil @aggregate_single_payload_unpack : $@convention(thin) (AggregateSinglePayloa
 entry(%u : $AggregateSinglePayload):
   switch_enum %u : $AggregateSinglePayload, case #AggregateSinglePayload.x!enumelt: x_dest, default default_dest
 
-  // CHECK: [[FIRST:%.*]] = phi [[WORD]] [ %0
-  // CHECK: [[SECOND:%.*]] = phi [[WORD]] [ %1
-  // CHECK: call swiftcc void @int64_sink([[WORD]] [[FIRST]])
-  // CHECK: call swiftcc void @int64_sink([[WORD]] [[SECOND]])
+  // CHECK-NOT: phi
+  // CHECK: call swiftcc void @int64_sink([[WORD]] %0)
+  // CHECK: call swiftcc void @int64_sink([[WORD]] %1)
 x_dest(%v : $(Builtin.Word, Builtin.Word)):
   %f = function_ref @int64_sink : $@convention(thin) (Builtin.Word) -> ()
   %a = tuple_extract %v : $(Builtin.Word, Builtin.Word), 0
@@ -762,10 +756,8 @@ entry(%u : $AggregateSinglePayload2):
   switch_enum %u : $AggregateSinglePayload2, case #AggregateSinglePayload2.x!enumelt: x_dest, default default_dest
 
 // CHECK-64:   [[TRUNC:%.*]] = trunc [[WORD]] %0 to i21
-// CHECK-64:   phi i21 [ [[TRUNC]]
-// CHECK-64:   phi [[WORD]] [ %1
-// CHECK-64:   phi [[WORD]] [ %2
-// CHECK-64:   phi [[WORD]] [ %3
+// CHECK-64-NOT: phi
+// CHECK-64:   ret void
 x_dest(%v : $(CharLike, IntLike, RangeLike)):
   br end
 
@@ -815,11 +807,10 @@ entry(%u : $AggregateSinglePayload3):
   switch_enum %u : $AggregateSinglePayload3, case #AggregateSinglePayload3.x!enumelt: x_dest, default default_dest
 
   // CHECK: [[TRUNC:%.*]] = trunc [[WORD]] %0 to i21
-  // CHECK: [[FIRST:%.*]] = phi i21 [ [[TRUNC]]
-  // CHECK: [[SECOND:%.*]] = phi [[WORD]] [ %1
-  // CHECK: [[ZEXT:%.*]] = zext i21 [[FIRST]] to i32
+  // CHECK-NOT: phi
+  // CHECK: [[ZEXT:%.*]] = zext i21 [[TRUNC]] to i32
   // CHECK: call swiftcc void @int21_sink(i32 [[ZEXT]])
-  // CHECK: call swiftcc void @int64_sink([[WORD]] [[SECOND]])
+  // CHECK: call swiftcc void @int64_sink([[WORD]] %1)
 x_dest(%v : $(Builtin.Int21, Builtin.Word)):
   %f = function_ref @int21_sink : $@convention(thin) (Builtin.Int21) -> ()
   %g = function_ref @int64_sink : $@convention(thin) (Builtin.Word) -> ()
@@ -917,7 +908,7 @@ end:
 sil @single_payload_spare_bit_switch_arg : $@convention(thin) (SinglePayloadSpareBit) -> () {
 // CHECK: entry:
 entry(%u : $SinglePayloadSpareBit):
-// CHECK-64:  switch i64 %0, label %[[X_PREDEST:[0-9]+]] [
+// CHECK-64:  switch i64 %0, label %[[X_DEST:[0-9]+]] [
 // --           0x8000_0000_0000_0000
 // CHECK-64:    i64 -9223372036854775808, label %[[Y_DEST:[0-9]+]]
 // --           0x8000_0000_0000_0001
@@ -925,11 +916,9 @@ entry(%u : $SinglePayloadSpareBit):
 // CHECK-64:  ]
   switch_enum %u : $SinglePayloadSpareBit, case #SinglePayloadSpareBit.x!enumelt: x_dest, case #SinglePayloadSpareBit.y!enumelt: y_dest, case #SinglePayloadSpareBit.z!enumelt: z_dest
 
-// CHECK-64: [[X_PREDEST]]:
-// CHECK-64:   [[TRUNC_PAYLOAD:%.*]] = trunc i64 %0 to i63
-// CHECK-64:   br label %[[X_DEST:[0-9]+]]
 // CHECK-64: [[X_DEST]]:
-// CHECK-64:   {{%.*}} = phi i63 [ [[TRUNC_PAYLOAD]], %[[X_PREDEST]] ]
+// CHECK-64:   [[TRUNC_PAYLOAD:%.*]] = trunc i64 %0 to i63
+// CHECK-64-NOT: phi
 x_dest(%u2 : $Builtin.Int63):
 // CHECK-64:   call swiftcc void @a()
   %a = function_ref @a : $@convention(thin) () -> ()
@@ -996,7 +985,7 @@ entry(%0 : $Builtin.Int63):
   return %u : $SinglePayloadSpareBit
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_spare_bit_inject_x_indirect(i64 %0, ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %1) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_spare_bit_inject_x_indirect(i64 %0, ptr noalias align 8 captures(none) dereferenceable({{.*}}) %1) {{.*}} {
 // CHECK-64: entry:
 // CHECK-64:   [[T:%.*]] = trunc i64 %0 to i63
 // CHECK-64:   [[BYTE:%.*]] = zext i63 [[T]] to i64
@@ -1023,7 +1012,7 @@ entry:
   return %u : $SinglePayloadSpareBit
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_spare_bit_inject_y_indirect(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_spare_bit_inject_y_indirect(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-64: entry:
 // --                0x8000_0000_0000_0000
 // CHECK-64:   store i64 -9223372036854775808, ptr %0
@@ -1123,9 +1112,10 @@ enum SinglePayloadClass {
   case w
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_class_switch(i64 %0) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_class_switch(ptr %0) {{.*}} {
 // CHECK-64: entry:
-// CHECK-64:   switch i64 %0, label %[[DFLT:[0-9]+]] [
+// CHECK-64:   [[ADDR:%.*]] = ptrtoint ptr %0 to i64
+// CHECK-64:   switch i64 [[ADDR]], label %[[DFLT:[0-9]+]] [
 // CHECK-64:     i64 0, label {{%.*}}
 // CHECK-objc-64-simulator-false:   i64 2, label {{%.*}}
 // CHECK-objc-64-simulator-false:   i64 4, label {{%.*}}
@@ -1135,17 +1125,19 @@ enum SinglePayloadClass {
 // CHECK-native-64: i64 2, label {{%.*}}
 // CHECK-64:   ]
 // CHECK-64: [[DFLT]]:
-// CHECK-64:   inttoptr [[WORD]] %0 to ptr
+// CHECK-64-NOT: phi
+// CHECK-64:   br label
 
-// CHECK-32: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_class_switch(i32 %0) {{.*}} {
+// CHECK-32: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_class_switch(ptr %0) {{.*}} {
 // CHECK-32: entry:
-// CHECK-32:   switch i32 %0, label %[[DFLT:[0-9]+]] [
+// CHECK-32:   [[ADDR:%.*]] = ptrtoint ptr %0 to i32
+// CHECK-32:   switch i32 [[ADDR]], label %[[DFLT:[0-9]+]] [
 // CHECK-32:     i32 0, label {{%.*}}
 // CHECK-32:     i32 1, label {{%.*}}
 // CHECK-32:     i32 2, label {{%.*}}
 // CHECK-32:   ]
 // CHECK-32: [[DFLT]]:
-// CHECK-32:   inttoptr [[WORD]] %0 to ptr
+// CHECK-32:   phi ptr [ %0,
 
 sil @single_payload_class_switch : $(SinglePayloadClass) -> () {
 entry(%c : $SinglePayloadClass):
@@ -1171,8 +1163,9 @@ enum SinglePayloadClassProtocol {
   case y, z, w
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_class_protocol_switch(i64 %0, i64 %1) {{.*}} {
-// CHECK-64:   switch i64 %0, label {{%.*}} [
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_class_protocol_switch(ptr %0, ptr %1) {{.*}} {
+// CHECK-64:   [[ADDR:%.*]] = ptrtoint ptr %0 to i64
+// CHECK-64:   switch i64 [[ADDR]], label {{%.*}} [
 // CHECK-64:     i64 0, label {{%.*}}
 // CHECK-objc-64-simulator-false:     i64 2, label {{%.*}}
 // CHECK-objc-64-simulator-false:     i64 4, label {{%.*}}
@@ -1182,20 +1175,27 @@ enum SinglePayloadClassProtocol {
 // CHECK-native-64:   i64 2, label {{%.*}}
 // CHECK-64:   ]
 
-// CHECK-objc-64:     inttoptr i64 %0 to ptr
-// CHECK-native-64:   inttoptr i64 %0 to ptr
-// CHECK-64:   inttoptr i64 %1 to ptr
+// CHECK-objc-64:     [[P0:%.*]] = ptrtoint ptr %0 to i64
+// CHECK-objc-64:     inttoptr i64 [[P0]] to ptr
+// CHECK-native-64:   [[P0:%.*]] = ptrtoint ptr %0 to i64
+// CHECK-native-64:   inttoptr i64 [[P0]] to ptr
+// CHECK-64:   [[P1:%.*]] = ptrtoint ptr %1 to i64
+// CHECK-64:   inttoptr i64 [[P1]] to ptr
 
-// CHECK-32: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_class_protocol_switch(i32 %0, i32 %1) {{.*}} {
-// CHECK-32:   switch i32 %0, label {{%.*}} [
+// CHECK-32: define{{( dllexport)?}}{{( protected)?}} swiftcc void @single_payload_class_protocol_switch(ptr %0, ptr %1) {{.*}} {
+// CHECK-32:   [[ADDR:%.*]] = ptrtoint ptr %0 to i32
+// CHECK-32:   switch i32 [[ADDR]], label {{%.*}} [
 // CHECK-32:     i32 0, label {{%.*}}
 // CHECK-32:     i32 1, label {{%.*}}
 // CHECK-32:     i32 2, label {{%.*}}
 // CHECK-32:   ]
 
-// CHECK-objc-32:     inttoptr i32 %0 to ptr
-// CHECK-native-32:   inttoptr i32 %0 to ptr
-// CHECK-32:   inttoptr i32 %1 to ptr
+// CHECK-objc-32:     [[P0:%.*]] = ptrtoint ptr %0 to i32
+// CHECK-objc-32:     inttoptr i32 [[P0]] to ptr
+// CHECK-native-32:   [[P0:%.*]] = ptrtoint ptr %0 to i32
+// CHECK-native-32:   inttoptr i32 [[P0]] to ptr
+// CHECK-32:   [[P1:%.*]] = ptrtoint ptr %1 to i32
+// CHECK-32:   inttoptr i32 [[P1]] to ptr
 
 sil @single_payload_class_protocol_switch : $(SinglePayloadClassProtocol) -> () {
 entry(%c : $SinglePayloadClassProtocol):
@@ -1308,7 +1308,7 @@ end(%z : $()):
   return %z : $()
 }
 
-// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc i8 @dynamic_single_payload_empty_payload_load(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc i8 @dynamic_single_payload_empty_payload_load(ptr noalias captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK: entry:
 // CHECK:   %1 = load i8, ptr %0
 // CHECK:   ret i8 %1
@@ -1319,7 +1319,7 @@ entry(%p : $*DynamicSinglePayload<()>):
   return %x : $DynamicSinglePayload<()>
 }
 
-// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @dynamic_single_payload_empty_payload_store(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0, i8 %1) {{.*}} {
+// CHECK: define{{( dllexport)?}}{{( protected)?}} swiftcc void @dynamic_single_payload_empty_payload_store(ptr noalias captures(none) dereferenceable({{.*}}) %0, i8 %1) {{.*}} {
 // CHECK: entry:
 // CHECK:   store i8 %1, ptr %0
 // CHECK:   ret void
@@ -1376,9 +1376,9 @@ enum MultiPayloadNoSpareBits {
 sil @multi_payload_no_spare_bits_switch : $(MultiPayloadNoSpareBits) -> () {
 entry(%u : $MultiPayloadNoSpareBits):
 // CHECK-64:   switch i8 %1, label %[[UNREACHABLE:[0-9]+]] [
-// CHECK-64:     i8 0, label %[[X_PREDEST:[0-9]+]]
-// CHECK-64:     i8 1, label %[[Y_PREDEST:[0-9]+]]
-// CHECK-64:     i8 2, label %[[Z_PREDEST:[0-9]+]]
+// CHECK-64:     i8 0, label %[[X_DEST:[0-9]+]]
+// CHECK-64:     i8 1, label %[[Y_DEST:[0-9]+]]
+// CHECK-64:     i8 2, label %[[Z_DEST:[0-9]+]]
 // CHECK-64:     i8 3, label %[[EMPTY:[0-9]+]]
 // CHECK-64:   ]
 // CHECK-64: [[EMPTY]]:
@@ -1391,31 +1391,25 @@ entry(%u : $MultiPayloadNoSpareBits):
 // CHECK-64:   unreachable
   switch_enum %u : $MultiPayloadNoSpareBits, case #MultiPayloadNoSpareBits.x!enumelt: x_dest, case #MultiPayloadNoSpareBits.y!enumelt: y_dest, case #MultiPayloadNoSpareBits.z!enumelt: z_dest, case #MultiPayloadNoSpareBits.a!enumelt: a_dest, case #MultiPayloadNoSpareBits.b!enumelt: b_dest, case #MultiPayloadNoSpareBits.c!enumelt: c_dest
 
-// CHECK-64: [[X_PREDEST]]:
-// CHECK-64:   br label %[[X_DEST:[0-9]+]]
-// CHECK-64: [[Y_PREDEST]]:
-// CHECK-64:   [[Y_VALUE:%.*]] = trunc i64 %0 to i32
-// CHECK-64:   br label %[[Y_DEST:[0-9]+]]
-// CHECK-64: [[Z_PREDEST]]:
-// CHECK-64:   [[Z_VALUE:%.*]] = trunc i64 %0 to i63
-// CHECK-64:   br label %[[Z_DEST:[0-9]+]]
-
 // CHECK-64: [[X_DEST]]:
-// CHECK-64:   phi i64 [ %0, %[[X_PREDEST]] ]
+// CHECK-64-NOT: phi
+// CHECK-64:   call swiftcc void @a()
 x_dest(%x : $Builtin.Int64):
   %a = function_ref @a : $@convention(thin) () -> ()
   apply %a() : $@convention(thin) () -> ()
   br end
 
 // CHECK-64: [[Y_DEST]]:
-// CHECK-64:   phi i32 [ [[Y_VALUE]], %[[Y_PREDEST]] ]
+// CHECK-64:   [[Y_VALUE:%.*]] = trunc i64 %0 to i32
+// CHECK-64:   call swiftcc void @b()
 y_dest(%y : $Builtin.Int32):
   %b = function_ref @b : $@convention(thin) () -> ()
   apply %b() : $@convention(thin) () -> ()
   br end
 
 // CHECK-64: [[Z_DEST]]:
-// CHECK-64:   phi i63 [ [[Z_VALUE]], %[[Z_PREDEST]] ]
+// CHECK-64:   [[Z_VALUE:%.*]] = trunc i64 %0 to i63
+// CHECK-64:   call swiftcc void @c()
 z_dest(%z : $Builtin.Int63):
   %c = function_ref @c : $@convention(thin) () -> ()
   apply %c() : $@convention(thin) () -> ()
@@ -1444,7 +1438,7 @@ end:
   return %v : $()
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_no_spare_bits_switch_indirect(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_no_spare_bits_switch_indirect(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 sil @multi_payload_no_spare_bits_switch_indirect : $(@inout MultiPayloadNoSpareBits) -> () {
 entry(%u : $*MultiPayloadNoSpareBits):
 // CHECK-64:   [[PAYLOAD:%.*]] = load i64, ptr %0
@@ -1498,7 +1492,7 @@ entry(%0 : $Builtin.Int64):
   return %u : $MultiPayloadNoSpareBits
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_no_spare_bit_inject_x_indirect(i64 %0, ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %1) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_no_spare_bit_inject_x_indirect(i64 %0, ptr noalias align 8 captures(none) dereferenceable({{.*}}) %1) {{.*}} {
 // CHECK-64: entry:
 // CHECK-64:   store i64 %0, ptr %1
 // CHECK-64:   [[T0:%.*]] = getelementptr inbounds{{.*}} %T11enum_future23MultiPayloadNoSpareBitsO, ptr %1, i32 0, i32 1
@@ -1551,7 +1545,7 @@ entry:
   return %u : $MultiPayloadNoSpareBits
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_no_spare_bit_inject_a_indirect(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_no_spare_bit_inject_a_indirect(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-64: entry:
 // CHECK-64:   store i64 0, ptr %0
 // CHECK-64:   [[T0:%.*]] = getelementptr inbounds{{.*}} %T11enum_future23MultiPayloadNoSpareBitsO, ptr %0, i32 0, i32 1
@@ -1603,9 +1597,9 @@ entry(%u : $MultiPayloadOneSpareBit):
 // CHECK-64:   [[EXTRA_TAG:%.*]] = shl i8 %1, 1
 // CHECK-64:   [[TAG:%.*]] = or i8 [[SPARE_TAG]], [[EXTRA_TAG]]
 // CHECK-64:   switch i8 [[TAG]], label %[[UNREACHABLE:[0-9]+]] [
-// CHECK-64:     i8 0, label %[[X_PREDEST:[0-9]+]]
-// CHECK-64:     i8 1, label %[[Y_PREDEST:[0-9]+]]
-// CHECK-64:     i8 2, label %[[Z_PREDEST:[0-9]+]]
+// CHECK-64:     i8 0, label %[[X_DEST:[0-9]+]]
+// CHECK-64:     i8 1, label %[[Y_DEST:[0-9]+]]
+// CHECK-64:     i8 2, label %[[Z_DEST:[0-9]+]]
 // CHECK-64:     i8 3, label %[[EMPTY_DEST:[0-9]+]]
 // CHECK-64:   ]
 
@@ -1623,34 +1617,24 @@ entry(%u : $MultiPayloadOneSpareBit):
 // CHECK-64:   unreachable
   switch_enum %u : $MultiPayloadOneSpareBit, case #MultiPayloadOneSpareBit.x!enumelt: x_dest, case #MultiPayloadOneSpareBit.y!enumelt: y_dest, case #MultiPayloadOneSpareBit.z!enumelt: z_dest, case #MultiPayloadOneSpareBit.a!enumelt: a_dest, case #MultiPayloadOneSpareBit.b!enumelt: b_dest, case #MultiPayloadOneSpareBit.c!enumelt: c_dest
 
-// CHECK-64: [[X_PREDEST]]:
-// CHECK-64:   [[X_VALUE:%.*]] = trunc i64 %0 to i62
-// CHECK-64:   br label %[[X_DEST:[0-9]+]]
-// CHECK-64: [[Y_PREDEST]]:
-// --                                    0x7FFF_FFFF_FFFF_FFFF
-// CHECK-64:   [[Y_MASKED:%.*]] = and i64 %0, 9223372036854775807
-// CHECK-64:   [[Y_VALUE:%.*]] = trunc i64 [[Y_MASKED]] to i63
-// CHECK-64:   br label %[[Y_DEST:[0-9]+]]
-// CHECK-64: [[Z_PREDEST]]:
-// CHECK-64:   [[Z_VALUE:%.*]] = trunc i64 %0 to i61
-// CHECK-64:   br label %[[Z_DEST:[0-9]+]]
-
 // CHECK-64: [[X_DEST]]:
-// CHECK-64:   phi i62 [ [[X_VALUE]], %[[X_PREDEST]] ]
+// CHECK-64:   [[X_VALUE:%.*]] = trunc i64 %0 to i62
 x_dest(%x : $Builtin.Int62):
   %a = function_ref @a : $@convention(thin) () -> ()
   apply %a() : $@convention(thin) () -> ()
   br end
 
 // CHECK-64: [[Y_DEST]]:
-// CHECK-64:   phi i63 [ [[Y_VALUE]], %[[Y_PREDEST]] ]
+// --                                    0x7FFF_FFFF_FFFF_FFFF
+// CHECK-64:   [[Y_MASKED:%.*]] = and i64 %0, 9223372036854775807
+// CHECK-64:   [[Y_VALUE:%.*]] = trunc i64 [[Y_MASKED]] to i63
 y_dest(%y : $Builtin.Int63):
   %b = function_ref @b : $@convention(thin) () -> ()
   apply %b() : $@convention(thin) () -> ()
   br end
 
 // CHECK-64: [[Z_DEST]]:
-// CHECK-64:   phi i61 [ [[Z_VALUE]], %[[Z_PREDEST]] ]
+// CHECK-64:   [[Z_VALUE:%.*]] = trunc i64 %0 to i61
 z_dest(%z : $Builtin.Int61):
   %c = function_ref @c : $@convention(thin) () -> ()
   apply %c() : $@convention(thin) () -> ()
@@ -1740,7 +1724,7 @@ entry(%0 : $Builtin.Int62):
   return %u : $MultiPayloadOneSpareBit
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_one_spare_bit_inject_x_indirect(i64 %0, ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %1) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_one_spare_bit_inject_x_indirect(i64 %0, ptr noalias align 8 captures(none) dereferenceable({{.*}}) %1) {{.*}} {
 // CHECK-64: entry:
 // CHECK-64:   [[NATIVECC_TRUNC:%.*]] = trunc i64 %0 to i62
 // CHECK-64:   [[VAL:%.*]] = zext i62 [[NATIVECC_TRUNC]] to i64
@@ -1778,7 +1762,7 @@ entry(%0 : $Builtin.Int63):
   return %u : $MultiPayloadOneSpareBit
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_one_spare_bit_inject_y_indirect(i64 %0, ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %1) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_one_spare_bit_inject_y_indirect(i64 %0, ptr noalias align 8 captures(none) dereferenceable({{.*}}) %1) {{.*}} {
 // CHECK-64: entry:
 // CHECK-64:   [[NATIVECC_TRUNC:%.*]] = trunc i64 %0 to i63
 // CHECK-64:   [[VAL:%.*]] = zext i63 [[NATIVECC_TRUNC]] to i64
@@ -1828,7 +1812,7 @@ entry:
   return %u : $MultiPayloadOneSpareBit
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_one_spare_bit_inject_a_indirect(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_one_spare_bit_inject_a_indirect(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-64: entry:
 // --                0x8000_0000_0000_0000
 // CHECK-64:   store i64 -9223372036854775808, ptr %0
@@ -1882,9 +1866,9 @@ entry(%u : $MultiPayloadTwoSpareBits):
 // CHECK-64:   [[TAG_BYTE:%.*]] = trunc i64 [[TAG_LSHR]] to i8
 // CHECK-64:   [[TAG:%.*]] = and i8 [[TAG_BYTE]], 3
 // CHECK-64:   switch i8 [[TAG]], label %[[UNREACHABLE:[0-9]+]] [
-// CHECK-64:     i8 0, label %[[X_PREDEST:[0-9]+]]
-// CHECK-64:     i8 1, label %[[Y_PREDEST:[0-9]+]]
-// CHECK-64:     i8 2, label %[[Z_PREDEST:[0-9]+]]
+// CHECK-64:     i8 0, label %[[X_DEST:[0-9]+]]
+// CHECK-64:     i8 1, label %[[Y_DEST:[0-9]+]]
+// CHECK-64:     i8 2, label %[[Z_DEST:[0-9]+]]
 // CHECK-64:     i8 3, label %[[EMPTY_DEST:[0-9]+]]
 // CHECK-64:   ]
 // CHECK-64: [[EMPTY_DEST]]:
@@ -1900,38 +1884,26 @@ entry(%u : $MultiPayloadTwoSpareBits):
 // CHECK-64:   unreachable
   switch_enum %u : $MultiPayloadTwoSpareBits, case #MultiPayloadTwoSpareBits.x!enumelt: x_dest, case #MultiPayloadTwoSpareBits.y!enumelt: y_dest, case #MultiPayloadTwoSpareBits.z!enumelt: z_dest, case #MultiPayloadTwoSpareBits.a!enumelt: a_dest, case #MultiPayloadTwoSpareBits.b!enumelt: b_dest, case #MultiPayloadTwoSpareBits.c!enumelt: c_dest
 
-// CHECK-64: [[X_PREDEST]]:
-// CHECK-64:   [[X_VALUE:%.*]] = trunc i64 %0 to i62
-// CHECK-64:   br label %[[X_DEST:[0-9]+]]
-
-// CHECK-64: [[Y_PREDEST]]:
-// --                                    0x3FFF_FFFF_FFFF_FFFF
-// CHECK-64:   [[Y_MASKED:%.*]] = and i64 %0, 4611686018427387903
-// CHECK-64:   [[Y_VALUE:%.*]] = trunc i64 [[Y_MASKED]] to i60
-// CHECK-64:   br label %[[Y_DEST:[0-9]+]]
-
-// CHECK-64: [[Z_PREDEST]]:
-// --                                    0x3FFF_FFFF_FFFF_FFFF
-// CHECK-64:   [[Z_MASKED:%.*]] = and i64 %0, 4611686018427387903
-// CHECK-64:   [[Z_VALUE:%.*]] = trunc i64 [[Z_MASKED]] to i61
-// CHECK-64:   br label %[[Z_DEST:[0-9]+]]
-
 // CHECK-64: [[X_DEST]]:
-// CHECK-64:   phi i62 [ [[X_VALUE]], %[[X_PREDEST]] ]
+// CHECK-64:   [[X_VALUE:%.*]] = trunc i64 %0 to i62
 x_dest(%x : $Builtin.Int62):
   %a = function_ref @a : $@convention(thin) () -> ()
   apply %a() : $@convention(thin) () -> ()
   br end
 
 // CHECK-64: [[Y_DEST]]:
-// CHECK-64:   phi i60 [ [[Y_VALUE]], %[[Y_PREDEST]] ]
+// --                                    0x3FFF_FFFF_FFFF_FFFF
+// CHECK-64:   [[Y_MASKED:%.*]] = and i64 %0, 4611686018427387903
+// CHECK-64:   [[Y_VALUE:%.*]] = trunc i64 [[Y_MASKED]] to i60
 y_dest(%y : $Builtin.Int60):
   %b = function_ref @b : $@convention(thin) () -> ()
   apply %b() : $@convention(thin) () -> ()
   br end
 
 // CHECK-64: [[Z_DEST]]:
-// CHECK-64:   phi i61 [ [[Z_VALUE]], %[[Z_PREDEST]] ]
+// --                                    0x3FFF_FFFF_FFFF_FFFF
+// CHECK-64:   [[Z_MASKED:%.*]] = and i64 %0, 4611686018427387903
+// CHECK-64:   [[Z_VALUE:%.*]] = trunc i64 [[Z_MASKED]] to i61
 z_dest(%z : $Builtin.Int61):
   %c = function_ref @c : $@convention(thin) () -> ()
   apply %c() : $@convention(thin) () -> ()
@@ -1972,7 +1944,7 @@ entry(%0 : $Builtin.Int62):
   return %u : $MultiPayloadTwoSpareBits
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_two_spare_bits_inject_x_indirect(i64 %0, ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %1) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_two_spare_bits_inject_x_indirect(i64 %0, ptr noalias align 8 captures(none) dereferenceable({{.*}}) %1) {{.*}} {
 // CHECK-64: entry:
 // CHECK-64:   [[NATIVECC_TRUNC:%.*]] = trunc i64 %0 to i62
 // CHECK-64:   [[VAL:%.*]] = zext i62 [[NATIVECC_TRUNC]] to i64
@@ -2006,7 +1978,7 @@ entry(%0 : $Builtin.Int60):
   return %u : $MultiPayloadTwoSpareBits
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_two_spare_bits_inject_y_indirect(i64 %0, ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %1) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_two_spare_bits_inject_y_indirect(i64 %0, ptr noalias align 8 captures(none) dereferenceable({{.*}}) %1) {{.*}} {
 // CHECK-64: entry:
 // CHECK-64:   [[NATIVECC_TRUNC:%.*]] = trunc i64 %0 to i60
 // CHECK-64:   [[VAL:%.*]] = zext i60 [[NATIVECC_TRUNC]] to i64
@@ -2053,7 +2025,7 @@ entry:
   return %u : $MultiPayloadTwoSpareBits
 }
 
-// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_two_spare_bits_inject_a_indirect(ptr {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-64: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_two_spare_bits_inject_a_indirect(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-64: entry:
 // --                0xC000_0000_0000_0000
 // CHECK-64:   store i64 -4611686018427387904, ptr %0
@@ -2258,7 +2230,7 @@ enum MultiPayloadNestedSpareBits {
   case B(MultiPayloadInnerSpareBits)
 }
 
-// CHECK-64-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_nested_spare_bits_switch(ptr noalias {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0) {{.*}} {
+// CHECK-64-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_nested_spare_bits_switch(ptr noalias align 8 captures(none) dereferenceable({{.*}}) %0) {{.*}} {
 // CHECK-64: entry:
 // CHECK-64:   %1 = load [[WORD]], ptr %0
 // CHECK-64:   %2 = lshr [[WORD]] %1, 61
@@ -2330,7 +2302,7 @@ enum MultiPayloadAddressOnlyFixed {
   case Y(Builtin.Int32)
 }
 
-// CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_address_only_destroy(ptr noalias {{(nocapture|captures\(none\))}} dereferenceable({{.*}}) %0)
+// CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_address_only_destroy(ptr noalias align {{4|8}} captures(none) dereferenceable({{.*}}) %0)
 sil @multi_payload_address_only_destroy : $@convention(thin) (@in MultiPayloadAddressOnlyFixed) -> () {
 entry(%m : $*MultiPayloadAddressOnlyFixed):
   destroy_addr %m : $*MultiPayloadAddressOnlyFixed
@@ -2350,7 +2322,7 @@ enum MultiPayloadAddressOnlySpareBits {
   case Y(AddressOnlySpareBitsPayload)
 }
 
-// CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_address_only_spare_bits(ptr noalias dereferenceable({{.*}}) %0)
+// CHECK-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @multi_payload_address_only_spare_bits(ptr noalias align {{4|8}} dereferenceable({{.*}}) %0)
 sil @multi_payload_address_only_spare_bits : $@convention(thin) (@in MultiPayloadAddressOnlySpareBits) -> () {
 entry(%m : $*MultiPayloadAddressOnlySpareBits):
   destroy_addr %m : $*MultiPayloadAddressOnlySpareBits
@@ -2411,12 +2383,12 @@ entry(%0 : $DynamicSingleton<NoPayloads>):
 
 // Check that payloads get properly masked in nested single-payload enums.
 // rdar://problem/18841262
-// CHECK-64-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc i1 @optional_optional_class_protocol(i64 %0, i64 %1)
-// CHECK-objc-64-simulator-false:       icmp eq i64 %0, 2
-// CHECK-objc-64-simulator-true:       icmp eq i64 %0, 1
-// CHECK-native-64:     icmp eq i64 %0, 1
-// CHECK-32-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc i1 @optional_optional_class_protocol(i32 %0, i32 %1)
-// CHECK-32:         icmp eq i32 %0, 1
+// CHECK-64-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc i1 @optional_optional_class_protocol(ptr %0, ptr %1)
+// CHECK-objc-64-simulator-false:       icmp eq ptr %0, inttoptr (i64 2 to ptr)
+// CHECK-objc-64-simulator-true:       icmp eq ptr %0, inttoptr (i64 1 to ptr)
+// CHECK-native-64:     icmp eq ptr %0, inttoptr (i64 1 to ptr)
+// CHECK-32-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc i1 @optional_optional_class_protocol(ptr %0, ptr %1)
+// CHECK-32:         icmp eq ptr %0, inttoptr (i32 1 to ptr)
 enum Optionable<T> {
   case some(T), none
 }
@@ -2435,8 +2407,8 @@ struct ContainsUnownedObjC {
   unowned let x: C
 }
 // CHECK-LABEL: define {{.*}} @optional_unowned() {{.*}} {
-// CHECK-objc:     ret { [[WORD]], [[WORD]], i8 } { [[WORD]] 0, [[WORD]] 0, i8 1 }
-// CHECK-native:   ret { [[WORD]], [[WORD]] } { [[WORD]] 0, [[WORD]] 1 }
+// CHECK-objc:     ret { ptr, [[WORD]], i8 } { ptr null, [[WORD]] 0, i8 1 }
+// CHECK-native:   ret { ptr, ptr } { ptr null, ptr inttoptr (i64 1 to ptr) }
 sil @optional_unowned : $@convention(thin) () -> (Optionable<ContainsUnowned>, Optionable<Optionable<ContainsUnowned>>) {
 entry:
   %a = enum $Optionable<ContainsUnowned>, #Optionable.none!enumelt
@@ -2445,8 +2417,8 @@ entry:
   return %t : $(Optionable<ContainsUnowned>, Optionable<Optionable<ContainsUnowned>>)
 }
 // CHECK-LABEL: define {{.*}} @optional_unowned_objc() {{.*}} {
-// CHECK-objc:     ret { [[WORD]], [[WORD]], i8 } { [[WORD]] 0, [[WORD]] 0, i8 1 }
-// CHECK-native:   ret { [[WORD]], [[WORD]] } { [[WORD]] 0, [[WORD]] 1 }
+// CHECK-objc:     ret { ptr, [[WORD]], i8 } { ptr null, [[WORD]] 0, i8 1 }
+// CHECK-native:   ret { ptr, ptr } { ptr null, ptr inttoptr (i64 1 to ptr) }
 sil @optional_unowned_objc : $@convention(thin) () -> (Optionable<ContainsUnownedObjC>, Optionable<Optionable<ContainsUnownedObjC>>) {
 entry:
   %a = enum $Optionable<ContainsUnownedObjC>, #Optionable.none!enumelt
@@ -2485,7 +2457,7 @@ struct StructWithWeakVar {
 weak var delegate: delegateProtocol?
 }
 
-// CHECK-64-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @weak_optional(ptr noalias dereferenceable({{.*}}) %0)
+// CHECK-64-LABEL: define{{( dllexport)?}}{{( protected)?}} swiftcc void @weak_optional(ptr noalias align 8 dereferenceable({{.*}}) %0)
 sil @weak_optional : $@convention(thin) (@in StructWithWeakVar?) -> () {
 entry(%x : $*StructWithWeakVar?):
   // CHECK-64:      icmp eq [[WORD]] {{%.*}}, 0

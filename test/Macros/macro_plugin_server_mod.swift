@@ -24,6 +24,7 @@
 
 // RUN: %cmake-c-compiler \
 // RUN:   %c-flags -target %host_triple -isysroot %host_sdk \
+// RUN:   %shared-linker-flags \
 // RUN:   -shared -o %t/plugins/libCrashOnLoad.dylib \
 // RUN:   %t/CrashOnLoad.c
 
@@ -36,13 +37,14 @@
 // RUN:   -external-plugin-path %t/plugins#%swift-plugin-server
 
 // RUN: env SWIFT_DUMP_PLUGIN_MESSAGING=1 %target-swift-frontend \
-// RUN:   -typecheck -verify \
+// RUN:   -typecheck -verify -verify-ignore-unrelated \
 // RUN:   -I %t \
 // RUN:   -swift-version 5 \
 // RUN:   -external-plugin-path %t/plugins#%swift-plugin-server \
 // RUN:   -module-name MyApp \
 // RUN:   %t/app.swift \
-// RUN:   2>&1 | tee %t/macro-expansions.txt
+// RUN:   2>&1 | grep "^[<-][->]" \
+// RUN:        | tee %t/macro-expansions.txt
 
 // RUN: %FileCheck -strict-whitespace %s < %t/macro-expansions.txt
 
@@ -64,6 +66,7 @@
 // CHECK-NEXT: <-(plugin:[[#PID3]]) {"loadPluginLibraryResult":{"diagnostics":[],"loaded":true}}
 // CHECK-NEXT: ->(plugin:[[#PID3]]) {"expandFreestandingMacro":{"discriminator":"{{.*}}","lexicalContext":{{.*}},"macro":{"moduleName":"MacroDefinition","name":"stringify","typeName":"StringifyMacro"}{{.*}}
 // CHECK-NEXT: <-(plugin:[[#PID3]]) {"expandMacroResult":{"diagnostics":[],"expandedSource":"(1, \"1\")"}}
+// CHECK-NEXT: ->(plugin:[[#PID3]]) {{$}}
 
 //--- MacroDefinition.swift
 import SwiftSyntax

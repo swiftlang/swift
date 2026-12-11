@@ -1,8 +1,9 @@
 #include "swift/AST/ASTMangler.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Sema/IDETypeChecking.h"
+#include "clang/AST/DeclObjC.h"
+#include "clang/Lex/Preprocessor.h"
 #include "llvm/ADT/STLExtras.h"
 #include <algorithm>
 #include <swift/APIDigester/ModuleAnalyzerNodes.h>
@@ -67,7 +68,10 @@ bool swift::ide::api::hasValidParentPtr(SDKNodeKind kind) {
   }
 }
 
-SDKContext::SDKContext(CheckerOptions Opts): Diags(SourceMgr), Opts(Opts) {}
+SDKContext::SDKContext(CheckerOptions Opts,
+                       llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS)
+    : SourceMgr(FS ? FS : llvm::vfs::createPhysicalFileSystem()),
+      Diags(SourceMgr), Opts(Opts) {}
 
 DiagnosticEngine &SDKContext::getDiags(SourceLoc Loc) {
   // If the location is invalid, we just use the locally created DiagEngine.
@@ -113,25 +117,21 @@ SDKNodeRoot::SDKNodeRoot(SDKNodeInitInfo Info): SDKNode(Info, SDKNodeKind::Root)
   JsonFormatVer(Info.JsonFormatVer.has_value() ? *Info.JsonFormatVer : DIGESTER_JSON_DEFAULT_VERSION) {}
 
 SDKNodeDecl::SDKNodeDecl(SDKNodeInitInfo Info, SDKNodeKind Kind)
-      : SDKNode(Info, Kind), DKind(Info.DKind), Usr(Info.Usr),
-        MangledName(Info.MangledName), Loc(Info.Loc),
-        Location(Info.Location), ModuleName(Info.ModuleName),
-        DeclAttributes(Info.DeclAttrs),
-        SPIGroups(Info.SPIGroups),
-        IsImplicit(Info.IsImplicit),
-        IsStatic(Info.IsStatic), IsDeprecated(Info.IsDeprecated),
-        IsProtocolReq(Info.IsProtocolReq),
-        IsOverriding(Info.IsOverriding),
-        IsOpen(Info.IsOpen),
-        IsInternal(Info.IsInternal), IsABIPlaceholder(Info.IsABIPlaceholder),
-        IsFromExtension(Info.IsFromExtension),
-        ReferenceOwnership(uint8_t(Info.ReferenceOwnership)),
-        GenericSig(Info.GenericSig),
-        SugaredGenericSig(Info.SugaredGenericSig),
-        FixedBinaryOrder(Info.FixedBinaryOrder),
-        introVersions({Info.IntromacOS, Info.IntroiOS, Info.IntrotvOS,
-                       Info.IntrowatchOS, Info.IntrovisionOS, Info.Introswift}),
-        ObjCName(Info.ObjCName) {}
+    : SDKNode(Info, Kind), DKind(Info.DKind), Usr(Info.Usr),
+      MangledName(Info.MangledName), Loc(Info.Loc), Location(Info.Location),
+      ModuleName(Info.ModuleName), DeclAttributes(Info.DeclAttrs),
+      SPIGroups(Info.SPIGroups), IsImplicit(Info.IsImplicit),
+      IsStatic(Info.IsStatic), IsDeprecated(Info.IsDeprecated),
+      IsProtocolReq(Info.IsProtocolReq), IsOverriding(Info.IsOverriding),
+      IsOpen(Info.IsOpen), IsInternal(Info.IsInternal),
+      IsFromExtension(Info.IsFromExtension),
+      ReferenceOwnership(uint8_t(Info.ReferenceOwnership)),
+      GenericSig(Info.GenericSig), SugaredGenericSig(Info.SugaredGenericSig),
+      FixedBinaryOrder(Info.FixedBinaryOrder),
+      introVersions({Info.IntromacOS, Info.IntroiOS, Info.IntrotvOS,
+                     Info.IntrowatchOS, Info.IntrovisionOS, Info.Introswift,
+                     Info.IntroAnyAppleOS}),
+      ObjCName(Info.ObjCName) {}
 
 SDKNodeType::SDKNodeType(SDKNodeInitInfo Info, SDKNodeKind Kind):
   SDKNode(Info, Kind), TypeAttributes(Info.TypeAttrs),
@@ -157,10 +157,10 @@ SDKNodeDeclType::SDKNodeDeclType(SDKNodeInitInfo Info):
   HasMissingDesignatedInitializers(Info.HasMissingDesignatedInitializers),
   InheritsConvenienceInitializers(Info.InheritsConvenienceInitializers) {}
 
-SDKNodeConformance::SDKNodeConformance(SDKNodeInitInfo Info):
-  SDKNode(Info, SDKNodeKind::Conformance),
-  Usr(Info.Usr), MangledName(Info.MangledName),
-  IsABIPlaceholder(Info.IsABIPlaceholder) {}
+SDKNodeConformance::SDKNodeConformance(SDKNodeInitInfo Info)
+    : SDKNode(Info, SDKNodeKind::Conformance), Usr(Info.Usr),
+      MangledName(Info.MangledName),
+      IsMarkerProtocol(Info.IsMarkerProtocol) {}
 
 SDKNodeTypeWitness::SDKNodeTypeWitness(SDKNodeInitInfo Info):
   SDKNode(Info, SDKNodeKind::TypeWitness) {}
@@ -180,6 +180,7 @@ SDKNodeDeclMacro::SDKNodeDeclMacro(SDKNodeInitInfo Info):
 
 SDKNodeDeclAbstractFunc::SDKNodeDeclAbstractFunc(SDKNodeInitInfo Info,
   SDKNodeKind Kind): SDKNodeDecl(Info, Kind), IsThrowing(Info.IsThrowing),
+                     ThrownType(Info.ThrownType),
                      ReqNewWitnessTableEntry(Info.ReqNewWitnessTableEntry),
                      SelfIndex(Info.SelfIndex) {}
 
@@ -510,6 +511,24 @@ bool SDKNodeDecl::hasDeclAttribute(DeclAttrKind DAKind) const {
     DeclAttributes.end();
 }
 
+// Whether clients can witness or override this decl.
+bool SDKNodeDecl::isOverridable() const {
+  if (isProtocolRequirement())
+    return true;
+  // Accessors are never open themselves; check their storage.
+  if (auto *Acc = dyn_cast<SDKNodeDeclAccessor>(this))
+    return Acc->getStorage()->isOpen();
+  // Initializers are never open, but subclasses of an open class can
+  // override its required and designated initializers.
+  if (auto *CD = dyn_cast<SDKNodeDeclConstructor>(this)) {
+    auto *TD = dyn_cast<SDKNodeDeclType>(getParent());
+    return TD && TD->isOpen() &&
+           (hasDeclAttribute(DeclAttrKind::Required) ||
+            CD->getInitKind() == CtorInitializerKind::Designated);
+  }
+  return isOpen();
+}
+
 ArrayRef<DeclAttrKind> SDKNodeDecl::getDeclAttributes() const {
   return llvm::ArrayRef(DeclAttributes.data(), DeclAttributes.size());
 }
@@ -654,7 +673,7 @@ SDKNode* SDKNode::constructSDKNode(SDKContext &Ctx,
     assert(txt.starts_with("false") || txt.starts_with("true"));
     return txt.starts_with("true");
   };
-  SDKNodeKind Kind;
+  std::optional<SDKNodeKind> Kind;
   SDKNodeInitInfo Info(Ctx);
   NodeVector Children;
   NodeVector Conformances;
@@ -790,7 +809,7 @@ SDKNode* SDKNode::constructSDKNode(SDKContext &Ctx,
   };
   if (Result)
     return Result;
-  Result = Info.createSDKNode(Kind);
+  Result = Info.createSDKNode(Kind.value());
   for (auto C : Children) {
     Result->addChild(C);
   }
@@ -859,12 +878,21 @@ static bool hasSameParameterFlags(const SDKNodeType *Left, const SDKNodeType *Ri
   return true;
 }
 
+// Return whether the typed-throws error type of a function has changed.
+static bool isThrownTypeChanged(SDKContext &Ctx,
+                                const SDKNodeDeclAbstractFunc *L,
+                                const SDKNodeDeclAbstractFunc *R) {
+  if (!Ctx.commonVersionAtLeast(DIGESTER_JSON_VERSION_THROWN_TYPE))
+    return false;
+  return L->getThrownType() != R->getThrownType();
+}
+
 // Return whether a decl has been moved in/out to an extension
 static std::optional<bool> isFromExtensionChanged(const SDKNode &L,
                                                   const SDKNode &R) {
   assert(L.getKind() == R.getKind());
-  // Version 8 starts to include whether a decl is from an extension.
-  if (L.getJsonFormatVersion() + R.getJsonFormatVersion() < 2 * 8) {
+  if (!L.versionAtLeast(DIGESTER_JSON_VERSION_FROM_EXTENSION) ||
+      !R.versionAtLeast(DIGESTER_JSON_VERSION_FROM_EXTENSION)) {
     return std::nullopt;
   }
   auto *Left = dyn_cast<SDKNodeDecl>(&L);
@@ -932,13 +960,17 @@ static bool isSDKNodeEqual(SDKContext &Ctx, const SDKNode &L, const SDKNode &R) 
     case SDKNodeKind::DeclConstructor: {
       auto Left = L.getAs<SDKNodeDeclAbstractFunc>();
       auto Right = R.getAs<SDKNodeDeclAbstractFunc>();
-      if (Left->isThrowing() ^ Right->isThrowing())
-        return false;
       if (Left->reqNewWitnessTableEntry() != Right->reqNewWitnessTableEntry())
         return false;
       LLVM_FALLTHROUGH;
     }
     case SDKNodeKind::DeclAccessor: {
+      auto Left = L.getAs<SDKNodeDeclAbstractFunc>();
+      auto Right = R.getAs<SDKNodeDeclAbstractFunc>();
+      if (Left->isThrowing() ^ Right->isThrowing())
+        return false;
+      if (isThrownTypeChanged(Ctx, Left, Right))
+        return false;
       if (auto *LA = dyn_cast<SDKNodeDeclAccessor>(&L)) {
         if (auto *RA = dyn_cast<SDKNodeDeclAccessor>(&R)) {
           if (LA->getAccessorKind() != RA->getAccessorKind())
@@ -1118,8 +1150,7 @@ static StringRef calculateMangledName(SDKContext &Ctx, ValueDecl *VD) {
     return Ctx.buffer(attr->Name);
   }
   Mangle::ASTMangler NewMangler(VD->getASTContext());
-  return Ctx.buffer(NewMangler.mangleAnyDecl(VD, true,
-                                    /*bool respectOriginallyDefinedIn*/true));
+  return Ctx.buffer(NewMangler.mangleAnyDecl(VD, /*addPrefix*/ true));
 }
 
 static StringRef calculateLocation(SDKContext &SDKCtx, Decl *D) {
@@ -1195,6 +1226,19 @@ static bool isFuncThrowing(ValueDecl *VD) {
     return AF->hasThrows();
   }
   return false;
+}
+
+// The thrown error type of a typed-throws function. Empty for non-throwing
+// functions and for untyped `throws`, which is the same as `throws(any Error)`.
+// `throws(Never)` is kept since it is mangled differently from `throws`.
+static StringRef getFuncThrownType(SDKContext &Ctx, ValueDecl *VD) {
+  auto *AF = dyn_cast<AbstractFunctionDecl>(VD);
+  if (!AF || !AF->hasThrows())
+    return StringRef();
+  Type T = AF->getThrownInterfaceType();
+  if (!T || T->isEqual(VD->getASTContext().getErrorExistentialType()))
+    return StringRef();
+  return getPrintedName(Ctx, T->getCanonicalType());
 }
 
 static std::optional<uint8_t> getSelfIndex(ValueDecl *VD) {
@@ -1338,28 +1382,6 @@ std::optional<uint8_t> SDKContext::getFixedBinaryOrder(ValueDecl *VD) const {
   }
 }
 
-// check for if it has @available(macOS 9999, iOS 9999, tvOS 9999, watchOS 9999, *)
-static bool isABIPlaceHolder(Decl *D) {
-  llvm::SmallSet<PlatformKind, 4> Platforms;
-  for (auto attr : D->getSemanticAvailableAttrs()) {
-    if (attr.isPlatformSpecific() && attr.getIntroduced().has_value() &&
-        attr.getIntroduced()->getMajor() == 9999) {
-      Platforms.insert(attr.getPlatform());
-    }
-  }
-
-  // FIXME: [availability] This probably isn't correct now that visionOS exists
-  return Platforms.size() == 4;
-}
-
-static bool isABIPlaceholderRecursive(Decl *D) {
-  for (auto *CD = D; CD; CD = CD->getDeclContext()->getAsDecl()) {
-    if (isABIPlaceHolder(CD))
-      return true;
-  }
-  return false;
-}
-
 StringRef SDKContext::getPlatformIntroVersion(Decl *D, PlatformKind Kind) {
   if (!D)
     return StringRef();
@@ -1378,7 +1400,7 @@ StringRef SDKContext::getLanguageIntroVersion(Decl *D) {
   for (auto attr : D->getSemanticAvailableAttrs()) {
     auto domain = attr.getDomain();
 
-    if (domain.isSwiftLanguage() && attr.getIntroduced()) {
+    if (domain.isSwiftLanguageMode() && attr.getIntroduced()) {
       return buffer(attr.getIntroduced()->getAsString());
     }
   }
@@ -1411,8 +1433,20 @@ SDKNodeInitInfo::SDKNodeInitInfo(SDKContext &Ctx, Type Ty, TypeInitInfo Info) :
 
 static std::vector<DeclAttrKind> collectDeclAttributes(Decl *D) {
   std::vector<DeclAttrKind> Results;
-  for (auto *Attr: D->getAttrs())
+  for (auto *Attr: D->getAttrs()) {
+    // A plain `nonisolated` keyword is a no-op under nonisolated default
+    // isolation, so don't record it here -- otherwise the digester flags adding
+    // it as a breaking change. Gated to the main module, where default isolation
+    // is authoritative; imported modules and MainActor default are unaffected.
+    if (auto *niso = dyn_cast<NonisolatedAttr>(Attr)) {
+      auto &Ctx = D->getASTContext();
+      if (niso->getModifier() == NonIsolatedModifier::None &&
+          D->getModuleContext() == Ctx.MainModule &&
+          Ctx.LangOpts.DefaultIsolationBehavior == DefaultIsolation::Nonisolated)
+        continue;
+    }
     Results.push_back(Attr->getKind());
+  }
   if (auto *VD = dyn_cast<ValueDecl>(D)) {
 #define HANDLE(COND, KIND_NAME)                                                                   \
     if (VD->COND && !llvm::is_contained(Results, DeclAttrKind::KIND_NAME))                        \
@@ -1458,25 +1492,24 @@ static bool isDeclaredInExtension(Decl *D) {
   return false;
 }
 
-SDKNodeInitInfo::SDKNodeInitInfo(SDKContext &Ctx, Decl *D):
-      Ctx(Ctx), DKind(D->getKind()), Loc(D->getLoc()),
+SDKNodeInitInfo::SDKNodeInitInfo(SDKContext &Ctx, Decl *D)
+    : Ctx(Ctx), DKind(D->getKind()), Loc(D->getLoc()),
       Location(calculateLocation(Ctx, D)),
       ModuleName(D->getModuleContext()->getName().str()),
-      GenericSig(printGenericSignature(Ctx, D, /*Canonical*/Ctx.checkingABI())),
-      SugaredGenericSig(Ctx.checkingABI()?
-                        printGenericSignature(Ctx, D, /*Canonical*/false):
-                        StringRef()),
+      GenericSig(
+          printGenericSignature(Ctx, D, /*Canonical*/ Ctx.checkingABI())),
+      SugaredGenericSig(Ctx.checkingABI()
+                            ? printGenericSignature(Ctx, D, /*Canonical*/ false)
+                            : StringRef()),
       IntromacOS(Ctx.getPlatformIntroVersion(D, PlatformKind::macOS)),
       IntroiOS(Ctx.getPlatformIntroVersion(D, PlatformKind::iOS)),
       IntrotvOS(Ctx.getPlatformIntroVersion(D, PlatformKind::tvOS)),
       IntrowatchOS(Ctx.getPlatformIntroVersion(D, PlatformKind::watchOS)),
       IntrovisionOS(Ctx.getPlatformIntroVersion(D, PlatformKind::visionOS)),
       Introswift(Ctx.getLanguageIntroVersion(D)),
-      ObjCName(Ctx.getObjcName(D)),
-      InitKind(Ctx.getInitKind(D)),
-      IsImplicit(D->isImplicit()),
-      IsDeprecated(D->isDeprecated()),
-      IsABIPlaceholder(isABIPlaceholderRecursive(D)),
+      IntroAnyAppleOS(Ctx.getPlatformIntroVersion(D, PlatformKind::anyAppleOS)),
+      ObjCName(Ctx.getObjcName(D)), InitKind(Ctx.getInitKind(D)),
+      IsImplicit(D->isImplicit()), IsDeprecated(D->isDeprecated()),
       IsFromExtension(isDeclaredInExtension(D)),
       DeclAttrs(collectDeclAttributes(D)) {
   // Keep track of SPI group names
@@ -1501,18 +1534,16 @@ SDKNodeInitInfo::SDKNodeInitInfo(SDKContext &Ctx, ImportDecl *ID):
 
 SDKNodeInitInfo::SDKNodeInitInfo(SDKContext &Ctx, ProtocolConformanceRef Conform):
     SDKNodeInitInfo(Ctx, Conform.getProtocol()) {
+  IsMarkerProtocol = Conform.getProtocol()->isMarkerProtocol();
   // The conformance can be conditional. The generic signature keeps track of
   // the requirements.
   if (Conform.isConcrete()) {
     auto *Concrete = Conform.getConcrete();
 
     GenericSig = printGenericSignature(Ctx, Concrete, Ctx.checkingABI());
-    SugaredGenericSig = Ctx.checkingABI() ?
-      printGenericSignature(Ctx, Concrete, false): StringRef();
-    // Whether this conformance is ABI placeholder depends on the decl context
-    // of this conformance.
-    IsABIPlaceholder = isABIPlaceholderRecursive(Concrete->getDeclContext()->
-                                                 getAsDecl());
+    SugaredGenericSig = Ctx.checkingABI()
+                            ? printGenericSignature(Ctx, Concrete, false)
+                            : StringRef();
   }
 }
 
@@ -1543,6 +1574,7 @@ SDKNodeInitInfo::SDKNodeInitInfo(SDKContext &Ctx, ValueDecl *VD)
   Usr = calculateUsr(Ctx, VD);
   MangledName = calculateMangledName(Ctx, VD);
   IsThrowing = isFuncThrowing(VD);
+  ThrownType = getFuncThrownType(Ctx, VD);
   IsStatic = VD->isStatic();
   IsOverriding = VD->getOverriddenDecl();
   IsProtocolReq = isProtocolRequirement(VD);
@@ -1588,9 +1620,14 @@ SDKNodeInitInfo::SDKNodeInitInfo(SDKContext &Ctx, ValueDecl *VD)
 
   // Get enum raw type name if this is an enum.
   if (auto *ED = dyn_cast<EnumDecl>(VD)) {
-    IsEnumExhaustive = ED->isFormallyExhaustive(nullptr);
+    // An enum marked `@nonexhaustive` cannot be switched over exhaustively
+    // from another module, even when it's defined in a module that isn't
+    // built with library evolution. Adding a case to such an enum is
+    // therefore not a source-breaking change.
+    IsEnumExhaustive = ED->isFormallyExhaustive(nullptr) &&
+                       !ED->getAttrs().hasAttribute<NonexhaustiveAttr>();
     if (auto RT = ED->getRawType()) {
-      if (auto *D = RT->getNominalOrBoundGenericNominal()) {
+      if (auto *D = RT->getNominalDecl()) {
         EnumRawTypeName = D->getName().str();
       }
     }
@@ -1663,8 +1700,9 @@ SwiftDeclCollector::constructTypeNode(Type T, TypeInitInfo Info) {
   SDKNode* Root = SDKNodeInitInfo(Ctx, T, Info).createSDKNode(SDKNodeKind::TypeNominal);
 
   // Handle the case where Type has sub-types.
-  if (auto BGT = T->getAs<BoundGenericType>()) {
-    for (auto Arg : BGT->getGenericArgs()) {
+  if (auto NT = T->getAs<NominalType>()) {
+    // FIXME: parent type?
+    for (auto Arg : NT->getGenericArgs()) {
       Root->addChild(constructTypeNode(Arg));
     }
   } else if (auto Tup = T->getAs<TupleType>()) {
@@ -1763,7 +1801,7 @@ SDKContext::shouldIgnore(Decl *D, const Decl* Parent) const {
     // Exclude decls with @_alwaysEmitIntoClient if we are checking ABI.
     // These decls are considered effectively public because they are usable
     // from inline, so we have to manually exclude them here.
-    if (D->getAttrs().hasAttribute<AlwaysEmitIntoClientAttr>())
+    if (D->isAlwaysEmittedIntoClient())
       return true;
   } else {
     if (D->isPrivateSystemDecl(false))
@@ -1986,7 +2024,7 @@ SwiftDeclCollector::addConformancesToTypeDecl(SDKNodeDeclType *Root,
   } else {
     // Avoid adding the same conformance twice.
     SmallPtrSet<ProtocolConformance*, 4> Seen;
-    for (auto &Conf: NTD->getAllConformances()) {
+    for (auto &Conf: NTD->getAllConformances(/*sorted=*/true)) {
       if (!Ctx.shouldIgnore(Conf->getProtocol()) && !Seen.count(Conf))
         Root->addConformance(constructConformanceNode(Conf));
       Seen.insert(Conf);
@@ -2007,7 +2045,7 @@ SwiftDeclCollector::SwiftDeclCollector(SDKContext &Ctx,
   }
   assert(!Modules.empty());
   for (auto M: Modules) {
-    llvm::SmallVector<Decl*, 512> Decls;
+    llvm::SmallVector<Decl*> Decls;
     swift::getTopLevelDeclsForDisplay(M, Decls);
     for (auto D : Decls) {
       if (Ctx.shouldIgnore(D))
@@ -2134,7 +2172,7 @@ void SDKNodeConformance::jsonize(json::Output &out) {
   SDKNode::jsonize(out);
   output(out, KeyKind::KK_usr, Usr);
   output(out, KeyKind::KK_mangledName, MangledName);
-  output(out, KeyKind::KK_isABIPlaceholder, IsABIPlaceholder);
+  output(out, KeyKind::KK_isMarkerProtocol, IsMarkerProtocol);
 }
 
 void SDKNodeDecl::jsonize(json::Output &out) {
@@ -2153,12 +2191,12 @@ void SDKNodeDecl::jsonize(json::Output &out) {
   output(out, KeyKind::KK_implicit, IsImplicit);
   output(out, KeyKind::KK_isOpen, IsOpen);
   output(out, KeyKind::KK_isInternal, IsInternal);
-  output(out, KeyKind::KK_isABIPlaceholder, IsABIPlaceholder);
   output(out, KeyKind::KK_intro_Macosx, introVersions.macos);
   output(out, KeyKind::KK_intro_iOS, introVersions.ios);
   output(out, KeyKind::KK_intro_tvOS, introVersions.tvos);
   output(out, KeyKind::KK_intro_watchOS, introVersions.watchos);
   output(out, KeyKind::KK_intro_swift, introVersions.swift);
+  output(out, KeyKind::KK_intro_anyAppleOS, introVersions.anyappleos);
   output(out, KeyKind::KK_objc_name, ObjCName);
   out.mapOptional(getKeyContent(Ctx, KeyKind::KK_declAttributes).data(), DeclAttributes);
   out.mapOptional(getKeyContent(Ctx, KeyKind::KK_fixedbinaryorder).data(), FixedBinaryOrder);
@@ -2174,6 +2212,7 @@ void SDKNodeDecl::jsonize(json::Output &out) {
 void SDKNodeDeclAbstractFunc::jsonize(json::Output &out) {
   SDKNodeDecl::jsonize(out);
   output(out, KeyKind::KK_throwing, IsThrowing);
+  output(out, KeyKind::KK_thrownType, ThrownType);
   output(out, KeyKind::KK_reqNewWitnessTableEntry, ReqNewWitnessTableEntry);
   out.mapOptional(getKeyContent(Ctx, KeyKind::KK_selfIndex).data(), SelfIndex);
 }
@@ -2640,7 +2679,7 @@ void swift::ide::api::dumpModuleContent(ModuleDecl *MD, llvm::raw_ostream &os,
   opts.SkipOSCheck = false;
   opts.SkipRemoveDeprecatedCheck = false;
   opts.Verbose = false;
-  SDKContext ctx(opts);
+  SDKContext ctx(opts, MD->getASTContext().SourceMgr.getFileSystem());
   llvm::SmallVector<ModuleDecl*, 4> modules;
   if (!Empty) {
     modules.push_back(MD);
@@ -2745,6 +2784,18 @@ void swift::ide::api::SDKNodeDeclAbstractFunc::diagnose(SDKNode *Right) {
   auto Loc = R->getLoc();
   if (!isThrowing() && R->isThrowing()) {
     emitDiag(Loc, diag::decl_new_attr, Ctx.buffer("throwing"));
+  }
+  // Any thrown error type change breaks ABI. For API, narrowing untyped
+  // `throws` to a specific error type is compatible for callers, but not for
+  // clients that conform to or override the decl with an untyped `throws`.
+  if (isThrowing() && R->isThrowing() && isThrownTypeChanged(Ctx, this, R)) {
+    if (Ctx.checkingABI() || !getThrownType().empty() || isOverridable()) {
+      auto Print = [](StringRef T) {
+        return T.empty() ? StringRef("any Swift.Error") : T;
+      };
+      emitDiag(Loc, diag::func_thrown_type_change, Print(getThrownType()),
+               Print(R->getThrownType()));
+    }
   }
   if (Ctx.checkingABI()) {
     if (reqNewWitnessTableEntry() != R->reqNewWitnessTableEntry()) {

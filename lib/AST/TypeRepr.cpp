@@ -17,16 +17,15 @@
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTPrinter.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/GenericParamList.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/Types.h"
+#include "swift/AST/InlinableText.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/Statistic.h"
-#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 using namespace swift;
@@ -76,17 +75,25 @@ SourceRange TypeRepr::getSourceRange() const {
   llvm_unreachable("unknown kind!");
 }
 
-bool TypeRepr::findIf(llvm::function_ref<bool(TypeRepr *)> pred) {
+bool TypeRepr::findIf(llvm::function_ref<bool(TypeRepr *)> pred,
+                      bool walkIntoGenericArgumentExprs) {
   struct Walker : ASTWalker {
     llvm::function_ref<bool(TypeRepr *)> Pred;
+    bool WalkIntoGenericArgumentExprs;
     bool FoundIt;
 
-    explicit Walker(llvm::function_ref<bool(TypeRepr *)> pred)
-        : Pred(pred), FoundIt(false) {}
+    explicit Walker(llvm::function_ref<bool(TypeRepr *)> pred,
+                    bool walkIntoGenericArgumentExprs)
+        : Pred(pred), WalkIntoGenericArgumentExprs(walkIntoGenericArgumentExprs),
+          FoundIt(false) {}
 
     /// Walk everything in a macro
     MacroWalking getMacroWalkingBehavior() const override {
       return MacroWalking::ArgumentsAndExpansion;
+    }
+
+    bool shouldWalkIntoGenericArgumentExprTypeRepr() const override {
+      return WalkIntoGenericArgumentExprs;
     }
 
     PreWalkAction walkToTypeReprPre(TypeRepr *ty) override {
@@ -98,7 +105,7 @@ bool TypeRepr::findIf(llvm::function_ref<bool(TypeRepr *)> pred) {
     }
   };
 
-  Walker walker(pred);
+  Walker walker(pred, walkIntoGenericArgumentExprs);
   walk(walker);
   return walker.FoundIt;
 }
@@ -106,8 +113,8 @@ bool TypeRepr::findIf(llvm::function_ref<bool(TypeRepr *)> pred) {
 // TODO [OPAQUE SUPPORT]: We should probably use something like `Type`'s
 // `RecursiveProperties` to track this instead of computing it.
 bool TypeRepr::hasOpaque() {
-  return isa<NamedOpaqueReturnTypeRepr>(this) ||
-    findIf([](TypeRepr *ty) { return isa<OpaqueReturnTypeRepr>(ty); });
+  return findIf([](TypeRepr *ty) { return isa<OpaqueReturnTypeRepr>(ty); },
+                /*walkIntoGenericArgumentExprs=*/true);
 }
 
 bool TypeRepr::isParenType() const {
@@ -150,7 +157,7 @@ SourceLoc TypeRepr::findAttrLoc(TypeAttrKind kind) const {
   auto typeRepr = this;
   while (auto attrTypeRepr = dyn_cast<AttributedTypeRepr>(typeRepr)) {
     for (auto attr : attrTypeRepr->getAttrs()) {
-      if (auto typeAttr = attr.dyn_cast<TypeAttribute*>())
+      if (auto typeAttr = dyn_cast<TypeAttribute *>(attr))
         if (typeAttr->getKind() == kind) {
           auto startLoc = typeAttr->getStartLoc();
           if (startLoc.isValid())
@@ -170,7 +177,7 @@ CustomAttr *TypeRepr::findCustomAttr() const {
   auto typeRepr = this;
   while (auto attrTypeRepr = dyn_cast<AttributedTypeRepr>(typeRepr)) {
     for (auto attr : attrTypeRepr->getAttrs()) {
-      if (auto typeAttr = attr.dyn_cast<CustomAttr*>())
+      if (auto typeAttr = dyn_cast<CustomAttr *>(attr))
         return typeAttr;
     }
 
@@ -235,10 +242,10 @@ const TypeRepr *DeclRefTypeRepr::getRoot() const {
 DeclNameLoc DeclRefTypeRepr::getNameLoc() const { return NameLoc; }
 
 DeclNameRef DeclRefTypeRepr::getNameRef() const {
-  if (NameOrDecl.is<DeclNameRef>())
-    return NameOrDecl.get<DeclNameRef>();
+  if (isa<DeclNameRef>(NameOrDecl))
+    return cast<DeclNameRef>(NameOrDecl);
 
-  return NameOrDecl.get<TypeDecl *>()->createNameRef();
+  return cast<TypeDecl *>(NameOrDecl)->createNameRef();
 }
 
 void DeclRefTypeRepr::overwriteNameRef(DeclNameRef newId) {
@@ -246,10 +253,10 @@ void DeclRefTypeRepr::overwriteNameRef(DeclNameRef newId) {
   NameOrDecl = newId;
 }
 
-bool DeclRefTypeRepr::isBound() const { return NameOrDecl.is<TypeDecl *>(); }
+bool DeclRefTypeRepr::isBound() const { return isa<TypeDecl *>(NameOrDecl); }
 
 TypeDecl *DeclRefTypeRepr::getBoundDecl() const {
-  return NameOrDecl.dyn_cast<TypeDecl *>();
+  return dyn_cast_if_present<TypeDecl *>(NameOrDecl);
 }
 
 DeclContext *DeclRefTypeRepr::getDeclContext() const {
@@ -367,7 +374,7 @@ AttributedTypeRepr *AttributedTypeRepr::create(const ASTContext &C,
 
 TypeAttribute *AttributedTypeRepr::get(TypeAttrKind kind) const {
   for (auto attr : getAttrs()) {
-    auto typeAttr = attr.dyn_cast<TypeAttribute*>();
+    auto typeAttr = dyn_cast<TypeAttribute *>(attr);
     if (typeAttr && typeAttr->getKind() == kind)
       return typeAttr;
   }
@@ -376,7 +383,7 @@ TypeAttribute *AttributedTypeRepr::get(TypeAttrKind kind) const {
 
 ReferenceOwnership AttributedTypeRepr::getSILOwnership() const {
   for (auto attr : getAttrs()) {
-    auto typeAttr = attr.dyn_cast<TypeAttribute*>();
+    auto typeAttr = dyn_cast<TypeAttribute *>(attr);
     if (!typeAttr) continue;
     switch (typeAttr->getKind()) {
 #define REF_STORAGE(Name, name, ...)                                           \
@@ -407,13 +414,13 @@ void AttributedTypeRepr::printAttrs(llvm::raw_ostream &OS) const {
 void AttributedTypeRepr::printAttrs(ASTPrinter &Printer,
                                     const PrintOptions &Options) const {
   for (auto attr : getAttrs()) {
-    if (auto customAttr = attr.dyn_cast<CustomAttr*>()) {
+    if (auto customAttr = dyn_cast<CustomAttr *>(attr)) {
       Printer.callPrintStructurePre(PrintStructureKind::BuiltinAttribute);
       Printer << "@";
       customAttr->getTypeRepr()->print(Printer, Options, std::nullopt);
       Printer.printStructurePost(PrintStructureKind::BuiltinAttribute);
     } else {
-      auto typeAttr = attr.get<TypeAttribute*>();
+      auto typeAttr = cast<TypeAttribute *>(attr);
       if (Options.excludeAttrKind(typeAttr->getKind()))
         continue;
       typeAttr->print(Printer, Options);
@@ -469,23 +476,17 @@ void FunctionTypeRepr::printImpl(ASTPrinter &Printer,
       Printer << ")";
     }
   }
+  if (isCoroutine()) {
+    Printer << " ";
+    Printer.printKeyword("yields", Opts);
+    // FIXME: Do we need a PrintStructureKind for this?
+    printTypeRepr(YieldsTy, Printer, Opts);
+  }
+
   Printer << " -> ";
   Printer.callPrintStructurePre(PrintStructureKind::FunctionReturnType);
 
-  // Check if we are supposed to suppress sending results. If so, look through
-  // the ret ty if it is a Sending TypeRepr.
-  //
-  // DISCUSSION: The reason why we do this is that Sending TypeRepr is used for
-  // arguments and results... and we need the arguments case when we suppress to
-  // print __owned. So this lets us handle both cases.
-  auto ActualRetTy = RetTy;
-  if (Opts.SuppressSendingArgsAndResults) {
-    if (auto *x = dyn_cast<SendingTypeRepr>(RetTy)) {
-      ActualRetTy = x->getBase();
-    }
-  }
-  printTypeRepr(ActualRetTy, Printer, Opts);
-
+  printTypeRepr(RetTy, Printer, Opts);
   Printer.printStructurePost(PrintStructureKind::FunctionReturnType);
   Printer.printStructurePost(PrintStructureKind::FunctionType);
 }
@@ -538,7 +539,7 @@ TupleTypeRepr::TupleTypeRepr(ArrayRef<TupleTypeReprElement> Elements,
   Bits.TupleTypeRepr.NumElements = Elements.size();
 
   std::uninitialized_copy(Elements.begin(), Elements.end(),
-                          getTrailingObjects<TupleTypeReprElement>());
+                          getTrailingObjects());
 }
 
 TupleTypeRepr *TupleTypeRepr::create(const ASTContext &C,
@@ -695,7 +696,7 @@ PackTypeRepr::PackTypeRepr(SourceLoc keywordLoc, SourceRange braceLocs,
   : TypeRepr(TypeReprKind::Pack),
     KeywordLoc(keywordLoc), BraceLocs(braceLocs) {
   Bits.PackTypeRepr.NumElements = elements.size();
-  memcpy(getTrailingObjects<TypeRepr*>(), elements.data(),
+  memcpy(getTrailingObjects(), elements.data(),
          elements.size() * sizeof(TypeRepr*));
 }
 
@@ -719,6 +720,10 @@ SILBoxTypeRepr *SILBoxTypeRepr::create(ASTContext &C,
   auto mem = C.Allocate(size, alignof(SILBoxTypeRepr));
   return new (mem) SILBoxTypeRepr(GenericParams, LBraceLoc, Fields, RBraceLoc,
                                   ArgLAngleLoc, GenericArgs, ArgRAngleLoc);
+}
+
+bool FunctionTypeRepr::isCoroutine() const {
+  return YieldsTy && YieldsTy->getParens().isValid();
 }
 
 SourceLoc FunctionTypeRepr::getStartLocImpl() const {
@@ -762,6 +767,22 @@ void LifetimeDependentTypeRepr::printImpl(ASTPrinter &Printer,
                                           NonRecursivePrintOptions nrOpts) const {
   Printer << " ";
   Printer << getLifetimeEntry()->getString();
+  printTypeRepr(getBase(), Printer, Opts, nrOpts);
+}
+
+void YieldTypeRepr::printImpl(ASTPrinter &Printer, const PrintOptions &Opts,
+                              NonRecursivePrintOptions nrOpts) const {
+  Printer.printKeyword("yield", Opts, " ");
+  switch (getSpecifier()) {
+  case ParamSpecifier::Borrowing:
+    Printer.printKeyword("borrow", Opts, " ");
+    break;
+  case ParamSpecifier::InOut:
+    Printer.printKeyword("inout", Opts, " ");
+    break;
+  default:
+    break;
+  }
   printTypeRepr(getBase(), Printer, Opts, nrOpts);
 }
 
@@ -881,26 +902,6 @@ void ExistentialTypeRepr::printImpl(ASTPrinter &Printer,
   printTypeRepr(Constraint, Printer, Opts);
 }
 
-SourceLoc NamedOpaqueReturnTypeRepr::getStartLocImpl() const {
-  return GenericParams->getLAngleLoc();
-}
-
-SourceLoc NamedOpaqueReturnTypeRepr::getEndLocImpl() const {
-  return Base->getEndLoc();
-}
-
-SourceLoc NamedOpaqueReturnTypeRepr::getLocImpl() const {
-  return Base->getLoc();
-}
-
-void NamedOpaqueReturnTypeRepr::printImpl(ASTPrinter &Printer,
-                                  const PrintOptions &Opts,
-                                  NonRecursivePrintOptions nrOpts) const {
-  GenericParams->print(Printer, Opts);
-  Printer << ' ';
-  printTypeRepr(Base, Printer, Opts);
-}
-
 void InverseTypeRepr::printImpl(ASTPrinter &Printer,
                                 const PrintOptions &Opts,
                                 NonRecursivePrintOptions nrOpts) const {
@@ -926,13 +927,7 @@ void SpecifierTypeRepr::printImpl(ASTPrinter &Printer,
     Printer.printKeyword("isolated", Opts, " ");
     break;
   case TypeReprKind::Sending:
-    // This handles the argument case. The result case is handled in
-    // FunctionTypeRepr.
-    if (!Opts.SuppressSendingArgsAndResults) {
-      Printer.printKeyword("sending", Opts, " ");
-    } else {
-      Printer.printKeyword("__owned", Opts, " ");
-    }
+    Printer.printKeyword("sending", Opts, " ");
     break;
   case TypeReprKind::CompileTimeLiteral:
     Printer.printKeyword("_const", Opts, " ");
@@ -952,7 +947,7 @@ ValueOwnership OwnershipTypeRepr::getValueOwnership() const {
   return ParamDecl::getValueOwnershipForSpecifier(getSpecifier());
 }
 
-void CallerIsolatedTypeRepr::printImpl(ASTPrinter &Printer,
+void NonisolatedNonsendingTypeRepr::printImpl(ASTPrinter &Printer,
                                 const PrintOptions &Opts,
                                 NonRecursivePrintOptions nrOpts) const {
   Printer.printKeyword("nonisolated(nonsending)", Opts);
@@ -983,19 +978,55 @@ void SILBoxTypeRepr::printImpl(ASTPrinter &Printer,
   Printer.printKeyword("sil_box", Opts);
 }
 
-void IntegerTypeRepr::printImpl(ASTPrinter &Printer,
-                                const PrintOptions &Opts,
-                                NonRecursivePrintOptions nrOpts) const {
-  Printer.printText(getValue());
+void GenericArgumentExprTypeRepr::setArgExpr(Expr *E) {
+  auto validInput = isa_and_nonnull<TypeExpr, IntegerLiteralExpr, ErrorExpr>(E);
+  ASSERT(validInput && "Unexpected resolved generic argument expression type.");
+  ASSERT(!resolvedExpr || resolvedExpr == E);
+  resolvedExpr = E;
 }
 
-void ErrorTypeRepr::dischargeDiagnostic(swift::ASTContext &Context) {
-  if (!DelayedDiag)
-    return;
+StringRef
+GenericArgumentExprTypeRepr::getExprText(SmallVectorImpl<char> &scratch) const {
+  return swift::extractInlinableText(*Ctx, originalArgExpr, scratch);
+}
 
-  // Consume and emit the diagnostic.
-  Context.Diags.diagnose(Range.Start, *DelayedDiag).highlight(Range);
-  DelayedDiag = std::nullopt;
+void GenericArgumentExprTypeRepr::printImpl(
+    ASTPrinter &Printer, const PrintOptions &Opts,
+    NonRecursivePrintOptions nrOpts) const {
+  if (auto *typeExpr = getAsResolvedTypeExpr())
+    typeExpr->getTypeRepr()->print(Printer, Opts, nrOpts);
+  else if (auto *intLitExpr = getAsResolvedIntegerLiteralExpr()) {
+    if (intLitExpr->isNegative())
+      Printer << "-";
+    Printer << intLitExpr->getDigitsText();
+  } else {
+    SmallString<32> exprTextBuffer;
+    Printer << getExprText(exprTextBuffer);
+  }
+}
+
+TypeExpr *GenericArgumentExprTypeRepr::getAsResolvedTypeExpr() const {
+  return dyn_cast_or_null<TypeExpr>(getArgExpr());
+}
+IntegerLiteralExpr *
+GenericArgumentExprTypeRepr::getAsResolvedIntegerLiteralExpr() const {
+  return dyn_cast_or_null<IntegerLiteralExpr>(getArgExpr());
+}
+
+bool GenericArgumentExprTypeRepr::failedToResolve() const {
+  return isa_and_nonnull<ErrorExpr>(getArgExpr());
+}
+
+SourceLoc GenericArgumentExprTypeRepr::getStartLocImpl() const {
+  return getOriginalArgExpr()->getStartLoc();
+}
+
+SourceLoc GenericArgumentExprTypeRepr::getLoc() const {
+  return getOriginalArgExpr()->getLoc();
+}
+
+SourceLoc GenericArgumentExprTypeRepr::getEndLocImpl() const {
+  return getOriginalArgExpr()->getEndLoc();
 }
 
 // See swift/Basic/Statistic.h for declaration: this enables tracing

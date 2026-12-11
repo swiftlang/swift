@@ -20,7 +20,6 @@
 #include "ManagedValue.h"
 #include "SILGenFunction.h"
 #include "SILGenFunctionBuilder.h"
-#include "Scope.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/GenericEnvironment.h"
@@ -38,6 +37,7 @@
 #include "swift/SIL/SILVTableVisitor.h"
 #include "swift/SIL/SILWitnessVisitor.h"
 #include "swift/SIL/TypeLowering.h"
+#include "clang/AST/Decl.h"
 
 using namespace swift;
 using namespace Lowering;
@@ -204,7 +204,7 @@ SILGenModule::emitVTableMethod(ClassDecl *theClass, SILDeclRef derived,
   SILGenFunctionBuilder builder(*this);
   auto thunk = builder.createFunction(
       SILLinkage::Private, name, overrideInfo.SILFnType,
-      genericEnv, loc,
+      ActorIsolation::forUnspecified(), genericEnv, loc,
       IsBare, IsNotTransparent, IsNotSerialized, IsNotDynamic,
       IsNotDistributed, IsNotRuntimeAccessible, ProfileCounter(), IsThunk);
   thunk->setDebugScope(new (M) SILDebugScope(loc, thunk));
@@ -382,11 +382,8 @@ public:
 
 static void emitTypeMemberGlobalVariable(SILGenModule &SGM,
                                          VarDecl *var) {
-  if (var->getDeclContext()->isGenericContext()) {
-    assert(var->getDeclContext()->getGenericSignatureOfContext()
-              ->areAllParamsConcrete()
-           && "generic static vars are not implemented yet");
-  }
+  assert(!var->getDeclContext()->isEffectivelyGenericContext() &&
+         "generic static vars are not implemented yet");
 
   if (var->getDeclContext()->getSelfClassDecl()) {
     assert(var->isFinal() && "only 'static' ('class final') stored properties are implemented in classes");
@@ -453,9 +450,14 @@ public:
         // It will be imported as the following type:
         //   () -> NSString
         // But the first is correct, so make sure we don't mark this witness
-        // as foreign.
-        if (dyn_cast_or_null<clang::CXXMethodDecl>(
-                witness.getDecl()->getClangDecl()))
+        // as foreign. Static C++ methods have no self parameter, so they go
+        // through the native thunk.
+        const auto *clangDecl = witness.getDecl()->getClangDecl();
+        auto *cxxMethod = dyn_cast_or_null<clang::CXXMethodDecl>(clangDecl);
+        if (clangDecl &&
+            ((cxxMethod && !cxxMethod->isStatic()) ||
+             (isa<clang::FunctionDecl>(clangDecl) &&
+              cast<clang::FunctionDecl>(clangDecl)->isOverloadedOperator())))
           newDecl = newDecl.asForeign();
         return addMethodImplementation(
             requirementRef, getWitnessRef(newDecl, witness), witness);
@@ -620,7 +622,7 @@ public:
     });
 
     // Emit the witness table for the base conformance if it is shared.
-    SGM.useConformance(ProtocolConformanceRef(conformance));
+    SGM.useConformance(nullptr, ProtocolConformanceRef(conformance));
   }
 
   Witness getWitness(ValueDecl *decl) {
@@ -691,7 +693,7 @@ public:
     auto assocConformance =
       Conformance->getAssociatedConformance(req.getAssociation(),
                                             req.getAssociatedRequirement());
-    SGM.useConformance(assocConformance);
+    SGM.useConformance(nullptr, assocConformance);
     Entries.push_back(SILWitnessTable::AssociatedConformanceWitness{
         req.getAssociation(), assocConformance});
   }
@@ -714,20 +716,27 @@ public:
 } // end anonymous namespace
 
 SILWitnessTable *
-SILGenModule::getWitnessTable(NormalProtocolConformance *conformance) {
+SILGenModule::getWitnessTable(RootProtocolConformance *conformance) {
   // If we've already emitted this witness table, return it.
   auto found = emittedWitnessTables.find(conformance);
   if (found != emittedWitnessTables.end())
     return found->second;
 
-  SILWitnessTable *table = SILGenConformance(*this, conformance).emit();
+  SILWitnessTable *table;
+
+  if (auto normal = dyn_cast<NormalProtocolConformance>(conformance)) {
+    table = SILGenConformance(*this, normal).emit();
+  } else {
+    auto self = cast<SelfProtocolConformance>(conformance);
+    table = emitSelfConformanceWitnessTable(self->getProtocol());
+  }
   emittedWitnessTables.insert({conformance, table});
 
   return table;
 }
 
 SILFunction *SILGenModule::emitProtocolWitness(
-    ProtocolConformanceRef conformance, SILLinkage linkage,
+    ProtocolConformanceRef origConformance, SILLinkage linkage,
     SerializedKind_t serializedKind, SILDeclRef requirement,
     SILDeclRef witnessRef, IsFreeFunctionWitness_t isFree, Witness witness) {
   auto requirementInfo =
@@ -747,10 +756,8 @@ SILFunction *SILGenModule::emitProtocolWitness(
        witnessRef.getFuncDecl()->isDistributed());
   if (shouldUseDistributedThunkWitness) {
     // we may not have a thunk if we're in a protocol?
-    if (auto thunk = witnessRef.getFuncDecl()->getDistributedThunk()) {
-      auto thunkDeclRef = SILDeclRef(thunk, SILDeclRef::Kind::Func);
-      witnessRef = thunkDeclRef.asDistributed();
-    }
+    if (witnessRef.getFuncDecl()->getDistributedThunk())
+      witnessRef = witnessRef.getDistributedThunkDeclRef();
   }
 
   // Work out the lowered function type of the SIL witness thunk.
@@ -767,7 +774,8 @@ SILFunction *SILGenModule::emitProtocolWitness(
   // The type of the witness thunk.
   auto reqtSubstTy = cast<AnyFunctionType>(
     reqtOrigTy->substGenericArgs(reqtSubMap)
-      ->getReducedType(genericSig));
+              ->mapTypeOutOfEnvironment()
+              ->getCanonicalType());
 
   // Rewrite the conformance in terms of the requirement environment's Self
   // type, which might have a different generic signature than the type
@@ -777,28 +785,31 @@ SILFunction *SILGenModule::emitProtocolWitness(
   // in a protocol extension, the generic signature will have an additional
   // generic parameter representing Self, so the generic parameters of the
   // class will all be shifted down by one.
-  if (reqtSubMap) {
-    auto requirement = conformance.getProtocol();
-    auto self = requirement->getSelfInterfaceType()->getCanonicalType();
+  auto conformance = origConformance;
+  ProtocolConformance *manglingConformance = nullptr;
+  if (conformance.isConcrete()) {
+    conformance = reqtSubMap.lookupConformance(M.getASTContext().TheSelfType,
+                                               origConformance.getProtocol())
+        .mapConformanceOutOfEnvironment();
+    ASSERT(!conformance.isAbstract());
 
-    conformance = reqtSubMap.lookupConformance(self, requirement);
-
-    if (genericEnv)
-      reqtSubMap = reqtSubMap.subst(genericEnv->getForwardingSubstitutionMap());
+    manglingConformance = conformance.getConcrete();
+    if (auto *inherited = dyn_cast<InheritedProtocolConformance>(manglingConformance)) {
+      manglingConformance = inherited->getInheritedConformance();
+      conformance = ProtocolConformanceRef(manglingConformance);
+    }
   }
 
   // Generic signatures where all parameters are concrete are lowered away
   // at the SILFunctionType level.
-  if (genericSig && genericSig->areAllParamsConcrete()) {
+  if (!genericSig.isEffectivelyGeneric()) {
     genericSig = nullptr;
     genericEnv = nullptr;
   }
 
-  reqtSubstTy =
-    CanAnyFunctionType::get(genericSig,
-                            reqtSubstTy->getParams(),
-                            reqtSubstTy.getResult(),
-                            reqtSubstTy->getExtInfo());
+  reqtSubstTy = CanAnyFunctionType::get(
+      genericSig, reqtSubstTy->getParams(), reqtSubstTy.getYields(),
+      reqtSubstTy.getResult(), reqtSubstTy->getExtInfo());
 
   // Coroutine lowering requires us to provide these substitutions
   // in order to recreate the appropriate yield types for the accessor
@@ -806,20 +817,14 @@ SILFunction *SILGenModule::emitProtocolWitness(
   // But this is expensive, so we only do it for coroutine lowering.
   // When they're part of the AST function type, we can remove this
   // parameter completely.
+  bool allowDuplicateThunk = false;
   std::optional<SubstitutionMap> witnessSubsForTypeLowering;
   if (auto accessor = dyn_cast<AccessorDecl>(requirement.getDecl())) {
     if (accessor->isCoroutine()) {
       witnessSubsForTypeLowering =
-        witness.getSubstitutions().mapReplacementTypesOutOfContext();
-    }
-  }
-
-  ProtocolConformance *manglingConformance = nullptr;
-  if (conformance.isConcrete()) {
-    manglingConformance = conformance.getConcrete();
-    if (auto *inherited = dyn_cast<InheritedProtocolConformance>(manglingConformance)) {
-      manglingConformance = inherited->getInheritedConformance();
-      conformance = ProtocolConformanceRef(manglingConformance);
+        witness.getSubstitutions().mapReplacementTypesOutOfEnvironment();
+      if (accessor->isRequirementWithSynthesizedDefaultImplementation())
+        allowDuplicateThunk = true;
     }
   }
 
@@ -859,19 +864,33 @@ SILFunction *SILGenModule::emitProtocolWitness(
   // setting on the theory that forcing inlining off should only
   // effect the user's function, not otherwise invisible thunks.
   Inline_t InlineStrategy = InlineDefault;
-  if (witnessRef.isAlwaysInline())
-    InlineStrategy = AlwaysInline;
+  if (witnessRef.isUnderscoredAlwaysInline())
+    InlineStrategy = HeuristicAlwaysInline;
+  // We don't guarantee @inline(always) will inline devirtualized thunks. But we
+  // want to make an best-effort attempt to inline.
+  else if (witnessRef.isAlwaysInline())
+    InlineStrategy = HeuristicAlwaysInline;
+
 
   SILFunction *f = M.lookUpFunction(nameBuffer);
-  if (f)
+  if (allowDuplicateThunk && f)
     return f;
+  ASSERT(!f);
+
+  // Distributed: Carry the distributed thunk kind from the requirement.
+  // Distributed accessors dispatch through the witness table at runtime,
+  // so `DeadFunctionElimination` must keep these entries alive even though
+  // they have no SIL callers.
+  auto thunkKind = requirement.isDistributedThunk() ? IsDistributedThunk : IsThunk;
 
   SILGenFunctionBuilder builder(*this);
   f = builder.createFunction(
-      linkage, nameBuffer, witnessSILFnType, genericEnv,
-      SILLocation(witnessRef.getDecl()), IsNotBare, IsTransparent,
+      linkage, nameBuffer, witnessSILFnType,
+      getSILFunctionTypeActorIsolation(reqtSubstTy, requirement, witnessRef),
+      genericEnv, SILLocation(witnessRef.getDecl()), IsNotBare, IsTransparent,
       serializedKind, IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible,
-      ProfileCounter(), IsThunk, SubclassScope::NotApplicable, InlineStrategy);
+      ProfileCounter(), thunkKind, SubclassScope::NotApplicable,
+      InlineStrategy);
 
   f->setDebugScope(new (M)
                    SILDebugScope(RegularLocation(witnessRef.getDecl()), f));
@@ -891,7 +910,8 @@ SILFunction *SILGenModule::emitProtocolWitness(
   bool isPreconcurrency = false;
   if (conformance.isConcrete()) {
     if (auto *C =
-            dyn_cast<NormalProtocolConformance>(conformance.getConcrete()))
+          dyn_cast<NormalProtocolConformance>(
+            conformance.getConcrete()->getRootConformance()))
       isPreconcurrency = C->isPreconcurrency();
   }
 
@@ -903,11 +923,6 @@ SILFunction *SILGenModule::emitProtocolWitness(
                           witness.getEnterIsolation());
 
   emitLazyConformancesForFunction(f);
-
-  if (auto isolation = getSILFunctionTypeActorIsolation(
-          reqtSubstTy, requirement, witnessRef)) {
-    f->setActorIsolation(*isolation);
-  }
 
   return f;
 }
@@ -960,8 +975,8 @@ static SILFunction *emitSelfConformanceWitness(SILGenModule &SGM,
 
   SILGenFunctionBuilder builder(SGM);
   auto *f = builder.createFunction(
-      linkage, name, witnessSILFnType, genericEnv,
-      SILLocation(requirement.getDecl()), IsNotBare, IsTransparent,
+      linkage, name, witnessSILFnType, ActorIsolation::forUnspecified(),
+      genericEnv, SILLocation(requirement.getDecl()), IsNotBare, IsTransparent,
       IsSerialized, IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible,
       ProfileCounter(), IsThunk, SubclassScope::NotApplicable, InlineDefault);
 
@@ -1005,7 +1020,7 @@ public:
       serialized(getConformanceSerializedKind(conformance)) {
   }
 
-  void emit() {
+  SILWitnessTable *emit() {
     PrettyStackTraceConformance trace("generating SIL witness table",
                                       conformance);
 
@@ -1013,7 +1028,7 @@ public:
     visitProtocolDecl(conformance->getProtocol());
 
     // Create the witness table.
-    (void) SILWitnessTable::create(SGM.M, linkage, serialized, conformance,
+    return SILWitnessTable::create(SGM.M, linkage, serialized, conformance,
                                    entries, /*conditional*/ {}, /*specialized=*/false);
   }
 
@@ -1043,9 +1058,9 @@ public:
 };
 }
 
-void SILGenModule::emitSelfConformanceWitnessTable(ProtocolDecl *protocol) {
+SILWitnessTable *SILGenModule::emitSelfConformanceWitnessTable(ProtocolDecl *protocol) {
   auto conformance = getASTContext().getSelfConformance(protocol);
-  SILGenSelfConformanceWitnessTable(*this, conformance).emit();
+  return SILGenSelfConformanceWitnessTable(*this, conformance).emit();
 }
 
 namespace {
@@ -1073,6 +1088,25 @@ public:
   void addProtocolConformanceDescriptor() { }
 
   void addOutOfLineBaseProtocol(ProtocolDecl *baseProto) {
+    // Check if there is a reparented base protocol conformance.
+    auto local = Proto->getLocalConformances();
+    for (auto conf : local) {
+      if (conf->getProtocol() != baseProto)
+        continue;
+
+      if (isa<SelfProtocolConformance>(conf))
+        continue;
+
+      ASSERT(conf->isReparented());
+      DefaultWitnesses.push_back(
+          SILWitnessTable::BaseProtocolWitness{baseProto, conf});
+
+      // Ensure the witness table is emitted for this conformance.
+      SGM.useConformance(/*inst=*/nullptr, ProtocolConformanceRef(conf));
+      return;
+    }
+
+    // Otherwise, there is no default conformance for this base protocol.
     addMissingDefault();
   }
 
@@ -1111,7 +1145,7 @@ public:
     if (!witness)
       return addMissingDefault();
 
-    Type witnessInContext = Proto->mapTypeIntoContext(witness);
+    Type witnessInContext = Proto->mapTypeIntoEnvironment(witness);
     auto entry = SILWitnessTable::AssociatedTypeWitness{
                                           assocType,
                                           witnessInContext->getCanonicalType()};
@@ -1151,9 +1185,9 @@ namespace {
 std::optional<AccessorKind>
 originalAccessorKindForReplacementKind(AccessorKind kind) {
   switch (kind) {
-  case AccessorKind::Read2:
+  case AccessorKind::YieldingBorrow:
     return {AccessorKind::Read};
-  case AccessorKind::Modify2:
+  case AccessorKind::YieldingMutate:
     return {AccessorKind::Modify};
   case AccessorKind::Get:
   case AccessorKind::DistributedGet:
@@ -1165,8 +1199,11 @@ originalAccessorKindForReplacementKind(AccessorKind kind) {
   case AccessorKind::Address:
   case AccessorKind::MutableAddress:
   case AccessorKind::Init:
+  case AccessorKind::Borrow:
+  case AccessorKind::Mutate:
     return std::nullopt;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Emit a default witness table for a resilient protocol definition.
@@ -1200,7 +1237,8 @@ public:
     if (!accessor) {
       return std::nullopt;
     }
-    // Specifically, read2 can replace _read and modify2 can replace _modify.
+    // Specifically, `yielding borrow` can replace _read and
+    // `yielding mutate` can replace _modify.
     auto originalKind =
         originalAccessorKindForReplacementKind(accessor->getAccessorKind());
     if (!originalKind) {
@@ -1268,9 +1306,10 @@ SILFunction *SILGenModule::emitDefaultOverride(SILDeclRef replacement,
           .SILFnType;
   auto loc = replacement.getAsRegularLocation();
   auto *function = builder.getOrCreateFunction(
-      loc, name, SILLinkage::Shared, replacementTy, IsBare, IsNotTransparent,
-      IsSerialized, IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible,
-      ProfileCounter(), IsNotThunk);
+      loc, name, SILLinkage::Shared, replacementTy,
+      ActorIsolation::forUnspecified(), IsBare, IsNotTransparent, IsSerialized,
+      IsNotDynamic, IsNotDistributed, IsNotRuntimeAccessible, ProfileCounter(),
+      IsNotThunk);
 
   if (!function->empty())
     return function;
@@ -1298,8 +1337,9 @@ SILFunction *SILGenModule::emitDefaultOverride(SILDeclRef replacement,
   SmallVector<ManagedValue, 4> params;
   SmallVector<ManagedValue, 4> indirectResults;
   SmallVector<ManagedValue, 4> indirectErrors;
+  ManagedValue implicitIsolationParam;
   SGF.collectThunkParams(replacement.getDecl(), params, &indirectResults,
-                         &indirectErrors);
+                         &indirectErrors, &implicitIsolationParam);
 
   auto self = params.back();
 
@@ -1308,12 +1348,18 @@ SILFunction *SILGenModule::emitDefaultOverride(SILDeclRef replacement,
           .SILFnType;
   auto originalFn =
       SGF.emitClassMethodRef(loc, self.getValue(), original, originalTy);
-  auto originalConvention = SILFunctionConventions(originalTy, M);
+  auto originalConvention = SILFunctionConventions(
+      originalTy, SILAddressConventions::forFunction(SGF.F));
   assert(indirectErrors.size() == 0 &&
          "coroutine accessor with indirect error!?");
   SmallVector<SILValue> args;
   for (auto result : indirectResults) {
     args.push_back(result.forward(SGF));
+  }
+  // Indirect errors would go here, but we don't currently support
+  // throwing coroutines.
+  if (implicitIsolationParam.isValid()) {
+    args.push_back(implicitIsolationParam.forward(SGF));
   }
   for (auto param : params) {
     args.push_back(param.forward(SGF));
@@ -1335,7 +1381,7 @@ SILFunction *SILGenModule::emitDefaultOverride(SILDeclRef replacement,
   for (auto result : originalConvention.getDirectSILResults()) {
     auto ty = originalConvention.getSILType(
         result, function->getTypeExpansionContext());
-    ty = function->mapTypeIntoContext(ty);
+    ty = function->mapTypeIntoEnvironment(ty);
     directResultTypes.push_back(ty.getASTType());
   }
   SILType resultTy;
@@ -1371,6 +1417,10 @@ void SILGenModule::emitNonCopyableTypeDeinitTable(NominalTypeDecl *nom) {
     return;
 
   SILDeclRef constant(dd, SILDeclRef::Kind::Deallocator);
+  // The deinit of a back-deployed type is serialized as a fallback.
+  if (dd->isBackDeployed() && dd->hasBody())
+    constant = constant.asBackDeploymentKind(
+        SILDeclRef::BackDeploymentKind::Fallback);
   SILFunction *f = getFunction(constant, NotForDefinition);
   auto serialized = SerializedKind_t::IsNotSerialized;
   bool nomIsPublic = nom->getEffectiveAccess() >= AccessLevel::Public;
@@ -1378,6 +1428,29 @@ void SILGenModule::emitNonCopyableTypeDeinitTable(NominalTypeDecl *nom) {
   if (nomIsPublic && !nom->isResilient())
     serialized = IsSerialized;
   SILMoveOnlyDeinit::create(f->getModule(), nom, serialized, f);
+}
+
+void SILGenModule::recordNonCopyableTypeWithEmittedMetadata(
+    NominalTypeDecl *nom) {
+  // Only in Embedded Swift, where the deinits reachable from a type's value
+  // witnesses have to be specialized before IRGen runs.
+  if (!getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return;
+
+  // A generic type's metadata is emitted per-specialization, so there is
+  // nothing to record for the generic declaration itself.
+  if (nom->isGenericContext())
+    return;
+
+  // Only `@export(interface)` types get their metadata emitted eagerly; the
+  // metadata of any other type is emitted lazily, and only if something
+  // actually needs it.
+  if (nom->getEffectiveCodeGenerationModel() != CodeGenerationModel::Interface)
+    return;
+
+  auto type = nom->getDeclaredInterfaceType()->getCanonicalType();
+  M.addNonCopyableTypeWithEmittedMetadata(
+      SILType::getPrimitiveObjectType(type));
 }
 
 namespace {
@@ -1419,7 +1492,14 @@ public:
     if (auto *nom = dyn_cast<NominalTypeDecl>(theType)) {
       if (!nom->canBeCopyable()) {
         SGM.emitNonCopyableTypeDeinitTable(nom);
+        SGM.recordNonCopyableTypeWithEmittedMetadata(nom);
       }
+      // Record its exported specializations, whose metadata this module owns
+      // in Embedded Swift.
+      SmallVector<CanType, 2> exported;
+      SpecializedAttr::getExportedTypeSpecializations(nom, exported);
+      for (auto type : exported)
+        SGM.M.addExportedTypeSpecialization(type);
     }
 
     // Build a default witness table if this is a protocol that needs one.
@@ -1429,7 +1509,10 @@ public:
         if (!SF || SF->Kind != SourceFileKind::Interface)
           SGM.emitDefaultWitnessTable(protocol);
       }
-      if (protocol->requiresSelfConformanceWitnessTable()) {
+
+      // Self-conformance witness tables are emitted lazily in Embedded Swift.
+      if (protocol->requiresSelfConformanceWitnessTable() &&
+          !SGM.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
         SGM.emitSelfConformanceWitnessTable(protocol);
       }
       return;
@@ -1460,6 +1543,9 @@ public:
   void visitAssociatedTypeDecl(AssociatedTypeDecl *d) {}
   void visitModuleDecl(ModuleDecl *md) {}
   void visitMissingMemberDecl(MissingMemberDecl *) {}
+  void visitHiddenTypeLayoutInfoDecl(HiddenTypeLayoutInfoDecl *) {
+    llvm_unreachable("hidden layout declarations do not produce SIL");
+  }
   void visitNominalTypeDecl(NominalTypeDecl *ntd) {
     SILGenType(SGM, ntd).emitType();
   }
@@ -1525,6 +1611,8 @@ public:
     auto initInfo = vd->getPropertyWrapperInitializerInfo();
     if (initInfo.hasInitFromWrappedValue() && !vd->isStatic()) {
       SGM.emitPropertyWrapperBackingInitializer(vd);
+      // Output this unconditionally, SIL optimizer will remove it if not needed
+      SGM.emitPropertyWrappedFieldInitAccessor(vd);
     }
 
     visitAbstractStorageDecl(vd);
@@ -1563,6 +1651,13 @@ public:
 
 void SILGenModule::visitNominalTypeDecl(NominalTypeDecl *ntd) {
   SILGenType(*this, ntd).emitType();
+}
+
+void SILGenModule::visitImportedNontrivialNoncopyableType(
+  NominalTypeDecl *nominal) {
+  emitNonCopyableTypeDeinitTable(nominal);
+  SILGenType(*this, nominal)
+      .visitDestructorDecl(nominal->getValueTypeDestructor());
 }
 
 /// SILGenExtension - an ASTVisitor for generating SIL from method declarations
@@ -1621,6 +1716,9 @@ public:
   void visitAssociatedTypeDecl(AssociatedTypeDecl *d) {}
   void visitModuleDecl(ModuleDecl *md) {}
   void visitMissingMemberDecl(MissingMemberDecl *) {}
+  void visitHiddenTypeLayoutInfoDecl(HiddenTypeLayoutInfoDecl *) {
+    llvm_unreachable("hidden layout declarations do not produce SIL");
+  }
   void visitNominalTypeDecl(NominalTypeDecl *ntd) {
     SILGenType(SGM, ntd).emitType();
   }
@@ -1700,6 +1798,7 @@ public:
       if (!hasDidSetOrWillSetDynamicReplacement) {
         emitTypeMemberGlobalVariable(SGM, vd);
         visitAccessors(vd);
+        SGM.tryEmitPropertyDescriptor(vd);
         return;
       }
     }
@@ -1742,4 +1841,65 @@ public:
 
 void SILGenModule::visitExtensionDecl(ExtensionDecl *ed) {
   SILGenExtension(*this).emitExtension(ed);
+
+  // For '@specialized(exported: true, ...)' on an extension of another
+  // module's type, record the specialized types, e.g. 'Box<Int>', which this
+  // module owns, and prepare the exported specialized bodies of its members.
+  // 1. The specialized types, if any.
+  auto *nominal = ed->getExtendedNominal();
+  SmallVector<CanType, 2> types;
+  SpecializedAttr::getExportedTypeSpecializations(ed, types);
+  if (types.empty())
+    return;
+  // 2. Record that this module owns them, only in Embedded Swift.
+  if (getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    for (auto type : types)
+      M.addExportedTypeSpecialization(type);
+  // 3. The members of the type, declared in its module.
+  SmallVector<Decl *, 16> members(nominal->getMembers().begin(),
+                                  nominal->getMembers().end());
+  for (auto *extension : nominal->getExtensions())
+    if (extension->getModuleContext() == nominal->getModuleContext())
+      llvm::append_range(members, extension->getMembers());
+  // 4. Prepare an entry point for these types, skipping those whose bodies
+  // aren't available (as clients do, see SILFunctionBuilder).
+  auto prepare = [&](SILDeclRef constant) {
+    auto *member = constant.getAbstractFunctionDecl();
+    // Not one that is concrete already, e.g. in 'extension Box where T == Int':
+    // the type's module defines its only body.
+    auto memberSig = member->getGenericSignature();
+    if (!memberSig || llvm::all_of(memberSig.getGenericParams(), [&](auto param) {
+          return memberSig->isConcreteType(param);
+        }))
+      return;
+    SmallVector<SpecializedAttr::TypeLevelSpecialization, 2> sigs;
+    SpecializedAttr::getTypeLevelSpecializations(member, sigs);
+    for (auto [sig, exported, module] : sigs)
+      // Only those of this extension's types, e.g. not of another module's.
+      if (exported && module == ed->getModuleContext() &&
+          llvm::is_contained(types, sig.getReducedType(
+                                        nominal->getDeclaredInterfaceType())))
+        (void)prepareExportedSpecialization(constant, sig);
+  };
+  // 5. Each member's entry points.
+  for (auto *member : members) {
+    if (auto *storage = dyn_cast<AbstractStorageDecl>(member)) {
+      // Accessors of properties and subscripts.
+      for (auto *accessor : storage->getAllAccessors())
+        prepare(SILDeclRef(accessor));
+    } else if (auto *ctor = dyn_cast<ConstructorDecl>(member)) {
+      // Every initializer, + designated class init.
+      prepare(SILDeclRef(ctor, SILDeclRef::Kind::Allocator));
+      if (isa<ClassDecl>(nominal) && ctor->isDesignatedInit())
+        prepare(SILDeclRef(ctor, SILDeclRef::Kind::Initializer));
+    } else if (auto *dtor = dyn_cast<DestructorDecl>(member)) {
+      // Deinit, + class destroyer.
+      prepare(SILDeclRef(dtor, SILDeclRef::Kind::Deallocator));
+      if (isa<ClassDecl>(nominal))
+        prepare(SILDeclRef(dtor, SILDeclRef::Kind::Destroyer));
+    } else if (isa<FuncDecl>(member)) {
+      // Functions.
+      prepare(SILDeclRef(cast<FuncDecl>(member)));
+    }
+  }
 }

@@ -19,16 +19,24 @@
 public protocol CxxSet<Element>: ExpressibleByArrayLiteral {
   associatedtype Element
   associatedtype Size: BinaryInteger
+  associatedtype RawIterator: UnsafeCxxInputIterator
+    where RawIterator.Pointee == Element
+  associatedtype RawMutableIterator: UnsafeCxxInputIterator
+    where RawMutableIterator.Pointee == Element
 
   // std::pair<iterator, bool> for std::set and std::unordered_set
   // iterator for std::multiset
-  associatedtype InsertionResult 
+  associatedtype InsertionResult
 
   init()
 
+  @unsafe(always)
+  func end() -> RawIterator
+  @unsafe(always)
+  func find(_ value: Element) -> RawIterator
+
   @discardableResult
   mutating func __insertUnsafe(_ element: Element) -> InsertionResult
-
   func count(_ element: Element) -> Size
 }
 
@@ -56,7 +64,7 @@ extension CxxSet {
   /// in the set.
   @inlinable
   public func contains(_ element: Element) -> Bool {
-    return count(element) > 0
+    return unsafe self.find(element) != self.end()
   }
 }
 
@@ -65,23 +73,11 @@ extension CxxSet {
 /// C++ standard library types such as `std::set` and `std::unordered_set`
 /// conform to this protocol.
 public protocol CxxUniqueSet<Element>: CxxSet {
-  override associatedtype Element
-  override associatedtype Size: BinaryInteger
-  associatedtype RawIterator: UnsafeCxxInputIterator
-    where RawIterator.Pointee == Element
-  associatedtype RawMutableIterator: UnsafeCxxInputIterator
-    where RawMutableIterator.Pointee == Element
   override associatedtype InsertionResult
     where InsertionResult: CxxPair<RawMutableIterator, Bool>
 
   @discardableResult
-  mutating func __findUnsafe(_ value: Element) -> RawIterator
-
-  @discardableResult
   mutating func __eraseUnsafe(_ iter: RawIterator) -> RawMutableIterator
-
-  @discardableResult
-  mutating func __endUnsafe() -> RawIterator
 }
 
 extension CxxUniqueSet {
@@ -112,12 +108,29 @@ extension CxxUniqueSet {
   @discardableResult
   @inlinable
   public mutating func remove(_ member: Element) -> Element? {
-    let iter = self.__findUnsafe(member)
-    guard iter != self.__endUnsafe() else {
+    let iter = unsafe self.find(member)
+    guard unsafe iter != self.end() else {
       return nil
     }
     let value = iter.pointee
     self.__eraseUnsafe(iter)
     return value
+  }
+}
+
+extension CxxSet {
+  @available(*, deprecated, renamed: "end()")
+  @unsafe
+  @_disfavoredOverload
+  @inlinable
+  public func __endUnsafe() -> RawIterator {
+    unsafe end()
+  }
+
+  @available(*, deprecated, renamed: "find(_:)")
+  @unsafe
+  @inlinable
+  public func __findUnsafe(_ value: Element) -> RawIterator {
+    unsafe find(value)
   }
 }

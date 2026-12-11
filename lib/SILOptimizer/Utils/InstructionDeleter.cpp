@@ -11,7 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/SILOptimizer/Utils/InstructionDeleter.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/Test.h"
 #include "swift/SILOptimizer/Utils/ConstExpr.h"
@@ -50,7 +49,8 @@ static bool hasOnlyIncidentalUses(SILInstruction *inst,
 ///
 /// TODO: Handle partial_apply [stack] which has a dealloc_stack user.
 static bool isScopeAffectingInstructionDead(SILInstruction *inst,
-                                            bool fixLifetime) {
+                                            bool fixLifetime,
+                                            bool assumeFixedLifetimes) {
   SILFunction *fun = inst->getFunction();
   assert(fun && "Instruction has no function.");
   // Only support ownership SIL for scoped instructions.
@@ -84,7 +84,7 @@ static bool isScopeAffectingInstructionDead(SILInstruction *inst,
     }
 
     // If result was lexical, lifetime shortening maybe observed, return.
-    if (result->isLexical()) {
+    if (result->isLexical() || assumeFixedLifetimes) {
       auto resultTy = result->getType().getAs<SILFunctionType>();
       // Allow deleted dead lexical values when they are trivial no escape types.
       if (!resultTy || !resultTy->isTrivialNoEscape()) {
@@ -186,10 +186,9 @@ static bool isScopeAffectingInstructionDead(SILInstruction *inst,
 bool InstructionDeleter::trackIfDead(SILInstruction *inst) {
   bool fixLifetime = inst->getFunction()->hasOwnership();
   if (isInstructionTriviallyDead(inst)
-      || isScopeAffectingInstructionDead(inst, fixLifetime)) {
-    assert(!isIncidentalUse(inst) &&
-           (!isa<DestroyValueInst>(inst) ||
-            canTriviallyDeleteOSSAEndScopeInst(inst)) &&
+      || isScopeAffectingInstructionDead(inst, fixLifetime, assumeFixedLifetimes)) {
+    assert(!isIncidentalUse(inst)
+           || canTriviallyDeleteOSSAEndScopeInst(inst) &&
            "Incidental uses cannot be removed in isolation. "
            "They would be removed iff the operand is dead");
     getCallbacks().notifyWillBeDeleted(inst);
@@ -232,13 +231,31 @@ void InstructionDeleter::deleteWithUses(SILInstruction *inst, bool fixLifetimes,
   // Cannot fix operand lifetimes in non-ownership SIL.
   assert(!fixLifetimes || inst->getFunction()->hasOwnership());
 
+  // First, salvage debug info...
+  SmallVector<SILInstruction *, 4> toSalvage;
+  toSalvage.push_back(inst);
+  for (unsigned idx = 0; idx < toSalvage.size(); ++idx) {
+    for (SILValue result : toSalvage[idx]->getResults()) {
+      for (Operand *use : result->getUses()) {
+        SILInstruction *user = use->getUser();
+        toSalvage.push_back(user);
+      }
+    }
+  }
+  for (auto inst : llvm::reverse(toSalvage)) {
+    swift::salvageDebugInfo(inst);
+  }
+
+  // ... then collect the instructions to delete.
+  // We need to do that separately, because `salvageDebugInfo` can insert new
+  // `debug_value` uses, which need to be deleted as well.
+
   // Recursively visit all uses while growing toDeleteInsts in def-use order and
   // dropping dead operands.
   SmallVector<SILInstruction *, 4> toDeleteInsts;
   SmallVector<Operand *, 4> toDropUses;
 
   toDeleteInsts.push_back(inst);
-  swift::salvageDebugInfo(inst);
   for (unsigned idx = 0; idx < toDeleteInsts.size(); ++idx) {
     for (SILValue result : toDeleteInsts[idx]->getResults()) {
       // Temporary use vector to avoid iterator invalidation.
@@ -251,7 +268,6 @@ void InstructionDeleter::deleteWithUses(SILInstruction *inst, bool fixLifetimes,
 
         toDeleteInsts.push_back(user);
         toDropUses.push_back(use);
-        swift::salvageDebugInfo(user);
       }
     }
   }
@@ -334,7 +350,7 @@ bool InstructionDeleter::deleteIfDead(SILInstruction *inst) {
 
 bool InstructionDeleter::deleteIfDead(SILInstruction *inst, bool fixLifetime) {
   if (isInstructionTriviallyDead(inst)
-      || isScopeAffectingInstructionDead(inst, fixLifetime)) {
+      || isScopeAffectingInstructionDead(inst, fixLifetime, assumeFixedLifetimes)) {
     getCallbacks().notifyWillBeDeleted(inst);
     deleteWithUses(inst, fixLifetime);
     return true;
@@ -350,10 +366,24 @@ namespace swift::test {
 static FunctionTest DeleterDeleteIfDeadTest(
     "deleter_delete_if_dead", [](auto &function, auto &arguments, auto &test) {
       auto *inst = arguments.takeInstruction();
-      InstructionDeleter deleter;
+      InstructionDeleter deleter(/*assumeFixedLifetimes=*/ false);
       llvm::outs() << "Deleting-if-dead " << *inst;
       auto deleted = deleter.deleteIfDead(inst);
       llvm::outs() << "deleteIfDead returned " << deleted << "\n";
+      function.print(llvm::outs());
+    });
+
+// Arguments:
+// - instruction: the instruction to delete
+// Dumps:
+// - the function
+static FunctionTest DeleterTrackIfDeadTest(
+    "deleter_track_if_dead", [](auto &function, auto &arguments, auto &test) {
+      auto *inst = arguments.takeInstruction();
+      InstructionDeleter deleter;
+      llvm::outs() << "Tracking " << *inst;
+      deleter.trackIfDead(inst);
+      deleter.cleanupDeadInstructions();
       function.print(llvm::outs());
     });
 } // namespace swift::test
@@ -400,8 +430,9 @@ void InstructionDeleter::recursivelyForceDeleteUsersAndFixLifetimes(
 }
 
 void swift::eliminateDeadInstruction(SILInstruction *inst,
-                                     InstModCallbacks callbacks) {
-  InstructionDeleter deleter(std::move(callbacks));
+                                     InstModCallbacks callbacks,
+                                     bool assumeFixedLifetimes) {
+  InstructionDeleter deleter(std::move(callbacks), assumeFixedLifetimes);
   deleter.trackIfDead(inst);
   deleter.cleanupDeadInstructions();
 }
@@ -409,18 +440,24 @@ void swift::eliminateDeadInstruction(SILInstruction *inst,
 void swift::recursivelyDeleteTriviallyDeadInstructions(
     ArrayRef<SILInstruction *> ia, bool force, InstModCallbacks callbacks) {
   // Delete these instruction and others that become dead after it's deleted.
-  llvm::SmallPtrSet<SILInstruction *, 8> deadInsts;
-  for (auto *inst : ia) {
+  llvm::SmallSetVector<SILInstruction *, 8> deadInsts;
+  // Salvage debug info needs deletion to be in reverse order.
+  for (auto *inst : llvm::reverse(ia)) {
     // If the instruction is not dead and force is false, do nothing.
     if (force || isInstructionTriviallyDead(inst))
       deadInsts.insert(inst);
   }
-  llvm::SmallPtrSet<SILInstruction *, 8> nextInsts;
+  llvm::SmallSetVector<SILInstruction *, 8> nextInsts;
   while (!deadInsts.empty()) {
     for (auto inst : deadInsts) {
+      // Salvaging debug info may delete and rewrite queued instructions.
+      if (inst->isDeleted())
+        continue;
+
       // Call the callback before we mutate the to be deleted instruction in any
-      // way.
+      // way, and salvage debug info while it's meaningful.
       callbacks.notifyWillBeDeleted(inst);
+      salvageDebugInfo(inst);
 
       // Check if any of the operands will become dead as well.
       MutableArrayRef<Operand> operands = inst->getAllOperands();
@@ -448,6 +485,8 @@ void swift::recursivelyDeleteTriviallyDeadInstructions(
     }
 
     for (auto inst : deadInsts) {
+      if (inst->isDeleted())
+        continue;
       // This will remove this instruction and all its uses.
       eraseFromParentWithDebugInsts(inst, callbacks);
     }

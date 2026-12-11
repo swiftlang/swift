@@ -26,7 +26,7 @@ namespace Mangle {
 /// A mangler for generated differentiation functions.
 class DifferentiationMangler : public ASTMangler {
 public:
-  DifferentiationMangler(const ASTContext &Ctx) : ASTMangler(Ctx) {}
+  DifferentiationMangler(ASTContext &Ctx) : ASTMangler(Ctx) {}
   /// Returns the mangled name for a differentiation function of the given kind.
   std::string mangleAutoDiffFunction(StringRef originalName,
                                      Demangle::AutoDiffFunctionKind kind,
@@ -44,13 +44,11 @@ public:
   std::string mangleDerivativeFunctionSubsetParametersThunk(
       StringRef originalName, CanType toType,
       AutoDiffDerivativeFunctionKind linearMapKind,
-      IndexSubset *fromParamIndices, IndexSubset *fromResultIndices,
-      IndexSubset *toParamIndices);
+      const AutoDiffConfig &fromContig, const AutoDiffConfig &toConfig);
   /// Returns the mangled name for a linear map subset parameters thunk.
   std::string mangleLinearMapSubsetParametersThunk(
       CanType fromType, AutoDiffLinearMapKind linearMapKind,
-      IndexSubset *fromParamIndices, IndexSubset *fromResultIndices,
-      IndexSubset *toParamIndices);
+      const AutoDiffConfig &fromContig, const AutoDiffConfig &toConfig);
 };
 
 } // end namespace Mangle

@@ -19,7 +19,10 @@
 #include "swift/AST/Attr.h"
 #include "swift/AST/AttrKind.h"
 #include "swift/AST/ClangModuleLoader.h"
+#include "swift/AST/Decl.h"
 #include "clang/AST/Attr.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/Basic/DiagnosticOptions.h"
 #include "clang/Basic/Specifiers.h"
 #include "llvm/Support/VirtualFileSystem.h"
 
@@ -47,6 +50,7 @@ namespace clang {
   class DiagnosticConsumer;
   class EnumConstantDecl;
   class EnumDecl;
+  class GlobalDecl;
   class MacroInfo;
   class Module;
   class ModuleMacro;
@@ -61,19 +65,18 @@ namespace clang {
   namespace driver {
     class Driver;
   }
-namespace tooling {
 namespace dependencies {
   struct ModuleDeps;
   struct TranslationUnitDeps;
   enum class ModuleOutputKind;
   using ModuleDepsGraph = std::vector<ModuleDeps>;
 }
-}
-}
+} // namespace clang
 
 namespace swift {
 enum class ResultConvention : uint8_t;
 class ASTContext;
+class CASOptions;
 class CompilerInvocation;
 class ClangImporterOptions;
 class ClangInheritanceInfo;
@@ -82,8 +85,10 @@ class ClangNode;
 class ConcreteDeclRef;
 class Decl;
 class DeclContext;
+class DiagnosticEngine;
 class EffectiveClangContext;
 class EnumDecl;
+class Evaluator;
 class FuncDecl;
 class ImportDecl;
 class IRGenOptions;
@@ -96,6 +101,7 @@ class StructDecl;
 class SwiftLookupTable;
 class TypeDecl;
 class ValueDecl;
+class ConstructorDecl;
 class VisibleDeclConsumer;
 using ModuleDependencyIDSetVector =
     llvm::SetVector<ModuleDependencyID, std::vector<ModuleDependencyID>,
@@ -145,6 +151,61 @@ typedef llvm::PointerUnion<const clang::Decl *, const clang::MacroInfo *,
                            const clang::Type *, const clang::Token *>
     ImportDiagnosticTarget;
 
+/// Addition file mapping information for ClangImporter.
+struct ClangInvocationFileMapping {
+  /// Mapping from a file name to an existing file path.
+  SmallVector<std::pair<std::string, std::string>, 2> redirectedFiles;
+
+  /// MemoryBuffer for files to be overriden.
+  SmallVector<std::unique_ptr<llvm::MemoryBuffer>, 2> overridenFiles;
+
+  bool requiresBuiltinHeadersInSystemModules = false;
+};
+
+/// An owning, copyable snapshot of everything
+/// \c ClangImporter::computeClangImporterFileSystem needs from an \c ASTContext
+/// and its \c ClangInvocationFileMapping.
+///
+/// This exists so that clients which must build the ClangImporter file system
+/// more than once can do so without holding on to the \c ASTContext (and
+/// therefore the whole \c CompilerInstance) they derived it from. The Clang
+/// dependency scanner is the motivating case: it needs a *separate* file system
+/// instance per scanning worker, because it calls
+/// \c setCurrentWorkingDirectory on whatever file system it is handed, and
+/// several workers do so concurrently.
+struct ClangImporterVFSRecipe {
+  /// One in-memory file overlaid on top of the base file system.
+  struct OverridenFile {
+    std::string path;
+    /// The file's contents, which this recipe does not own.
+    ///
+    /// \c InMemoryFileSystem::addFileNoOwn does not copy contents either, so
+    /// this storage must outlive not just the recipe but every file system
+    /// built from it. It is owned by the \c allocateString callback given to
+    /// \c ClangImporter::computeClangImporterVFSRecipe, or -- if no callback was
+    /// given -- by the originating \c ClangInvocationFileMapping.
+    llvm::MemoryBufferRef contents;
+  };
+
+  /// Whether the base file system is immutable and must be used unmodified.
+  bool hasImmutableFileSystem = false;
+
+  /// Whether to dump the mapping to \c llvm::errs().
+  bool dumpClangDiagnostics = false;
+
+  /// Clang's '-working-directory', if one was specified.
+  std::optional<std::string> workingDirectory;
+
+  /// Redirected file mappings. These are applied to Clang via '-ivfsoverlay'
+  /// rather than by the computed file system; they are recorded here only
+  /// because their presence affects whether a file system is built at all, and
+  /// for diagnostic dumping.
+  SmallVector<std::pair<std::string, std::string>, 2> redirectedFiles;
+
+  /// Files to overlay on top of the base file system.
+  SmallVector<OverridenFile, 2> overridenFiles;
+};
+
 /// Class that imports Clang modules into Swift, mapping directly
 /// from Clang ASTs over to Swift ASTs.
 class ClangImporter final : public ClangModuleLoader {
@@ -163,11 +224,9 @@ public:
 private:
   Implementation &Impl;
 
-  bool requiresBuiltinHeadersInSystemModules = false;
+  ClangInvocationFileMapping clangFileMapping;
 
-  ClangImporter(ASTContext &ctx,
-                DependencyTracker *tracker,
-                DWARFImporterDelegate *dwarfImporterDelegate);
+  ClangImporter(ASTContext &ctx, DependencyTracker *tracker);
 
   /// Creates a clone of Clang importer's compiler instance that has been
   /// configured for operations on precompiled outputs (either emitting a
@@ -190,42 +249,74 @@ public:
   /// \param swiftPCHHash A hash of Swift's various options in a compiler
   /// invocation, used to create a unique Bridging PCH if requested.
   ///
-  /// \param tracker The object tracking files this compilation depends on.
+  /// \param casidForPCH The CASID for the PCH buffer, used to create CASID
+  /// reference to PCH in debug info.
   ///
-  /// \param dwarfImporterDelegate A helper object that can synthesize
-  /// Clang Decls from debug info. Used by LLDB.
+  /// \param tracker The object tracking files this compilation depends on.
   ///
   /// \returns a new Clang module importer, or null (with a diagnostic) if
   /// an error occurred.
   static std::unique_ptr<ClangImporter>
-  create(ASTContext &ctx,
-         std::string swiftPCHHash = "", DependencyTracker *tracker = nullptr,
-         DWARFImporterDelegate *dwarfImporterDelegate = nullptr,
-         bool ignoreFileMapping = false);
+  create(ASTContext &ctx, const IRGenOptions *IRGenOpts = nullptr,
+         StringRef swiftPCHHash = "", std::string casidForPCH = "",
+         DependencyTracker *tracker = nullptr, bool ignoreFileMapping = false,
+         bool needCodeGenTargetOpts = true,
+         std::shared_ptr<llvm::cas::ObjectStore> CAS = nullptr,
+         std::shared_ptr<llvm::cas::ActionCache> Cache = nullptr);
+
+  static std::string getClangSystemOverlayFile(const SearchPathOptions &Opts);
+
+  /// Compute the file system used by the ClangImporter from
+  /// ClangInvocationFileMapping.
+  static llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
+  computeClangImporterFileSystem(
+      const ASTContext &ctx, const ClangInvocationFileMapping &fileMapping,
+      llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> baseFS,
+      bool suppressDiagnostics = false,
+      llvm::function_ref<StringRef(StringRef)> allocateString = nullptr);
+
+  /// Snapshot the information needed to build the ClangImporter file system, so
+  /// that it can be built repeatedly and independently of \p ctx.
+  ///
+  /// \param allocateString If provided, the overriden files' contents are copied
+  /// into storage owned by the callback, and the returned recipe may outlive
+  /// \p ctx and \p fileMapping. Otherwise the recipe points into
+  /// \p fileMapping 's buffers and must not outlive them.
+  static ClangImporterVFSRecipe computeClangImporterVFSRecipe(
+      const ASTContext &ctx, const ClangInvocationFileMapping &fileMapping,
+      llvm::function_ref<StringRef(StringRef)> allocateString = nullptr);
+
+  /// Compute the file system used by the ClangImporter from a recipe.
+  ///
+  /// Each call layers fresh file systems on top of \p baseFS, so callers that
+  /// need independently mutable file systems (notably one per Clang dependency
+  /// scanning worker) get them by passing a freshly created \p baseFS.
+  static llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
+  computeClangImporterFileSystem(
+      const ClangImporterVFSRecipe &recipe,
+      llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> baseFS);
+
+  /// Install a helper object that can synthesize Clang Decls from debug
+  /// info. Used by LLDB.
+  void setDWARFImporterDelegate(DWARFImporterDelegate *dwarfImporterDelegate);
 
   std::vector<std::string>
   getClangDriverArguments(ASTContext &ctx, bool ignoreClangTarget = false);
 
-  std::optional<std::vector<std::string>>
-  getClangCC1Arguments(ASTContext &ctx,
-                       llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS,
-                       bool ignoreClangTarget = false);
-
   std::vector<std::string>
   getClangDepScanningInvocationArguments(ASTContext &ctx);
 
-  static std::unique_ptr<clang::CompilerInvocation>
-  createClangInvocation(ClangImporter *importer,
-                        const ClangImporterOptions &importerOpts,
-                        llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS,
-                        const std::vector<std::string> &CC1Args);
+  std::unique_ptr<clang::CompilerInvocation> createClangInvocation(
+      ASTContext &ctx, llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs,
+      bool forCodeGen = false);
 
   /// Creates a Clang Driver based on the Swift compiler options.
   ///
   /// \return a pair of the Clang Driver and the diagnostic engine, which needs
   /// to be alive during the use of the Driver.
-  static std::pair<clang::driver::Driver,
-                   llvm::IntrusiveRefCntPtr<clang::DiagnosticsEngine>>
+  static std::tuple<clang::driver::Driver,
+                    llvm::IntrusiveRefCntPtr<clang::DiagnosticsEngine>,
+                    std::unique_ptr<clang::DiagnosticOptions>>
   createClangDriver(
       const LangOptions &LangOpts,
       const ClangImporterOptions &ClangImporterOpts,
@@ -242,9 +333,6 @@ public:
   ClangImporter &operator=(ClangImporter &&) = delete;
 
   ~ClangImporter();
-
-  /// Only to be used by lldb-moduleimport-test.
-  void setDWARFImporterDelegate(DWARFImporterDelegate &delegate);
 
   /// Create a new clang::DependencyCollector customized to
   /// ClangImporter's specific uses.
@@ -269,7 +357,8 @@ public:
   /// parsed and populated.
   virtual bool canImportModule(ImportPath::Module named, SourceLoc loc,
                                ModuleVersionInfo *versionInfo,
-                               bool isTestableImport = false) override;
+                               bool isTestableImport,
+                               bool isSourceCanImport) override;
 
   /// Import a module with the given module path.
   ///
@@ -331,9 +420,14 @@ public:
   instantiateCXXClassTemplate(clang::ClassTemplateDecl *decl,
                       ArrayRef<clang::TemplateArgument> arguments) override;
 
-  ConcreteDeclRef getCXXFunctionTemplateSpecialization(
-          SubstitutionMap subst, ValueDecl *decl) override;
+  ConcreteDeclRef getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
+                                                       ValueDecl *decl,
+                                                       SourceLoc loc) override;
 
+  /// Returns the operator that was synthesized from \p decl , or \c nullptr if
+  /// there is none. \p decl is not an operator itself; it is the regular
+  /// function that a C++ operator was imported as, whose name starts with
+  /// `__operator`.
   FuncDecl *getCXXSynthesizedOperatorFunc(FuncDecl *decl);
 
   /// Just like Decl::getClangNode() except we look through to the 'Code'
@@ -350,6 +444,11 @@ public:
   /// accepting ValueDecls only.
   void lookupBridgingHeaderDecls(llvm::function_ref<bool(ClangNode)> filter,
                                 llvm::function_ref<void(Decl*)> receiver) const;
+
+  /// Write a coarse grain AST to \p OS in JSON format with the information
+  /// needed for @implementation conversion of the target Objective-C
+  /// implementation file.
+  void printPolyglotAST(StringRef Filename, raw_ostream &OS);
 
   /// Look for declarations from a particular header. The header may be part of
   /// a clang module or included from the bridging header.
@@ -462,6 +561,10 @@ public:
   /// content. Delegates to clang for everything except construction of the
   /// replica.
   ///
+  /// \param cached If true, the emitted PCH is also published in the in-memory
+  /// module cache shared with the ClangImporter's CompilerInstance. This is
+  /// required whenever that instance is going to import the PCH afterwards.
+  ///
   /// \sa clang::GeneratePCHAction
   bool emitBridgingPCH(StringRef headerPath, StringRef outputPCHPath,
                        bool cached);
@@ -488,30 +591,24 @@ public:
   bool dumpPrecompiledModule(StringRef modulePath, StringRef outputPath);
 
   bool runPreprocessor(StringRef inputPath, StringRef outputPath);
-  const clang::Module *getClangOwningModule(ClangNode Node) const;
+
+  /// Returns the module \p Node comes from, or \c nullptr if \p Node does not
+  /// have a valid owning module.
+  ///
+  /// Note that \p Node cannot itself be a clang::Module.
+  const clang::Module *getClangOwningModule(ClangNode Node) const override;
+
   bool hasTypedef(const clang::Decl *typeDecl) const;
 
   void verifyAllModules() override;
 
-  using RemapPathCallback = llvm::function_ref<std::string(StringRef)>;
-  using LookupModuleOutputCallback =
-      llvm::function_ref<std::string(const clang::tooling::dependencies::ModuleDeps &,
-                                     clang::tooling::dependencies::ModuleOutputKind)>;
-
-  static llvm::SmallVector<std::pair<ModuleDependencyID, ModuleDependencyInfo>, 1>
-  bridgeClangModuleDependencies(
-      const ASTContext &ctx,
-      clang::tooling::dependencies::DependencyScanningTool &clangScanningTool,
-      clang::tooling::dependencies::ModuleDepsGraph &clangDependencies,
-      LookupModuleOutputCallback LookupModuleOutput,
-      RemapPathCallback remapPath = nullptr);
-
   static void getBridgingHeaderOptions(
       const ASTContext &ctx,
-      const clang::tooling::dependencies::TranslationUnitDeps &deps,
+      const clang::dependencies::TranslationUnitDeps &deps,
       std::vector<std::string> &swiftArgs);
 
   clang::TargetInfo &getModuleAvailabilityTarget() const override;
+  CArrayProjection getVisibleCArrayProjection() const override;
   clang::ASTContext &getClangASTContext() const override;
   clang::Preprocessor &getClangPreprocessor() const override;
   clang::Sema &getClangSema() const override;
@@ -539,7 +636,12 @@ public:
   clang::TargetInfo &getTargetInfo() const;
   clang::CodeGenOptions &getCodeGenOpts() const;
 
-  std::string getClangModuleHash() const;
+  std::string computeClangContextHash() const;
+
+  /// Get clang file mapping.
+  const ClangInvocationFileMapping &getClangFileMapping() const {
+    return clangFileMapping;
+  }
 
   /// Get clang import creation cc1 args for swift explicit module build.
   std::vector<std::string> getSwiftExplicitModuleDirectCC1Args() const;
@@ -566,8 +668,58 @@ public:
   /// Writes the mangled name of \p clangDecl to \p os.
   void getMangledName(raw_ostream &os, const clang::NamedDecl *clangDecl) const;
 
+  void getMangledBaseObjectConstructorName(
+      raw_ostream &os, const clang::CXXConstructorDecl *ctor) const;
+
+  clang::GlobalDecl
+  getBaseObjectConstructor(const clang::CXXConstructorDecl *ctor) const;
+
   // Print statistics from the Clang AST reader.
   void printStatistics() const override;
+
+  /// Per-module memory information for a single loaded Clang module.
+  struct ClangModuleMemoryInfo {
+    std::string moduleName;
+    /// In-memory size of the serialized module (.pcm) buffer. This is the
+    /// serialized bitstream, not the deserialized AST.
+    uint64_t inMemoryBufferBytes = 0;
+    /// Whether the buffer is mmap-backed (file-backed/demand-paged) rather than
+    /// malloc-backed (resident heap).
+    bool bufferIsMMapped = false;
+    /// Total entities serialized in the module on disk (upper bound).
+    uint64_t onDiskDecls = 0;
+    uint64_t onDiskTypes = 0;
+    uint64_t onDiskIdentifiers = 0;
+    uint64_t onDiskMacros = 0;
+    /// Decls actually deserialized (materialized) into the shared ASTContext.
+    /// Only populated when a stats reporter is active (see DeclRead listener).
+    uint64_t materializedDecls = 0;
+  };
+
+  /// Aggregate Clang memory statistics plus a per-module breakdown. All imported
+  /// modules share a single ASTContext, so the deserialized-AST byte figure is
+  /// aggregate; per-module data is buffer bytes + entity counts.
+  struct ClangMemoryStats {
+    /// Bytes held by the shared Clang ASTContext (bump allocator + side tables).
+    uint64_t astContextBytes = 0;
+    /// In-memory bytes of mmap-backed loaded-module buffers (informational).
+    uint64_t moduleBufferMMapBytes = 0;
+    /// In-memory bytes of malloc-backed loaded-module buffers (resident heap).
+    uint64_t moduleBufferMallocBytes = 0;
+    uint64_t numLoadedModules = 0;
+    uint64_t numMaterializedDecls = 0;
+    std::vector<ClangModuleMemoryInfo> perModule;
+  };
+
+  /// Collect Clang memory statistics for the importer's main instance.
+  ClangMemoryStats getClangMemoryStats() const;
+
+  /// Enable per-module materialized-decl tracking by the deserialization
+  /// listener. Should be called soon after importer creation; decls deserialized
+  /// before this call (e.g. while setting up a bridging header) are not counted,
+  /// but module-import deserialization (the bulk) is. Off by default to avoid
+  /// per-decl overhead in builds that don't request memory statistics.
+  void enableMemoryStatistics();
 
   /// Dump Swift lookup tables.
   void dumpSwiftLookupTables() const override;
@@ -578,9 +730,6 @@ public:
       ImportPath::Module path,
       std::vector<std::string> &names) const;
 
-  /// Given a Clang module, decide whether this module is imported already.
-  static bool isModuleImported(const clang::Module *M);
-
   DeclName importName(
       const clang::NamedDecl *D,
       clang::DeclarationName givenName = clang::DeclarationName()) override;
@@ -589,9 +738,7 @@ public:
   importFunctionReturnType(const clang::FunctionDecl *clangDecl,
                            DeclContext *dc) override;
 
-  Type importVarDeclType(const clang::VarDecl *clangDecl,
-                         VarDecl *swiftDecl,
-                         DeclContext *dc) override;
+  Type importVarDeclType(VarDecl *VD) override;
 
   std::optional<std::string>
   getOrCreatePCH(const ClangImporterOptions &ImporterOptions,
@@ -600,7 +747,7 @@ public:
   /// \param isExplicit true if the PCH filename was passed directly
   /// with -import-objc-header option.
   getPCHFilename(const ClangImporterOptions &ImporterOptions,
-                 StringRef SwiftPCHHash, bool &isExplicit);
+                 StringRef SwiftPCHHash, bool &isExplicit) const;
 
   const clang::Type *parseClangFunctionType(StringRef type,
                                             SourceLoc loc) const override;
@@ -614,23 +761,53 @@ public:
   resolveStableSerializationPath(
                             const StableSerializationPath &path) const override;
 
-  bool isSerializable(const clang::Type *type,
-                      bool checkCanonical) const override;
+  SerializableInfo isSerializable(const clang::Type *type,
+                                  bool checkCanonical) const override;
 
   clang::FunctionDecl *
   instantiateCXXFunctionTemplate(ASTContext &ctx,
                                  clang::FunctionTemplateDecl *func,
-                                 SubstitutionMap subst) override;
+                                 SubstitutionMap subst, SourceLoc loc) override;
 
   bool isSynthesizedAndVisibleFromAllModules(const clang::Decl *decl);
 
   bool isCXXMethodMutating(const clang::CXXMethodDecl *method) override;
 
+  bool isCxxMoveOnlyType(const clang::CXXRecordDecl *decl) override;
+
   bool isUnsafeCXXMethod(const FuncDecl *func) override;
+
+  void diagnoseCxxUnsafetyReason(const ValueDecl *decl, Type type,
+                                 SourceLoc useLoc) override;
 
   FuncDecl *getDefaultArgGenerator(const clang::ParmVarDecl *param) override;
 
-  bool isAnnotatedWith(const clang::CXXMethodDecl *method, StringRef attr);
+  ConstructorDecl *
+  getRefCountedPtrBridgingCtor(NominalTypeDecl *smartPtr) override;
+
+  bool needsClosureConstructor(
+      const clang::CXXRecordDecl *recordDecl) const override;
+
+  bool isSwiftFunctionWrapper(const clang::RecordDecl *decl) const override;
+
+  /// For a safe-interop `@c @implementation` Swift function \p safeSwiftDecl,
+  /// synthesize and attach an `@_AddSafeFFImplPeer` peer macro invocation that
+  /// will expand to a C-callable bridge exposing \p introducedPeerName.
+  ///
+  /// The caller must have already established that the corresponding clang decl
+  /// carries bounds/lifetime info to invert (a `_SwiftifyImport` peer exists).
+  void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
+                                 DeclName introducedPeerName) override;
+
+  bool isDeconstructedSwiftClosure(const clang::Type *type) const override;
+
+  const clang::FunctionType *extractCXXFunctionType(
+      const clang::CXXRecordDecl *functionalTypeDecl) const override;
+
+  FuncDecl *getAvailabilityDomainPredicate(const clang::VarDecl *var) override;
+
+  static bool isAnnotatedWith(const clang::CXXMethodDecl *method,
+                              StringRef attr);
 
   /// Find the lookup table that corresponds to the given Clang module.
   ///
@@ -645,10 +822,41 @@ public:
   /// Imports a clang decl directly, rather than looking up it's name.
   Decl *importDeclDirectly(const clang::NamedDecl *decl) override;
 
+  void registerSynthesizedClangDecl(clang::FunctionDecl *synthesizedDecl,
+                                    const clang::Decl *anchorDecl) override;
+
+  /// Returns a decl that was imported earlier or null if it was not found in
+  /// the cache.
+  virtual Decl *lookupImportedDecl(const clang::NamedDecl *decl) override;
+
   ValueDecl *importBaseMemberDecl(ValueDecl *decl, DeclContext *newContext,
                                   ClangInheritanceInfo inheritance) override;
 
-  bool isClonedMemberDecl(ValueDecl *decl) override;
+  ValueDecl *getOriginalForClonedMember(const ValueDecl *decl) override;
+
+  FuncDecl *getOriginalForVirtualThunk(const FuncDecl *decl) override;
+  const clang::CXXConstructorDecl *
+  getOriginalForeignReferenceConstructor(const ConstructorDecl *ctor) override;
+  ValueDecl *getOverriddenSuperclassMember(const ValueDecl *decl) override;
+  ValueDecl *getForwardingSource(const ValueDecl *decl) override;
+  ValueDecl *getCalledBaseCxxMethod(const ValueDecl *decl) override;
+  bool isMemberSynthesizedPerType(const ValueDecl *decl) override;
+  void defineConstructorIfNeeded(const clang::CXXConstructorDecl *) override;
+
+  std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
+  getForeignReferenceTypeOperations(const clang::RecordDecl *decl) override;
+
+  UnusableForeignType exposesUnusableForeignType(Type type) override;
+
+  const clang::CXXMethodDecl *
+  lookupCXXAssignmentOperator(const clang::CXXRecordDecl *decl, bool isMove);
+
+  bool hasNonTrivialAssignmentOperator(const StructDecl *decl);
+
+  bool tryDefineCXXAssignmentOperatorBody(clang::CXXMethodDecl *assignOp);
+
+  void checkCalledClangFunction(const ValueDecl *funcDecl,
+                                SourceLoc callSiteLoc) override;
 
   /// Emits diagnostics for any declarations named name
   /// whose direct declaration context is a TU.
@@ -682,6 +890,19 @@ getModuleCachePathFromClang(const clang::CompilerInstance &Instance);
 bool isCompletionHandlerParamName(StringRef paramName);
 
 namespace importer {
+struct ReturnOwnershipInfo {
+  ReturnOwnershipInfo(const clang::NamedDecl *decl);
+
+  bool hasRetainAttr() const {
+    return hasReturnsRetained || hasReturnsUnretained;
+  }
+  bool hasConflictingAttr() const {
+    return hasReturnsRetained && hasReturnsUnretained;
+  }
+
+  bool hasReturnsRetained = false;
+  bool hasReturnsUnretained = false;
+};
 
 /// Returns true if the given module has a 'cplusplus' requirement.
 bool requiresCPlusPlus(const clang::Module *module);
@@ -701,8 +922,51 @@ bool isCxxStdModule(StringRef moduleName, bool IsSystem);
 std::optional<clang::QualType>
 getCxxReferencePointeeTypeOrNone(const clang::Type *type);
 
-/// Returns true if the given type is a C++ `const` reference type.
-bool isCxxConstReferenceType(const clang::Type *type);
+/// How a C++ reference parameter is represented in Swift.
+enum class CxxReferenceParameterKind {
+  /// `const T&` / `const T&&`: `borrowing T`.
+  Borrowed,
+  /// `T&`: `inout T`. Where `inout` is not expressible (inside
+  /// `@convention(c)`) it stays an `UnsafeMutablePointer`.
+  Mutating,
+  /// `T&&`: `consuming T`.
+  Consuming,
+};
+
+struct CxxReferenceParameter {
+  clang::QualType pointeeType;
+  CxxReferenceParameterKind kind;
+};
+
+/// Classifies a C++ reference parameter type, or `None` if \p type is not a C++
+/// reference type or is a reference to a function. Every kind but `Mutating` is
+/// lowered indirectly, so those must be imported as the pointee rather than as
+/// a pointer.
+std::optional<CxxReferenceParameter>
+classifyCxxReferenceParameter(clang::QualType type);
+
+/// Determine whether the given Clang record declaration has an attribute that
+/// makes it import as a reference types. Does not check its bases, if any.
+bool hasImportReferenceAttr(const clang::RecordDecl *decl);
+
+/// Whether any declaration of \p decl carries one of the given swift_attrs.
+/// Within a translation unit a swift_attr propagates to later redeclarations
+/// only, and a chain assembled across modules is not merged at all, so an
+/// attribute is not necessarily visible on the declaration at hand.
+bool hasSwiftAttributeOnAnyRedecl(const clang::RecordDecl *decl,
+                                  ArrayRef<StringRef> attrs);
+
+/// Whether the given Clang record is imported as a foreign reference type,
+/// including when it has no definition. Accounts for inherited reference-ness
+/// when a definition is available, and for an annotation on any declaration in
+/// the chain when it is not.
+bool isForeignReferenceRecord(const clang::RecordDecl *decl, Evaluator &eval);
+
+/// Determine whether the given Clang record declaration has the
+/// swift_attr("import_opaque_pointer") attribute, which causes any pointer
+/// to this type to be imported as OpaquePointer regardless of whether the
+/// struct definition is complete.
+bool hasImportAsOpaquePointerAttr(const clang::RecordDecl *decl);
 
 /// Determine whether this typedef is a CF type.
 bool isCFTypeDecl(const clang::TypedefNameDecl *Decl);
@@ -722,6 +986,42 @@ ValueDecl *getImportedMemberOperator(const DeclBaseName &name,
 /// This mapping is conservative: the resulting Swift access should be at _most_
 /// as permissive as the input C++ access.
 AccessLevel convertClangAccess(clang::AccessSpecifier access);
+
+/// Returns the copy constructor of \p decl, or nullptr if it doesn't have a
+/// valid one, or if it is less accessible than \p maxAccess (e.g.,
+/// \c clang::AS_protected allows a public or protected copy constructor).
+///
+/// Swift copies an address-only value of \p decl with its public copy
+/// constructor if there is one, and field by field otherwise.
+clang::CXXConstructorDecl *
+findCopyConstructor(const clang::CXXRecordDecl *decl,
+                    clang::AccessSpecifier maxAccess = clang::AS_public);
+
+/// Returns the destructor of \p decl, or nullptr if it has none or it is
+/// trivial.
+///
+/// Swift destroys an address-only value of \p decl with this destructor if
+/// there is one, and field by field otherwise.
+clang::CXXDestructorDecl *
+findNonTrivialDestructor(const clang::CXXRecordDecl *decl);
+
+/// Whether \p decl is a non-trivial C++ record.
+inline bool isNonTrivialCxxRecord(const clang::CXXRecordDecl *decl) {
+  return decl->hasNonTrivialCopyConstructor() ||
+         decl->hasNonTrivialMoveConstructor() ||
+         decl->hasNonTrivialDestructor();
+}
+
+/// Whether \p type is an imported C++ class that C++ cannot pass in registers
+/// (a non-trivial copy or move constructor, or a non-trivial destructor).
+inline bool isNonTrivialCxxRecord(Type type) {
+  const auto *structDecl = type->getStructDecl();
+  if (!structDecl)
+    return false;
+  const auto *record =
+      dyn_cast_or_null<clang::CXXRecordDecl>(structDecl->getClangDecl());
+  return record && isNonTrivialCxxRecord(record);
+}
 
 /// Read file IDs from 'private_fileid' Swift attributes on a Clang decl.
 ///
@@ -745,6 +1045,33 @@ bool declIsCxxOnly(const Decl *decl);
 
 /// Is this DeclContext an `enum` that represents a C++ namespace?
 bool isClangNamespace(const DeclContext *dc);
+
+/// Is this DeclContext a nominal type imported from a C++ `struct`/`class`?
+bool isClangCxxRecord(const DeclContext *dc);
+
+/// The C++ name of an overloaded operator, e.g. "operator==".
+StringRef getCxxOperatorName(clang::OverloadedOperatorKind op);
+
+/// The overloaded operator named \p name, e.g. "operator==", if any.
+std::optional<clang::OverloadedOperatorKind> getCxxOperatorKind(StringRef name);
+
+/// Enumerate and import all members of the C++ namespace represented by
+/// \p namespaceEnum, invoking \p emit once for each newly imported member.
+///
+/// This is an expensive operation.
+///
+/// \param namespaceEnum  An imported \c EnumDecl whose Clang decl is
+///                       a \c clang::NamespaceDecl.
+/// \param emit           Callback invoked once per unique imported member.
+/// \param includeSpecializations   If true, also emit imported class template
+///                                 specializations declared in the namespace.
+/// \param includeOtherModules      If true, include namespace redeclarations
+///                                 from Clang modules other than where the
+///                                 underlying namespace is from.
+void forEachCXXNamespaceMember(EnumDecl *namespaceEnum,
+                               llvm::function_ref<void(ValueDecl *)> emit,
+                               bool includeSpecializations,
+                               bool includeOtherModules);
 
 /// For some \a templatedClass that inherits from \a base, whether they are
 /// derived from the same class template.
@@ -771,90 +1098,53 @@ template <typename T>
 std::optional<T>
 matchSwiftAttr(const clang::Decl *decl,
                llvm::ArrayRef<std::pair<llvm::StringRef, T>> patterns) {
-  if (!decl || !decl->hasAttrs())
-    return std::nullopt;
-
-  for (const auto *attr : decl->getAttrs()) {
-    if (const auto *swiftAttr = llvm::dyn_cast<clang::SwiftAttrAttr>(attr)) {
-      for (const auto &p : patterns) {
-        if (swiftAttr->getAttribute() == p.first)
-          return p.second;
-      }
-    }
-  }
-  return std::nullopt;
-}
-
-/// Like `matchSwiftAttr`, but also searches C++ base classes.
-///
-/// \param decl The Clang declaration to inspect.
-/// \param patterns List of (attribute name, value) pairs.
-/// \returns The matched value from this decl or its bases, or `std::nullopt`.
-template <typename T>
-std::optional<T> matchSwiftAttrConsideringInheritance(
-    const clang::Decl *decl,
-    llvm::ArrayRef<std::pair<llvm::StringRef, T>> patterns) {
   if (!decl)
     return std::nullopt;
 
-  if (auto match = matchSwiftAttr<T>(decl, patterns))
-    return match;
-
-  if (const auto *recordDecl = llvm::dyn_cast<clang::CXXRecordDecl>(decl)) {
-    std::optional<T> result;
-    recordDecl->forallBases([&](const clang::CXXRecordDecl *base) -> bool {
-      if (auto baseMatch = matchSwiftAttr<T>(base, patterns)) {
-        result = baseMatch;
-        return false;
-      }
-
-      return true;
-    });
-
-    return result;
-  }
-
-  return std::nullopt;
-}
-
-/// Matches a `swift_attr("...")` on the record type pointed to by the given
-/// Clang type, searching base classes if it's a C++ class.
-///
-/// \param type A Clang pointer type.
-/// \param patterns List of attribute name-value pairs to match.
-/// \returns Matched value or std::nullopt.
-template <typename T>
-std::optional<T> matchSwiftAttrOnRecordPtr(
-    const clang::QualType &type,
-    llvm::ArrayRef<std::pair<llvm::StringRef, T>> patterns) {
-  if (const auto *ptrType = type->getAs<clang::PointerType>()) {
-    if (const auto *recordDecl = ptrType->getPointeeType()->getAsRecordDecl()) {
-      return matchSwiftAttrConsideringInheritance<T>(recordDecl, patterns);
+  for (const auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
+    for (const auto &p : patterns) {
+      if (swiftAttr->getAttribute() == p.first)
+        return p.second;
     }
   }
   return std::nullopt;
 }
 
-/// Determines the C++ reference ownership convention for the return value
+/// Determines the foreign reference ownership convention for the return value
 /// using `SWIFT_RETURNS_(UN)RETAINED` on the API; falls back to
 /// `SWIFT_RETURNED_AS_(UN)RETAINED_BY_DEFAULT` on the pointee record type.
 ///
 /// \param decl The Clang function or method declaration to inspect.
 /// \returns Matched `ResultConvention`, or `std::nullopt` if none applies.
 std::optional<ResultConvention>
-getCxxRefConventionWithAttrs(const clang::Decl *decl);
-} // namespace importer
+getOwnershipOfReturnedFRT(const clang::NamedDecl *decl, ASTContext &ctx);
 
-struct ClangInvocationFileMapping {
-  /// Mapping from a file name to an existing file path.
-  SmallVector<std::pair<std::string, std::string>, 2> redirectedFiles;
+/// Determines the ownership convention of functions that return libkern's
+/// OSMetaClassBase or one of its subclasses.
+///
+/// - Methods which start with "get" or "Get" are assumed to be getters.
+///   They return at "+0" and the caller is not responsible for releasing the
+///   returned object.
+///
+/// - All other methods are assumed to return at "+1", and the caller is
+///   responsible for releasing the returned object.
+///
+/// \param decl The Clang function or method declaration to inspect.
+/// \returns Matched `ResultConvention`, or `std::nullopt` if none applies.
+std::optional<ResultConvention>
+getLibkernOwnershipOfReturnedFRT(const clang::NamedDecl *decl, ASTContext &ctx);
 
-  /// Mapping from a file name to a string of characters that represents the
-  /// contents of the file.
-  SmallVector<std::pair<std::string, std::string>, 1> overridenFiles;
-
-  bool requiresBuiltinHeadersInSystemModules;
+/// Iterator categories, based on the std iterator tags
+enum class CxxIteratorCategory {
+  // Output,
+  Input = 1,
+  // Forward,
+  // Bidirectional,
+  RandomAccess,
+  Contiguous,
 };
+
+} // namespace importer
 
 /// On Linux, some platform libraries (glibc, libstdc++) are not modularized.
 /// We inject modulemaps for those libraries into their include directories
@@ -866,15 +1156,6 @@ ClangInvocationFileMapping getClangInvocationFileMapping(
     const ASTContext &ctx,
     llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs = nullptr,
     bool suppressDiagnostic = false);
-
-/// Apply the given file mapping to the specified 'fileSystem', used
-/// primarily to inject modulemaps on platforms with non-modularized
-/// platform libraries.
-ClangInvocationFileMapping applyClangInvocationMapping(
-    const ASTContext &ctx,
-    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> baseVFS,
-    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> &fileSystem,
-    bool suppressDiagnostics = false);
 
 /// Information used to compute the access level of inherited C++ members.
 class ClangInheritanceInfo {
@@ -905,6 +1186,9 @@ public:
   ClangInheritanceInfo(ClangInheritanceInfo prev, clang::CXXBaseSpecifier base)
       : access(computeAccess(prev, base)) {}
 
+  /// Initialize an instance of this class at a particular given access level.
+  ClangInheritanceInfo(clang::AccessSpecifier access) : access(access) {}
+
   /// Whether this info represents a case of nested private inheritance.
   bool isNestedPrivate() const { return !access.has_value(); }
 
@@ -929,13 +1213,19 @@ public:
   /// clang::AS_none) if this ClangInheritanceInfo::isInheriting() is \c false.
   AccessLevel accessForBaseDecl(const ValueDecl *baseDecl) const;
 
+  /// Like \c accessForBaseDecl(), but for a base member with \p memberAccess
+  /// in its own class. Returns \p memberAccess if not inheriting.
+  AccessLevel accessForBaseMember(AccessLevel memberAccess) const;
+
   /// Marks \param clonedDecl as unavailable (using \c @available) if it
   /// cannot be accessed from the derived class, either because \param baseDecl
   /// was declared as private in the base class, or because \param clonedDecl
   /// was inherited with private inheritance.
   ///
   /// Does nothing if this ClangInheritanceInfo::isInheriting() is \c false.
-  void setUnavailableIfNecessary(const ValueDecl *baseDecl,
+  ///
+  /// Returns true if \param clonedDecl was marked unavailable.
+  bool setUnavailableIfNecessary(const ValueDecl *baseDecl,
                                  ValueDecl *clonedDecl) const;
 
   friend llvm::hash_code hash_value(const ClangInheritanceInfo &info) {

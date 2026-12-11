@@ -22,7 +22,6 @@
 #define DEBUG_TYPE "sil-simplify"
 
 #include "swift/SILOptimizer/Analysis/SimplifyInstruction.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/BasicBlockUtils.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/PatternMatch.h"
@@ -44,7 +43,6 @@ namespace {
     SILValue visitSILInstruction(SILInstruction *I) { return SILValue(); }
 
     SILValue visitTupleExtractInst(TupleExtractInst *TEI);
-    SILValue visitStructExtractInst(StructExtractInst *SEI);
     SILValue visitEnumInst(EnumInst *EI);
     SILValue visitSelectEnumInst(SelectEnumInst *SEI);
     SILValue visitAddressToPointerInst(AddressToPointerInst *ATPI);
@@ -64,7 +62,6 @@ namespace {
     SILValue
     visitUncheckedTrivialBitCastInst(UncheckedTrivialBitCastInst *UTBCI);
     SILValue visitEndCOWMutationInst(EndCOWMutationInst *ECM);
-    SILValue visitBeginAccessInst(BeginAccessInst *BAI);
     SILValue visitMetatypeInst(MetatypeInst *MTI);
     SILValue visitConvertFunctionInst(ConvertFunctionInst *cfi);
 
@@ -143,27 +140,11 @@ SILValue InstSimplifier::visitTupleInst(TupleInst *TI) {
 }
 
 SILValue InstSimplifier::visitTupleExtractInst(TupleExtractInst *tei) {
-  auto op = lookThroughOwnershipInsts(tei->getOperand());
-
-  // tuple_extract(tuple(x, y), 0) -> x
-  if (auto *tupleInst = dyn_cast<TupleInst>(op))
-    return tupleInst->getElement(tei->getFieldIndex());
-
   // tuple_extract(apply([add|sub|...]overflow(x,y)),  0) -> x
   // tuple_extract(apply(checked_trunc(ext(x))), 0) -> x
   if (tei->getFieldIndex() == 0)
     if (auto *bi = dyn_cast<BuiltinInst>(tei->getOperand()))
       return simplifyOverflowBuiltin(bi);
-
-  return SILValue();
-}
-
-SILValue InstSimplifier::visitStructExtractInst(StructExtractInst *sei) {
-  auto op = lookThroughOwnershipInsts(sei->getOperand());
-
-  // struct_extract(struct(x, y), x) -> x
-  if (auto *si = dyn_cast<StructInst>(op))
-    return si->getFieldValue(sei->getField());
 
   return SILValue();
 }
@@ -419,16 +400,6 @@ visitUncheckedBitwiseCastInst(UncheckedBitwiseCastInst *UBCI) {
   return SILValue();
 }
 
-SILValue InstSimplifier::visitBeginAccessInst(BeginAccessInst *BAI) {
-  // Remove "dead" begin_access.
-  if (llvm::all_of(BAI->getUses(), [](Operand *operand) -> bool {
-        return isIncidentalUse(operand->getUser());
-      })) {
-    return BAI->getOperand();
-  }
-  return SILValue();
-}
-
 SILValue InstSimplifier::visitConvertFunctionInst(ConvertFunctionInst *cfi) {
   // Eliminate round trip convert_function. Non round-trip is performed in
   // SILCombine.
@@ -450,8 +421,8 @@ SILValue InstSimplifier::visitMetatypeInst(MetatypeInst *MI) {
   // downstream CSE/SILCombine optimizations.
   // Note: redundant metatype instructions are already handled by CSE.
   if (isa<TupleType>(instanceType)
-      || instanceType.getStructOrBoundGenericStruct()
-      || instanceType.getEnumOrBoundGenericEnum()) {
+      || instanceType.getStructDecl()
+      || instanceType.getEnumDecl()) {
     for (SILArgument *argument : MI->getFunction()->getArguments()) {
       if (argument->getType().getASTType() == metaType &&
           argument->getType().isObject())
@@ -706,7 +677,7 @@ swift::replaceAllSimplifiedUsesAndErase(SILInstruction *i, SILValue result,
 
   if (svi->getFunction()->hasOwnership()) {
     OwnershipFixupContext ctx{callbacks, *deadEndBlocks};
-    OwnershipRAUWHelper helper(ctx, svi, result);
+    OwnershipRAUWHelper helper(ctx, svi, result, /*respectLexicalFlags=*/ true);
     return helper.perform();
   }
   return replaceAllUsesAndErase(svi, result, callbacks);
@@ -731,7 +702,7 @@ SILValue swift::simplifyOverflowBuiltinInstruction(BuiltinInst *BI) {
 ///
 /// NOTE: We assume that the insertion point associated with the SILValue must
 /// dominate \p i.
-static SILValue simplifyInstruction(SILInstruction *i) {
+SILValue swift::simplifyInstruction(SILInstruction *i) {
   return InstSimplifier().visit(i);
 }
 
@@ -752,13 +723,8 @@ SILBasicBlock::iterator swift::simplifyAndReplaceAllSimplifiedUsesAndErase(
   if (!svi->getFunction()->hasOwnership())
     return replaceAllUsesAndErase(svi, result, callbacks);
 
-  // If we weren't passed a dead end blocks, we can't optimize without ownership
-  // enabled.
-  if (!deadEndBlocks)
-    return next;
-
   OwnershipFixupContext ctx{callbacks, *deadEndBlocks};
-  OwnershipRAUWHelper helper(ctx, svi, result);
+  OwnershipRAUWHelper helper(ctx, svi, result, /*respectLexicalFlags=*/ true);
 
   // If our RAUW helper is invalid, we do not support RAUWing this case, so
   // just return next.

@@ -13,21 +13,22 @@
 #include "Serialization.h"
 #include "ModuleFormat.h"
 #include "SILFormat.h"
+#include "swift/AST/AbstractLayout.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/AutoDiff.h"
+#include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsCommon.h"
 #include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/Expr.h"
-#include "swift/AST/FileSystem.h"
 #include "swift/AST/ForeignAsyncConvention.h"
 #include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/HiddenTypeLayout.h"
 #include "swift/AST/IndexSubset.h"
 #include "swift/AST/Initializer.h"
 #include "swift/AST/LazyResolver.h"
-#include "swift/AST/LinkLibrary.h"
 #include "swift/AST/MacroDefinition.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/PackConformance.h"
@@ -36,47 +37,42 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/ProtocolConformance.h"
+#include "swift/AST/SerializableHiddenTypeInfoRepresentation.h"
 #include "swift/AST/SILLayout.h"
 #include "swift/AST/SourceFile.h"
-#include "swift/AST/SynthesizedFileUnit.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeVisitor.h"
+#include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
-#include "swift/Basic/FileSystem.h"
 #include "swift/Basic/LLVMExtras.h"
 #include "swift/Basic/PathRemapper.h"
-#include "swift/Basic/PrettyStackTrace.h"
 #include "swift/Basic/STLExtras.h"
 #include "swift/Basic/Version.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/ClangImporter/SwiftAbstractBasicWriter.h"
-#include "swift/Demangling/ManglingMacros.h"
+#include "swift/Frontend/ModuleInterfaceLoader.h"
 #include "swift/Serialization/Serialization.h"
 #include "swift/Serialization/SerializationOptions.h"
 #include "swift/Strings.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/Frontend/CompilerInstance.h"
-#include "clang/Index/USRGeneration.h"
+#include "clang/UnifiedSymbolResolution/USRGeneration.h"
 #include "clang/Serialization/ASTReader.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Bitcode/BitcodeConvenience.h"
 #include "llvm/Bitstream/BitstreamWriter.h"
-#include "llvm/Config/config.h"
-#include "llvm/Support/Allocator.h"
 #include "llvm/Support/Chrono.h"
-#include "llvm/Support/Compiler.h"
 #include "llvm/Support/DJB.h"
 #include "llvm/Support/EndianStream.h"
-#include "llvm/Support/FileSystem.h"
-#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/OnDiskHashTable.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <functional>
 #include <vector>
 
 #define DEBUG_TYPE "Serialization"
@@ -146,12 +142,12 @@ namespace {
       }
       assert(keyLength == static_cast<uint16_t>(keyLength));
 
-      uint32_t dataLength = (sizeof(uint32_t) + 1) * data.size();
-      assert(dataLength == static_cast<uint16_t>(dataLength));
+      uint64_t dataLength = (sizeof(uint32_t) + 1) * data.size();
+      assert(llvm::isUInt<32>(dataLength) && "decl table entry too large");
 
       endian::Writer writer(out, llvm::endianness::little);
       writer.write<uint16_t>(keyLength);
-      writer.write<uint16_t>(dataLength);
+      writer.write<uint32_t>(dataLength);
       return { keyLength, dataLength };
     }
 
@@ -226,16 +222,16 @@ namespace {
                                                     data_type_ref data) {
       uint32_t keyLength = key.str().size();
       assert(keyLength == static_cast<uint16_t>(keyLength));
-      uint32_t dataLength = (sizeof(uint32_t) * 2) * data.size();
+      uint64_t dataLength = (sizeof(uint32_t) * 2) * data.size();
       for (auto dataPair : data) {
         int32_t nameData = getNameDataForBase(dataPair.first);
         if (nameData > 0)
           dataLength += nameData;
       }
-      assert(dataLength == static_cast<uint16_t>(dataLength));
+      assert(llvm::isUInt<32>(dataLength) && "extension table entry too large");
       endian::Writer writer(out, llvm::endianness::little);
       writer.write<uint16_t>(keyLength);
-      writer.write<uint16_t>(dataLength);
+      writer.write<uint32_t>(dataLength);
       return { keyLength, dataLength };
     }
 
@@ -316,11 +312,12 @@ namespace {
                                                     data_type_ref data) {
       uint32_t keyLength = key.str().size();
       assert(keyLength == static_cast<uint16_t>(keyLength));
-      uint32_t dataLength = (sizeof(uint32_t) * 2) * data.size();
-      assert(dataLength == static_cast<uint16_t>(dataLength));
+      uint64_t dataLength = (sizeof(uint32_t) * 2) * data.size();
+      assert(llvm::isUInt<32>(dataLength) &&
+             "nested type decls table entry too large");
       endian::Writer writer(out, llvm::endianness::little);
       writer.write<uint16_t>(keyLength);
-      writer.write<uint16_t>(dataLength);
+      writer.write<uint32_t>(dataLength);
       return { keyLength, dataLength };
     }
 
@@ -422,13 +419,12 @@ namespace {
     std::pair<unsigned, unsigned> EmitKeyDataLength(raw_ostream &out,
                                                     key_type_ref key,
                                                     data_type_ref data) {
-      // This will trap if a single ValueDecl has more than 16383 members
-      // with the same DeclBaseName. Seems highly unlikely.
-      assert((data.size() < (1 << 14)) && "Too many members");
-      uint32_t dataLength = sizeof(uint32_t) * data.size(); // value DeclIDs
+      uint64_t dataLength = sizeof(uint32_t) * data.size(); // value DeclIDs
+      assert(llvm::isUInt<32>(dataLength) &&
+             "decl members table entry too large");
       endian::Writer writer(out, llvm::endianness::little);
       // No need to write the key length; it's constant.
-      writer.write<uint16_t>(dataLength);
+      writer.write<uint32_t>(dataLength);
       return { sizeof(uint32_t), dataLength };
     }
 
@@ -490,9 +486,9 @@ namespace {
 } // end anonymous namespace
 
 static ModuleDecl *getModule(ModuleOrSourceFile DC) {
-  if (auto M = DC.dyn_cast<ModuleDecl *>())
+  if (auto M = dyn_cast<ModuleDecl *>(DC))
     return M;
-  return DC.get<SourceFile *>()->getParentModule();
+  return cast<SourceFile *>(DC)->getParentModule();
 }
 
 static bool shouldSerializeAsLocalContext(const DeclContext *DC) {
@@ -515,7 +511,8 @@ static uint8_t getRawOpaqueReadOwnership(swift::OpaqueReadOwnership ownership) {
   case swift::OpaqueReadOwnership::KIND:                      \
     return uint8_t(serialization::OpaqueReadOwnership::KIND);
   CASE(Owned)
-  CASE(Borrowed)
+  CASE(YieldingBorrow)
+  CASE(Borrow)
   CASE(OwnedOrBorrowed)
 #undef CASE
   }
@@ -532,7 +529,8 @@ static uint8_t getRawReadImplKind(swift::ReadImplKind kind) {
   CASE(Inherited)
   CASE(Address)
   CASE(Read)
-  CASE(Read2)
+  CASE(YieldingBorrow)
+  CASE(Borrow)
 #undef CASE
   }
   llvm_unreachable("bad kind");
@@ -550,7 +548,8 @@ static unsigned getRawWriteImplKind(swift::WriteImplKind kind) {
   CASE(InheritedWithObservers)
   CASE(MutableAddress)
   CASE(Modify)
-  CASE(Modify2)
+  CASE(YieldingMutate)
+  CASE(Mutate)
 #undef CASE
   }
   llvm_unreachable("bad kind");
@@ -566,9 +565,10 @@ static unsigned getRawReadWriteImplKind(swift::ReadWriteImplKind kind) {
   CASE(MutableAddress)
   CASE(MaterializeToTemporary)
   CASE(Modify)
-  CASE(Modify2)
+  CASE(YieldingMutate)
   CASE(StoredWithDidSet)
   CASE(InheritedWithDidSet)
+  CASE(Mutate)
 #undef CASE
   }
   llvm_unreachable("bad kind");
@@ -582,8 +582,9 @@ static Accessors getAccessors(const AbstractStorageDecl *storage) {
   accessors.ReadImpl = getRawReadImplKind(impl.getReadImpl());
   accessors.WriteImpl = getRawWriteImplKind(impl.getWriteImpl());
   accessors.ReadWriteImpl = getRawReadWriteImplKind(impl.getReadWriteImpl());
-  auto decls = storage->getAllAccessors();
-  accessors.Decls.append(decls.begin(), decls.end());
+  storage->visitEmittedAccessors([&](auto *accessor) {
+    accessors.Decls.push_back(accessor);
+  });
   return accessors;
 }
 
@@ -608,6 +609,8 @@ Serializer::addGenericEnvironmentRef(GenericEnvironment *env) {
 
 SubstitutionMapID
 Serializer::addSubstitutionMapRef(SubstitutionMap substitutions) {
+  if (!substitutions)
+    return 0;
   return SubstitutionMapsToSerialize.addRef(substitutions);
 }
 
@@ -665,18 +668,25 @@ serialization::TypeID Serializer::addTypeRef(Type ty) {
   return TypesToSerialize.addRef(typeToSerialize);
 }
 
-serialization::ClangTypeID Serializer::addClangTypeRef(const clang::Type *ty) {
+serialization::ClangTypeID Serializer::addClangTypeRef(const clang::Type *ty,
+                                                       bool forFunction) {
   if (!ty) return 0;
 
   // Try to serialize the non-canonical type, but fall back to the
   // canonical type if necessary.
   auto loader = getASTContext().getClangModuleLoader();
   bool isSerializable;
-  if (loader->isSerializable(ty, false)) {
+  auto info = loader->isSerializable(ty, false);
+  if (info.Serializable) {
+    if (forFunction && info.HasSwiftDecl)
+      return 0;
     isSerializable = true;
   } else if (!ty->isCanonicalUnqualified()) {
     ty = ty->getCanonicalTypeInternal().getTypePtr();
-    isSerializable = loader->isSerializable(ty, false);
+    info = loader->isSerializable(ty, false);
+    if (forFunction && info.HasSwiftDecl)
+      return 0;
+    isSerializable = info.Serializable;
   } else {
     isSerializable = false;
   }
@@ -748,8 +758,18 @@ IdentifierID Serializer::addContainingModuleRef(const DeclContext *DC,
     return CURRENT_MODULE_ID;
   if (M == this->M->getASTContext().TheBuiltinModule)
     return BUILTIN_MODULE_ID;
-  if (M->isClangHeaderImportModule())
+  if (M->isClangBridgingHeaderImportModule())
     return OBJC_HEADER_MODULE_ID;
+
+  // Reject references to hidden dependencies.
+  if (getASTContext().LangOpts.hasFeature(
+          Feature::CheckImplementationOnlyStrict) &&
+      !allowCompilerErrors() &&
+      this->M->isImportedImplementationOnly(M, /*assumeImported=*/false)) {
+    getASTContext().Diags.diagnose(SourceLoc(),
+        diag::serialization_xref_to_hidden_dependency,
+        M, crossReferencedDecl);
+  }
 
   auto exportedModuleName = file->getExportedModuleName();
   assert(!exportedModuleName.empty());
@@ -837,7 +857,6 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(control_block, TARGET);
   BLOCK_RECORD(control_block, SDK_NAME);
   BLOCK_RECORD(control_block, REVISION);
-  BLOCK_RECORD(control_block, IS_OSSA);
   BLOCK_RECORD(control_block, ALLOWABLE_CLIENT_NAME);
   BLOCK_RECORD(control_block, CHANNEL);
   BLOCK_RECORD(control_block, SDK_VERSION);
@@ -864,9 +883,12 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(options_block, ALLOW_NON_RESILIENT_ACCESS);
   BLOCK_RECORD(options_block, SERIALIZE_PACKAGE_ENABLED);
   BLOCK_RECORD(options_block, STRICT_MEMORY_SAFETY);
+  BLOCK_RECORD(options_block, CODE_GENERATION_MODEL);
+  BLOCK_RECORD(options_block, AGGRESSIVE_CMO);
   BLOCK_RECORD(options_block, CXX_STDLIB_KIND);
   BLOCK_RECORD(options_block, PUBLIC_MODULE_NAME);
   BLOCK_RECORD(options_block, SWIFT_INTERFACE_COMPILER_VERSION);
+  BLOCK_RECORD(options_block, LIBRARY_LEVEL);
 
   BLOCK(INPUT_BLOCK);
   BLOCK_RECORD(input_block, IMPORTED_MODULE);
@@ -879,6 +901,7 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(input_block, DEPENDENCY_DIRECTORY);
   BLOCK_RECORD(input_block, MODULE_INTERFACE_PATH);
   BLOCK_RECORD(input_block, IMPORTED_MODULE_SPIS);
+  BLOCK_RECORD(input_block, EXPLICIT_MODULE_MAP_ENTRY);
   BLOCK_RECORD(input_block, EXTERNAL_MACRO);
 
   BLOCK(DECLS_AND_TYPES_BLOCK);
@@ -911,6 +934,8 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(index_block, PROTOCOL_CONFORMANCE_OFFSETS);
   BLOCK_RECORD(index_block, PACK_CONFORMANCE_OFFSETS);
   BLOCK_RECORD(index_block, SIL_LAYOUT_OFFSETS);
+  BLOCK_RECORD(index_block, HIDDEN_TYPE_LAYOUT_INFORMATION_RECORD_OFFSETS);
+  BLOCK_RECORD(index_block, HIDDEN_TYPE_FALLBACK_TABLE);
   BLOCK_RECORD(index_block, PRECEDENCE_GROUPS);
   BLOCK_RECORD(index_block, NESTED_TYPE_DECLS);
   BLOCK_RECORD(index_block, DECL_MEMBER_NAMES);
@@ -930,12 +955,15 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(sil_block, SIL_ONE_TYPE_ONE_OPERAND);
   BLOCK_RECORD(sil_block, SIL_ONE_TYPE_VALUES);
   BLOCK_RECORD(sil_block, SIL_ONE_TYPE_OWNERSHIP_VALUES);
+  BLOCK_RECORD(sil_block, SIL_ONE_TYPE_VALUES_CATEGORIES);
   BLOCK_RECORD(sil_block, SIL_TWO_OPERANDS);
   BLOCK_RECORD(sil_block, SIL_TAIL_ADDR);
   BLOCK_RECORD(sil_block, SIL_INST_APPLY);
   BLOCK_RECORD(sil_block, SIL_INST_NO_OPERAND);
   BLOCK_RECORD(sil_block, SIL_VTABLE);
   BLOCK_RECORD(sil_block, SIL_VTABLE_ENTRY);
+  BLOCK_RECORD(sil_block, SIL_VTABLE_CONFORMANCE_ENTRY);
+  BLOCK_RECORD(sil_block, SIL_VTABLE_NO_CONFORMANCE_ENTRY);
   BLOCK_RECORD(sil_block, SIL_GLOBALVAR);
   BLOCK_RECORD(sil_block, SIL_INIT_EXISTENTIAL);
   BLOCK_RECORD(sil_block, SIL_WITNESS_TABLE);
@@ -947,9 +975,12 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(sil_block, SIL_DEFAULT_WITNESS_TABLE);
   BLOCK_RECORD(sil_block, SIL_DEFAULT_WITNESS_TABLE_NO_ENTRY);
   BLOCK_RECORD(sil_block, SIL_DEFAULT_OVERRIDE_TABLE);
+  BLOCK_RECORD(sil_block, SIL_DEFAULT_OVERRIDE_TABLE_ENTRY);
+  BLOCK_RECORD(sil_block, SIL_DIFFERENTIABILITY_WITNESS);
   BLOCK_RECORD(sil_block, SIL_INST_WITNESS_METHOD);
   BLOCK_RECORD(sil_block, SIL_SPECIALIZE_ATTR);
   BLOCK_RECORD(sil_block, SIL_ARG_EFFECTS_ATTR);
+  BLOCK_RECORD(sil_block, SIL_PROPERTY);
   BLOCK_RECORD(sil_block, SIL_ONE_OPERAND_EXTRA_ATTR);
   BLOCK_RECORD(sil_block, SIL_ONE_TYPE_ONE_OPERAND_EXTRA_ATTR);
   BLOCK_RECORD(sil_block, SIL_TWO_OPERANDS_EXTRA_ATTR);
@@ -964,13 +995,17 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(sil_block, SIL_PACK_ELEMENT_GET);
   BLOCK_RECORD(sil_block, SIL_PACK_ELEMENT_SET);
   BLOCK_RECORD(sil_block, SIL_TYPE_VALUE);
+  BLOCK_RECORD(sil_block, SIL_THUNK);
+  BLOCK_RECORD(sil_block, SIL_VALUES);
   BLOCK_RECORD(sil_block, SIL_DEBUG_SCOPE);
   BLOCK_RECORD(sil_block, SIL_DEBUG_SCOPE_REF);
   BLOCK_RECORD(sil_block, SIL_SOURCE_LOC);
   BLOCK_RECORD(sil_block, SIL_SOURCE_LOC_REF);
   BLOCK_RECORD(sil_block, SIL_DEBUG_VALUE);
   BLOCK_RECORD(sil_block, SIL_DEBUG_VALUE_DELIMITER);
-
+  BLOCK_RECORD(sil_block, SIL_EXTRA_STRING);
+  BLOCK_RECORD(sil_block, SIL_DEBUG_RECONSTRUCTION_BLOCK);
+  BLOCK_RECORD(sil_block, SIL_STAGE);
 
   BLOCK(SIL_INDEX_BLOCK);
   BLOCK_RECORD(sil_index_block, SIL_FUNC_NAMES);
@@ -990,6 +1025,7 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(sil_index_block, SIL_DIFFERENTIABILITY_WITNESS_OFFSETS);
   BLOCK_RECORD(sil_index_block, SIL_DEFAULT_OVERRIDE_TABLE_NAMES);
   BLOCK_RECORD(sil_index_block, SIL_DEFAULT_OVERRIDE_TABLE_OFFSETS);
+  BLOCK_RECORD(sil_index_block, SIL_ASM_NAMES);
 
   BLOCK(INCREMENTAL_INFORMATION_BLOCK);
   BLOCK_RECORD(fine_grained_dependencies::record_block, METADATA);
@@ -1012,7 +1048,6 @@ void Serializer::writeHeader() {
     control_block::SDKVersionLayout SDKVersion(Out);
     control_block::RevisionLayout Revision(Out);
     control_block::ChannelLayout Channel(Out);
-    control_block::IsOSSALayout IsOSSA(Out);
     control_block::AllowableClientLayout Allowable(Out);
 
     // Write module 'real name', which can be different from 'name'
@@ -1041,12 +1076,17 @@ void Serializer::writeHeader() {
     if (auto build = Options.UserModuleVersion.getBuild()) {
       userModuleBuild = *build;
     }
+    auto userModuleSubbuild = 0;
+    if (auto subbuild = Options.UserModuleVersion.getSubbuild()) {
+      userModuleSubbuild = *subbuild;
+    }
     Metadata.emit(ScratchRecord,
                   SWIFTMODULE_VERSION_MAJOR, SWIFTMODULE_VERSION_MINOR,
                   shortVersionStringLength,
                   compatibilityVersionStringLength,
                   userModuleMajor, userModuleMinor,
                   userModuleSubminor, userModuleBuild,
+                  userModuleSubbuild,
                   versionString.str());
 
     if (!Options.SDKName.empty())
@@ -1069,10 +1109,23 @@ void Serializer::writeHeader() {
 
     Channel.emit(ScratchRecord, version::getCurrentCompilerChannel());
 
-    IsOSSA.emit(ScratchRecord, Options.IsOSSA);
-
     {
-      llvm::BCBlockRAII restoreBlock(Out, OPTIONS_BLOCK_ID, 4);
+      // OPTIONS_BLOCK needs an abbrev-code width wide enough to encode
+      // every BCRecordLayout it allocates: 4 reserved IDs plus one per
+      // record kind. If this fires, widen the code size below.
+      constexpr unsigned OptionsBlockCodeSize = 6;
+      constexpr unsigned ReservedAbbrevs =
+        llvm::bitc::FIRST_APPLICATION_ABBREV;
+      constexpr unsigned MaxUserAbbrevsInOptionsBlock =
+        options_block::LAST_RECORD_KIND_MARKER - 1;
+      static_assert(
+        ReservedAbbrevs + MaxUserAbbrevsInOptionsBlock <=
+            (1u << OptionsBlockCodeSize),
+        "OPTIONS_BLOCK abbrev-code size is too small to hold an "
+        "abbreviation for every record kind; widen "
+        "kOptionsBlockCodeSize.");
+      llvm::BCBlockRAII restoreBlock(Out, OPTIONS_BLOCK_ID,
+                                    OptionsBlockCodeSize);
 
       options_block::IsSIBLayout IsSIB(Out);
       IsSIB.emit(ScratchRecord, Options.IsSIB);
@@ -1155,6 +1208,12 @@ void Serializer::writeHeader() {
         PublicModuleName.emit(ScratchRecord, publicModuleName.str());
       }
 
+      if (M->getName().is("os")) {
+        options_block::OSLogStringSectionNameLayout OSLogStringSectionName(Out);
+        OSLogStringSectionName.emit(ScratchRecord,
+                                    M->getASTContext().LangOpts.OSLogStringSectionName);
+      }
+
       version::Version compilerVersion = M->getSwiftInterfaceCompilerVersion();
       if (!compilerVersion.empty()) {
         options_block::SwiftInterfaceCompilerVersionLayout Version(Out);
@@ -1177,6 +1236,11 @@ void Serializer::writeHeader() {
         StrictMemorySafety.emit(ScratchRecord);
       }
 
+      {
+        options_block::CodeGenerationModelLayout codeGenModel(Out);
+        codeGenModel.emit(ScratchRecord, static_cast<unsigned>(M->codeGenerationModel()));
+      }
+
       if (M->hasCxxInteroperability()) {
         options_block::HasCxxInteroperabilityEnabledLayout
             CxxInteroperabilityEnabled(Out);
@@ -1187,16 +1251,27 @@ void Serializer::writeHeader() {
                            static_cast<uint8_t>(M->getCXXStdlibKind()));
       }
 
+      options_block::LibraryLevelLayout LibLevel(Out);
+      LibLevel.emit(ScratchRecord,
+                    unsigned(M->getASTContext().LangOpts.LibraryLevel));
+
+      if (M->isAggressiveCMOEnabled()) {
+        options_block::AggressiveCMOEnabledLayout AggressiveCMOEnabled(Out);
+        AggressiveCMOEnabled.emit(ScratchRecord);
+      }
+
       if (Options.SerializeOptionsForDebugging) {
         options_block::SDKPathLayout SDKPath(Out);
         options_block::XCCLayout XCC(Out);
 
         const auto &PathRemapper = Options.DebuggingOptionsPrefixMap;
         const auto &PathObfuscator = Options.PathObfuscator;
+        auto remapPath = [&PathRemapper, &PathObfuscator](StringRef Path) {
+          return PathObfuscator.obfuscate(PathRemapper.remapPath(Path));
+        };
+
         auto sdkPath = M->getASTContext().SearchPathOpts.getSDKPath();
-        SDKPath.emit(
-            ScratchRecord,
-            PathObfuscator.obfuscate(PathRemapper.remapPath(sdkPath)));
+        SDKPath.emit(ScratchRecord, remapPath(sdkPath));
         auto &Opts = Options.ExtraClangOptions;
         for (auto Arg = Opts.begin(), E = Opts.end(); Arg != E; ++Arg) {
           StringRef arg(*Arg);
@@ -1240,7 +1315,7 @@ void Serializer::writeHeader() {
             auto &opt = elem.get<PluginSearchOption::PluginPath>();
             PluginSearchOpt.emit(ScratchRecord,
                                  uint8_t(PluginSearchOptionKind::PluginPath),
-                                 opt.SearchPath);
+                                 remapPath(opt.SearchPath));
             continue;
           }
           case PluginSearchOption::Kind::ExternalPluginPath: {
@@ -1248,7 +1323,7 @@ void Serializer::writeHeader() {
             PluginSearchOpt.emit(
                 ScratchRecord,
                 uint8_t(PluginSearchOptionKind::ExternalPluginPath),
-                opt.SearchPath + "#" + opt.ServerPath);
+                remapPath(opt.SearchPath) + "#" + remapPath(opt.ServerPath));
             continue;
           }
           case PluginSearchOption::Kind::LoadPluginLibrary: {
@@ -1256,12 +1331,12 @@ void Serializer::writeHeader() {
             PluginSearchOpt.emit(
                 ScratchRecord,
                 uint8_t(PluginSearchOptionKind::LoadPluginLibrary),
-                opt.LibraryPath);
+                remapPath(opt.LibraryPath));
             continue;
           }
           case PluginSearchOption::Kind::LoadPluginExecutable: {
             auto &opt = elem.get<PluginSearchOption::LoadPluginExecutable>();
-            std::string optStr = opt.ExecutablePath + "#";
+            std::string optStr = remapPath(opt.ExecutablePath) + "#";
             llvm::interleave(
                 opt.ModuleNames, [&](auto &name) { optStr += name; },
                 [&]() { optStr += ","; });
@@ -1272,8 +1347,8 @@ void Serializer::writeHeader() {
           }
           case PluginSearchOption::Kind::ResolvedPluginConfig: {
             auto &opt = elem.get<PluginSearchOption::ResolvedPluginConfig>();
-            std::string optStr =
-                opt.LibraryPath + "#" + opt.ExecutablePath + "#";
+            std::string optStr = remapPath(opt.LibraryPath) + "#" +
+                                 remapPath(opt.ExecutablePath) + "#";
             llvm::interleave(
                 opt.ModuleNames, [&](auto &name) { optStr += name; },
                 [&]() { optStr += ","; });
@@ -1307,6 +1382,44 @@ static void flattenImportPath(const ImportedModule &import,
   outStream << accessPathElem.Item.str();
 }
 
+static llvm::SmallString<1024>
+flattenModuleMapEntry(StringRef name,
+                      const ExplicitSwiftModuleInputInfo &info) {
+  llvm::SmallString<1024> out;
+  {
+    llvm::raw_svector_ostream s(out);
+    s << name << '\0';
+    s << llvm::sys::path::filename(info.modulePath) << '\0';
+    s << info.moduleAlias.value_or("") << '\0';
+    s << llvm::sys::path::filename(info.moduleDocPath.value_or("")) << '\0';
+    s << llvm::sys::path::filename(info.moduleSourceInfoPath.value_or(""))
+      << '\0';
+    s << info.moduleCacheKey.value_or("") << '\0';
+    s << '\0'; // clangModuleMap
+    if (info.headerDependencyPaths)
+      for (auto &dep : *info.headerDependencyPaths)
+        s << dep << '\0';
+  }
+  return out;
+}
+
+static llvm::SmallString<1024>
+flattenModuleMapEntry(StringRef name,
+                      const ExplicitClangModuleInputInfo &info) {
+  llvm::SmallString<1024> out;
+  {
+    llvm::raw_svector_ostream s(out);
+    s << name << '\0';
+    s << llvm::sys::path::filename(info.modulePath) << '\0';
+    s << info.moduleAlias.value_or("") << '\0';
+    s << '\0'; // moduleDocPath
+    s << '\0'; // moduleSourceInfoPath
+    s << info.moduleCacheKey.value_or("") << '\0';
+    s << llvm::sys::path::filename(info.moduleMapPath) << '\0';
+  }
+  return out;
+}
+
 uint64_t getRawModTimeOrHash(const SerializationOptions::FileDependency &dep) {
   if (dep.isHashBased()) return dep.getContentHash();
   return dep.getModificationTime();
@@ -1325,7 +1438,8 @@ static ImportSet getImportsAsSet(const ModuleDecl *M,
 void Serializer::writeInputBlock() {
   BCBlockRAII restoreBlock(Out, INPUT_BLOCK_ID, 4);
   input_block::ImportedModuleLayout importedModule(Out);
-  input_block::ImportedModuleLayoutSPI ImportedModuleSPI(Out);
+  input_block::ImportedModuleSPILayout ImportedModuleSPI(Out);
+  input_block::ExplicitModuleMapEntryLayout ExplicitModuleMapEntry(Out);
   input_block::LinkLibraryLayout LinkLibrary(Out);
   input_block::ImportedHeaderLayout ImportedHeader(Out);
   input_block::ImportedHeaderContentsLayout ImportedHeaderContents(Out);
@@ -1352,19 +1466,22 @@ void Serializer::writeInputBlock() {
   // Note: We're not using StringMap here because we don't need to own the
   // strings.
   llvm::DenseMap<StringRef, unsigned> dependencyDirectories;
-  for (auto const &dep : Options.Dependencies) {
-    StringRef directoryName = llvm::sys::path::parent_path(dep.getPath());
+
+  auto getOrCreateDependencyDir = [&](llvm::StringRef path) -> unsigned {
+    StringRef directoryName = llvm::sys::path::parent_path(path);
     unsigned &dependencyDirectoryIndex = dependencyDirectories[directoryName];
     if (!dependencyDirectoryIndex) {
       // This name must be newly-added. Give it a new ID (and skip 0).
       dependencyDirectoryIndex = dependencyDirectories.size();
       DependencyDirectory.emit(ScratchRecord, directoryName);
     }
-    FileDependency.emit(ScratchRecord,
-                        dep.getSize(),
-                        getRawModTimeOrHash(dep),
-                        dep.isHashBased(),
-                        dep.isSDKRelative(),
+    return dependencyDirectoryIndex;
+  };
+
+  for (auto const &dep : Options.Dependencies) {
+    unsigned dependencyDirectoryIndex = getOrCreateDependencyDir(dep.getPath());
+    FileDependency.emit(ScratchRecord, dep.getSize(), getRawModTimeOrHash(dep),
+                        dep.isHashBased(), dep.isSDKRelative(),
                         dependencyDirectoryIndex,
                         llvm::sys::path::filename(dep.getPath()));
   }
@@ -1450,7 +1567,8 @@ void Serializer::writeInputBlock() {
         auto *pch = clangImporter->getClangInstance()
                         .getASTReader()
                         ->getModuleManager()
-                        .lookupByFileName(Options.ImportedPCHPath);
+                        .lookupByFileName(clang::ModuleFileName::makeExplicit(
+                            Options.ImportedPCHPath));
         if (importedHeaderPath.empty())
           importedHeaderPath = pch->OriginalSourceFileName;
         pchIncludeTree = pch->IncludeTreeID;
@@ -1515,6 +1633,27 @@ void Serializer::writeInputBlock() {
     }
   }
 
+  if (auto *esmm = M->getASTContext().getExplicitSwiftModuleMap())
+    for (auto &entry : *esmm)
+      ExplicitModuleMapEntry.emit(
+          ScratchRecord, entry.getValue().isFramework,
+          entry.getValue().isSystem, false,
+          getOrCreateDependencyDir(entry.getValue().modulePath),
+          getOrCreateDependencyDir(entry.getValue().moduleDocPath.value_or("")),
+          getOrCreateDependencyDir(
+              entry.getValue().moduleSourceInfoPath.value_or("")),
+          0, flattenModuleMapEntry(entry.getKey(), entry.getValue()));
+
+  if (auto *ecmm = M->getASTContext().getExplicitClangModuleMap())
+    for (auto &entry : *ecmm)
+      ExplicitModuleMapEntry.emit(
+          ScratchRecord, entry.getValue().isFramework,
+          entry.getValue().isSystem,
+          entry.getValue().isBridgingHeaderDependency,
+          getOrCreateDependencyDir(entry.getValue().modulePath), 0, 0,
+          getOrCreateDependencyDir(entry.getValue().moduleMapPath),
+          flattenModuleMapEntry(entry.getKey(), entry.getValue()));
+
   if (!Options.ModuleLinkName.empty())
     LinkLibrary.emit(ScratchRecord, serialization::LibraryKind::Library,
                      Options.StaticLibrary, Options.AutolinkForceLoad,
@@ -1564,7 +1703,8 @@ getRawStableActorIsolationKind(swift::ActorIsolation::Kind kind) {
   CASE(Unspecified)
   CASE(ActorInstance)
   CASE(Nonisolated)
-  CASE(CallerIsolationInheriting)
+  CASE(NonisolatedConcurrent)
+  CASE(NonisolatedNonsending)
   CASE(NonisolatedUnsafe)
   CASE(GlobalActor)
   CASE(Erased)
@@ -1786,7 +1926,7 @@ void Serializer::writeASTBlockEntity(const GenericEnvironment *genericEnv) {
   assert(GenericEnvironmentsToSerialize.hasRef(genericEnv));
 
   switch (genericEnv->getKind()) {
-  case GenericEnvironment::Kind::OpenedExistential: {
+  case GenericEnvironment::Kind::Existential: {
     auto kind = GenericEnvironmentKind::OpenedExistential;
     auto existentialTypeID = addTypeRef(genericEnv->getOpenedExistentialType());
     auto parentSigID = addGenericSignatureRef(genericEnv->getGenericSignature());
@@ -1800,7 +1940,7 @@ void Serializer::writeASTBlockEntity(const GenericEnvironment *genericEnv) {
     return;
   }
 
-  case GenericEnvironment::Kind::OpenedElement: {
+  case GenericEnvironment::Kind::Element: {
     auto kind = GenericEnvironmentKind::OpenedElement;
     auto shapeClassID = addTypeRef(genericEnv->getOpenedElementShapeClass());
     auto parentSigID = addGenericSignatureRef(genericEnv->getGenericSignature());
@@ -1918,15 +2058,11 @@ void Serializer::writeLocalNormalProtocolConformance(
       // for diagnostics and we reference fewer declarations that way.
       subs = subs.getCanonical();
 
-      // Map archetypes to type parameters, since we always substitute them
-      // away. Note that in a merge-modules pass, we're serializing conformances
-      // that we deserialized, so they will already have their replacement types
-      // in terms of interface types; hence the hasPrimaryArchetype() check is
-      // necessary for correctness, not just as a fast path.
-      if (subs.getRecursiveProperties().hasPrimaryArchetype())
-        subs = subs.mapReplacementTypesOutOfContext();
-
       data.push_back(addSubstitutionMapRef(subs));
+      data.push_back(addGenericSignatureRef(witness.getWitnessThunkSignature()));
+      data.push_back(addSubstitutionMapRef(witness.getRequirementToWitnessThunkSubs()));
+      data.push_back(addGenericSignatureRef(witness.getDerivativeGenericSignature()));
+
       data.push_back(witness.getEnterIsolation().has_value() ? 1 : 0);
   }, /*useResolver=*/true);
 
@@ -1935,6 +2071,7 @@ void Serializer::writeLocalNormalProtocolConformance(
   switch (auto isolation = conformance->getIsolation()) {
   case swift::ActorIsolation::Unspecified:
   case swift::ActorIsolation::Nonisolated:
+  case swift::ActorIsolation::NonisolatedConcurrent:
     break;
 
   case swift::ActorIsolation::GlobalActor:
@@ -1944,7 +2081,7 @@ void Serializer::writeLocalNormalProtocolConformance(
   case swift::ActorIsolation::ActorInstance:
   case swift::ActorIsolation::NonisolatedUnsafe:
   case swift::ActorIsolation::Erased:
-  case swift::ActorIsolation::CallerIsolationInheriting:
+  case swift::ActorIsolation::NonisolatedNonsending:
     llvm_unreachable("Conformances cannot have this kind of isolation");
   }
 
@@ -2072,9 +2209,14 @@ Serializer::writeASTBlockEntity(ProtocolConformance *conformance) {
     auto typeID = addTypeRef(builtin->getType());
     auto protocolID = addDeclRef(builtin->getProtocol());
 
+    SmallVector<uint64_t, 16> rawData;
+    serializeGenericRequirements(builtin->getConditionalRequirements(),
+                                 rawData);
+
     BuiltinProtocolConformanceLayout::emitRecord(
         Out, ScratchRecord, abbrCode, typeID, protocolID,
-        static_cast<unsigned>(builtin->getBuiltinConformanceKind()));
+        static_cast<unsigned>(builtin->getBuiltinConformanceKind()),
+        rawData);
     break;
   }
 }
@@ -2146,7 +2288,8 @@ static bool shouldSerializeMember(Decl *D) {
   case DeclKind::Extension:
   case DeclKind::Module:
   case DeclKind::PrecedenceGroup:
-  case DeclKind::Using:
+  case DeclKind::FileDefault:
+  case DeclKind::HiddenTypeLayoutInfo:
     if (D->getASTContext().LangOpts.AllowModuleWithCompilerErrors)
       return false;
     llvm_unreachable("decl should never be a member");
@@ -2303,7 +2446,10 @@ void Serializer::writeCrossReference(const DeclContext *DC, uint32_t pathLen) {
     Identifier discriminator;
     if (generic->isOutermostPrivateOrFilePrivateScope()) {
       auto *containingFile = cast<FileUnit>(generic->getModuleScopeContext());
-      discriminator = containingFile->getDiscriminatorForPrivateDecl(generic);
+      // Clang modules do not provide a namespace, so no discriminator is
+      // needed, even for non-public C++ members.
+      if (!isa<ClangModuleUnit>(containingFile))
+        discriminator = containingFile->getDiscriminatorForPrivateDecl(generic);
     }
 
     bool isProtocolExt = DC->getParent()->getExtendedProtocolDecl();
@@ -2429,6 +2575,8 @@ void Serializer::writeCrossReference(const Decl *D) {
 
   unsigned abbrCode;
 
+  llvm::SaveAndRestore<const Decl *> SaveDecl(crossReferencedDecl, D);
+
   if (auto op = dyn_cast<OperatorDecl>(D)) {
     writeCrossReference(op->getDeclContext(), 1);
 
@@ -2487,7 +2635,8 @@ void Serializer::writeCrossReference(const Decl *D) {
     if (type->isOutermostPrivateOrFilePrivateScope()) {
       auto *containingFile =
          cast<FileUnit>(type->getDeclContext()->getModuleScopeContext());
-      discriminator = containingFile->getDiscriminatorForPrivateDecl(type);
+      if (!isa<ClangModuleUnit>(containingFile))
+        discriminator = containingFile->getDiscriminatorForPrivateDecl(type);
     }
 
     Identifier name = type->getName();
@@ -2515,6 +2664,25 @@ void Serializer::writeCrossReference(const Decl *D) {
                                        D->hasClangNode(), val->isStatic());
 }
 
+void Serializer::writeHiddenTypeXRef(
+    const HiddenTypeLayoutInfoDecl *hidden) {
+  using namespace decls_block;
+  unsigned abbrCode = DeclTypeAbbrCodes[XRefLayout::Code];
+  ModuleID moduleID = hidden->OriginalModuleIsObjCHeader
+                          ? ModuleID(OBJC_HEADER_MODULE_ID)
+                          : addDeclBaseNameRef(hidden->OriginalModuleName);
+  XRefLayout::emitRecord(Out, ScratchRecord, abbrCode,
+                         moduleID, hidden->OriginalXRefPath.size());
+
+  abbrCode = DeclTypeAbbrCodes[XRefTypePathPieceLayout::Code];
+  for (const auto &piece : hidden->OriginalXRefPath) {
+    XRefTypePathPieceLayout::emitRecord(
+        Out, ScratchRecord, abbrCode, addDeclBaseNameRef(piece.Name),
+        /*privateDiscriminator=*/0, piece.InProtocolExtension,
+        piece.ImportedFromClang);
+  }
+}
+
 /// Translate from the AST associativity enum to the Serialization enum
 /// values, which are guaranteed to be stable.
 static uint8_t getRawStableAssociativity(swift::Associativity assoc) {
@@ -2528,6 +2696,20 @@ static uint8_t getRawStableAssociativity(swift::Associativity assoc) {
   }
 
   llvm_unreachable("Unhandled Associativity in switch.");
+}
+
+static const TypeDecl *getHiddenTypeLayoutDeclParentDecl(const Decl *decl) {
+  if (auto *hidden = dyn_cast<HiddenTypeLayoutInfoDecl>(decl))
+    return hidden->ParentDecl;
+
+  auto *typeDecl = dyn_cast<TypeDecl>(decl);
+  if (!typeDecl)
+    return nullptr;
+
+  auto *parentDC = typeDecl->getDeclContext();
+  if (!parentDC || !parentDC->isTypeContext())
+    return nullptr;
+  return parentDC->getSelfNominalTypeDecl();
 }
 
 static serialization::StaticSpellingKind
@@ -2577,6 +2759,21 @@ getStableSelfAccessKind(swift::SelfAccessKind MM) {
   }
 
   llvm_unreachable("Unhandled StaticSpellingKind in switch.");
+}
+
+static serialization::YieldListKind getYieldListKind(const YieldList *yields) {
+  if (!yields) {
+    return serialization::YieldListKind::None;
+  }
+
+  switch (yields->getKind()) {
+  case swift::YieldListKind::YieldsClause:
+    return serialization::YieldListKind::YieldsClause;
+  case swift::YieldListKind::YieldResult:
+    return serialization::YieldListKind::YieldResult;
+  }
+
+  llvm_unreachable("Unhandled YieldListKind in switch.");
 }
 
 static uint8_t getRawStableMacroRole(swift::MacroRole context) {
@@ -2736,9 +2933,11 @@ void Serializer::writeLifetimeDependencies(
     auto abbrCode = DeclTypeAbbrCodes[LifetimeDependenceLayout::Code];
     LifetimeDependenceLayout::emitRecord(
         Out, ScratchRecord, abbrCode, info.getTargetIndex(),
-        info.getParamIndicesLength(), info.isImmortal(),
+        info.getParamIndicesLength(), info.hasImmortalSpecifier(),
+        info.isFromAnnotation(), info.hasCaptures(),
         info.hasInheritLifetimeParamIndices(),
         info.hasScopeLifetimeParamIndices(), info.hasAddressableParamIndices(),
+        info.hasConditionallyAddressableParamIndices(),
         paramIndices);
     paramIndices.clear();
   }
@@ -2825,6 +3024,22 @@ static uint8_t getRawStableDifferentiabilityKind(
   SIMPLE_CASE(DifferentiabilityKind, Linear)
   }
   llvm_unreachable("bad differentiability kind");
+}
+
+/// Translate from the execution semantics of a function type to the
+/// Serialization enum values, which are guaranteed to be stable.
+static uint8_t getRawStableFunctionTypeExecutionSemantics(
+    std::optional<swift::ExecutionSemantics> semantics) {
+  if (!semantics)
+    return uint8_t(serialization::FunctionTypeExecutionSemantics::None);
+
+  switch (*semantics) {
+  case swift::ExecutionSemantics::AtMostOnce:
+    return uint8_t(serialization::FunctionTypeExecutionSemantics::AtMostOnce);
+  case swift::ExecutionSemantics::Once:
+    return uint8_t(serialization::FunctionTypeExecutionSemantics::Once);
+  }
+  llvm_unreachable("bad execution semantics");
 }
 
 #undef SIMPLE_CASE
@@ -2927,8 +3142,12 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
     case DeclAttrKind::ObjCRuntimeName:
     case DeclAttrKind::RestatedObjCConformance:
     case DeclAttrKind::ClangImporterSynthesizedType:
+    case DeclAttrKind::CArrayProjection:
     case DeclAttrKind::PrivateImport:
     case DeclAttrKind::AllowFeatureSuppression:
+    case DeclAttrKind::Diagnose:
+    case DeclAttrKind::Callable:
+    case DeclAttrKind::ScopeParams:
       llvm_unreachable("cannot serialize attribute");
 
 #define SIMPLE_DECL_ATTR(_, CLASS, ...)                                        \
@@ -2939,6 +3158,20 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
     return;                                                                    \
   }
 #include "swift/AST/DeclAttr.def"
+
+    case DeclAttrKind::PreInverseGenerics: {
+      auto *attr = cast<PreInverseGenericsAttr>(DA);
+      auto abbrCode =
+          S.DeclTypeAbbrCodes[PreInverseGenericsDeclAttrLayout::Code];
+      auto exceptType = attr->getResolvedExceptType(D);
+      if (S.skipTypeIfInvalid(exceptType, attr->getExceptTypeRepr()))
+        return;
+
+      auto typeID = S.addTypeRef(exceptType);
+      PreInverseGenericsDeclAttrLayout::emitRecord(
+          S.Out, S.ScratchRecord, abbrCode, attr->isImplicit(), typeID);
+      return;
+    }
 
     case DeclAttrKind::ABI: {
       auto *theAttr = cast<ABIAttr>(DA);
@@ -2988,6 +3221,14 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
                                       theAttr->isImplicit(),
                                       theAttr->Underscored,
                                       theAttr->Name);
+      return;
+    }
+
+    case DeclAttrKind::CxxDecl: {
+      auto *theAttr = cast<CxxDeclAttr>(DA);
+      auto abbrCode = S.DeclTypeAbbrCodes[CxxDeclDeclAttrLayout::Code];
+      CxxDeclDeclAttrLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+                                        theAttr->isImplicit(), theAttr->Name);
       return;
     }
 
@@ -3047,6 +3288,14 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
       return;
     }
 
+    case DeclAttrKind::Export: {
+      auto *theAttr = cast<ExportAttr>(DA);
+      auto abbrCode = S.DeclTypeAbbrCodes[ExportDeclAttrLayout::Code];
+      ExportDeclAttrLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+                                       (unsigned)theAttr->exportKind);
+      return;
+    }
+        
     case DeclAttrKind::NonSendable: {
       auto *theAttr = cast<NonSendableAttr>(DA);
       auto abbrCode = S.DeclTypeAbbrCodes[NonSendableDeclAttrLayout::Code];
@@ -3086,19 +3335,19 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
 
     case DeclAttrKind::OriginallyDefinedIn: {
       auto *theAttr = cast<OriginallyDefinedInAttr>(DA);
-      ENCODE_VER_TUPLE(
-          Moved, std::optional<llvm::VersionTuple>(theAttr->MovedVersion));
+      ENCODE_VER_TUPLE(Moved, std::optional<llvm::VersionTuple>(
+                                  theAttr->getParsedMovedVersion()));
       auto abbrCode = S.DeclTypeAbbrCodes[OriginallyDefinedInDeclAttrLayout::Code];
       llvm::SmallString<32> blob;
-      blob.append(theAttr->ManglingModuleName.str());
+      blob.append(theAttr->getManglingModuleName().str());
       blob.push_back('\0');
-      blob.append(theAttr->LinkerModuleName.str());
+      blob.append(theAttr->getLinkerModuleName().str());
       blob.push_back('\0');
       OriginallyDefinedInDeclAttrLayout::emitRecord(
           S.Out, S.ScratchRecord, abbrCode,
           theAttr->isImplicit(),
           LIST_VER_TUPLE_PIECES(Moved),
-          static_cast<unsigned>(theAttr->Platform),
+          static_cast<unsigned>(theAttr->getPlatform()),
           blob);
       return;
     }
@@ -3123,8 +3372,10 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
         switch (domain.getKind()) {
           case AvailabilityDomain::Kind::Universal:
             return AvailabilityDomainKind::Universal;
-          case AvailabilityDomain::Kind::SwiftLanguage:
-            return AvailabilityDomainKind::SwiftLanguage;
+          case AvailabilityDomain::Kind::SwiftLanguageMode:
+            return AvailabilityDomainKind::SwiftLanguageMode;
+          case AvailabilityDomain::Kind::StandaloneSwiftRuntime:
+            return AvailabilityDomainKind::StandaloneSwiftRuntime;
           case AvailabilityDomain::Kind::PackageDescription:
             return AvailabilityDomainKind::PackageDescription;
           case AvailabilityDomain::Kind::Embedded:
@@ -3134,10 +3385,28 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
           case AvailabilityDomain::Kind::Custom:
             return AvailabilityDomainKind::Custom;
         }
+        llvm_unreachable("covered switch");
       };
 
       auto domainKind = getDomainKind(domain);
-      const Decl *domainDecl = domain.getDecl();
+
+      // Custom availablity domains provided via the command line don't have
+      // corresponding declarations. Serialize them as identifiers instead.
+      DeclID customDomainID = 0;
+      if (auto custom = domain.getCustomDomain()) {
+        if (auto customDecl = custom->getDecl()) {
+          customDomainID = S.addDeclRef(customDecl) << 1;
+        } else {
+          // emit the name,
+          customDomainID = (S.addDeclBaseNameRef(custom->getName()) << 1) | 0x1;
+        }
+      }
+
+      // Only a platform domain has a platform. The domain kind tells the
+      // reader whether this field is meaningful.
+      unsigned rawPlatform = 0;
+      if (auto platform = domain.getPlatformKind())
+        rawPlatform = static_cast<unsigned>(*platform);
 
       llvm::SmallString<32> blob;
       blob.append(theAttr->getMessage());
@@ -3151,8 +3420,8 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
           theAttr->isNoAsync(),
           theAttr->isSPI(),
           static_cast<uint8_t>(domainKind),
-          static_cast<unsigned>(domain.getPlatformKind()),
-          S.addDeclRef(domainDecl),
+          rawPlatform,
+          customDomainID,
           LIST_VER_TUPLE_PIECES(Introduced),
           LIST_VER_TUPLE_PIECES(Deprecated),
           LIST_VER_TUPLE_PIECES(Obsoleted),
@@ -3164,14 +3433,14 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
 
     case DeclAttrKind::BackDeployed: {
       auto *theAttr = cast<BackDeployedAttr>(DA);
-      ENCODE_VER_TUPLE(Version,
-                       std::optional<llvm::VersionTuple>(theAttr->Version));
+      ENCODE_VER_TUPLE(
+          Version, std::optional<llvm::VersionTuple>(theAttr->getVersion()));
       auto abbrCode = S.DeclTypeAbbrCodes[BackDeployedDeclAttrLayout::Code];
       BackDeployedDeclAttrLayout::emitRecord(
           S.Out, S.ScratchRecord, abbrCode,
           theAttr->isImplicit(),
           LIST_VER_TUPLE_PIECES(Version),
-          static_cast<unsigned>(theAttr->Platform));
+          static_cast<unsigned>(theAttr->getPlatform()));
       return;
     }
 
@@ -3207,8 +3476,9 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
     case DeclAttrKind::Specialize: {
       auto abbrCode = S.DeclTypeAbbrCodes[SpecializeDeclAttrLayout::Code];
       auto attr = cast<AbstractSpecializeAttr>(DA);
-      auto *afd = cast<AbstractFunctionDecl>(D);
-      auto *targetFunDecl = attr->getTargetFunctionDecl(afd);
+      // On an extension, it has no target.
+      auto *VD = dyn_cast<ValueDecl>(D);
+      auto *targetFunDecl = VD ? attr->getTargetFunctionDecl(VD) : nullptr;
 
       SmallVector<IdentifierID, 4> pieces;
 
@@ -3229,7 +3499,7 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
           S.Out, S.ScratchRecord, abbrCode, (unsigned)attr->isPublic(),
           (unsigned)attr->isExported(),
           (unsigned)attr->getSpecializationKind(),
-          S.addGenericSignatureRef(attr->getSpecializedSignature(afd)),
+          S.addGenericSignatureRef(attr->getSpecializedSignature(D)),
           S.addDeclRef(targetFunDecl), numSPIGroups, numAvailabilityAttrs,
           pieces);
       for (auto availAttr : attr->getAvailableAttrs()) {
@@ -3277,6 +3547,26 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
       return;
     }
 
+    case DeclAttrKind::TailAllocated: {
+      auto *theAttr = cast<TailAllocatedAttr>(DA);
+      auto *owner = const_cast<ClassDecl *>(cast<ClassDecl>(D));
+      auto *countsDecl = theAttr->getCountsDecl(owner);
+      if (!countsDecl)
+        return; // The attribute is invalid.
+      SmallVector<TypeID, 3> typeIDs;
+      for (Type type : theAttr->getResolvedTypes(owner)) {
+        if (type->hasError())
+          return; // The attribute is invalid.
+        typeIDs.push_back(S.addTypeRef(type));
+      }
+      auto abbrCode = S.DeclTypeAbbrCodes[TailAllocatedDeclAttrLayout::Code];
+      TailAllocatedDeclAttrLayout::emitRecord(
+          S.Out, S.ScratchRecord, abbrCode, theAttr->isImplicit(),
+          S.addDeclBaseNameRef(theAttr->getCountsName()),
+          S.addDeclRef(countsDecl), typeIDs);
+      return;
+    }
+
     case DeclAttrKind::TypeEraser: {
       auto abbrCode = S.DeclTypeAbbrCodes[TypeEraserDeclAttrLayout::Code];
       auto attr = cast<TypeEraserAttr>(DA);
@@ -3293,7 +3583,7 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
       auto theAttr = cast<CustomAttr>(DA);
 
       // Macro attributes are not serialized.
-      if (D->getResolvedMacro(const_cast<CustomAttr *>(theAttr)))
+      if (theAttr->getResolvedMacro())
         return;
 
       auto attrType =
@@ -3324,17 +3614,11 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
       assert(attr->getOriginalDeclaration() &&
              "`@differentiable` attribute should have original declaration set "
              "during construction or parsing");
-      auto *paramIndices = attr->getParameterIndices();
-      assert(paramIndices && "Parameter indices must be resolved");
-      SmallVector<bool, 4> paramIndicesVector;
-      for (unsigned i : range(paramIndices->getCapacity()))
-        paramIndicesVector.push_back(paramIndices->contains(i));
-
       DifferentiableDeclAttrLayout::emitRecord(
           S.Out, S.ScratchRecord, abbrCode, attr->isImplicit(),
           getRawStableDifferentiabilityKind(attr->getDifferentiabilityKind()),
-          S.addGenericSignatureRef(attr->getDerivativeGenericSignature()),
-          paramIndicesVector);
+          S.addGenericSignatureRef(attr->getDerivativeGenericSignature()));
+      writeDiffParamIndices(attr->getParameterIndices());
       return;
     }
 
@@ -3342,27 +3626,26 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
       auto abbrCode = S.DeclTypeAbbrCodes[DerivativeDeclAttrLayout::Code];
       auto *attr = cast<DerivativeAttr>(DA);
       auto &ctx = S.getASTContext();
-      assert(attr->getOriginalFunction(ctx) && attr->getOriginalDeclaration() &&
+      assert(attr->getOriginalFunctions(ctx).size() &&
+             attr->getOriginalDeclaration() &&
              "`@derivative` attribute should have original declaration set "
              "during construction or parsing");
       auto origDeclNameRef = attr->getOriginalFunctionName();
 
-      DeclID origDeclID = S.addDeclRef(attr->getOriginalFunction(ctx));
+      SmallVector<DeclID, 1> origDeclIDs;
+      for (auto *origAFD : attr->getOriginalFunctions(ctx))
+        origDeclIDs.push_back(S.addDeclRef(origAFD));
       auto derivativeKind =
           getRawStableAutoDiffDerivativeFunctionKind(attr->getDerivativeKind());
       uint8_t rawAccessorKind = 0;
       auto origAccessorKind = origDeclNameRef.AccessorKind;
       if (origAccessorKind)
         rawAccessorKind = uint8_t(getStableAccessorKind(*origAccessorKind));
-      auto *parameterIndices = attr->getParameterIndices();
-      assert(parameterIndices && "Parameter indices must be resolved");
-      SmallVector<bool, 4> paramIndicesVector;
-      for (unsigned i : range(parameterIndices->getCapacity()))
-        paramIndicesVector.push_back(parameterIndices->contains(i));
       DerivativeDeclAttrLayout::emitRecord(
           S.Out, S.ScratchRecord, abbrCode, attr->isImplicit(),
-          origAccessorKind.has_value(), rawAccessorKind, origDeclID,
-          derivativeKind, paramIndicesVector);
+          origAccessorKind.has_value(), rawAccessorKind, derivativeKind,
+          origDeclIDs);
+      writeDiffParamIndices(attr->getParameterIndices());
       writeDeclNameRefIfNeeded(origDeclNameRef.Name);
       return;
     }
@@ -3375,14 +3658,9 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
              "during construction or parsing");
 
       DeclID origDeclID = S.addDeclRef(attr->getOriginalFunction());
-      auto *parameterIndices = attr->getParameterIndices();
-      assert(parameterIndices && "Parameter indices must be resolved");
-      SmallVector<bool, 4> paramIndicesVector;
-      for (unsigned i : range(parameterIndices->getCapacity()))
-        paramIndicesVector.push_back(parameterIndices->contains(i));
-      TransposeDeclAttrLayout::emitRecord(
-          S.Out, S.ScratchRecord, abbrCode, attr->isImplicit(), origDeclID,
-          paramIndicesVector);
+      TransposeDeclAttrLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+                                          attr->isImplicit(), origDeclID);
+      writeDiffParamIndices(attr->getParameterIndices());
       writeDeclNameRefIfNeeded(attr->getOriginalFunctionName().Name);
       return;
     }
@@ -3423,9 +3701,18 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
     case DeclAttrKind::Section: {
       auto *theAttr = cast<SectionAttr>(DA);
       auto abbrCode = S.DeclTypeAbbrCodes[SectionDeclAttrLayout::Code];
-      SectionDeclAttrLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
-                                           theAttr->isImplicit(),
-                                           theAttr->Name);
+      bool isDefault = theAttr->isDefault();
+      SectionDeclAttrLayout::emitRecord(
+          S.Out, S.ScratchRecord, abbrCode, theAttr->isImplicit(), isDefault,
+          isDefault ? StringRef() : *theAttr->Name);
+      return;
+    }
+
+    case DeclAttrKind::Target: {
+      auto *theAttr = cast<TargetAttr>(DA);
+      auto abbrCode = S.DeclTypeAbbrCodes[TargetDeclAttrLayout::Code];
+      TargetDeclAttrLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+                                       theAttr->isImplicit(), theAttr->Value);
       return;
     }
 
@@ -3462,6 +3749,15 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
       InheritActorContextDeclAttrLayout::emitRecord(
           S.Out, S.ScratchRecord, abbrCode,
           static_cast<uint8_t>(theAttr->getModifier()), theAttr->isImplicit());
+      return;
+    }
+
+    case DeclAttrKind::Unsafe: {
+      auto *theAttr = cast<UnsafeAttr>(DA);
+      auto abbrCode = S.DeclTypeAbbrCodes[UnsafeDeclAttrLayout::Code];
+      UnsafeDeclAttrLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+                                       theAttr->isAlways(),
+                                       theAttr->isImplicit());
       return;
     }
 
@@ -3546,6 +3842,27 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
       return;
     }
     case DeclAttrKind::Lifetime: {
+      return;
+    }
+    case DeclAttrKind::Nonexhaustive: {
+      auto *theAttr = cast<NonexhaustiveAttr>(DA);
+      auto abbrCode = S.DeclTypeAbbrCodes[NonexhaustiveDeclAttrLayout::Code];
+      NonexhaustiveDeclAttrLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+                                              (unsigned)theAttr->getMode());
+      return;
+    }
+    case DeclAttrKind::COM: {
+      auto theAttr = cast<COMAttr>(DA);
+      auto abbrCode = S.DeclTypeAbbrCodes[COMDeclAttrLayout::Code];
+      bool interface = !theAttr->IID.empty();
+      StringRef id = interface ? theAttr->IID
+                               : theAttr->CLSID.value_or(StringRef());
+      // The +1 bias is used to indicate that the Threading Model does not apply
+      // (i.e. an interface).
+      unsigned model =
+          interface ? 0 : static_cast<unsigned>(theAttr->getThreadingModel()) + 1;
+      COMDeclAttrLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+                                    theAttr->isImplicit(), interface, model, id);
       return;
     }
     }
@@ -3832,6 +4149,34 @@ private:
     ParameterListLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode, paramIDs);
   }
 
+  void writeDiffParamIndices(const IndexSubset *indices) {
+    assert(indices && "Parameter indices must be resolved");
+
+    using namespace decls_block;
+
+    SmallVector<bool, 4> paramIndicesVector;
+    for (unsigned i : range(indices->getCapacity()))
+      paramIndicesVector.push_back(indices->contains(i));
+
+    unsigned abbrCode =
+        S.DeclTypeAbbrCodes[DifferentiationParamIndicesLayout::Code];
+    DifferentiationParamIndicesLayout::emitRecord(S.Out, S.ScratchRecord,
+                                                  abbrCode, paramIndicesVector);
+    }
+    
+  void WriteYieldList(const SmallVector<AnyFunctionType::Yield, 1> &yields) {
+    using namespace decls_block;
+    unsigned abbrCode = S.DeclTypeAbbrCodes[FunctionYieldLayout::Code];
+    for (auto &yield : yields) {
+      auto paramFlags = yield.getFlags();
+      auto rawOwnership =
+          getRawStableParamDeclSpecifier(paramFlags.getOwnershipSpecifier());
+      FunctionYieldLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+                                      S.addTypeRef(yield.getType()),
+                                      rawOwnership);
+    }
+  }
+
   /// Writes an array of members for a decl context.
   ///
   /// \param parentID The DeclID of the context.
@@ -3850,6 +4195,10 @@ private:
         continue;
 
       DeclID memberID = S.addDeclRef(member);
+      // It names another module's member instead of declaring one, so it's
+      // serialized (for its specializations) but isn't a member.
+      if (SpecializedAttr::isSpecializationDeclaration(member))
+        continue;
       memberIDs.push_back(memberID);
 
       if (auto VD = dyn_cast<ValueDecl>(member)) {
@@ -3904,7 +4253,7 @@ private:
 
       // If we have a contextual type, map out to an interface type.
       if (type->hasArchetype())
-        type = type->mapTypeOutOfContext();
+        type = type->mapTypeOutOfEnvironment();
 
       return type;
     };
@@ -3970,11 +4319,13 @@ private:
       writePattern(typed->getSubPattern());
       break;
     }
+
     case PatternKind::Is:
     case PatternKind::EnumElement:
     case PatternKind::OptionalSome:
     case PatternKind::Bool:
     case PatternKind::Expr:
+    case PatternKind::Opaque:
       llvm_unreachable("Refutable patterns cannot be serialized");
 
     case PatternKind::Binding: {
@@ -4047,6 +4398,21 @@ private:
     InlinableBodyTextLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode, body);
   }
 
+  /// Issue a LifetimeDependenceInfoRequest, and serialize the requested
+  /// lifetime dependence info, if present.
+  template <typename D, typename = std::enable_if_t<std::disjunction<
+                            std::is_base_of<AbstractFunctionDecl, D>,
+                            std::is_same<EnumElementDecl, D>>::value>>
+  void writeLifetimeDependenciesIfNeeded(const D *decl) {
+    if (auto lifetimeDependencies = evaluateOrDefault(
+            S.M->getASTContext().evaluator,
+            LifetimeDependenceInfoRequest{
+                const_cast<ValueDecl *>(cast<ValueDecl>(decl))},
+            std::nullopt)) {
+      S.writeLifetimeDependencies(*lifetimeDependencies);
+    }
+  }
+
   static bool getNeedsNewTableEntry(const AbstractFunctionDecl *func) {
     if (isa_and_nonnull<ProtocolDecl>(func->getDeclContext()))
       return func->requiresNewWitnessTableEntry();
@@ -4116,7 +4482,7 @@ public:
       writeABIOnlyCounterpart(abiRole.getCounterpartUnchecked());
 
     // Emit attributes (if any).
-    for (auto Attr : D->getAttrs())
+    for (auto Attr : D->getSemanticAttrs())
       writeDeclAttribute(D, Attr);
 
     if (auto *value = dyn_cast<ValueDecl>(D))
@@ -4158,6 +4524,11 @@ public:
 
   /// If this gets referenced, we forgot to handle a decl.
   void visitDecl(const Decl *) = delete;
+
+  void visitHiddenTypeLayoutInfoDecl(const HiddenTypeLayoutInfoDecl *) {
+    llvm_unreachable(
+        "hidden layout declaration serialization is not implemented yet");
+  }
 
   /// Add all of the inherited entries to the result vector.
   ///
@@ -4555,9 +4926,9 @@ public:
     if (theClass->hasSuperclass()) {
       // FIXME: Nested types can still be a problem here: it's possible that (for
       // whatever reason) they won't be able to be deserialized, in which case
-      // we'll be in trouble forming the actual superclass type. However, we
-      // need a more robust handling of deserialization dependencies that can
-      // handle circularities. rdar://problem/50835214
+      // we'll be in trouble forming the actual superclass type. The
+      // deserializer skips re-entrant dependency checks to avoid infinite
+      // recursion, so a cycle can still leave a class only partly checked.
       collectDependenciesFromType(dependencyTypes, theClass->getSuperclass(),
                                   /*excluding*/theClass);
     }
@@ -4705,7 +5076,6 @@ public:
                           rawIntroducer,
                           var->isGetterMutating(),
                           var->isSetterMutating(),
-                          var->isLazyStorageProperty(),
                           var->isTopLevelGlobal(),
                           S.addDeclRef(lazyStorage),
                           accessors.OpaqueReadOwnership,
@@ -4768,7 +5138,7 @@ public:
         param->isCompileTimeLiteral(),
         param->isConstVal(),
         param->isSending(),
-        param->isCallerIsolated(),
+        param->isAddressable(),
         getRawStableDefaultArgumentKind(argKind),
         S.addTypeRef(defaultExprType),
         getRawStableActorIsolationKind(isolation.getKind()),
@@ -4828,6 +5198,7 @@ public:
                            fn->isUserAccessible(),
                            fn->isDistributedThunk(),
                            fn->hasSendingResult(),
+                           uint8_t(getYieldListKind(fn->getYields())),
                            nameComponentsAndDependencies);
 
     writeGenericParams(fn->getGenericParams());
@@ -4835,13 +5206,15 @@ public:
     // Write the body parameters.
     writeParameterList(fn->getParameters());
 
-    auto fnType = ty->getAs<AnyFunctionType>();
-    if (fnType) {
-      auto lifetimeDependencies = fnType->getLifetimeDependencies();
-      if (!lifetimeDependencies.empty()) {
-        S.writeLifetimeDependencies(lifetimeDependencies);
-      }
+    // Write the body yields
+    {
+      SmallVector<AnyFunctionType::Yield, 1> yields;
+      fn->getYieldInterfaceTypes(yields);
+      assert(yields.empty() == !fn->isCoroutine());
+      WriteYieldList(yields);
     }
+
+    writeLifetimeDependenciesIfNeeded(fn);
 
     if (auto errorConvention = fn->getForeignErrorConvention())
       writeForeignErrorConvention(*errorConvention);
@@ -4863,48 +5236,64 @@ public:
 
     auto genericSigID = S.addGenericSignatureRef(opaqueDecl->getGenericSignature());
 
+    uint8_t rawAccessLevel =
+        getRawStableAccessLevel(opaqueDecl->getFormalAccess());
+    bool exportUnderlyingType = opaqueDecl->exportUnderlyingType();
+
+    bool hasUnderlyingType = false;
     SubstitutionMapID underlyingSubsID = 0;
     if (auto underlying = opaqueDecl->getUniqueUnderlyingTypeSubstitutions()) {
       underlyingSubsID = S.addSubstitutionMapRef(*underlying);
+      hasUnderlyingType = true;
     } else if (opaqueDecl->hasConditionallyAvailableSubstitutions()) {
       // Universally available type doesn't have any availability conditions
-      // so it could be serialized into "unique" slot to safe space.
+      // so it could be serialized into "unique" slot to save space.
       auto universal =
           opaqueDecl->getConditionallyAvailableSubstitutions().back();
       underlyingSubsID = S.addSubstitutionMapRef(universal->getSubstitutions());
+      hasUnderlyingType = true;
     }
-    uint8_t rawAccessLevel =
-        getRawStableAccessLevel(opaqueDecl->getFormalAccess());
-    bool exportDetails = opaqueDecl->exportUnderlyingType();
 
-    unsigned abbrCode = S.DeclTypeAbbrCodes[OpaqueTypeLayout::Code];
-    OpaqueTypeLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+    OpaqueTypeLayout::emitRecord(S.Out, S.ScratchRecord,
+                                 S.DeclTypeAbbrCodes[OpaqueTypeLayout::Code],
                                  contextID.getOpaqueValue(), namingDeclID,
                                  interfaceSigID, interfaceTypeID, genericSigID,
-                                 underlyingSubsID, rawAccessLevel,
-                                 exportDetails);
+                                 rawAccessLevel, hasUnderlyingType,
+                                 exportUnderlyingType);
     writeGenericParams(opaqueDecl->getGenericParams());
+
+    if (!hasUnderlyingType)
+      return;
+
+    UnderlyingSubstitutionLayout::emitRecord(
+        S.Out, S.ScratchRecord,
+        S.DeclTypeAbbrCodes[UnderlyingSubstitutionLayout::Code],
+        underlyingSubsID);
 
     // Serialize all of the conditionally available substitutions expect the
     // last one - universal, it's serialized into "unique" slot.
     if (opaqueDecl->hasConditionallyAvailableSubstitutions()) {
-      unsigned abbrCode =
-          S.DeclTypeAbbrCodes[ConditionalSubstitutionLayout::Code];
       for (const auto *subs :
            opaqueDecl->getConditionallyAvailableSubstitutions().drop_back()) {
         ConditionalSubstitutionLayout::emitRecord(
-            S.Out, S.ScratchRecord, abbrCode,
+            S.Out, S.ScratchRecord,
+            S.DeclTypeAbbrCodes[ConditionalSubstitutionLayout::Code],
             S.addSubstitutionMapRef(subs->getSubstitutions()));
 
-        unsigned condAbbrCode =
-            S.DeclTypeAbbrCodes[ConditionalSubstitutionConditionLayout::Code];
-        for (const auto &condition : subs->getAvailability()) {
-          ENCODE_VER_TUPLE(osVersion, std::optional<llvm::VersionTuple>(
-                                          condition.first.getLowerEndpoint()));
+        for (const auto &query : subs->getAvailabilityQueries()) {
+          // FIXME: [availability] Support arbitrary domains (rdar://156513787).
+          DEBUG_ASSERT(query.getDomain().isPlatform());
+
+          auto availableRange = query.getPrimaryRange().value_or(
+              AvailabilityRange::alwaysAvailable());
+
+          ENCODE_VER_TUPLE(osVersion,
+                           std::optional<llvm::VersionTuple>(
+                               availableRange.getRawMinimumVersion()));
           ConditionalSubstitutionConditionLayout::emitRecord(
-              S.Out, S.ScratchRecord, condAbbrCode,
-              /*isUnavailable=*/condition.second,
-              LIST_VER_TUPLE_PIECES(osVersion));
+              S.Out, S.ScratchRecord,
+              S.DeclTypeAbbrCodes[ConditionalSubstitutionConditionLayout::Code],
+              query.isUnavailability(), LIST_VER_TUPLE_PIECES(osVersion));
         }
       }
     }
@@ -4962,13 +5351,8 @@ public:
     // Write the body parameters.
     writeParameterList(fn->getParameters());
 
-    auto fnType = ty->getAs<AnyFunctionType>();
-    if (fnType) {
-      auto lifetimeDependencies = fnType->getLifetimeDependencies();
-      if (!lifetimeDependencies.empty()) {
-        S.writeLifetimeDependencies(lifetimeDependencies);
-      }
-    }
+    // We do not write yields, these are inferred from the storage
+    writeLifetimeDependenciesIfNeeded(fn);
 
     if (auto errorConvention = fn->getForeignErrorConvention())
       writeForeignErrorConvention(*errorConvention);
@@ -5002,7 +5386,7 @@ public:
     if (elem->getParentEnum()->isObjC()) {
       // Currently ObjC enums always have integer raw values.
       rawValueKind = EnumElementRawValueKind::IntegerLiteral;
-      auto ILE = cast<IntegerLiteralExpr>(elem->getStructuralRawValueExpr());
+      auto ILE = cast<IntegerLiteralExpr>(elem->getRawValueExpr());
       RawValueText = ILE->getDigitsText();
       isNegative = ILE->isNegative();
       isRawValueImplicit = ILE->isImplicit();
@@ -5022,13 +5406,7 @@ public:
     if (auto *PL = elem->getParameterList())
       writeParameterList(PL);
 
-    auto fnType = ty->getAs<AnyFunctionType>();
-    if (fnType) {
-      auto lifetimeDependencies = fnType->getLifetimeDependencies();
-      if (!lifetimeDependencies.empty()) {
-        S.writeLifetimeDependencies(lifetimeDependencies);
-      }
-    }
+    writeLifetimeDependenciesIfNeeded(elem);
   }
 
   void visitSubscriptDecl(const SubscriptDecl *subscript) {
@@ -5140,13 +5518,7 @@ public:
     writeGenericParams(ctor->getGenericParams());
     writeParameterList(ctor->getParameters());
 
-    auto fnType = ty->getAs<AnyFunctionType>();
-    if (fnType) {
-      auto lifetimeDependencies = fnType->getLifetimeDependencies();
-      if (!lifetimeDependencies.empty()) {
-        S.writeLifetimeDependencies(lifetimeDependencies);
-      }
-    }
+    writeLifetimeDependenciesIfNeeded(ctor);
 
     if (auto errorConvention = ctor->getForeignErrorConvention())
       writeForeignErrorConvention(*errorConvention);
@@ -5202,6 +5574,11 @@ public:
     switch (def.kind) {
       case MacroDefinition::Kind::Invalid:
       case MacroDefinition::Kind::Undefined:
+        break;
+
+      case MacroDefinition::Kind::Internal:
+        // Internal macros are synthesized by the compiler on demand and are
+        // never serialized.
         break;
 
       case MacroDefinition::Kind::External: {
@@ -5285,8 +5662,8 @@ public:
     llvm_unreachable("import decls should not be serialized");
   }
 
-  void visitUsingDecl(const UsingDecl *) {
-    llvm_unreachable("using decls should not be serialized");
+  void visitFileDefaultDecl(const FileDefaultDecl *) {
+    llvm_unreachable("file default decls should not be serialized");
   }
 
   void visitEnumCaseDecl(const EnumCaseDecl *) {
@@ -5343,6 +5720,19 @@ bool Serializer::shouldSkipDecl(const Decl *D) const {
 void Serializer::writeASTBlockEntity(const Decl *D) {
   using namespace decls_block;
 
+  if (Options.SkipImplementationOnlyDecls) {
+    // Skip @_implementationOnly types.
+    if (D->getAttrs().hasAttribute<ImplementationOnlyAttr>())
+      return;
+
+    // Skip non-public @export(interface) functions.
+    auto FD = dyn_cast<AbstractFunctionDecl>(D);
+    if (FD && FD->isNeverEmittedIntoClient() &&
+        !FD->getFormalAccessScope(/*useDC*/nullptr,
+          /*treatUsableFromInlineAsPublic*/true).isPublicOrPackage())
+      return;
+  }
+
   PrettyStackTraceDecl trace("serializing", D);
   assert(DeclsToSerialize.hasRef(D));
 
@@ -5356,6 +5746,14 @@ void Serializer::writeASTBlockEntity(const Decl *D) {
       ABORT("failed to serialize anything");
     }
   };
+
+  if (auto *hidden = dyn_cast<HiddenTypeLayoutInfoDecl>(D)) {
+    assert((hidden->OriginalModuleIsObjCHeader ||
+            !hidden->OriginalModuleName.empty()) &&
+           "cannot reserialize a hidden type without its original XREF");
+    writeHiddenTypeXRef(hidden);
+    return;
+  }
 
   if (isDeclXRef(D)) {
     writeCrossReference(D);
@@ -5398,6 +5796,7 @@ static uint8_t getRawStableSILFunctionTypeRepresentation(
   SIMPLE_CASE(SILFunctionTypeRepresentation, ObjCMethod)
   SIMPLE_CASE(SILFunctionTypeRepresentation, WitnessMethod)
   SIMPLE_CASE(SILFunctionTypeRepresentation, Closure)
+  SIMPLE_CASE(SILFunctionTypeRepresentation, COMMethod)
   SIMPLE_CASE(SILFunctionTypeRepresentation, CXXMethod)
   SIMPLE_CASE(SILFunctionTypeRepresentation, KeyPathAccessorGetter)
   SIMPLE_CASE(SILFunctionTypeRepresentation, KeyPathAccessorSetter)
@@ -5499,6 +5898,9 @@ static uint8_t getRawStableResultConvention(swift::ResultConvention rc) {
   SIMPLE_CASE(ResultConvention, UnownedInnerPointer)
   SIMPLE_CASE(ResultConvention, Autoreleased)
   SIMPLE_CASE(ResultConvention, Pack)
+  SIMPLE_CASE(ResultConvention, GuaranteedAddress)
+  SIMPLE_CASE(ResultConvention, Guaranteed)
+  SIMPLE_CASE(ResultConvention, Inout)
   }
   llvm_unreachable("bad result convention kind");
 }
@@ -5546,6 +5948,31 @@ static TypeAliasDecl *findTypeAliasForBuiltin(ASTContext &Ctx, Type T) {
   return cast<TypeAliasDecl>(CurModuleResults[0]);
 }
 
+namespace {
+struct ImplementationOnlyWalker : TypeWalker {
+  bool hadImplementationOnlyDecl = false;
+  const ModuleDecl *currentModule;
+  ImplementationOnlyWalker(const ModuleDecl *M) : currentModule(M) {}
+  Action walkToTypePre(Type ty) override {
+    if (auto *typeAlias = dyn_cast<TypeAliasType>(ty.getPointer())) {
+      if (importedImplementationOnly(typeAlias->getDecl()))
+        return Action::Stop;
+    } else if (auto *nominal = ty->getAs<NominalType>()) {
+      if (importedImplementationOnly(nominal->getDecl()))
+        return Action::Stop;
+    }
+    return Action::Continue;
+  }
+  bool importedImplementationOnly(const Decl *D) {
+    if (currentModule->isImportedImplementationOnly(D->getModuleContext())) {
+      hadImplementationOnlyDecl = true;
+      return true;
+    }
+    return false;
+  }
+};
+} // namespace
+
 class Serializer::TypeSerializer : public TypeVisitor<TypeSerializer> {
   Serializer &S;
 
@@ -5563,18 +5990,7 @@ public:
                                   S.addTypeRef(ty->getOriginalType()));
       return;
     }
-    llvm_unreachable("should not serialize an ErrorType");
-  }
-
-  void visitUnresolvedType(const UnresolvedType *) {
-    // If for some reason we have an unresolved type while compiling with
-    // errors, just serialize an ErrorType and continue.
-    if (S.getASTContext().LangOpts.AllowModuleWithCompilerErrors) {
-      visitErrorType(
-          cast<ErrorType>(ErrorType::get(S.getASTContext()).getPointer()));
-      return;
-    }
-    llvm_unreachable("should not serialize an UnresolvedType");
+    ABORT("should not serialize an ErrorType");
   }
 
   void visitPlaceholderType(const PlaceholderType *) {
@@ -5585,31 +6001,30 @@ public:
           cast<ErrorType>(ErrorType::get(S.getASTContext()).getPointer()));
       return;
     }
-    llvm_unreachable("should not serialize a PlaceholderType");
+    ABORT("should not serialize a PlaceholderType");
   }
 
-  void visitModuleType(const ModuleType *) {
-    llvm_unreachable("modules are currently not first-class values");
-  }
+#define UNSUPPORTED_TYPE(type)                                                  \
+    void visit##type##Type(const type##Type *t) {                               \
+      ABORT([&](llvm::raw_ostream &out) {                                       \
+        out << "Don't know how to serialize this kind of type:\n";              \
+        t->dump(out);                                                           \
+      });                                                                       \
+    }
 
-  void visitInOutType(const InOutType *) {
-    llvm_unreachable("inout types are only used in function type parameters");
-  }
+  UNSUPPORTED_TYPE(Module)
+  UNSUPPORTED_TYPE(InOut)
+  UNSUPPORTED_TYPE(LValue)
+  UNSUPPORTED_TYPE(TypeVariable)
+  UNSUPPORTED_TYPE(Hole)
+  UNSUPPORTED_TYPE(ErrorUnion)
+  UNSUPPORTED_TYPE(Join)
+  UNSUPPORTED_TYPE(Meet)
 
-  void visitLValueType(const LValueType *) {
-    llvm_unreachable("lvalue types are only used in function bodies");
-  }
+#undef UNSUPPORTED_TYPE
 
-  void visitTypeVariableType(const TypeVariableType *) {
-    llvm_unreachable("type variables should not escape the type checker");
-  }
-
-  void visitErrorUnionType(const ErrorUnionType *) {
-    llvm_unreachable("error union types do not persist in the AST");
-  }
-
-  void visitLocatableType(const LocatableType *) {
-    llvm_unreachable("locatable types do not persist in the AST");
+  void visitLocatableType(const LocatableType *LT) {
+    visit(LT->getSinglyDesugaredType());
   }
 
   void visitBuiltinTypeImpl(Type ty) {
@@ -5635,6 +6050,14 @@ public:
         S.Out, S.ScratchRecord, abbrCode,
         S.addTypeRef(ty->getSize()),
         S.addTypeRef(ty->getElementType()));
+  }
+
+  void visitBuiltinBorrowType(BuiltinBorrowType *ty) {
+    using namespace decls_block;
+    unsigned abbrCode = S.DeclTypeAbbrCodes[BuiltinBorrowTypeLayout::Code];
+    BuiltinBorrowTypeLayout::emitRecord(
+        S.Out, S.ScratchRecord, abbrCode,
+        S.addTypeRef(ty->getReferentType()));
   }
 
   void visitSILTokenType(SILTokenType *ty) {
@@ -5726,6 +6149,9 @@ public:
   }
 
   void visitNominalType(const NominalType *nominalTy) {
+    if (nominalTy->hasGenericArgs())
+      return serializeBoundGenericType(nominalTy);
+
     using namespace decls_block;
     unsigned abbrCode = S.DeclTypeAbbrCodes[NominalTypeLayout::Code];
     NominalTypeLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
@@ -5878,12 +6304,25 @@ public:
     }
   }
 
+  void serializeFunctionTypeYields(const AnyFunctionType *fnTy) {
+    using namespace decls_block;
+    unsigned abbrCode = S.DeclTypeAbbrCodes[FunctionYieldLayout::Code];
+    for (auto &yield : fnTy->getYields()) {
+      auto paramFlags = yield.getFlags();
+      auto rawOwnership =
+          getRawStableParamDeclSpecifier(paramFlags.getOwnershipSpecifier());
+      FunctionYieldLayout::emitRecord(
+          S.Out, S.ScratchRecord, abbrCode,
+          S.addTypeRef(yield.getType()), rawOwnership);
+    }
+  }
+
   TypeID encodeIsolation(swift::FunctionTypeIsolation isolation) {
     switch (isolation.getKind()) {
     case swift::FunctionTypeIsolation::Kind::NonIsolated:
       return unsigned(FunctionTypeIsolation::NonIsolated);
-    case swift::FunctionTypeIsolation::Kind::NonIsolatedCaller:
-      return unsigned(FunctionTypeIsolation::NonIsolatedCaller);
+    case swift::FunctionTypeIsolation::Kind::NonIsolatedNonsending:
+      return unsigned(FunctionTypeIsolation::NonIsolatedNonsending);
     case swift::FunctionTypeIsolation::Kind::Parameter:
       return unsigned(FunctionTypeIsolation::Parameter);
     case swift::FunctionTypeIsolation::Kind::Erased:
@@ -5899,28 +6338,41 @@ public:
     using namespace decls_block;
 
     auto resultType = S.addTypeRef(fnTy->getResult());
-    auto clangType =
-      S.getASTContext().LangOpts.UseClangFunctionTypes
-      ? S.addClangTypeRef(fnTy->getClangTypeInfo().getType())
-      : ClangTypeID(0);
+    bool shouldSerializeClangType = true;
+    if (S.hadImplementationOnlyImport && S.M &&
+        S.M->getResilienceStrategy() != ResilienceStrategy::Resilient) {
+      // Deserializing clang types from implementation only modules could crash
+      // as the transitive clang module might not be available to retrieve the
+      // declarations from. In an optimal world we would make the deseriaization
+      // more resilient to these problems but the failure is in Clang's
+      // deserialization code path that is not architected with potentially
+      // missing declarations in mind.
+      ImplementationOnlyWalker walker{S.M};
+      Type(const_cast<FunctionType *>(fnTy)).walk(walker);
+      if (walker.hadImplementationOnlyDecl)
+        shouldSerializeClangType = false;
+    }
+    auto clangType = shouldSerializeClangType
+                         ? S.addClangTypeRef(fnTy->getClangTypeInfo().getType(),
+                                             /*forFunction=*/true)
+                         : ClangTypeID(0);
 
     auto isolation = encodeIsolation(fnTy->getIsolation());
 
     unsigned abbrCode = S.DeclTypeAbbrCodes[FunctionTypeLayout::Code];
-    FunctionTypeLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
-        resultType,
+    FunctionTypeLayout::emitRecord(
+        S.Out, S.ScratchRecord, abbrCode, resultType,
         getRawStableFunctionTypeRepresentation(fnTy->getRepresentation()),
-        clangType,
-        fnTy->isNoEscape(),
-        fnTy->isSendable(),
-        fnTy->isAsync(),
-        fnTy->isThrowing(),
-        S.addTypeRef(fnTy->getThrownError()),
+        clangType, fnTy->isNoEscape(), fnTy->isSendable(), fnTy->isAsync(),
+        fnTy->isThrowing(), S.addTypeRef(fnTy->getThrownError()),
         getRawStableDifferentiabilityKind(fnTy->getDifferentiabilityKind()),
-        isolation,
-        fnTy->hasSendingResult());
+        isolation, fnTy->hasSendingResult(),
+        getRawStableFunctionTypeExecutionSemantics(
+            fnTy->getExecutionSemantics()),
+        fnTy->isCoroutine());
 
     serializeFunctionTypeParams(fnTy);
+    serializeFunctionTypeYields(fnTy);
 
     auto lifetimeDependencies = fnTy->getLifetimeDependencies();
     if (!lifetimeDependencies.empty()) {
@@ -5934,16 +6386,19 @@ public:
     auto genericSig = fnTy->getGenericSignature();
     auto isolation = encodeIsolation(fnTy->getIsolation());
     unsigned abbrCode = S.DeclTypeAbbrCodes[GenericFunctionTypeLayout::Code];
-    GenericFunctionTypeLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
-        S.addTypeRef(fnTy->getResult()),
+    GenericFunctionTypeLayout::emitRecord(
+        S.Out, S.ScratchRecord, abbrCode, S.addTypeRef(fnTy->getResult()),
         getRawStableFunctionTypeRepresentation(fnTy->getRepresentation()),
         fnTy->isSendable(), fnTy->isAsync(), fnTy->isThrowing(),
         S.addTypeRef(fnTy->getThrownError()),
         getRawStableDifferentiabilityKind(fnTy->getDifferentiabilityKind()),
         isolation, fnTy->hasSendingResult(),
-        S.addGenericSignatureRef(genericSig));
+        getRawStableFunctionTypeExecutionSemantics(
+            fnTy->getExecutionSemantics()),
+        fnTy->isCoroutine(), S.addGenericSignatureRef(genericSig));
 
     serializeFunctionTypeParams(fnTy);
+    serializeFunctionTypeYields(fnTy);
 
     auto lifetimeDependencies = fnTy->getLifetimeDependencies();
     if (!lifetimeDependencies.empty()) {
@@ -6028,15 +6483,15 @@ public:
 
     unsigned abbrCode = S.DeclTypeAbbrCodes[SILFunctionTypeLayout::Code];
     SILFunctionTypeLayout::emitRecord(
-        S.Out, S.ScratchRecord, abbrCode, fnTy->isSendable(),
-        fnTy->isAsync(), stableCoroutineKind, stableCalleeConvention,
-        stableRepresentation, fnTy->isPseudogeneric(), fnTy->isNoEscape(),
-        fnTy->isUnimplementable(), fnTy->hasErasedIsolation(),
-        stableDiffKind, fnTy->hasErrorResult(),
-        fnTy->getParameters().size(),
-        fnTy->getNumYields(), fnTy->getNumResults(),
-        invocationSigID, invocationSubstMapID, patternSubstMapID,
-        clangTypeID, variableData);
+        S.Out, S.ScratchRecord, abbrCode, fnTy->isSendable(), fnTy->isAsync(),
+        stableCoroutineKind, stableCalleeConvention, stableRepresentation,
+        fnTy->isPseudogeneric(), fnTy->isNoEscape(), fnTy->isUnimplementable(),
+        getRawStableFunctionTypeExecutionSemantics(
+            fnTy->getExecutionSemantics()),
+        fnTy->getIsolation().getKind(), stableDiffKind, fnTy->hasErrorResult(),
+        fnTy->getParameters().size(), fnTy->getNumYields(),
+        fnTy->getNumResults(), invocationSigID, invocationSubstMapID,
+        patternSubstMapID, clangTypeID, variableData);
 
     auto lifetimeDependencies = fnTy->getLifetimeDependencies();
     if (!lifetimeDependencies.empty()) {
@@ -6083,7 +6538,8 @@ public:
     for (auto proto : composition->getMembers())
       protocols.push_back(S.addTypeRef(proto));
 
-    bool inverseCopyable = false, inverseEscapable = false;
+    bool inverseCopyable = false, inverseEscapable = false,
+         inverseDeinitable = false;
     for (auto ip : composition->getInverses()) {
       switch (ip) {
       case InvertibleProtocolKind::Copyable:
@@ -6092,17 +6548,17 @@ public:
       case InvertibleProtocolKind::Escapable:
         inverseEscapable = true;
         break;
+      case InvertibleProtocolKind::Deinitable:
+        inverseDeinitable = true;
+        break;
       };
     }
 
     unsigned abbrCode =
         S.DeclTypeAbbrCodes[ProtocolCompositionTypeLayout::Code];
     ProtocolCompositionTypeLayout::emitRecord(
-        S.Out, S.ScratchRecord, abbrCode,
-        composition->hasExplicitAnyObject(),
-        inverseCopyable,
-        inverseEscapable,
-        protocols);
+        S.Out, S.ScratchRecord, abbrCode, composition->hasExplicitAnyObject(),
+        inverseCopyable, inverseEscapable, inverseDeinitable, protocols);
   }
 
   void
@@ -6147,7 +6603,7 @@ public:
         S.addTypeRef(generic->getParent()));
   }
 
-  void visitBoundGenericType(const BoundGenericType *generic) {
+  void serializeBoundGenericType(const NominalType *generic) {
     using namespace decls_block;
     SmallVector<TypeID, 8> genericArgIDs;
 
@@ -6168,6 +6624,16 @@ public:
     IntegerTypeLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
                                   integer->isNegative(),
                                   integer->getDigitsText());
+  }
+
+  void visitHiddenType(const HiddenType *hidden) {
+    using namespace decls_block;
+    auto *layoutDecl = hidden->getLayoutInfoDecl();
+    assert(layoutDecl && "HiddenType must carry an abstract layout");
+    unsigned abbrCode = S.DeclTypeAbbrCodes[NominalTypeLayout::Code];
+    NominalTypeLayout::emitRecord(S.Out, S.ScratchRecord, abbrCode,
+                                  S.addDeclRef(layoutDecl),
+                                  S.addTypeRef(hidden->getParent()));
   }
 };
 
@@ -6295,6 +6761,9 @@ public:
   void writeTypeCoupledDeclRefInfo(clang::TypeCoupledDeclRefInfo info) {
     llvm_unreachable("TypeCoupledDeclRefInfo shouldn't be reached from swift");
   }
+  void writeHLSLSpirvOperand(clang::SpirvOperand) {
+    llvm_unreachable("SpirvOperand shouldn't be reached from swift");
+  }
 };
 
 }
@@ -6325,11 +6794,246 @@ bool Serializer::writeASTBlockEntitiesIfNeeded(
   return true;
 }
 
+static unsigned encodeLLVMTypeID(llvm::Type::TypeID kind) {
+  switch (kind) {
+  case llvm::Type::HalfTyID:
+  case llvm::Type::BFloatTyID:
+  case llvm::Type::FloatTyID:
+  case llvm::Type::DoubleTyID:
+  case llvm::Type::X86_FP80TyID:
+  case llvm::Type::FP128TyID:
+  case llvm::Type::PPC_FP128TyID:
+  case llvm::Type::IntegerTyID:
+  case llvm::Type::PointerTyID:
+  case llvm::Type::ArrayTyID:
+  case llvm::Type::FixedVectorTyID:
+  case llvm::Type::StructTyID:
+    return static_cast<unsigned>(kind);
+  case llvm::Type::VoidTyID:
+  case llvm::Type::LabelTyID:
+  case llvm::Type::MetadataTyID:
+  case llvm::Type::X86_AMXTyID:
+  case llvm::Type::TokenTyID:
+  case llvm::Type::FunctionTyID:
+  case llvm::Type::ScalableVectorTyID:
+  case llvm::Type::TypedPointerTyID:
+  case llvm::Type::TargetExtTyID:
+  case llvm::Type::ByteTyID:
+    llvm_unreachable("unsupported serialized LLVM type");
+  }
+  llvm_unreachable("unhandled LLVM type kind");
+}
+
+static unsigned encodeReferenceCounting(
+    std::optional<ReferenceCounting> referenceCounting) {
+  if (!referenceCounting)
+    return decls_block::NoReferenceCounting;
+
+  switch (*referenceCounting) {
+  case ReferenceCounting::Native:
+  case ReferenceCounting::ObjC:
+  case ReferenceCounting::None:
+  case ReferenceCounting::Custom:
+  case ReferenceCounting::Block:
+  case ReferenceCounting::Unknown:
+  case ReferenceCounting::Bridge:
+  case ReferenceCounting::Error:
+    return static_cast<unsigned>(*referenceCounting);
+  }
+  llvm_unreachable("unhandled reference counting kind");
+}
+
+void Serializer::writeSerializableLLVMType(
+    const SerializableLLVMTypeRepresentation &type) {
+  using namespace decls_block;
+
+  auto kind = encodeLLVMTypeID(type.kind);
+  unsigned abbrCode = DeclTypeAbbrCodes[SerializableLLVMTypeLayout::Code];
+  SerializableLLVMTypeLayout::emitRecord(
+      Out, ScratchRecord, abbrCode, kind, type.payload,
+      type.packed, type.children.size());
+  for (const auto &child : type.children)
+    writeSerializableLLVMType(*child);
+}
+
+void Serializer::writeSerializableTypeInfoBase(
+    const SerializableHiddenTypeInfoRepresentation &representation) {
+  using namespace decls_block;
+
+  auto kind = representation.getKind();
+  unsigned abbrCode = DeclTypeAbbrCodes[SerializableTypeInfoLayout::Code];
+  SerializableTypeInfoLayout::emitRecord(
+      Out, ScratchRecord, abbrCode, static_cast<unsigned>(kind),
+      representation.bits.OpaqueBits);
+  writeSerializableLLVMType(*representation.storageType);
+}
+
+void Serializer::writeSerializableFixedTypeInfo(
+    const SerializableFixedTypeInfoRepresentation &representation) {
+  using namespace decls_block;
+
+  writeSerializableTypeInfoBase(representation);
+  auto spareBits = representation.spareBits.asAPInt();
+  ArrayRef<uint64_t> spareBitWords;
+  unsigned abbrCode = DeclTypeAbbrCodes[SerializableFixedTypeInfoLayout::Code];
+  if (!representation.spareBits.empty())
+    spareBitWords = ArrayRef(spareBits.getRawData(), spareBits.getNumWords());
+  SerializableFixedTypeInfoLayout::emitRecord(
+      Out, ScratchRecord, abbrCode, representation.spareBits.size(),
+      spareBitWords);
+}
+
+void Serializer::writeSerializableLoadableTypeInfo(
+    const SerializableLoadableTypeInfoRepresentation &representation) {
+  using namespace decls_block;
+
+  writeSerializableFixedTypeInfo(representation);
+  unsigned abbrCode =
+      DeclTypeAbbrCodes[SerializableLoadableTypeInfoLayout::Code];
+  SerializableLoadableTypeInfoLayout::emitRecord(
+      Out, ScratchRecord, abbrCode, representation.schema.size());
+  for (const auto &element : representation.schema) {
+    abbrCode =
+        DeclTypeAbbrCodes[SerializableExplosionSchemaElementLayout::Code];
+    SerializableExplosionSchemaElementLayout::emitRecord(
+        Out, ScratchRecord, abbrCode, element.aggregateAlignment);
+    writeSerializableLLVMType(*element.type);
+  }
+}
+
+void Serializer::writeSerializableRecordTypeInfo(
+    const SerializableLoadableRecordTypeInfoRepresentation &representation) {
+  using namespace decls_block;
+
+  writeSerializableLoadableTypeInfo(representation);
+  unsigned abbrCode =
+      DeclTypeAbbrCodes[SerializableRecordTypeInfoLayout::Code];
+  SerializableRecordTypeInfoLayout::emitRecord(
+      Out, ScratchRecord, abbrCode, representation.fieldsAreABIAccessible,
+      representation.explosionSize, representation.fields.size());
+  for (const auto &field : representation.fields) {
+    abbrCode = DeclTypeAbbrCodes[SerializableRecordFieldLayout::Code];
+    SerializableRecordFieldLayout::emitRecord(
+        Out, ScratchRecord, abbrCode, addTypeRef(field.type),
+        field.layout.ByteOffset, field.layout.ByteOffsetForLayout,
+        field.layout.Index, field.layout.IsTriviallyDestroyable,
+        field.layout.TheKind, field.storage.Begin, field.storage.End);
+    writeSerializableTypeInfo(*field.typeInfo);
+  }
+}
+
+void Serializer::writeSerializableClangRecordTypeInfo(
+    const SerializableLoadableClangRecordTypeInfoRepresentation
+        &representation) {
+  using namespace decls_block;
+
+  writeSerializableRecordTypeInfo(representation);
+  unsigned abbrCode = DeclTypeAbbrCodes[
+      SerializableLoadableClangRecordTypeInfoLayout::Code];
+  SerializableLoadableClangRecordTypeInfoLayout::emitRecord(
+      Out, ScratchRecord, abbrCode, representation.hasReferenceField,
+      representation.aggLoweringInputs.size());
+  for (const auto &input : representation.aggLoweringInputs) {
+    abbrCode = DeclTypeAbbrCodes[SerializableAggLoweringInputLayout::Code];
+    SerializableAggLoweringInputLayout::emitRecord(
+        Out, ScratchRecord, abbrCode, input.begin, input.end,
+        input.type != nullptr);
+    if (input.type)
+      writeSerializableLLVMType(*input.type);
+  }
+}
+
+void Serializer::writeSerializableTypeInfo(
+    const SerializableHiddenTypeInfoRepresentation &representation) {
+  // The TYPE_INFO record written by every path preserves the concrete kind.
+  // Kinds without additional state share the writer for their deepest base.
+  switch (representation.getKind()) {
+  case SerializableHiddenTypeInfoKind::TypeInfo:
+    return writeSerializableTypeInfoBase(representation);
+  case SerializableHiddenTypeInfoKind::Fixed:
+    return writeSerializableFixedTypeInfo(
+        static_cast<const SerializableFixedTypeInfoRepresentation &>(
+            representation));
+  case SerializableHiddenTypeInfoKind::Loadable:
+  case SerializableHiddenTypeInfoKind::Primitive:
+  case SerializableHiddenTypeInfoKind::OpaqueStorage:
+    return writeSerializableLoadableTypeInfo(
+        static_cast<const SerializableLoadableTypeInfoRepresentation &>(
+            representation));
+  case SerializableHiddenTypeInfoKind::LoadableRecord:
+  case SerializableHiddenTypeInfoKind::LoadableStruct:
+    return writeSerializableRecordTypeInfo(
+        static_cast<const SerializableLoadableRecordTypeInfoRepresentation &>(
+            representation));
+  case SerializableHiddenTypeInfoKind::LoadableClangRecord:
+    return writeSerializableClangRecordTypeInfo(
+        static_cast<
+            const SerializableLoadableClangRecordTypeInfoRepresentation &>(
+            representation));
+  }
+  llvm::report_fatal_error("unhandled serializable TypeInfo kind");
+}
+
+IRABIDetailsProvider &Serializer::getLayoutProvider() {
+  if (!LayoutProvider) {
+    if (!Options.IRGenOpts)
+      llvm::report_fatal_error(
+          "IRGen options are required to serialize hidden type layouts");
+    LayoutProvider = std::make_unique<IRABIDetailsProvider>(*M,
+                                                            *Options.IRGenOpts);
+  }
+  return *LayoutProvider;
+}
+
+void Serializer::writeHiddenTypeLayout(const Decl *decl) {
+  using namespace decls_block;
+
+  AbstractTypeLayout computedLayout;
+  const AbstractTypeLayout *layout;
+  std::string mangledName;
+  if (auto *hidden = dyn_cast<HiddenTypeLayoutInfoDecl>(decl)) {
+    if (!hidden->Layout)
+      llvm::report_fatal_error(
+          "hidden type declaration has no abstract layout");
+    layout = hidden->Layout;
+    mangledName = hidden->MangledName.str();
+  } else if (auto *nominal = dyn_cast<NominalTypeDecl>(decl)) {
+    computedLayout = getLayoutProvider().getAbstractTypeLayout(nominal);
+    layout = &computedLayout;
+    mangledName =
+        Mangle::ASTMangler(nominal->getASTContext()).mangleNominalType(nominal);
+  } else {
+    llvm::report_fatal_error(
+        "cannot serialize a hidden layout for a non-type declaration");
+  }
+
+  if (!layout->typeInfoRepresentation)
+    llvm::report_fatal_error(
+        "abstract type layout has no serializable TypeInfo representation");
+
+  auto mangledNameID = addUniquedString(mangledName).second;
+  auto *parentDecl = getHiddenTypeLayoutDeclParentDecl(decl);
+  auto parentDeclID = parentDecl ? addDeclRef(parentDecl) : DeclID();
+
+  unsigned abbrCode = DeclTypeAbbrCodes[HiddenTypeLayoutInfoLayout::Code];
+  HiddenTypeLayoutInfoLayout::emitRecord(
+      Out, ScratchRecord, abbrCode, mangledNameID, parentDeclID,
+      encodeReferenceCounting(layout->referenceCountingSystem));
+
+  const auto &properties = layout->typeProperties;
+  abbrCode = DeclTypeAbbrCodes[SerializableSILTypePropertiesLayout::Code];
+  SerializableSILTypePropertiesLayout::emitRecord(
+      Out, ScratchRecord, abbrCode, properties.Flags);
+
+  writeSerializableTypeInfo(*layout->typeInfoRepresentation);
+}
+
 void Serializer::writeAllDeclsAndTypes() {
   BCBlockRAII restoreBlock(Out, DECLS_AND_TYPES_BLOCK_ID, 9);
   using namespace decls_block;
   registerDeclTypeAbbr<BuiltinAliasTypeLayout>();
   registerDeclTypeAbbr<BuiltinFixedArrayTypeLayout>();
+  registerDeclTypeAbbr<BuiltinBorrowTypeLayout>();
   registerDeclTypeAbbr<TypeAliasTypeLayout>();
   registerDeclTypeAbbr<GenericTypeParamDeclLayout>();
   registerDeclTypeAbbr<AssociatedTypeDeclLayout>();
@@ -6338,6 +7042,7 @@ void Serializer::writeAllDeclsAndTypes() {
   registerDeclTypeAbbr<TupleTypeEltLayout>();
   registerDeclTypeAbbr<FunctionTypeLayout>();
   registerDeclTypeAbbr<FunctionParamLayout>();
+  registerDeclTypeAbbr<FunctionYieldLayout>();
   registerDeclTypeAbbr<MetatypeTypeLayout>();
   registerDeclTypeAbbr<ExistentialMetatypeTypeLayout>();
   registerDeclTypeAbbr<PrimaryArchetypeTypeLayout>();
@@ -6455,10 +7160,24 @@ void Serializer::writeAllDeclsAndTypes() {
   registerDeclTypeAbbr<MembersLayout>();
   registerDeclTypeAbbr<XRefLayout>();
 
+  registerDeclTypeAbbr<UnderlyingSubstitutionLayout>();
   registerDeclTypeAbbr<ConditionalSubstitutionLayout>();
   registerDeclTypeAbbr<ConditionalSubstitutionConditionLayout>();
 
   registerDeclTypeAbbr<InheritedProtocolsLayout>();
+
+  registerDeclTypeAbbr<DifferentiationParamIndicesLayout>();
+  registerDeclTypeAbbr<HiddenTypeLayoutInfoLayout>();
+  registerDeclTypeAbbr<SerializableSILTypePropertiesLayout>();
+  registerDeclTypeAbbr<SerializableTypeInfoLayout>();
+  registerDeclTypeAbbr<SerializableFixedTypeInfoLayout>();
+  registerDeclTypeAbbr<SerializableLoadableTypeInfoLayout>();
+  registerDeclTypeAbbr<SerializableExplosionSchemaElementLayout>();
+  registerDeclTypeAbbr<SerializableRecordTypeInfoLayout>();
+  registerDeclTypeAbbr<SerializableRecordFieldLayout>();
+  registerDeclTypeAbbr<SerializableLoadableClangRecordTypeInfoLayout>();
+  registerDeclTypeAbbr<SerializableAggLoweringInputLayout>();
+  registerDeclTypeAbbr<SerializableLLVMTypeLayout>();
 
 #define DECL_ATTR(X, NAME, ...) \
   registerDeclTypeAbbr<NAME##DeclAttrLayout>();
@@ -6488,7 +7207,17 @@ void Serializer::writeAllDeclsAndTypes() {
     wroteSomething |=
         writeASTBlockEntitiesIfNeeded(PackConformancesToSerialize);
     wroteSomething |= writeASTBlockEntitiesIfNeeded(SILLayoutsToSerialize);
+    wroteSomething |= writeHiddenTypeLayoutInformationIfNeeded();
   } while (wroteSomething);
+}
+
+bool Serializer::writeHiddenTypeLayoutInformationIfNeeded() {
+  if (!HiddenTypeLayoutsToSerialize.hasMoreToSerialize())
+    return false;
+
+  while (auto next = HiddenTypeLayoutsToSerialize.popNext(Out.GetCurrentBitNo()))
+    writeHiddenTypeLayout(next.value());
+  return true;
 }
 
 std::vector<CharOffset> Serializer::writeAllIdentifiers() {
@@ -6782,13 +7511,14 @@ namespace {
                                                     data_type_ref data) {
       uint32_t keyLength = key.str().size();
       assert(keyLength == static_cast<uint16_t>(keyLength));
-      uint32_t dataLength = (sizeof(uint32_t) * 2) * data.size();
+      uint64_t dataLength = (sizeof(uint32_t) * 2) * data.size();
       for (auto entry : data)
         dataLength += entry.first.size();
-      assert(dataLength == static_cast<uint16_t>(dataLength));
+      assert(llvm::isUInt<32>(dataLength) &&
+             "derivative function config table entry too large");
       endian::Writer writer(out, llvm::endianness::little);
       writer.write<uint16_t>(keyLength);
-      writer.write<uint16_t>(dataLength);
+      writer.write<uint32_t>(dataLength);
       return { keyLength, dataLength };
     }
 
@@ -6839,17 +7569,19 @@ static void recordDerivativeFunctionConfig(
   auto &ctx = AFD->getASTContext();
   Mangle::ASTMangler Mangler(AFD->getASTContext());
   for (auto *attr : AFD->getAttrs().getAttributes<DifferentiableAttr>()) {
-    auto mangledName = ctx.getIdentifier(Mangler.mangleDeclAsUSR(AFD, ""));
+    auto mangledName = ctx.getIdentifier(Mangler.mangleDeclWithPrefix(AFD, ""));
     derivativeConfigs[mangledName].insert(
         {ctx.getIdentifier(attr->getParameterIndices()->getString()),
          attr->getDerivativeGenericSignature()});
   }
   for (auto *attr : AFD->getAttrs().getAttributes<DerivativeAttr>()) {
-    auto *origAFD = attr->getOriginalFunction(ctx);
-    auto mangledName = ctx.getIdentifier(Mangler.mangleDeclAsUSR(origAFD, ""));
-    derivativeConfigs[mangledName].insert(
-        {ctx.getIdentifier(attr->getParameterIndices()->getString()),
-         AFD->getGenericSignature()});
+    for (auto *origAFD : attr->getOriginalFunctions(ctx)) {
+      auto mangledName =
+          ctx.getIdentifier(Mangler.mangleDeclWithPrefix(origAFD, ""));
+      derivativeConfigs[mangledName].insert(
+          {ctx.getIdentifier(attr->getParameterIndices()->getString()),
+           AFD->getGenericSignature()});
+    }
   }
 }
 
@@ -6945,6 +7677,70 @@ static void collectInterestingNestedDeclarations(
   }
 }
 
+bool Serializer::scheduleHiddenTypeLayoutSerialization(const Decl *D) {
+  // We assume the standard library will always be available,
+  // so no need to serialize hidden representations of types defined within.
+  if (D->isStdlibDecl())
+    return false;
+
+  if (auto *nominal = dyn_cast<NominalTypeDecl>(D)) {
+    if (auto *parentNominal =
+            nominal->getDeclContext()->getSelfNominalTypeDecl())
+      scheduleHiddenTypeLayoutSerialization(parentNominal);
+  } else if (auto *hiddenDecl = dyn_cast<HiddenTypeLayoutInfoDecl>(D)) {
+    if (auto *parentTypeDecl = hiddenDecl->ParentDecl)
+      scheduleHiddenTypeLayoutSerialization(parentTypeDecl);
+  }
+
+  if (HiddenTypeLayoutsToSerialize.hasRef(D))
+    return false;
+  auto hiddenLayoutID = HiddenTypeLayoutsToSerialize.addRef(D);
+  HiddenTypeFallbackTable.push_back(
+      {DeclsToSerialize.addRef(D), hiddenLayoutID});
+  return true;
+}
+
+void Serializer::handleHiddenTypeLayoutRequirement(
+    const HiddenTypeLayoutRequirement &requirement) {
+  if (!scheduleHiddenTypeLayoutSerialization(requirement.LayoutDecl) ||
+      !Options.EnableHiddenTypeLayoutSerializationRemarks)
+    return;
+
+  auto *abiExposedLeaf = requirement.LayoutAffectingStorage->getDeclContext()
+                             ->getSelfNominalTypeDecl();
+  assert(abiExposedLeaf);
+
+  auto &diags = getASTContext().Diags;
+  switch (requirement.Origin) {
+  case HiddenTypeLayoutOrigin::ImplementationOnly:
+    diags.diagnose(
+        requirement.LayoutAffectingStorage->getLoc(),
+        diag::serialization_scheduled_implementation_only_hidden_type_layout,
+        requirement.HiddenType, abiExposedLeaf,
+        requirement.LayoutAffectingStorage);
+    break;
+  case HiddenTypeLayoutOrigin::InternalBridgingHeader:
+    diags.diagnose(
+        requirement.LayoutAffectingStorage->getLoc(),
+        diag::serialization_scheduled_internal_bridging_header_hidden_type_layout,
+        requirement.HiddenType, abiExposedLeaf,
+        requirement.LayoutAffectingStorage);
+    break;
+  case HiddenTypeLayoutOrigin::RecoveredHiddenType:
+    diags.diagnose(
+        requirement.LayoutAffectingStorage->getLoc(),
+        diag::serialization_scheduled_recovered_hidden_type_layout,
+        requirement.HiddenType, abiExposedLeaf,
+        requirement.LayoutAffectingStorage);
+    break;
+  }
+
+  if (abiExposedLeaf != requirement.ABIExposedType)
+    diags.diagnose(requirement.ABIExposedType->getLoc(),
+                   diag::serialization_hidden_type_layout_abi_exposure,
+                   abiExposedLeaf, requirement.ABIExposedType);
+}
+
 void Serializer::writeAST(ModuleOrSourceFile DC) {
   DeclTable topLevelDecls, operatorDecls, operatorMethodDecls;
   DeclTable precedenceGroupDecls;
@@ -6984,8 +7780,13 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
     nextFile->getTopLevelDeclsWithAuxiliaryDecls(fileDecls);
 
     for (auto D : fileDecls) {
-      if (isa<ImportDecl>(D) || isa<MacroExpansionDecl>(D) ||
-          isa<TopLevelCodeDecl>(D) || isa<UsingDecl>(D)) {
+      if (const auto *ID = dyn_cast<ImportDecl>(D)) {
+        if (ID->getAttrs().hasAttribute<ImplementationOnlyAttr>())
+          hadImplementationOnlyImport = true;
+        continue;
+      }
+      if (isa<MacroExpansionDecl>(D) || isa<TopLevelCodeDecl>(D) ||
+          isa<FileDefaultDecl>(D)) {
         continue;
       }
 
@@ -6995,8 +7796,11 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
       if (auto VD = dyn_cast<ValueDecl>(D)) {
         if (!VD->hasName())
           continue;
-        topLevelDecls[VD->getBaseName()]
-          .push_back({ getKindForTable(D), addDeclRef(D) });
+        auto id = addDeclRef(D);
+        // It names another module's declaration instead of declaring one, so
+        // it's serialized (for its specializations) but can't be looked up.
+        if (!SpecializedAttr::isSpecializationDeclaration(VD))
+          topLevelDecls[VD->getBaseName()].push_back({getKindForTable(D), id});
       } else if (auto ED = dyn_cast<ExtensionDecl>(D)) {
         const NominalTypeDecl *extendedNominal = ED->getExtendedNominal();
         if (extendedNominal) {
@@ -7043,11 +7847,6 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
       if (shouldSkipDecl(TD))
         continue;
 
-      // FIXME: We should delay parsing function bodies so these type decls
-      //        don't even get added to the file.
-      if (TD->getDeclContext()->getInnermostSkippedFunctionContext())
-        continue;
-
       hasLocalTypes = true;
 
       std::string MangledName =
@@ -7086,6 +7885,16 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
     }
   }
 
+  auto &langOpts = M->getASTContext().LangOpts;
+  if (langOpts.hasFeature(
+          Feature::SerializeAbstractTypeLayoutForHiddenTypes) &&
+      M->getResilienceStrategy() != ResilienceStrategy::Resilient) {
+    forEachRequiredHiddenTypeLayout(
+        M, files, [&](const HiddenTypeLayoutRequirement &requirement) {
+          handleHiddenTypeLayoutRequirement(requirement);
+        });
+  }
+
   writeAllDeclsAndTypes();
   std::vector<CharOffset> identifierOffsets = writeAllIdentifiers();
 
@@ -7104,6 +7913,15 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
     writeOffsets(Offsets, AbstractConformancesToSerialize);
     writeOffsets(Offsets, PackConformancesToSerialize);
     writeOffsets(Offsets, SILLayoutsToSerialize);
+    writeOffsets(Offsets, HiddenTypeLayoutsToSerialize);
+
+    SmallVector<uint32_t, 32> fallbackPairs;
+    for (auto [xrefID, layoutID] : HiddenTypeFallbackTable) {
+      fallbackPairs.push_back(xrefID);
+      fallbackPairs.push_back(layoutID);
+    }
+    Offsets.emit(ScratchRecord, index_block::HIDDEN_TYPE_FALLBACK_TABLE,
+                 fallbackPairs);
 
     Offsets.emit(ScratchRecord, index_block::IDENTIFIER_OFFSETS,
                  identifierOffsets);
@@ -7199,7 +8017,7 @@ SerializerBase::SerializerBase(ArrayRef<unsigned char> signature,
     Out.Emit(byte, 8);
 
   this->M = getModule(DC);
-  this->SF = DC.dyn_cast<SourceFile *>();
+  this->SF = dyn_cast<SourceFile *>(DC);
 }
 
 void Serializer::writeToStream(
@@ -7216,7 +8034,7 @@ void Serializer::writeToStream(
     BCBlockRAII moduleBlock(S.Out, MODULE_BLOCK_ID, 2);
     S.writeHeader();
     S.writeInputBlock();
-    S.writeSIL(SILMod, options.SerializeAllSIL, options.SerializeDebugInfoSIL);
+    S.writeSIL(SILMod);
     S.writeAST(DC);
 
     if (S.hadError)

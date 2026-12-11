@@ -30,13 +30,9 @@
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Parse/Lexer.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Debug.h"
-#include "swift/Basic/STLExtras.h"
-#include "llvm/Support/Compiler.h"
 #include <algorithm>
-#include <unordered_set>
 
 using namespace swift;
 using namespace ast_scope;
@@ -286,8 +282,7 @@ void ASTSourceFileScope::expandFunctionBody(AbstractFunctionDecl *AFD) {
   auto sr = AFD->getOriginalBodySourceRange();
   if (sr.isInvalid())
     return;
-  ASTScopeImpl *bodyScope =
-      findInnermostEnclosingScope(AFD->getParentModule(), sr.Start, nullptr);
+  ASTScopeImpl *bodyScope = findInnermostEnclosingScope(sr.Start, nullptr);
   if (!bodyScope->getWasExpanded())
     bodyScope->expandAndBeCurrent(*scopeCreator);
 }
@@ -299,7 +294,8 @@ ASTSourceFileScope::ASTSourceFileScope(SourceFile *SF,
   if (auto enclosingSF = SF->getEnclosingSourceFile()) {
     SourceLoc parentLoc;
 
-    if (SF->Kind == SourceFileKind::DefaultArgument) {
+    if (SF->Kind == SourceFileKind::DefaultArgument ||
+        SF->Kind == SourceFileKind::SyntheticMacro) {
       auto genInfo = *SF->getASTContext().SourceMgr.getGeneratedSourceInfo(
           SF->getBufferID());
       parentLoc = ASTNode::getFromOpaqueValue(genInfo.astNode).getStartLoc();
@@ -316,7 +312,7 @@ ASTSourceFileScope::ASTSourceFileScope(SourceFile *SF,
     // Determine the parent source location based on the macro role.
     AbstractFunctionDecl *bodyForDecl = nullptr;
 
-    switch (*macroRole) {
+    switch (macroRole.value()) {
     case MacroRole::Expression:
     case MacroRole::Declaration:
     case MacroRole::CodeItem: {
@@ -339,12 +335,12 @@ ASTSourceFileScope::ASTSourceFileScope(SourceFile *SF,
     }
     case MacroRole::Body: {
       auto expansion = SF->getMacroExpansion();
-      if (expansion.is<Decl *>()) {
+      if (isa<Decl *>(expansion)) {
         // Use the end location of the function decl itself as the parentLoc
         // for the new function body scope. This is different from the end
         // location of the original source range, which is after the end of the
         // function decl.
-        bodyForDecl = cast<AbstractFunctionDecl>(expansion.get<Decl *>());
+        bodyForDecl = cast<AbstractFunctionDecl>(cast<Decl *>(expansion));
         parentLoc = expansion.getEndLoc();
         break;
       }
@@ -404,7 +400,8 @@ public:
   VISIT_AND_IGNORE(ParamDecl)
   VISIT_AND_IGNORE(MissingDecl)
   VISIT_AND_IGNORE(MissingMemberDecl)
-  VISIT_AND_IGNORE(UsingDecl)
+  VISIT_AND_IGNORE(FileDefaultDecl)
+  VISIT_AND_IGNORE(HiddenTypeLayoutInfoDecl)
 
   // This declaration is handled from the PatternBindingDecl
   VISIT_AND_IGNORE(VarDecl)
@@ -414,6 +411,7 @@ public:
   VISIT_AND_IGNORE(ContinueStmt)
   VISIT_AND_IGNORE(FallthroughStmt)
   VISIT_AND_IGNORE(FailStmt)
+  VISIT_AND_IGNORE(OpaqueStmt)
 
 #undef VISIT_AND_IGNORE
 
@@ -449,7 +447,22 @@ public:
         WhatScope, GenericTypeOrExtensionWholePortion>(p, w);                  \
   }
 
-  VISIT_AND_CREATE_WHOLE_PORTION(ExtensionDecl, ExtensionScope)
+  ASTScopeImpl *visitExtensionDecl(ExtensionDecl *e, ASTScopeImpl *p,
+                                   ScopeCreator &scopeCreator) {
+    // Give its '@specialized' attributes their own scopes, so that names like
+    // 'T' in their 'where' clauses resolve. They come before the extended
+    // type, outside the extension's scope, so their scopes go in the parent,
+    // in source order (the attributes are in reverse order).
+    SmallVector<AbstractSpecializeAttr *, 2> attrs;
+    for (auto *attr : e->getAttrs().getAttributes<AbstractSpecializeAttr>())
+      if (!attr->isImplicit())
+        attrs.push_back(const_cast<AbstractSpecializeAttr *>(attr));
+    for (auto *attr : llvm::reverse(attrs))
+      scopeCreator.constructExpandAndInsert<SpecializeAttributeScope>(p, attr,
+                                                                      e);
+    return scopeCreator.constructWithPortionExpandAndInsert<
+        ExtensionScope, GenericTypeOrExtensionWholePortion>(p, e);
+  }
   VISIT_AND_CREATE_WHOLE_PORTION(StructDecl, NominalTypeScope)
   VISIT_AND_CREATE_WHOLE_PORTION(ClassDecl, NominalTypeScope)
   VISIT_AND_CREATE_WHOLE_PORTION(ProtocolDecl, NominalTypeScope)
@@ -534,7 +547,7 @@ public:
     // scope. When ordering matters (i.e. var decl) we will have split the brace
     // statement into nested scopes.
     for (auto braceElement : bs->getElements()) {
-      if (auto localBinding = braceElement.dyn_cast<Decl *>()) {
+      if (auto localBinding = dyn_cast<Decl *>(braceElement)) {
         if (auto *vd = dyn_cast<ValueDecl>(localBinding)) {
           addDecl(vd);
           auto abiRole = ABIRoleInfo(vd);
@@ -622,18 +635,18 @@ ASTScopeImpl *ScopeCreator::addToScopeTreeAndReturnInsertionPoint(
   // expressions. We need to actually honor lookups through those bindings
   // in case they contain closures that bind additional variables in further
   // scopes.
-  if (auto *d = n.dyn_cast<Decl *>())
+  if (auto *d = dyn_cast<Decl *>(n))
     if (d->isImplicit())
       if (!isa<PatternBindingDecl>(d)
           || !cast<PatternBindingDecl>(d)->isDebuggerBinding())
         return parent;
 
   NodeAdder adder(endLoc);
-  if (auto *p = n.dyn_cast<Decl *>())
+  if (auto *p = dyn_cast<Decl *>(n))
     return adder.visit(p, parent, *this);
-  if (auto *p = n.dyn_cast<Expr *>())
+  if (auto *p = dyn_cast<Expr *>(n))
     return adder.visit(p, parent, *this);
-  auto *p = n.get<Stmt *>();
+  auto *p = cast<Stmt *>(n);
   return adder.visit(p, parent, *this);
 }
 
@@ -877,26 +890,6 @@ PatternEntryDeclScope::expandAScopeThatCreatesANewInsertionPoint(
   // Initializers come before VarDecls, e.g. PCMacro/didSet.swift 19
   auto patternEntry = getPatternEntry();
 
-  // If the pattern type is for a named opaque result type, introduce the
-  // generic type parameters based on the first variable we find.
-  ASTScopeImpl *leaf = this;
-  auto pattern = patternEntry.getPattern();
-  if (auto typedPattern = dyn_cast<TypedPattern>(pattern)) {
-    if (auto namedOpaque =
-            dyn_cast_or_null<NamedOpaqueReturnTypeRepr>(
-              typedPattern->getTypeRepr())) {
-      bool addedOpaqueResultTypeScope = false;
-      pattern->forEachVariable([&](VarDecl *var) {
-        if (addedOpaqueResultTypeScope)
-          return;
-
-        leaf = scopeCreator.addNestedGenericParamScopesToTree(
-            var, namedOpaque->getGenericParams(), leaf);
-        addedOpaqueResultTypeScope = true;
-      });
-    }
-  }
-
   // Create a child for the initializer, if present.
   // Cannot trust the source range given in the ASTScopeImpl for the end of the
   // initializer (because of InterpolatedLiteralStrings and EditorPlaceHolders),
@@ -913,7 +906,7 @@ PatternEntryDeclScope::expandAScopeThatCreatesANewInsertionPoint(
         "Original inits are always after the '='");
     scopeCreator
         .constructExpandAndInsert<PatternEntryInitializerScope>(
-            leaf, decl, patternEntryIndex);
+            this, decl, patternEntryIndex);
   }
 
   // If this pattern binding entry was created by the debugger, it will always
@@ -930,12 +923,12 @@ PatternEntryDeclScope::expandAScopeThatCreatesANewInsertionPoint(
         "inits are always after the '='");
     scopeCreator
         .constructExpandAndInsert<PatternEntryInitializerScope>(
-            leaf, decl, patternEntryIndex);
+            this, decl, patternEntryIndex);
   }
 
   // Add accessors for the variables in this pattern.
-  pattern->forEachVariable([&](VarDecl *var) {
-    scopeCreator.addChildrenForParsedAccessors(var, leaf);
+  patternEntry.getPattern()->forEachVariable([&](VarDecl *var) {
+    scopeCreator.addChildrenForParsedAccessors(var, this);
   });
 
   // In local context, the PatternEntryDeclScope becomes the insertion point, so
@@ -959,11 +952,8 @@ AnnotatedInsertionPoint
 ConditionalClausePatternUseScope::expandAScopeThatCreatesANewInsertionPoint(
     ScopeCreator &scopeCreator) {
   auto *initializer = sec.getInitializer();
-  if (!isa<ErrorExpr>(initializer)) {
-    scopeCreator
-      .constructExpandAndInsert<ConditionalClauseInitializerScope>(
-        this, initializer);
-    }
+  scopeCreator.constructExpandAndInsert<ConditionalClauseInitializerScope>(
+      this, initializer);
 
   return {this,
           "Succeeding code must be in scope of conditional clause pattern bindings"};
@@ -1058,20 +1048,6 @@ ABIAttributeScope::expandAScopeThatCreatesANewInsertionPoint(
 
 // Create child scopes for every declaration in a body.
 
-namespace {
-  /// Retrieve the opaque generic parameter list if present, otherwise the normal generic parameter list.
-  template<typename T>
-  GenericParamList *getPotentiallyOpaqueGenericParams(T *decl) {
-    if (auto opaqueRepr = decl->getResultTypeRepr()) {
-      if (auto namedOpaque = dyn_cast<NamedOpaqueReturnTypeRepr>(opaqueRepr)) {
-        return namedOpaque->getGenericParams();
-      }
-    }
-
-    return decl->getParsedGenericParams();
-  }
-}
-
 void AbstractFunctionDeclScope::expandAScopeThatDoesNotCreateANewInsertionPoint(
     ScopeCreator &scopeCreator) {
   scopeCreator.addChildrenForKnownAttributes(decl, this);
@@ -1083,7 +1059,7 @@ void AbstractFunctionDeclScope::expandAScopeThatDoesNotCreateANewInsertionPoint(
 
   if (!isa<AccessorDecl>(decl)) {
     leaf = scopeCreator.addNestedGenericParamScopesToTree(
-        decl, getPotentiallyOpaqueGenericParams(decl), leaf);
+        decl, decl->getParsedGenericParams(), leaf);
 
     auto *params = decl->getParameters();
     if (params->size() > 0) {
@@ -1183,7 +1159,7 @@ void SwitchStmtScope::expandAScopeThatDoesNotCreateANewInsertionPoint(
 
 void ForEachStmtScope::expandAScopeThatDoesNotCreateANewInsertionPoint(
     ScopeCreator &scopeCreator) {
-  scopeCreator.addToScopeTree(stmt->getParsedSequence(), this);
+  scopeCreator.addToScopeTree(stmt->getSequence(), this);
 
   // Add a child describing the scope of the pattern.
   // In error cases such as:
@@ -1231,7 +1207,7 @@ void SubscriptDeclScope::expandAScopeThatDoesNotCreateANewInsertionPoint(
     ScopeCreator &scopeCreator) {
   scopeCreator.addChildrenForKnownAttributes(decl, this);
   auto *leaf = scopeCreator.addNestedGenericParamScopesToTree(
-      decl, getPotentiallyOpaqueGenericParams(decl), this);
+      decl, decl->getParsedGenericParams(), this);
   scopeCreator.constructExpandAndInsert<ParameterListScope>(
       leaf, decl->getIndices(), decl->getAccessor(AccessorKind::Get));
   scopeCreator.addChildrenForParsedAccessors(decl, leaf);
@@ -1241,7 +1217,7 @@ void MacroDeclScope::expandAScopeThatDoesNotCreateANewInsertionPoint(
     ScopeCreator &scopeCreator) {
   scopeCreator.addChildrenForKnownAttributes(decl, this);
   auto *leaf = scopeCreator.addNestedGenericParamScopesToTree(
-      decl, getPotentiallyOpaqueGenericParams(decl), this);
+      decl, decl->getParsedGenericParams(), this);
   if (decl->parameterList) {
     leaf = scopeCreator.constructExpandAndInsert<ParameterListScope>(
         leaf, decl->parameterList, nullptr);

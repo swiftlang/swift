@@ -29,6 +29,7 @@
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/PointerUnion.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/TrailingObjects.h"
 #include "llvm/Support/raw_ostream.h"
 #include <optional>
 
@@ -39,6 +40,7 @@ class PostOrderFunctionInfo;
 class ReversePostOrderInfo;
 class Operand;
 class SILInstruction;
+class SILModule;
 class SILArgument;
 class SILLocation;
 class DeadEndBlocks;
@@ -48,7 +50,7 @@ class NonConsumingUseIterator;
 class TypeDependentUseIterator;
 class NonTypeDependentUseIterator;
 class SILValue;
-class SILModuleConventions;
+class SILAddressConventions;
 
 /// An enumeration which contains values for all the concrete ValueBase
 /// subclasses.
@@ -258,7 +260,7 @@ struct ValueOwnershipKind {
                      SILArgumentConvention convention);
   ValueOwnershipKind(const SILFunction &f, SILType type,
                      SILArgumentConvention convention,
-                     SILModuleConventions moduleConventions);
+                     SILAddressConventions moduleConventions);
 
   /// Parse Value into a ValueOwnershipKind.
   ///
@@ -351,6 +353,30 @@ struct ValueOwnershipKind {
                           return acc;
                         return acc.merge(x);
                       });
+  }
+
+  // An initialized value whose nominal type has a deinit() must be 'owned'. For
+  // example, an owned struct/enum-with-deinit may be initialized by
+  // "forwarding" a trivial value. A struct/enum-with-deinit must be prevented
+  // from forwarding a guaranteed value.
+  //
+  // Simply consider all non-Copyable types to be 'owned'. This could instead be
+  // limited to isValueTypeWithDeinit(). However, forcing non-Copyable types to
+  // be owned is consistent with the fact that their type is non-Trivial and
+  // simplifies reasoning about non-Copyable ownership.
+  ValueOwnershipKind forwardToInit(SILType nominalType) {
+    if (nominalType.isMoveOnly()) {
+      switch (value) {
+      case OwnershipKind::Any:
+      case OwnershipKind::None:
+      case OwnershipKind::Owned:
+        return OwnershipKind::Owned;
+      case OwnershipKind::Guaranteed:
+      case OwnershipKind::Unowned:
+        return *this;
+      }
+    }
+    return *this;
   }
 
   StringRef asString() const;
@@ -592,6 +618,13 @@ public:
 
   bool isBeginApplyToken() const;
 
+  bool isBorrowAccessorResult() const;
+
+  /// Returns true if this is a value yielded with a guaranteed convention by a
+  /// begin_apply, i.e. a value that the coroutine has lent to us and which we
+  /// therefore only borrow.
+  bool isGuaranteedCoroutineYield() const;
+
   /// Unsafely eliminate moveonly from this value's type. Returns true if the
   /// value's underlying type was move only and thus was changed. Returns false
   /// otherwise.
@@ -700,9 +733,7 @@ public:
   }
 
   /// Verify that this SILValue and its uses respects ownership invariants.
-  ///
-  /// \p DEBlocks is nullptr when OSSA lifetimes are complete.
-  void verifyOwnership(DeadEndBlocks *DEBlocks) const;
+  void verifyOwnership() const;
 
   SWIFT_DEBUG_DUMP;
 };
@@ -809,6 +840,11 @@ struct OperandOwnership {
     /// to a small number of operations that are allowed to take Unowned values.
     /// (copy_value, single-instruction apply with @unowned argument))
     UnownedInstantaneousUse,
+
+    /// A debug_value use. Semantically equivalent to UnownedInstantaneousUse
+    /// but the value is not required to be alive. The OwnershipModelEliminator
+    /// automatically removes such invalid debug uses.
+    DebugUse,
 
     /// Forwarding instruction with an Unowned result. Its operands may have any
     /// ownership.
@@ -941,6 +977,7 @@ inline OwnershipConstraint OperandOwnership::getOwnershipConstraint() {
   case OperandOwnership::NonUse:
   case OperandOwnership::InstantaneousUse:
   case OperandOwnership::UnownedInstantaneousUse:
+  case OperandOwnership::DebugUse:
   case OperandOwnership::ForwardingUnowned:
   case OperandOwnership::PointerEscape:
   case OperandOwnership::BitwiseEscape:
@@ -971,6 +1008,7 @@ inline bool canAcceptUnownedValue(OperandOwnership operandOwnership) {
   switch (operandOwnership) {
   case OperandOwnership::NonUse:
   case OperandOwnership::UnownedInstantaneousUse:
+  case OperandOwnership::DebugUse:
   case OperandOwnership::ForwardingUnowned:
   case OperandOwnership::PointerEscape:
   case OperandOwnership::BitwiseEscape:
@@ -992,7 +1030,7 @@ inline bool canAcceptUnownedValue(OperandOwnership operandOwnership) {
 
 /// Return true if all OperandOwnership invariants hold.
 bool checkOperandOwnershipInvariants(const Operand *operand,
-                                     SILModuleConventions *silConv = nullptr);
+                                     SILAddressConventions *silConv = nullptr);
 
 /// Return the OperandOwnership for a forwarded operand when the forwarding
 /// operation has this "forwarding ownership" (as returned by
@@ -1025,6 +1063,7 @@ ValueOwnershipKind::getForwardingOperandOwnership(bool allowUnowned) const {
   case OwnershipKind::Owned:
     return OperandOwnership::ForwardingConsume;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// A formal SIL reference to a value, suitable for use as a stored
@@ -1061,13 +1100,21 @@ private:
   // For details see SILNode::lastInitializedBitfieldID
   uint64_t lastInitializedBitfieldID : (64 - numCustomBits);
 
+  uint64_t getLastInitializedBitfieldID() const {
+    return lastInitializedBitfieldID;
+  }
+  void setLastInitializedBitfieldID(uint64_t bitfieldID) {
+    lastInitializedBitfieldID = bitfieldID;
+  }
+
 public:
   Operand(SILInstruction *owner)
       : Owner(owner), customBits(0), lastInitializedBitfieldID(0) {}
   Operand(SILInstruction *owner, SILValue theValue)
       : TheValue(theValue), Owner(owner),
         customBits(0), lastInitializedBitfieldID(0) {
-    insertIntoCurrent();
+    if (theValue)
+      insertIntoCurrent();
   }
 
   /// Operands are not copyable.
@@ -1135,12 +1182,12 @@ public:
   ///
   /// NOTE: This is implemented in OperandOwnership.cpp.
   OperandOwnership
-  getOperandOwnership(SILModuleConventions *silConv = nullptr) const;
+  getOperandOwnership(SILAddressConventions *silConv = nullptr) const;
 
   /// Return the ownership constraint that restricts what types of values this
   /// Operand can contain.
   OwnershipConstraint
-  getOwnershipConstraint(SILModuleConventions *silConv = nullptr) const {
+  getOwnershipConstraint(SILAddressConventions *silConv = nullptr) const {
     return getOperandOwnership(silConv).getOwnershipConstraint();
   }
 
@@ -1148,11 +1195,11 @@ public:
   /// ownership kind, without rewriting the instruction, would not cause the
   /// operand to violate the operand's ownership constraints.
   bool canAcceptKind(ValueOwnershipKind kind,
-                     SILModuleConventions *silConv = nullptr) const;
+                     SILAddressConventions *silConv = nullptr) const;
 
   /// Returns true if this operand and its value satisfy the operand's
   /// operand constraint.
-  bool satisfiesConstraints(SILModuleConventions *silConv = nullptr) const;
+  bool satisfiesConstraints(SILAddressConventions *silConv = nullptr) const;
 
   /// Returns true if this operand acts as a use that ends the lifetime its
   /// associated value, either by consuming the owned value or ending the
@@ -1210,6 +1257,11 @@ private:
   template <unsigned N> friend class FixedOperandList;
   friend class TrailingOperandsList;
 };
+
+inline llvm::raw_ostream &operator<<(llvm::raw_ostream &OS, const Operand &op) {
+  op.print(OS);
+  return OS;
+}
 
 /// A class which adapts an array of Operands into an array of Values.
 ///
@@ -1626,14 +1678,6 @@ namespace llvm {
 
   // Values hash just like pointers.
   template<> struct DenseMapInfo<swift::SILValue> {
-    static swift::SILValue getEmptyKey() {
-      return swift::SILValue::getFromOpaqueValue(
-                                      llvm::DenseMapInfo<void*>::getEmptyKey());
-    }
-    static swift::SILValue getTombstoneKey() {
-      return swift::SILValue::getFromOpaqueValue(
-                                  llvm::DenseMapInfo<void*>::getTombstoneKey());
-    }
     static unsigned getHashValue(swift::SILValue V) {
       return DenseMapInfo<swift::ValueBase *>::getHashValue(V);
     }

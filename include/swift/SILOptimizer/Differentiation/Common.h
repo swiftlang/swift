@@ -17,22 +17,17 @@
 #ifndef SWIFT_SILOPTIMIZER_UTILS_DIFFERENTIATION_COMMON_H
 #define SWIFT_SILOPTIMIZER_UTILS_DIFFERENTIATION_COMMON_H
 
-#include "swift/AST/DiagnosticsSIL.h"
-#include "swift/AST/Expr.h"
-#include "swift/AST/SemanticAttrs.h"
 #include "swift/SIL/ApplySite.h"
+#include "swift/SIL/Projection.h"
 #include "swift/SIL/SILDifferentiabilityWitness.h"
 #include "swift/SIL/SILFunction.h"
-#include "swift/SIL/Projection.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/TypeSubstCloner.h"
-#include "swift/SILOptimizer/Analysis/ArraySemantic.h"
-#include "swift/SILOptimizer/Analysis/DifferentiableActivityAnalysis.h"
-#include "swift/SILOptimizer/Differentiation/ADContext.h"
 #include "swift/SILOptimizer/Differentiation/DifferentiationInvoker.h"
-#include "swift/SILOptimizer/Differentiation/TangentBuilder.h"
 
 namespace swift {
+
+class DifferentiableActivityInfo;
 
 namespace autodiff {
 
@@ -209,6 +204,10 @@ SILValue emitProjectTopLevelSubcontext(
 // Utilities for looking up derivatives of functions
 //===----------------------------------------------------------------------===//
 
+/// Returns the AbstractFunctionDecl corresponding to `F`. If there isn't one,
+/// returns `nullptr`.
+AbstractFunctionDecl *findAbstractFunctionDecl(SILFunction *F);
+
 /// Returns a differentiability witness (definition or declaration) exactly
 /// matching the specified indices. If none are found in the given `module`,
 /// returns `nullptr`.
@@ -274,19 +273,27 @@ inline void createEntryArguments(SILFunction *f) {
   for (auto indResTy :
        conv.getIndirectSILResultTypes(f->getTypeExpansionContext())) {
     if (indResTy.hasArchetype())
-      indResTy = indResTy.mapTypeOutOfContext();
-    createFunctionArgument(f->mapTypeIntoContext(indResTy).getAddressType());
+      indResTy = indResTy.mapTypeOutOfEnvironment();
+    createFunctionArgument(f->mapTypeIntoEnvironment(indResTy).getAddressType());
   }
+  if (auto indErrorResTy =
+          conv.getIndirectErrorResultType(f->getTypeExpansionContext())) {
+    if (indErrorResTy.hasArchetype())
+      indErrorResTy = indErrorResTy.mapTypeOutOfEnvironment();
+    createFunctionArgument(
+        f->mapTypeIntoEnvironment(indErrorResTy).getAddressType());
+  }
+
   for (auto paramTy : conv.getParameterSILTypes(f->getTypeExpansionContext())) {
     if (paramTy.hasArchetype())
-      paramTy = paramTy.mapTypeOutOfContext();
-    createFunctionArgument(f->mapTypeIntoContext(paramTy));
+      paramTy = paramTy.mapTypeOutOfEnvironment();
+    createFunctionArgument(f->mapTypeIntoEnvironment(paramTy));
   }
 }
 
 /// Cloner that remaps types using the target function's generic environment.
 class BasicTypeSubstCloner final
-    : public TypeSubstCloner<BasicTypeSubstCloner, SILOptFunctionBuilder> {
+    : public TypeSubstCloner<BasicTypeSubstCloner> {
 
   static SubstitutionMap getSubstitutionMap(SILFunction *target) {
     if (auto *targetGenEnv = target->getGenericEnvironment())

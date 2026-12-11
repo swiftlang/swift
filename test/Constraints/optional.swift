@@ -1,35 +1,7 @@
-// RUN: %target-typecheck-verify-swift
-
-// REQUIRES: objc_interop
+// RUN: %target-typecheck-verify-swift -solver-enable-promote-supertypes -language-mode 4
+// RUN: %target-typecheck-verify-swift -solver-enable-promote-supertypes -verify-additional-prefix swift%language_mode-
 
 func markUsed<T>(_ t: T) {}
-
-class A {
-  @objc func do_a() {}
-
-  @objc(do_b_2:) func do_b(_ x: Int) {}
-  @objc func do_b(_ x: Float) {}
-
-  @objc func do_c(x: Int) {} // expected-note {{incorrect labels for candidate (have: '(_:)', expected: '(x:)')}}
-  @objc func do_c(y: Int) {} // expected-note {{incorrect labels for candidate (have: '(_:)', expected: '(y:)')}}
-}
-
-func test0(_ a: AnyObject) {
-  a.do_a?()
-
-  a.do_b?(1)
-  a.do_b?(5.0)
-
-  a.do_c?(1) // expected-error {{no exact matches in call to instance method 'do_c'}}
-  a.do_c?(x: 1)
-}
-
-func test1(_ a: A) {
-  a?.do_a() // expected-error {{cannot use optional chaining on non-optional value of type 'A'}} {{4-5=}}
-  a!.do_a() // expected-error {{cannot force unwrap value of non-optional type 'A'}} {{4-5=}}
-  // Produce a specialized diagnostic here?
-  a.do_a?() // expected-error {{cannot use optional chaining on non-optional value of type '() -> ()'}} {{9-10=}}
-}
 
 // <rdar://problem/15508756>
 extension Optional {
@@ -46,19 +18,6 @@ extension Optional {
 var c: String? = Optional<Int>(1)
   .bind {(x: Int) in markUsed("\(x)!"); return "two" }
 
-func test4() {
-  func foo() -> Int { return 0 }
-  func takes_optfn(_ f : () -> Int?) -> Int? { return f() }
-
-  _ = takes_optfn(foo)
-
-  func takes_objoptfn(_ f : () -> AnyObject?) -> AnyObject? { return f() }
-  func objFoo() -> AnyObject { return A() }
-  _ = takes_objoptfn(objFoo) // okay
-  func objBar() -> A { return A() }
-  _ = takes_objoptfn(objBar) // okay
-}
-
 func test5() -> Int? {
   return nil
 }
@@ -66,6 +25,8 @@ func test5() -> Int? {
 func test6<T>(_ x : T) {
   _ = x as? Int? // Okay.  We know nothing about T, so cannot judge.
 }
+
+class A { }
 
 class B : A { }
 
@@ -127,7 +88,7 @@ func testVoidOptional() {
   voidOptional(noop)
 
   let optNoop: (()?) -> ()? = { return $0 }
-  voidOptional(optNoop)
+  voidOptional(optNoop) // expected-swift5-error {{cannot convert value of type '(()?) -> ()?' to expected argument type '() -> ()?'}}
 }
 
 protocol Proto1 {}
@@ -294,8 +255,10 @@ func se0213() {
     }
   }
 
-  _ = Q("why")?.foo // Ok
-  _ = Q("who")!.foo // Ok
+  _ = Q("why")?.foo // Ok in Swift 4
+  // expected-swift5-error@-1 {{cannot use optional chaining on non-optional value of type 'Q'}}
+  _ = Q("who")!.foo // Ok in Swift 4
+  // expected-swift5-error@-1 {{cannot force unwrap value of non-optional type 'Q'}}
   _ = Q?("how") // Ok
 }
 
@@ -414,28 +377,10 @@ do {
   // expected-error@-1 {{cannot convert value of type 'String?' to expected argument type 'Int'}}
 }
 
-// rdar://problem/57668873 - Too eager force optional unwrap fix
-
-@objc class Window {}
-
-@objc protocol WindowDelegate {
-  @objc optional var window: Window? { get set }
-}
-
-func test_force_unwrap_not_being_too_eager() {
-  struct WindowContainer {
-    unowned(unsafe) var delegate: WindowDelegate? = nil
-  }
-
-  let obj: WindowContainer = WindowContainer()
-  if let _ = obj.delegate?.window { // Ok
-  }
-}
-
 // rdar://problem/57097401
 func invalidOptionalChaining(a: Any) {
   a == "="? // expected-error {{cannot use optional chaining on non-optional value of type 'String'}}
-  // expected-error@-1 {{cannot convert value of type 'Any' to expected argument type 'String'}}
+  // expected-error@-1 {{binary operator '==' cannot be applied to operands of type 'Any' and 'String?'}}
 }
 
 /// https://github.com/apple/swift/issues/54739
@@ -616,5 +561,119 @@ func testPassingOptionalChainAsWrongArgument() {
 
   func test(test: Test, arr: [Int]?) {
     test.fn(arr?.first) // expected-error {{cannot convert value of type 'Int?' to expected argument type 'String?'}}
+  }
+}
+
+// Make sure that optimizer doesn't select ??(T?, T) -> T
+protocol Syntax {
+  init?(_: some Syntax)
+}
+
+protocol SubSyntax: Syntax {}
+
+extension SubSyntax {
+  init(_: String) throws { fatalError() }
+}
+
+extension Optional : Syntax where Wrapped == Int {
+  init?(_: some Syntax) { self = .some(42) }
+}
+
+do {
+  struct TestSyntax : SubSyntax {
+    init?(_: some Syntax) {
+    }
+  }
+
+  struct S {
+    var value: Int
+  }
+
+
+  func context(from: TestSyntax?, root: some Syntax) {
+  }
+
+  func test(v: some Syntax, other: [S]) {
+    context(from: TestSyntax(v) ?? TestSyntax(other.first?.value), root: v) // Ok (no warnings)
+  }
+}
+
+do {
+  struct Test<T> { // expected-note {{'T' declared as parameter to type 'Test'}}
+    var v: T
+    init?(_: Int) {
+    }
+  }
+  _ = Test(0)?.v
+  // expected-error@-1 {{generic parameter 'T' could not be inferred}}
+  // expected-note@-2 {{explicitly specify the generic arguments to fix this issue}}
+}
+
+// We accidentally allowed optional unwrapping with a non-optional in some cases
+do {
+  struct Entity {
+    var children: [SubEntity] = []
+  }
+
+  struct SubEntity {
+    var property: String?
+  }
+
+  func f1(children: [SubEntity]) -> Int {
+    return children.compactMap { $0?.property?.count }.reduce(0, +)
+    // expected-error@-1 {{cannot use optional chaining on non-optional value of type 'SubEntity'}}
+  }
+
+  func f2(children: [[SubEntity]]) -> Int {
+    return children.reduce([], +).compactMap { $0?.property?.count }.reduce(0, +)
+    // expected-error@-1 {{cannot use optional chaining on non-optional value of type 'SubEntity'}}
+  }
+
+  func f3(entities: [Entity]) -> Int {
+    return entities.map { $0.children }.reduce([], +).compactMap { $0?.property?.count }.reduce(0, +)
+    // expected-error@-1 {{cannot use optional chaining on non-optional value of type 'SubEntity'}}
+  }
+}
+
+// https://github.com/swiftlang/swift/issues/91875
+// Referencing a mutating member on a mutable optional base should only
+// diagnose the missing unwrap, not claim that the base is immutable.
+do {
+  struct S {
+    mutating func mutate() {}
+    func read() {}
+  }
+
+  protocol P {
+    mutating func append(_: Int)
+  }
+
+  func test(opt: S?, existential: (any P)?) {
+    var v = opt
+    v.mutate()
+    // expected-error@-1 {{value of optional type 'S?' must be unwrapped to refer to member 'mutate' of wrapped base type 'S'}}
+    // expected-note@-2 {{chain the optional using '?' to access member 'mutate' only for non-'nil' base values}}
+    // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}}
+    v.read()
+    // expected-error@-1 {{value of optional type 'S?' must be unwrapped to refer to member 'read' of wrapped base type 'S'}}
+    // expected-note@-2 {{chain the optional using '?' to access member 'read' only for non-'nil' base values}}
+    // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}}
+    v?.mutate()
+    v!.mutate()
+
+    var e = existential
+    e.append(42)
+    // expected-error@-1 {{value of optional type '(any P)?' must be unwrapped to refer to member 'append' of wrapped base type 'any P'}}
+    // expected-note@-2 {{chain the optional using '?' to access member 'append' only for non-'nil' base values}}
+    // expected-note@-3 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}}
+    e?.append(42)
+
+    // An immutable base is still diagnosed as such.
+    let l = opt // expected-note {{change 'let' to 'var' to make it mutable}} {{5-8=var}}
+    l.mutate()
+    // expected-error@-1 {{cannot use mutating member on immutable value: 'l' is a 'let' constant}}
+    // expected-error@-2 {{value of optional type 'S?' must be unwrapped to refer to member 'mutate' of wrapped base type 'S'}}
+    // expected-note@-3 {{chain the optional using '?' to access member 'mutate' only for non-'nil' base values}}
+    // expected-note@-4 {{force-unwrap using '!' to abort execution if the optional value contains 'nil'}}
   }
 }

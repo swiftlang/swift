@@ -25,9 +25,12 @@
 #include "swift/AST/Pattern.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/Stmt.h"
+#include "swift/AST/SynthesizedDeclBuilder.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/QuotedString.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -193,23 +196,6 @@ deriveBodyEquatable_enum_hasAssociatedValues_eq(AbstractFunctionDecl *eqDecl,
     auto *rhsElemPat = EnumElementPattern::createImplicit(
         enumType, elt, rhsSubpattern, /*DC*/ eqDecl);
 
-    auto hasBoundDecls = !lhsPayloadVars.empty();
-    std::optional<MutableArrayRef<VarDecl *>> caseBodyVarDecls;
-    if (hasBoundDecls) {
-      // We allocated a direct copy of our lhs var decls for the case
-      // body.
-      auto copy = C.Allocate<VarDecl *>(lhsPayloadVars.size());
-      for (unsigned i : indices(lhsPayloadVars)) {
-        auto *vOld = lhsPayloadVars[i];
-        auto *vNew = new (C) VarDecl(
-            /*IsStatic*/ false, vOld->getIntroducer(),
-            vOld->getNameLoc(), vOld->getName(), vOld->getDeclContext());
-        vNew->setImplicit();
-        copy[i] = vNew;
-      }
-      caseBodyVarDecls.emplace(copy);
-    }
-
     // case (.<elt>(let l0, let l1, ...), .<elt>(let r0, let r1, ...))
     auto caseTuplePattern = TuplePattern::createImplicit(C, {
       TuplePatternElt(lhsElemPat), TuplePatternElt(rhsElemPat) });
@@ -244,9 +230,8 @@ deriveBodyEquatable_enum_hasAssociatedValues_eq(AbstractFunctionDecl *eqDecl,
 
     auto body = BraceStmt::create(C, SourceLoc(), statementsInCase,
                                   SourceLoc());
-    cases.push_back(CaseStmt::create(C, CaseParentKind::Switch, SourceLoc(),
-                                     labelItem, SourceLoc(), SourceLoc(), body,
-                                     caseBodyVarDecls));
+    cases.push_back(
+        CaseStmt::createImplicit(C, CaseParentKind::Switch, labelItem, body));
   }
 
   // default: result = false
@@ -261,10 +246,8 @@ deriveBodyEquatable_enum_hasAssociatedValues_eq(AbstractFunctionDecl *eqDecl,
     auto *returnStmt = ReturnStmt::createImplicit(C, falseExpr);
     auto body = BraceStmt::create(C, SourceLoc(), ASTNode(returnStmt),
                                   SourceLoc());
-    cases.push_back(CaseStmt::create(C, CaseParentKind::Switch, SourceLoc(),
-                                     defaultItem, SourceLoc(), SourceLoc(),
-                                     body,
-                                     /*case body var decls*/ std::nullopt));
+    cases.push_back(
+        CaseStmt::createImplicit(C, CaseParentKind::Switch, defaultItem, body));
   }
 
   // switch (a, b) { <case statements> }
@@ -377,13 +360,9 @@ deriveEquatable_eq(
   auto selfIfaceTy = parentDC->getSelfInterfaceType();
 
   auto getParamDecl = [&](StringRef s) -> ParamDecl * {
-    auto *param = new (C) ParamDecl(SourceLoc(),
-                                    SourceLoc(), Identifier(), SourceLoc(),
-                                    C.getIdentifier(s), parentDC);
-    param->setSpecifier(ParamSpecifier::Default);
-    param->setInterfaceType(selfIfaceTy);
-    param->setImplicit();
-    return param;
+    return ParamDecl::createImplicit(C, Identifier(), C.getIdentifier(s),
+                                     selfIfaceTy, parentDC,
+                                     ParamSpecifier::Default);
   };
 
   ParameterList *params = ParameterList::create(C, {
@@ -397,11 +376,11 @@ deriveEquatable_eq(
   bool isDerivedEnumEquals = false;
   if (parentDC->getParentModule()->isResilient()) {
     generatedIdentifier = C.Id_EqualsOperator;
-  } else if (selfIfaceTy->getEnumOrBoundGenericEnum()) {
+  } else if (selfIfaceTy->getEnumDecl()) {
     generatedIdentifier = C.Id_derived_enum_equals;
     isDerivedEnumEquals = true;
   } else {
-    assert(selfIfaceTy->getStructOrBoundGenericStruct());
+    assert(selfIfaceTy->getStructDecl());
     generatedIdentifier = C.Id_derived_struct_equals;
   }
 
@@ -414,7 +393,8 @@ deriveEquatable_eq(
   eqDecl->setUserAccessible(false);
   eqDecl->setSynthesized();
   if (isDerivedEnumEquals) {
-    eqDecl->getAttrs().add(new (C) SemanticsAttr("derived_enum_equals", SourceLoc(), SourceRange(), /*Implicit=*/true));
+    eqDecl->addAttribute(new (C) SemanticsAttr(
+        "derived_enum_equals", SourceLoc(), SourceRange(), /*Implicit=*/true));
   }
 
   // Add the @_implements(Equatable, ==(_:_:)) attribute
@@ -423,9 +403,8 @@ deriveEquatable_eq(
     SmallVector<Identifier, 2> argumentLabels = { Identifier(), Identifier() };
     auto equalsDeclName = DeclName(C, DeclBaseName(C.Id_EqualsOperator),
                                    argumentLabels);
-    eqDecl->getAttrs().add(ImplementsAttr::create(parentDC,
-                                                  equatableProto,
-                                                  equalsDeclName));
+    eqDecl->addAttribute(
+        ImplementsAttr::create(parentDC, equatableProto, equalsDeclName));
   }
 
   if (!C.getEqualIntDecl()) {
@@ -453,27 +432,51 @@ bool DerivedConformance::canDeriveEquatable(DeclContext *DC,
   return canDeriveConformance(DC, type, equatableProto);
 }
 
+/// Builds and expands a `#_deriveEquatable(...)` macro call to derive the
+/// `==` witness for (`Equatable`) `requirement`, in place of the legacy
+/// AST-building path.
+static ValueDecl *deriveEquatableViaMacro(DerivedConformance &derived,
+                                          ValueDecl *requirement) {
+  auto *parentDC = derived.getConformanceContext();
+  std::string code;
+  auto os = llvm::raw_string_ostream(code);
+  os << "#_deriveEquatable(" << QuotedString(getNominalTypeInfoString(derived))
+     << ", isResilient: "
+     << (parentDC->getParentModule()->isResilient() ? "true" : "false") << ")";
+  auto *witness = deriveRequirementViaMacro(
+      derived, requirement, os.str(),
+      BuiltinDerivedConformanceMacroKind::DeriveEquatable);
+  return witness;
+}
+
 ValueDecl *DerivedConformance::deriveEquatable(ValueDecl *requirement) {
   if (checkAndDiagnoseDisallowedContext(requirement))
     return nullptr;
 
   // Build the necessary decl.
-  if (requirement->getBaseName() == "==") {
-    if (auto ed = dyn_cast<EnumDecl>(Nominal)) {
-      auto bodySynthesizer =
-          !ed->hasCases()
-              ? &deriveBodyEquatable_enum_uninhabited_eq
-              : ed->hasOnlyCasesWithoutAssociatedValues()
-                    ? &deriveBodyEquatable_enum_noAssociatedValues_eq
-                    : &deriveBodyEquatable_enum_hasAssociatedValues_eq;
-      return deriveEquatable_eq(*this, bodySynthesizer);
-    } else if (isa<StructDecl>(Nominal))
-      return deriveEquatable_eq(*this, &deriveBodyEquatable_struct_eq);
-    else
-      llvm_unreachable("todo");
+  if (requirement->getBaseName() != "==") {
+    requirement->diagnose(diag::broken_equatable_requirement);
+    return nullptr;
   }
-  requirement->diagnose(diag::broken_equatable_requirement);
-  return nullptr;
+
+  if (requirement->getASTContext().LangOpts.hasFeature(
+          Feature::DeriveConformancesViaMacros)) {
+    return deriveEquatableViaMacro(*this, requirement);
+  }
+
+  if (auto ed = dyn_cast<EnumDecl>(Nominal)) {
+    auto bodySynthesizer =
+        !ed->hasCases() ? &deriveBodyEquatable_enum_uninhabited_eq
+        : ed->hasOnlyCasesWithoutAssociatedValues()
+            ? &deriveBodyEquatable_enum_noAssociatedValues_eq
+            : &deriveBodyEquatable_enum_hasAssociatedValues_eq;
+    return deriveEquatable_eq(*this, bodySynthesizer);
+  }
+
+  if (isa<StructDecl>(Nominal))
+    return deriveEquatable_eq(*this, &deriveBodyEquatable_struct_eq);
+
+  ABORT("Equatable derivation only supports struct and enums.");
 }
 
 void DerivedConformance::tryDiagnoseFailedEquatableDerivation(
@@ -533,12 +536,8 @@ deriveHashable_hashInto(
   Type hasherType = hasherDecl->getDeclaredInterfaceType();
 
   // Params: self (implicit), hasher
-  auto *hasherParamDecl = new (C) ParamDecl(SourceLoc(),
-                                            SourceLoc(), C.Id_into, SourceLoc(),
-                                            C.Id_hasher, parentDC);
-  hasherParamDecl->setSpecifier(ParamSpecifier::InOut);
-  hasherParamDecl->setInterfaceType(hasherType);
-  hasherParamDecl->setImplicit();
+  auto *hasherParamDecl = ParamDecl::createImplicit(
+      C, C.Id_into, C.Id_hasher, hasherType, parentDC, ParamSpecifier::InOut);
 
   ParameterList *params = ParameterList::createWithoutLoc(hasherParamDecl);
 
@@ -560,7 +559,7 @@ deriveHashable_hashInto(
   // The derived hash(into:) for an actor must be non-isolated.
   if (!addNonIsolatedToSynthesized(derived, hashDecl) &&
       derived.Nominal->isActor())
-    hashDecl->getAttrs().add(NonisolatedAttr::createImplicit(C));
+    hashDecl->addAttribute(NonisolatedAttr::createImplicit(C));
 
   derived.addMembersToConformanceContext({hashDecl});
 
@@ -735,26 +734,9 @@ deriveBodyHashable_enum_hasAssociatedValues_hashInto(
       statements.emplace_back(ASTNode(combineExpr));
     }
 
-    auto hasBoundDecls = !payloadVars.empty();
-    std::optional<MutableArrayRef<VarDecl *>> caseBodyVarDecls;
-    if (hasBoundDecls) {
-      auto copy = C.Allocate<VarDecl *>(payloadVars.size());
-      for (unsigned i : indices(payloadVars)) {
-        auto *vOld = payloadVars[i];
-        auto *vNew = new (C) VarDecl(
-            /*IsStatic*/ false, vOld->getIntroducer(),
-            vOld->getNameLoc(), vOld->getName(), vOld->getDeclContext());
-        vNew->setImplicit();
-        copy[i] = vNew;
-      }
-      caseBodyVarDecls.emplace(copy);
-    }
-
     auto body = BraceStmt::create(C, SourceLoc(), statements, SourceLoc());
-    cases.push_back(CaseStmt::create(C, CaseParentKind::Switch, SourceLoc(),
-                                     labelItem, SourceLoc(), SourceLoc(), body,
-                                     caseBodyVarDecls,
-                                     /*implicit*/ true));
+    cases.push_back(
+        CaseStmt::createImplicit(C, CaseParentKind::Switch, labelItem, body));
   }
 
   // generate: switch enumVar { }
@@ -884,12 +866,9 @@ static ValueDecl *deriveHashable_hashValue(DerivedConformance &derived) {
     return nullptr;
   }
 
-  VarDecl *hashValueDecl =
-    new (C) VarDecl(/*IsStatic*/false, VarDecl::Introducer::Var,
-                    SourceLoc(), C.Id_hashValue, parentDC);
-  hashValueDecl->setInterfaceType(intType);
-  hashValueDecl->setSynthesized();
-  hashValueDecl->setImplicit();
+  VarDecl *hashValueDecl = VarDeclBuilder(parentDC, C.Id_hashValue)
+                               .introducer(VarDecl::Introducer::Var)
+                               .type(intType);
   hashValueDecl->setImplInfo(StorageImplInfo::getImmutableComputed());
   hashValueDecl->copyFormalAccessFrom(derived.Nominal,
                                       /*sourceIsParentContext*/ true);
@@ -916,15 +895,9 @@ static ValueDecl *deriveHashable_hashValue(DerivedConformance &derived) {
   // The derived hashValue of an actor must be nonisolated.
   if (!addNonIsolatedToSynthesized(derived, hashValueDecl) &&
       derived.Nominal->isActor())
-    hashValueDecl->getAttrs().add(NonisolatedAttr::createImplicit(C));
+    hashValueDecl->addAttribute(NonisolatedAttr::createImplicit(C));
 
-  Pattern *hashValuePat =
-      NamedPattern::createImplicit(C, hashValueDecl, intType);
-  hashValuePat = TypedPattern::createImplicit(C, hashValuePat, intType);
-
-  auto *patDecl = PatternBindingDecl::createImplicit(
-      C, StaticSpellingKind::None, hashValuePat, /*InitExpr*/ nullptr,
-      parentDC);
+  PatternBindingDecl *patDecl = PatternBindingDeclBuilder(hashValueDecl);
 
   derived.addMembersToConformanceContext({hashValueDecl, patDecl});
 
@@ -960,11 +933,65 @@ void DerivedConformance::tryDiagnoseFailedHashableDerivation(
   diagnoseIfSynthesisUnsupportedForDecl(nominal, hashableProto);
 }
 
+static std::string getHashableMacroArg(DerivedConformance &derived,
+                                       ValueDecl *requirement) {
+  ASTContext &C = derived.Context;
+  bool isUnsafe =
+      derived.Conformance->getExplicitSafety() == ExplicitSafety::Unsafe ||
+      derived.Nominal->getExplicitSafety() == ExplicitSafety::Unsafe;
+  const char *isUnsafeArg = isUnsafe ? "true" : "false";
+
+  if (requirement->getBaseName() == C.Id_hashValue) {
+    return std::string("hashValue(isUnsafe: ") + isUnsafeArg + ")";
+  }
+
+  ASSERT(requirement->getBaseName() == C.Id_hash);
+
+  auto hashValueReq = getHashValueRequirement(C);
+  auto hashValueDecl = derived.Conformance->getWitnessDecl(hashValueReq);
+  ASSERT(hashValueDecl &&
+         "hash(into:) macro arg requested without a resolved hashValue "
+         "witness; caller should have bailed out already");
+
+  bool isSynthesized = hashValueDecl->isImplicit() ||
+                       hashValueDecl->isFromSyntheticMacroExpansion();
+  if (!isSynthesized)
+    return std::string("compatHash(isUnsafe: ") + isUnsafeArg + ")";
+  if (derived.Nominal->isObjC())
+    return std::string("hashRawValue(isUnsafe: ") + isUnsafeArg + ")";
+
+  return "hash(" + getNominalTypeInfoString(derived) + ")";
+}
+
+static std::string getHashableMacroDecl(DerivedConformance &derived,
+                                        ValueDecl *requirement) {
+  std::string res;
+  auto os = llvm::raw_string_ostream(res);
+  auto arg = getHashableMacroArg(derived, requirement);
+  os << "#_deriveHashable(" << QuotedString(arg) << ")";
+  return res;
+}
+
+static ValueDecl *deriveHashableViaMacro(DerivedConformance &derived,
+                                         ValueDecl *requirement) {
+  auto macro = getHashableMacroDecl(derived, requirement);
+  return deriveRequirementViaMacro(
+      derived, requirement, macro,
+      BuiltinDerivedConformanceMacroKind::DeriveHashable);
+}
+
 ValueDecl *DerivedConformance::deriveHashable(ValueDecl *requirement) {
   // var hashValue: Int
+
+  bool shouldUseMacro =
+      Context.LangOpts.hasFeature(Feature::DeriveConformancesViaMacros);
+
   if (requirement->getBaseName() == Context.Id_hashValue) {
     // We always allow hashValue to be synthesized; invalid cases are diagnosed
     // during hash(into:) synthesis.
+    if (shouldUseMacro)
+      return deriveHashableViaMacro(*this, requirement);
+
     return deriveHashable_hashValue(*this);
   }
 
@@ -978,7 +1005,8 @@ ValueDecl *DerivedConformance::deriveHashable(ValueDecl *requirement) {
       // The hashValue failure will produce a diagnostic elsewhere.
       return nullptr;
     }
-    if (hashValueDecl->isImplicit()) {
+    if (hashValueDecl->isImplicit() ||
+        (shouldUseMacro && hashValueDecl->isFromSyntheticMacroExpansion())) {
       // Neither hashValue nor hash(into:) is explicitly defined; we need to do
       // a full Hashable derivation.
       
@@ -1003,6 +1031,9 @@ ValueDecl *DerivedConformance::deriveHashable(ValueDecl *requirement) {
       if (checkAndDiagnoseDisallowedContext(requirement))
         return nullptr;
 
+      if (shouldUseMacro)
+        return deriveHashableViaMacro(*this, requirement);
+
       if (auto ED = dyn_cast<EnumDecl>(Nominal)) {
         std::pair<BraceStmt *, bool> (*bodySynthesizer)(
             AbstractFunctionDecl *, void *);
@@ -1025,6 +1056,9 @@ ValueDecl *DerivedConformance::deriveHashable(ValueDecl *requirement) {
       // hashValue.
       hashValueDecl->diagnose(diag::hashvalue_implementation,
                               Nominal->getDeclaredType());
+      if (shouldUseMacro)
+        return deriveHashableViaMacro(*this, requirement);
+
       return deriveHashable_hashInto(*this,
                                      &deriveBodyHashable_compat_hashInto);
     }

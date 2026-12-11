@@ -1,4 +1,5 @@
 // RUN: %target-typecheck-verify-swift -strict-memory-safety
+// RUN: %if swift_feature_OnceFunctions %{ %target-typecheck-verify-swift -strict-memory-safety -enable-experimental-feature OnceFunctions -D ONCE_FUNCTIONS -verify-additional-prefix once- %}
 
 // The feature flag should be enabled.
 #if !hasFeature(StrictMemorySafety)
@@ -89,15 +90,17 @@ struct UnsafeAsSequence: @unsafe Sequence, @unsafe IteratorProtocol {
 func testUnsafeAsSequenceForEach() {
   let uas = UnsafeAsSequence()
 
-  // expected-note@+2{{reference to unsafe instance method 'next()'}}
-  // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}{{12-12=unsafe }}
+  // expected-note@+1{{reference to unsafe instance method 'next()'}}
   for _ in uas { } // expected-note{{conformance}}
   // expected-warning@-1{{for-in loop uses unsafe constructs but is not marked with 'unsafe'}}{{documentation-file=strict-memory-safety}}{{7-7=unsafe }}
 
   // expected-note@+1{{reference to unsafe instance method 'next()'}}
-  for _ in unsafe uas { } // expected-warning{{for-in loop uses unsafe constructs but is not marked with 'unsafe'}}{{documentation-file=strict-memory-safety}}{{7-7=unsafe }}
+  for _ in unsafe uas { } // expected-warning{{for-in loop uses unsafe constructs but is not marked with 'unsafe'}}{{documentation-file=strict-memory-safety}}{{7-7=unsafe }} expected-note{{conformance}}
+  // expected-warning@-1 {{no unsafe operations occur within 'unsafe' expression}}
 
-  for unsafe _ in unsafe uas { } // okay
+  for unsafe _ in unsafe uas { } // expected-warning{{no unsafe operations occur within 'unsafe' expression}}
+
+  for unsafe _ in [1, 2, 3] { } // expected-warning{{no unsafe operations occur within 'unsafe' for-in loop}}{{group-name=UnnecessaryUnsafe}}
 }
 
 func testForInUnsafeAmbiguity(_ integers: [Int]) {
@@ -149,10 +152,9 @@ func casting(value: Any, i: Int) {
 }
 
 func metatypes() {
-  // expected-warning@+1{{expression uses unsafe constructs but is not marked with 'unsafe'}}
-  let _: Any.Type = UnsafeType.self // expected-note{{reference to unsafe type 'UnsafeType'}}
+  let _: Any.Type = UnsafeType.self
 
-  let _: Any.Type = unsafe UnsafeType.self
+  let _: Any.Type = unsafe UnsafeType.self // expected-warning{{no unsafe operations occur within 'unsafe' expression}}
 }
 
 func testKeyPath() {
@@ -381,4 +383,92 @@ func testInterpolation(ptr: UnsafePointer<Int>) {
   _ = "Hello \(unsafe ptr)" // expected-warning{{expression uses unsafe constructs but is not marked with 'unsafe'}}{{7-7=unsafe }}
   // expected-note@-1{{reference to unsafe type 'UnsafePointer<Int>'}}
   // expected-note@-2{{argument #0 in call to instance method 'appendInterpolation' has unsafe type 'UnsafePointer<Int>'}}
+  // expected-note@-3{{reference to instance method 'appendInterpolation' involves unsafe type 'UnsafePointer<Int>'}}
 }
+
+func superDuperUnsafe(_ bytes: UnsafeRawBufferPointer) {
+  // expected-warning@+1{{no unsafe operations occur within 'unsafe' expression}}
+  let byte = unsafe unsafe bytes.first ?? 0
+  _ = byte
+  _ = unsafe bytes.first ?? 0
+}
+
+// Calling a consuming closure parameter only diagnoses the arguments, like
+// calling any other closure parameter.
+func callConsumingUnsafeClosure(
+  _ body: consuming @escaping (UnsafeRawPointer?) -> Void,
+  _ pointer: UnsafeRawPointer
+) {
+  body(nil)
+  body(pointer) // expected-warning{{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1{{reference to parameter 'pointer' involves unsafe type 'UnsafeRawPointer'}}
+  // expected-note@-2{{argument #0 in call has unsafe type 'UnsafeRawPointer?'}}
+  (copy body)(nil)
+  (consume body)(nil)
+}
+
+func callConsumingOptionalUnsafeClosure(
+  _ body: consuming ((UnsafeRawPointer?) -> Void)?
+) {
+  body?(nil)
+  body!(nil)
+}
+
+func callInoutUnsafeClosure(_ body: inout (UnsafeRawPointer?) -> Void) {
+  body(nil)
+}
+
+// Replacing a consuming closure parameter is still diagnosed.
+func assignConsumingUnsafeClosure(
+  _ body: consuming @escaping (UnsafeRawPointer?) -> Void,
+  _ other: @escaping (UnsafeRawPointer?) -> Void
+) {
+  body = other // expected-warning 2{{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1{{reference to parameter 'body' involves unsafe type 'UnsafeRawPointer'}}
+  // expected-note@-2{{reference to parameter 'other' involves unsafe type 'UnsafeRawPointer'}}
+  body(nil)
+}
+
+#if ONCE_FUNCTIONS
+// Exactly-once and at-most-once closure parameters are implicitly consuming, so
+// calling them also only diagnoses the arguments.
+func callOnceUnsafeClosure<R>(
+  _ body: @once (UnsafeRawPointer?) throws -> R
+) rethrows -> R {
+  return try body(nil)
+}
+
+func callOnceUnsafeClosureWithUnsafeArgument(
+  _ body: @once (UnsafeRawPointer?) -> Void,
+  _ pointer: UnsafeRawPointer
+) {
+  body(pointer) // expected-once-warning{{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-once-note@-1{{reference to parameter 'pointer' involves unsafe type 'UnsafeRawPointer'}}
+  // expected-once-note@-2{{argument #0 in call has unsafe type 'UnsafeRawPointer?'}}
+}
+
+func consumeOnceUnsafeClosure(_ body: @once (UnsafeRawPointer?) -> Void) {
+  (consume body)(nil)
+}
+
+func callAtMostOnceUnsafeClosure<R>(
+  _ body: @callable(once) (UnsafeRawPointer?) throws -> R
+) rethrows -> R {
+  return try body(nil)
+}
+
+func callAtMostOnceUnsafeClosureWithUnsafeArgument(
+  _ body: @callable(once) (UnsafeRawPointer?) -> Void,
+  _ pointer: UnsafeRawPointer
+) {
+  body(pointer) // expected-once-warning{{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-once-note@-1{{reference to parameter 'pointer' involves unsafe type 'UnsafeRawPointer'}}
+  // expected-once-note@-2{{argument #0 in call has unsafe type 'UnsafeRawPointer?'}}
+}
+
+func callOptionalAtMostOnceUnsafeClosure(
+  _ body: consuming (@callable(once) (UnsafeRawPointer?) -> Void)?
+) {
+  body?(nil)
+}
+#endif

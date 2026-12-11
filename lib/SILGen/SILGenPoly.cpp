@@ -143,18 +143,16 @@ public:
   }
 
   SILType getType() const {
-    if (value.is<SILValue>()) {
-      return value.get<SILValue>()->getType();
+    if (isa<SILValue>(value)) {
+      return cast<SILValue>(value)->getType();
     } else {
-      return value.get<SILType>();
+      return cast<SILType>(value);
     }
   }
 
-  bool hasAddress() const { return value.is<SILValue>(); }
+  bool hasAddress() const { return isa<SILValue>(value); }
 
-  SILValue getAddress() const {
-    return value.get<SILValue>();
-  }
+  SILValue getAddress() const { return cast<SILValue>(value); }
 
   SILValue allocate(SILGenFunction &SGF, SILLocation loc) const {
     if (hasAddress()) return getAddress();
@@ -328,7 +326,8 @@ ManagedValue SILGenFunction::emitTangentVectorToOptionalTangentVector(
       constructorDecl,
       SubstitutionMap::get(constructorDecl->getGenericSignature(),
                            {wrappedType}, {diffConf}));
-  PreparedArguments args({AnyFunctionType::Param(optionalOfWrappedTanType)});
+  PreparedArguments args(
+      {AnyFunctionType::Param::bodyAccess(optionalOfWrappedTanType)});
   args.add(loc, RValue(*this, {optVal}, optionalOfWrappedTanType));
 
   auto result = emitApplyAllocatingInitializer(loc, initDecl, std::move(args),
@@ -458,7 +457,7 @@ RValue Transform::transform(RValue &&input,
 // Single @objc protocol value metatypes can be converted to the ObjC
 // Protocol class type.
 static bool isProtocolClass(Type t) {
-  auto classDecl = t->getClassOrBoundGenericClass();
+  auto classDecl = t->getClassDecl();
   if (!classDecl)
     return false;
 
@@ -491,9 +490,17 @@ ManagedValue Transform::transform(ManagedValue v,
   // expect this.
   if (v.getType().isAddress()) {
     auto &inputTL = SGF.getTypeLowering(v.getType());
-    if (!inputTL.isAddressOnly() || !SGF.silConv.useLoweredAddresses()) {
+    if (inputTL.isLoadableOrOpaque(SGF.F)) {
       v = emitManagedLoad(SGF, Loc, v, inputTL);
     }
+  }
+
+  // A borrow accessor with non-address result cannot witness a protocol
+  // requirement with address result.
+  if (v.getFunction()->getConventionsInContext().hasGuaranteedAddressResult() &&
+      loweredResultTy.isAddress() && !v.getType().isAddress()) {
+    SGF.SGM.diagnose(Loc, diag::unsupported_borrow_abstraction, inputSubstType);
+    return SGF.emitUndef(loweredResultTy);
   }
 
   // Downstream code expects the lowered result type to be an object if
@@ -523,25 +530,6 @@ ManagedValue Transform::transform(ManagedValue v,
                            loweredResultTy.getOptionalObjectType(),
                            objectCtxt);
         });
-  }
-
-  // If the value is an optional, but the desired formal type isn't an
-  // optional or Any, force it.
-  if (inputIsOptional && !outputIsOptional &&
-      !outputSubstType->isExistentialType()) {
-    // isImplicitUnwrap is hardcoded true because the looseness in types of
-    // @objc witnesses/overrides that we're handling here only allows IUOs,
-    // not explicit Optionals.
-    v = SGF.emitCheckedGetOptionalValueFrom(Loc, v,
-                                            /*isImplicitUnwrap*/ true, 
-                                            SGF.getTypeLowering(v.getType()),
-                                            SGFContext());
-
-    // Check if we have any more conversions remaining.
-    if (v.getType() == loweredResultTy)
-      return v;
-
-    inputIsOptional = false;
   }
 
   // Optional-to-optional conversion.
@@ -606,10 +594,10 @@ ManagedValue Transform::transform(ManagedValue v,
   }
 
   //  - casts for classes
-  if (outputSubstType->getClassOrBoundGenericClass() &&
-      inputSubstType->getClassOrBoundGenericClass()) {
-    auto class1 = inputSubstType->getClassOrBoundGenericClass();
-    auto class2 = outputSubstType->getClassOrBoundGenericClass();
+  if (outputSubstType->getClassDecl() &&
+      inputSubstType->getClassDecl()) {
+    auto class1 = inputSubstType->getClassDecl();
+    auto class2 = outputSubstType->getClassDecl();
 
     // CF <-> Objective-C via toll-free bridging.
     if ((class1->getForeignClassKind() == ClassDecl::ForeignKind::CFType) ^
@@ -631,32 +619,26 @@ ManagedValue Transform::transform(ManagedValue v,
   }
 
   // - upcasts for collections
-  if (outputSubstType->getStructOrBoundGenericStruct() &&
-      inputSubstType->getStructOrBoundGenericStruct()) {
-    auto *inputStruct = inputSubstType->getStructOrBoundGenericStruct();
-    auto *outputStruct = outputSubstType->getStructOrBoundGenericStruct();
+  if (outputSubstType->getStructDecl() &&
+      inputSubstType->getStructDecl()) {
+    auto *inputStruct = inputSubstType->getStructDecl();
+    auto *outputStruct = outputSubstType->getStructDecl();
 
-    // Attempt collection upcast only if input and output declarations match.
-    if (inputStruct == outputStruct) {
-      FuncDecl *fn = nullptr;
-      if (inputSubstType->isArray()) {
-        fn = SGF.SGM.getArrayForceCast(Loc);
-      } else if (inputSubstType->isDictionary()) {
-        fn = SGF.SGM.getDictionaryUpCast(Loc);
-      } else if (inputSubstType->isSet()) {
-        fn = SGF.SGM.getSetUpCast(Loc);
-      } else {
-        llvm::report_fatal_error("unsupported collection upcast kind");
-      }
-
-      return SGF.emitCollectionConversion(Loc, fn, inputSubstType,
-                                          outputSubstType, v, ctxt)
-                .getScalarValue();
+    // Attempt collection upcast only if input and output declarations match
+    // and the type is a known collection (Array, Dictionary, or Set).
+    if (inputStruct == outputStruct &&
+        (inputSubstType->isArray() || inputSubstType->isDictionary() ||
+         inputSubstType->isSet())) {
+      return SGF
+          .emitCollectionConversion(Loc, inputSubstType, outputSubstType, v,
+                                    SILGenFunction::CollectionCastKind::Upcast,
+                                    ctxt)
+          .getScalarValue();
     }
   }
 
   //  - upcasts from an archetype
-  if (outputSubstType->getClassOrBoundGenericClass()) {
+  if (outputSubstType->getClassDecl()) {
     if (auto archetypeType = dyn_cast<ArchetypeType>(inputSubstType)) {
       if (archetypeType->getSuperclass()) {
         // Replace the cleanup with a new one on the superclass value so we
@@ -699,12 +681,40 @@ ManagedValue Transform::transform(ManagedValue v,
 
   //  - existentials
   if (outputSubstType->isAnyExistentialType()) {
-    // We have to re-abstract payload if its a metatype or a function
-    v = SGF.emitSubstToOrigValue(Loc, v, AbstractionPattern::getOpaque(),
-                                 inputSubstType);
+    // We might have to re-abstract the payload if its a metatype, function,
+    // tuple, or optional.
+
+    auto loweredTy = v.getType();
+    auto inputLoweredTy = SGF.getLoweredType(AbstractionPattern::getOpaque(),
+                                             inputSubstType);
+    // FIXME: Gross workaround for incorrect opaque type erasure
+    if (loweredTy.getNominalDecl() &&
+        inputLoweredTy.is<OpaqueTypeArchetypeType>()) {
+      // Woohoo!
+      inputSubstType = loweredTy.getASTType();
+    } else {
+      v = SGF.emitSubstToOrigValue(Loc, v, AbstractionPattern::getOpaque(),
+                                   inputSubstType);
+    }
+
     return SGF.emitTransformExistential(Loc, v,
                                         inputSubstType, outputSubstType,
                                         ctxt);
+  }
+
+  // - T : Hashable to AnyHashable
+  if (outputSubstType->isAnyHashable()) {
+    auto *protocol = SGF.getASTContext().getProtocol(
+        KnownProtocolKind::Hashable);
+    auto conformance = lookupConformance(inputSubstType, protocol);
+    auto addr = v;
+    if (SGF.silConv.useLoweredAddresses() && !v.getType().isAddress())
+      addr = v.materialize(SGF, Loc);
+    auto result = SGF.emitAnyHashableErasure(Loc, addr, inputSubstType,
+                                             conformance, ctxt);
+    if (result.isInContext())
+      return ManagedValue::forInContext();
+    return std::move(result).getAsSingleValue(SGF, Loc);
   }
 
   // - upcasting class-constrained existentials or metatypes thereof
@@ -713,39 +723,35 @@ ManagedValue Transform::transform(ManagedValue v,
     while (auto metatypeType = dyn_cast<ExistentialMetatypeType>(instanceType))
       instanceType = metatypeType.getInstanceType();
 
-    auto layout = instanceType.getExistentialLayout();
-    if (layout.getSuperclass()) {
-      CanType openedType = ExistentialArchetypeType::getAny(inputSubstType)
-          ->getCanonicalType();
-      SILType loweredOpenedType = SGF.getLoweredType(openedType);
+    CanType openedType = ExistentialArchetypeType::getAny(inputSubstType)
+        ->getCanonicalType();
+    SILType loweredOpenedType = SGF.getLoweredType(openedType);
 
-      FormalEvaluationScope scope(SGF);
+    FormalEvaluationScope scope(SGF);
 
-      auto payload = SGF.emitOpenExistential(Loc, v,
-                                             loweredOpenedType,
-                                             AccessKind::Read);
-      payload = payload.ensurePlusOne(SGF, Loc);
-      return transform(payload,
-                       AbstractionPattern::getOpaque(),
-                       openedType,
-                       outputOrigType,
-                       outputSubstType,
-                       loweredResultTy,
-                       ctxt);
-    }
+    auto payload = SGF.emitOpenExistential(Loc, v,
+                                           loweredOpenedType,
+                                           AccessKind::Read);
+    payload = payload.ensurePlusOne(SGF, Loc);
+    return transform(payload,
+                     AbstractionPattern::getOpaque(),
+                     openedType,
+                     outputOrigType,
+                     outputSubstType,
+                     loweredResultTy,
+                     ctxt);
   }
 
-  // - T : Hashable to AnyHashable
-  if (outputSubstType->isAnyHashable()) {
-    auto *protocol = SGF.getASTContext().getProtocol(
-        KnownProtocolKind::Hashable);
-    auto conformance = lookupConformance(inputSubstType, protocol);
-    auto addr = v.getType().isAddress() ? v : v.materialize(SGF, Loc);
-    auto result = SGF.emitAnyHashableErasure(Loc, addr, inputSubstType,
-                                             conformance, ctxt);
-    if (result.isInContext())
-      return ManagedValue::forInContext();
-    return std::move(result).getAsSingleValue(SGF, Loc);
+  // CGFloat to Double.
+  if (inputSubstType->isCGFloat() &&
+      outputSubstType->isDouble()) {
+    return SGF.emitCGFloatToDouble(Loc, v.getUnmanagedValue(), ctxt);
+  }
+
+  // Double to CGFloat.
+  if (inputSubstType->isDouble() &&
+      outputSubstType->isCGFloat()) {
+    return SGF.emitDoubleToCGFloat(Loc, v.getUnmanagedValue(), ctxt);
   }
 
   // - T.TangentVector to Optional<T>.TangentVector
@@ -796,9 +802,45 @@ ManagedValue Transform::transform(ManagedValue v,
     }
   }
 
+  // IUO unwrapping. This only comes up in a handful of situations. Check for
+  // this last, to avoid accidentally missing some other conversion from an
+  // optional type to a non-optional, of which there are several.
+  if (inputIsOptional && !outputIsOptional) {
+    // isImplicitUnwrap is hardcoded true because the looseness in types of
+    // @objc witnesses/overrides that we're handling here only allows IUOs,
+    // not explicit Optionals.
+    v = SGF.emitCheckedGetOptionalValueFrom(Loc, v,
+                                            /*isImplicitUnwrap*/ true,
+                                            SGF.getTypeLowering(v.getType()),
+                                            SGFContext());
+
+    return transform(v, inputOrigType.getOptionalObjectType(), inputObjectType,
+                     outputOrigType, outputObjectType, loweredResultTy,
+                     SGFContext());
+  }
+
   // Should have handled the conversion in one of the cases above.
-  v.dump();
-  llvm_unreachable("Unhandled transform?");
+  ABORT([&](llvm::raw_ostream &out) {
+    out << "Unhandled SILGen transform: no case handles converting this "
+           "value between the given abstraction patterns and types.\n";
+    out << "Function: " << SGF.F.getName() << "\n";
+    out << "Location: ";
+    Loc.print(out, SGF.getSourceManager());
+    out << "\nValue: ";
+    v.print(out);
+    out << "Expected lowered result type: ";
+    loweredResultTy.print(out);
+    out << "\nInput is optional: " << inputIsOptional
+        << ", output is optional: " << outputIsOptional << "\n";
+    out << "Input orig type: ";
+    inputOrigType.print(out);
+    out << "\nInput subst type:\n";
+    inputSubstType->dump(out);
+    out << "Output orig type: ";
+    outputOrigType.print(out);
+    out << "\nOutput subst type:\n";
+    outputSubstType->dump(out);
+  });
 }
 
 ManagedValue Transform::transformMetatype(ManagedValue meta,
@@ -883,7 +925,7 @@ ManagedValue Transform::transformTuple(ManagedValue inputTuple,
                                        SGFContext ctxt) {
   const TypeLowering &outputTL =
     SGF.getTypeLowering(outputLoweredTy);
-  assert((outputTL.isAddressOnly() == inputTuple.getType().isAddress() ||
+  assert((outputTL.getRecursiveProperties().isAddressOnly() == inputTuple.getType().isAddress() ||
           !SGF.silConv.useLoweredAddresses()) &&
          "expected loadable inputs to have been loaded");
 
@@ -899,7 +941,7 @@ ManagedValue Transform::transformTuple(ManagedValue inputTuple,
 
   // If the tuple is address only, we need to do the operation in memory.
   SILValue outputAddr;
-  if (outputTL.isAddressOnly() && SGF.silConv.useLoweredAddresses())
+  if (!outputTL.isLoadableOrOpaque(SGF.F))
     outputAddr = SGF.getBufferForExprResult(Loc, outputLoweredTy, ctxt);
 
   // Explode the tuple into individual managed values.
@@ -913,7 +955,7 @@ ManagedValue Transform::transformTuple(ManagedValue inputTuple,
   for (auto index : indices(inputType->getElementTypes())) {
     auto &inputEltTL = SGF.getTypeLowering(inputElts[index].getType());
     ManagedValue inputElt = inputElts[index];
-    if (inputElt.getType().isAddress() && !inputEltTL.isAddressOnly()) {
+    if (inputElt.getType().isAddress() && !inputEltTL.getRecursiveProperties().isAddressOnly()) {
       inputElt = emitManagedLoad(SGF, Loc, inputElt, inputEltTL);
     }
 
@@ -931,7 +973,7 @@ ManagedValue Transform::transformTuple(ManagedValue inputTuple,
       SILValue outputEltAddr =
         SGF.B.createTupleElementAddr(Loc, outputAddr, index);
       auto &outputEltTL = SGF.getTypeLowering(outputEltLoweredTy);
-      assert(outputEltTL.isAddressOnly() == inputEltTL.isAddressOnly());
+      assert(outputEltTL.getRecursiveProperties().isAddressOnly() == inputEltTL.getRecursiveProperties().isAddressOnly());
       auto cleanup =
         SGF.enterDormantTemporaryCleanup(outputEltAddr, outputEltTL);
       outputEltTemp.emplace(outputEltAddr, cleanup);
@@ -948,7 +990,7 @@ ManagedValue Transform::transformTuple(ManagedValue inputTuple,
     // later assembly into a tuple.
     if (!outputEltTemp) {
       assert(outputElt);
-      assert(!inputEltTL.isAddressOnly() || !SGF.silConv.useLoweredAddresses());
+      assert(inputEltTL.isLoadableOrOpaque(SGF.F));
       outputElts.push_back(outputElt);
       continue;
     }
@@ -987,11 +1029,12 @@ ManagedValue Transform::transformTuple(ManagedValue inputTuple,
 void SILGenFunction::collectThunkParams(
     SILLocation loc, SmallVectorImpl<ManagedValue> &params,
     SmallVectorImpl<ManagedValue> *indirectResults,
-    SmallVectorImpl<ManagedValue> *indirectErrors) {
+    SmallVectorImpl<ManagedValue> *indirectErrors,
+    ManagedValue *implicitIsolation) {
   // Add the indirect results.
   for (auto resultTy : F.getConventions().getIndirectSILResultTypes(
            getTypeExpansionContext())) {
-    auto paramTy = F.mapTypeIntoContext(resultTy);
+    auto paramTy = F.mapTypeIntoEnvironment(resultTy);
     // Lower result parameters in the context of the function: opaque result
     // types will be lowered to their underlying type if allowed by resilience.
     auto inContextParamTy = F.getLoweredType(paramTy.getASTType())
@@ -1003,7 +1046,7 @@ void SILGenFunction::collectThunkParams(
 
   if (F.getConventions().hasIndirectSILErrorResults()) {
     assert(F.getConventions().getNumIndirectSILErrorResults() == 1);
-    auto paramTy = F.mapTypeIntoContext(
+    auto paramTy = F.mapTypeIntoEnvironment(
                        F.getConventions().getSILErrorType(getTypeExpansionContext()));
     auto inContextParamTy = F.getLoweredType(paramTy.getASTType())
                                 .getCategoryType(paramTy.getCategory());
@@ -1017,7 +1060,7 @@ void SILGenFunction::collectThunkParams(
   // Add the parameters.
   auto paramTypes = F.getLoweredFunctionType()->getParameters();
   for (auto param : paramTypes) {
-    auto paramTy = F.mapTypeIntoContext(
+    auto paramTy = F.mapTypeIntoEnvironment(
         F.getConventions().getSILType(param, getTypeExpansionContext()));
     // Lower parameters in the context of the function: opaque result types will
     // be lowered to their underlying type if allowed by resilience.
@@ -1029,8 +1072,12 @@ void SILGenFunction::collectThunkParams(
     // If our thunk has an implicit param and we are being asked to forward it,
     // to the callee, skip it. We are going to handle it especially later.
     if (param.hasOption(SILParameterInfo::ImplicitLeading) &&
-        param.hasOption(SILParameterInfo::Isolated))
+        param.hasOption(SILParameterInfo::Isolated)) {
+      if (implicitIsolation)
+        *implicitIsolation = functionArgument;
       continue;
+    }
+
     params.push_back(functionArgument);
   }
 }
@@ -1043,8 +1090,9 @@ emitThunkIndirectErrorArgument(SILGenFunction &SGF, SILLocation loc,
                                CanSILFunctionType fnType) {
   // If the function we're calling has an indirect error result, create an
   // argument for it.
-  auto innerError = fnType->getOptionalErrorResult();
-  if (!innerError || innerError->getConvention() != ResultConvention::Indirect)
+  auto convention = SGF.silConv.getFunctionConventions(fnType);
+  auto innerError = convention.getIndirectErrorResult();
+  if (!innerError)
     return std::nullopt;
 
   // If the type of the indirect error is the same for both the inner
@@ -1215,7 +1263,7 @@ class ParamInfo {
       return false;
     }
     auto &tl = getTypeLowering(SGF);
-    if (tl.isAddressOnly() && SGF.silConv.useLoweredAddresses()) {
+    if (!tl.isLoadableOrOpaque(SGF.F)) {
       // In address-lowered mode, address-only types can't be loaded in the
       // first place before being store_borrow'd.
       return false;
@@ -1224,7 +1272,7 @@ class ParamInfo {
       // Can only store_borrow into a temporary allocation for @in_guaranteed.
       return false;
     }
-    if (tl.isTrivial()) {
+    if (tl.isTrivial(&SGF.F)) {
       // Can't store_borrow a trivial type.
       return false;
     }
@@ -1243,7 +1291,7 @@ public:
     return slot.allocate(SGF, loc);
   }
 
-  std::unique_ptr<AnyTemporaryInitialization>
+  PossiblyUniquePtr<AnyTemporaryInitialization>
   allocateForInitialization(SILGenFunction &SGF, SILLocation loc,
                             bool forceAllocation = false) {
     auto &lowering = getTypeLowering(SGF);
@@ -1259,7 +1307,7 @@ public:
           MarkUnresolvedNonCopyableValueInst::CheckKind::
               ConsumableAndAssignable);
     if (temporaryShouldBorrow(SGF, forceAllocation)) {
-      return std::make_unique<StoreBorrowInitialization>(address);
+      return make_possibly_unique<StoreBorrowInitialization>(address);
     }
     auto innerTemp = SGF.useBufferAsTemporary(address, lowering);
     return innerTemp;
@@ -2413,15 +2461,31 @@ private:
     return innerPackParam.getConvention();
   }
 
-  ParamInfo getInnerPackExpansionSlot(SILValue packAddr) {
-    return ParamInfo(IndirectSlot(packAddr), getInnerPackConvention());
+  ParamInfo getInnerPackExpansionSlot(ManagedValue packAddr) {
+    // Ignore the ownership of the pack address --- it'll be an
+    // l-value or r-value depending on what kind of argument we're
+    // producing, but there's no meaningful ownership yet, and in
+    // any case it won't have any cleanups attached.
+    assert(!packAddr.hasCleanup());
+
+    return ParamInfo(IndirectSlot(packAddr.getValue()),
+                     getInnerPackConvention());
   }
 
   /// Given an element of an inner pack that we're emitting into,
   /// return a fake ParamInfo for it.
   ParamInfo getInnerPackElementSlot(SILType elementTy) {
-    auto convention =
-      getScalarConventionForPackConvention(getInnerPackConvention());
+    return getPackElementSlot(elementTy, getInnerPackConvention());
+  }
+
+  ParamInfo getPackElementSlot(SILType elementTy,
+                               ParameterConvention packConvention) {
+    auto convention = getScalarConventionForPackConvention(packConvention);
+    // Pack elements are always passed by address.
+    // FIXME: Drop this once packs are opaque values.
+    if (!SGF.silConv.useLoweredAddresses())
+      return ParamInfo(IndirectSlot(SGF.emitTemporaryAllocation(Loc, elementTy)),
+                       convention);
     return ParamInfo(IndirectSlot(elementTy), convention);
   }
 
@@ -2683,9 +2747,10 @@ void TranslateArguments::expandOuterSingleInnerParam(
   // Pull out a scalar component from the pack and process that.
   } else {
     auto outerValue = outerParam.projectPackComponent(SGF, Loc);
-    expandSingleOuterParam(innerOrigType, innerSubstParam,
-                           outerParam.getOrigType(), outerParam.getSubstParam(),
-                           outerValue);
+    expandSingleOuterParam(
+        innerOrigType, innerSubstParam,
+        outerParam.getOrigType().getPackExpansionPatternType(),
+        outerParam.getSubstParam(), outerValue);
   }
 
   outerParam.advance();
@@ -2739,8 +2804,8 @@ ManagedValue TranslateArguments::expandPackInnerParam(
     if (!outerParam.isOrigPackExpansion()) {
       // Fake up a lowered parameter as if we could pass just this
       // component.
-      ParamInfo innerComponentParam(IndirectSlot(innerComponentTy),
-        getScalarConventionForPackConvention(innerPackParam.getConvention()));
+      ParamInfo innerComponentParam =
+          getPackElementSlot(innerComponentTy, innerPackParam.getConvention());
 
       ManagedValue innerArg = expandSingleInnerIndirect(innerOrigPatternType,
                                                         innerSubstType,
@@ -2767,15 +2832,29 @@ ManagedValue TranslateArguments::expandPackInnerParam(
         // cleanup onto the elements.
         auto outerComponent = outerParam.projectPackComponent(SGF, Loc);
 
-        // We can only do direct forwarding of of the pack elements in
-        // one very specific case right now.  That isn't great, but we
-        // have to live with it.
-        bool forwardouterToinner =
-          (outerExpansionTy.getPatternType()
-             == innerExpansionTy.getPatternType());
+        bool patternTypesMatch =
+          outerExpansionTy.getPatternType() == innerExpansionTy.getPatternType();
 
-        // The result of the transformation will be +1 unless we do that.
-        bool innerIsPlusOne = !forwardouterToinner;
+        auto innerPatternTypeIsTrivial =
+          SGF.getTypeProperties(innerExpansionTy.getPatternType()).isTrivial();
+        bool outerIsConsumed = outerComponent.hasCleanup();
+        bool innerIsConsumed =
+          isConsumedParameterInCaller(innerPackParam.getConvention());
+
+        // We can only do direct forwarding of of the pack elements (without
+        // needing temporary memory) if they have exactly the same type and
+        // we're not turning a borrowed parameter into a consuming one.
+        bool forwardOuterToInner =
+          (patternTypesMatch &&
+           (innerPatternTypeIsTrivial || outerIsConsumed || !innerIsConsumed));
+
+        // The result of the transformation function below will be +1 unless
+        // we directly forward that (or if direct forwarding produces an owned
+        // or trivial value).
+        bool innerIsPlusOne =
+          (!forwardOuterToInner ||
+           innerPatternTypeIsTrivial ||
+           outerIsConsumed);
 
         ManagedValue inner =
           SGF.emitPackTransform(Loc, outerComponent,
@@ -2784,13 +2863,18 @@ ManagedValue TranslateArguments::expandPackInnerParam(
                                 innerPackAddr,
                                 innerFormalPackType,
                                 innerComponentIndex,
-                                /*is trivial*/ forwardouterToinner,
+                                /*is simple projection*/ forwardOuterToInner,
                                 innerIsPlusOne,
             [&](ManagedValue outerEltAddr, SILType innerEltTy,
                 SGFContext ctxt) {
           // If we decided to just forward, we can do that now.
-          if (forwardouterToinner)
+          if (forwardOuterToInner) {
+            // It's okay to return an owned value here even if we're
+            // producing this for a borrowed parameter. We'll end up with
+            // an argument with cleanups, which in the end we just won't
+            // forward.
             return outerEltAddr;
+          }
 
           // Otherwise, map the subst pattern types into element context.
           CanType innerSubstEltType =
@@ -2818,8 +2902,8 @@ ManagedValue TranslateArguments::expandPackInnerParam(
 
       // Otherwise, claim the next pack component and process it.
       } else {
-        ParamInfo innerComponentParam(IndirectSlot(innerComponentTy),
-          getScalarConventionForPackConvention(innerPackParam.getConvention()));
+        ParamInfo innerComponentParam =
+            getPackElementSlot(innerComponentTy, innerPackParam.getConvention());
 
         ManagedValue outer = outerParam.projectPackComponent(SGF, Loc);
         ManagedValue inner =
@@ -2880,15 +2964,15 @@ static ManagedValue applyTrivialConversions(SILGenFunction &SGF,
   auto innerASTTy = innerValue.getType().getASTType();
   auto outerASTTy = outerType.getASTType();
   if (innerASTTy->hasArchetype())
-    innerASTTy = innerASTTy->mapTypeOutOfContext()->getCanonicalType();
+    innerASTTy = innerASTTy->mapTypeOutOfEnvironment()->getCanonicalType();
   if (outerASTTy->hasArchetype())
-    outerASTTy = outerASTTy->mapTypeOutOfContext()->getCanonicalType();
+    outerASTTy = outerASTTy->mapTypeOutOfEnvironment()->getCanonicalType();
 
   if (innerASTTy == outerASTTy) {
     return innerValue;
   }
-  if (innerASTTy->getClassOrBoundGenericClass()
-      && outerASTTy->getClassOrBoundGenericClass()) {
+  if (innerASTTy->getClassDecl()
+      && outerASTTy->getClassDecl()) {
     if (outerASTTy->isExactSuperclassOf(innerASTTy)) {
       return SGF.B.createUpcast(loc, innerValue, outerType);
     } else if (innerASTTy->isExactSuperclassOf(outerASTTy)) {
@@ -2955,6 +3039,32 @@ forwardFunctionArguments(SILGenFunction &SGF, SILLocation loc,
 
     forwardedArgs.push_back(arg.getValue());
   }
+}
+
+/// Emit a @guaranteed borrow accessor result as a borrow introducer and emit
+/// unchecked_ownership which SILGenCleanup with fixup.
+static SILValue prepareGuaranteedResultForReturn(SILGenFunction &SGF,
+                                                 SILLocation loc,
+                                                 SILValue result) {
+  // The address result of an accessor with an object self is an interior
+  // pointer of self. Emit unchecked_ownership for self, which SILGenCleanup
+  // fixes up.
+  if (auto *apply = dyn_cast<ApplyInst>(result)) {
+    if (auto *selfOperand =
+            apply->getSelfObjectOfAddressBorrowMutateAccessorResult()) {
+      SILBuilderWithScope builder(apply);
+      selfOperand->set(
+          builder.createUncheckedOwnership(loc, selfOperand->get()));
+      return result;
+    }
+  }
+  if (!result->isBorrowAccessorResult() ||
+      result->getOwnershipKind() != OwnershipKind::Guaranteed) {
+    return result;
+  }
+  auto borrowIntroducerResult =
+      SGF.emitManagedBorrowedRValueWithCleanup(result);
+  return SGF.B.createUncheckedOwnership(loc, borrowIntroducerResult).getValue();
 }
 
 namespace {
@@ -3045,7 +3155,7 @@ static void translateYields(SILGenFunction &SGF, SILLocation loc,
   // them into SILParameterInfos.
   SmallVector<SILParameterInfo, 4> outerLoweredTypesAsParameters;
   for (auto unmappedInfo : outerInfos.getLoweredTypes()) {
-    auto mappedTy = SGF.F.mapTypeIntoContext(
+    auto mappedTy = SGF.F.mapTypeIntoEnvironment(
                                      unmappedInfo.getSILStorageInterfaceType());
     outerLoweredTypesAsParameters.push_back({mappedTy.getASTType(),
                                              unmappedInfo.getConvention()});
@@ -3240,6 +3350,7 @@ class ResultPlanner : public ExpanderBase<ResultPlanner, IndirectSlot> {
   SmallVector<Operation, 8> Operations;
   ArrayRef<SILResultInfo> AllOuterResults;
   ArrayRef<SILResultInfo> AllInnerResults;
+  CanSILFunctionType UnsubstInnerFnType;
   SmallVectorImpl<SILValue> &InnerArgs;
   InnerPackResultGenerator InnerPacks;
 
@@ -3255,16 +3366,19 @@ public:
             CanSILFunctionType innerFnType, CanSILFunctionType outerFnType) {
     // Assert that the indirect results are set up like we expect.
     assert(InnerArgs.empty());
-    assert(SGF.F.begin()->args_size()
-           >= SILFunctionConventions(outerFnType, SGF.SGM.M)
-                  .getNumIndirectSILResults());
+    assert(SGF.F.begin()->args_size() >=
+           SILFunctionConventions(
+               outerFnType, SILAddressConventions::forFunction(SGF.F))
+               .getNumIndirectSILResults());
 
     InnerArgs.reserve(
-        SILFunctionConventions(innerFnType, SGF.SGM.M)
+        SILFunctionConventions(innerFnType,
+                               SILAddressConventions::forFunction(SGF.F))
             .getNumIndirectSILResults());
 
     AllOuterResults = outerFnType->getUnsubstitutedType(SGF.SGM.M)->getResults();
-    AllInnerResults = innerFnType->getUnsubstitutedType(SGF.SGM.M)->getResults();
+    UnsubstInnerFnType = innerFnType->getUnsubstitutedType(SGF.SGM.M);
+    AllInnerResults = UnsubstInnerFnType->getResults();
 
     // Recursively walk the result types.
     expand(innerOrigType, innerSubstType, outerOrigType, outerSubstType);
@@ -3274,7 +3388,8 @@ public:
     assert(AllOuterResults.empty());
     assert(AllInnerResults.empty());
     assert(InnerArgs.size() ==
-           SILFunctionConventions(innerFnType, SGF.SGM.M)
+           SILFunctionConventions(
+               innerFnType, SILAddressConventions::forFunction(SGF.F))
                .getNumIndirectSILResults());
     OuterArgs.finish();
   }
@@ -3451,8 +3566,8 @@ private:
     return temporary;
   }
 
-  IndirectSlot getInnerPackExpansionSlot(SILValue packAddr) {
-    return IndirectSlot(packAddr);
+  IndirectSlot getInnerPackExpansionSlot(ManagedValue packAddr) {
+    return IndirectSlot(packAddr.getLValueAddress());
   }
 
   IndirectSlot getInnerPackElementSlot(SILType elementTy) {
@@ -3806,8 +3921,8 @@ void ExpanderBase<Impl, InnerSlotType>::expandParallelTuples(
       ManagedValue outerPackComponent =
         outerElt.projectPackComponent(SGF, Loc);
 
-      auto innerEltSlot = asImpl().getInnerPackExpansionSlot(
-        innerElt.getPackValue().getLValueAddress());
+      auto innerEltSlot =
+        asImpl().getInnerPackExpansionSlot(innerElt.getPackValue());
       ManagedValue innerPackComponent = asImpl().expandPackExpansion(
                                 innerElt.getOrigType(),
         cast<PackExpansionType>(innerElt.getSubstType()),
@@ -3990,6 +4105,7 @@ ManagedValue ResultPlanner::expandPackExpansion(
   // expansion in the inner pack.
   SGF.emitDynamicPackLoop(Loc, innerFormalPackType, innerComponentIndex,
                           openedEnv,
+                          []() -> SILBasicBlock * { return nullptr; },
                           [&](SILValue indexWithinComponent,
                               SILValue packExpansionIndex,
                               SILValue innerPackIndex) {
@@ -4135,6 +4251,7 @@ ManagedValue TranslateArguments::expandPackExpansion(
   //   index.
   SGF.emitDynamicPackLoop(Loc, innerFormalPackType, innerComponentIndex,
                           openedEnv,
+                          []() -> SILBasicBlock * { return nullptr; },
                           [&](SILValue indexWithinComponent,
                               SILValue packExpansionIndex,
                               SILValue innerPackIndex) {
@@ -4271,6 +4388,7 @@ void ResultPlanner::Operation::emitReabstractTupleIntoPackExpansion(
 
   SGF.emitDynamicPackLoop(loc, innerFormalPackType, innerComponentIndex,
                           openedEnv,
+                          []() -> SILBasicBlock * { return nullptr; },
                           [&](SILValue indexWithinComponent,
                               SILValue packExpansionIndex,
                               SILValue innerPackIndex) {
@@ -4489,6 +4607,51 @@ ResultPlanner::expandInnerTupleOuterIndirect(AbstractionPattern innerOrigType,
 
   auto outerSubstTupleType = dyn_cast<TupleType>(outerSubstType);
 
+  // FIXME: This entire function dispatches on whether `outerSubstType` is a
+  // tuple to decide between "single-slot injection" (optional/existential)
+  // and "parallel tuple walk". That's the wrong dimension: the abstraction
+  // pattern determines how the value is *passed*, not the substituted type.
+  // When `outerOrigType` is opaque (e.g. an archetype) the outer is a
+  // single `@out` slot regardless of whether the substituted type happens
+  // to be a tuple.
+  //
+  // The branch below handles the case where the inner result is a single
+  // tuple-typed indirect slot being injected into the outer's single opaque
+  // slot. This covers the typed-throws reabstraction patterns:
+  //  - closure returning `()` into generic `T ~> ()`
+  //    (https://github.com/swiftlang/swift/issues/77880,
+  //     https://github.com/swiftlang/swift/issues/88027)
+  //  - closure returning `(A, B, ...)` into generic `T ~> (A, B, ...)`
+  // Without it, the parallel tuple walk either under-claims (empty tuple;
+  // `AllInnerResults.empty()` assertion) or over-claims (non-empty tuple;
+  // `claimNext` on empty assertion). The fix only applies when the inner
+  // has a single unclaimed result slot matching the outer single slot; if
+  // the inner has per-element result slots (no single whole-tuple slot),
+  // the parallel walk's per-element claims remain correct.
+  //
+  // A more principled fix dispatches this whole function on
+  // `outerOrigType.isTuple()` and handles 1-to-N result-slot mappings in
+  // `planSingleIntoIndirect` (or a new helper). That's tracked separately.
+  //
+  // Exclude tuples containing pack expansions: the existing parallel walk
+  // handles them correctly (pack-expansion-aware reabstraction), and
+  // `planSingleIntoIndirect` does not — its downstream `Transform` machinery
+  // treats the slot as a single fixed-layout value and would crash on the
+  // dynamic-layout pack-expansion tuple.
+  if (outerSubstTupleType && !outerOrigType.isTuple()
+      && AllInnerResults.size() == 1 &&
+      AllInnerResults.front().getReturnValueType(
+          SGF.SGM.M, UnsubstInnerFnType, TypeExpansionContext::minimal()) ==
+          innerSubstType
+      && !outerSubstTupleType.containsPackExpansionType()) {
+    SILResultInfo innerResult = claimNextInnerResult();
+    planSingleIntoIndirect(innerOrigType, innerSubstType,
+                           outerOrigType, outerSubstType,
+                           innerResult,
+                           outerResultAddrMV.getLValueAddress());
+    return;
+  }
+
   // If the outer type is not a tuple, it must be optional.
   if (!outerSubstTupleType) {
     auto outerResultAddr = outerResultAddrMV.getLValueAddress();
@@ -4587,8 +4750,8 @@ void ExpanderBase<Impl, InnerSlotType>::expandParallelTuplesOuterIndirect(
       continue;
     }
 
-    auto innerExpansionSlot = asImpl().getInnerPackExpansionSlot(
-      innerElt.getPackValue().getLValueAddress());
+    auto innerExpansionSlot =
+      asImpl().getInnerPackExpansionSlot(innerElt.getPackValue());
     asImpl().expandPackExpansion(innerElt.getOrigType(),
          cast<PackExpansionType>(innerElt.getSubstType()),
                                  outerElt.getOrigType(),
@@ -4720,8 +4883,8 @@ void ResultPlanner::planExpandedIntoDirect(AbstractionPattern innerOrigType,
   // use the indirect path for the tuple and then add a load operation,
   // because we can't do pack loops on scalar tuples in SIL.
   if (innerSubstType->containsPackExpansionType()) {
-    auto temporary =
-      SGF.emitTemporaryAllocation(Loc, outerTupleTy.getObjectType());
+    auto temporary = SGF.emitTemporaryAllocation(
+        Loc, SGF.F.mapTypeIntoEnvironment(outerTupleTy.getObjectType()));
     expandInnerTupleOuterIndirect(innerOrigType, innerSubstType,
                                   outerOrigType, outerSubstType,
                                   ManagedValue::forLValue(temporary));
@@ -5219,8 +5382,9 @@ SILValue ResultPlanner::execute(SILValue innerResult,
   // results).
   SmallVector<SILValue, 4> innerDirectResultStack;
   unsigned numInnerDirectResults =
-    SILFunctionConventions(innerFnType, SGF.SGM.M)
-        .getNumDirectSILResults();
+      SILFunctionConventions(innerFnType,
+                             SILAddressConventions::forFunction(SGF.F))
+          .getNumDirectSILResults();
   if (numInnerDirectResults == 0) {
     // silently ignore the result
   } else if (numInnerDirectResults > 1) {
@@ -5261,7 +5425,12 @@ void ResultPlanner::execute(SmallVectorImpl<SILValue> &innerDirectResultStack,
       LLVM_FALLTHROUGH;
     case ResultConvention::Owned:
     case ResultConvention::Autoreleased:
+    case ResultConvention::Unowned: // Handled in OwnershipModelEliminator.
+    case ResultConvention::GuaranteedAddress:
+    case ResultConvention::Inout:
       return SGF.emitManagedRValueWithCleanup(resultValue, resultTL);
+    case ResultConvention::Guaranteed:
+      return ManagedValue::forBorrowedObjectRValue(resultValue);
     case ResultConvention::Pack:
       llvm_unreachable("shouldn't have direct result with pack results");
     case ResultConvention::UnownedInnerPointer:
@@ -5270,8 +5439,6 @@ void ResultPlanner::execute(SmallVectorImpl<SILValue> &innerDirectResultStack,
       // originally 'self'.
       SGF.SGM.diagnose(Loc.getSourceLoc(), diag::not_implemented,
                        "reabstraction of returns_inner_pointer function");
-      LLVM_FALLTHROUGH;
-    case ResultConvention::Unowned:
       return SGF.emitManagedCopy(Loc, resultValue, resultTL);
     }
     llvm_unreachable("bad result convention!");
@@ -5305,7 +5472,7 @@ void ResultPlanner::execute(SmallVectorImpl<SILValue> &innerDirectResultStack,
       outerResultCtxt = SGFContext(&*outerResultInit);
     } else  {
       outerResultTy =
-        SGF.F.mapTypeIntoContext(
+        SGF.F.mapTypeIntoEnvironment(
           SGF.getSILType(op.OuterResult, CanSILFunctionType()));
     }
 
@@ -5383,7 +5550,7 @@ void ResultPlanner::execute(SmallVectorImpl<SILValue> &innerDirectResultStack,
     case Operation::TupleDirect: {
       auto firstEltIndex = outerDirectResults.size() - op.NumElements;
       auto elts = llvm::ArrayRef(outerDirectResults).slice(firstEltIndex);
-      auto tupleType = SGF.F.mapTypeIntoContext(
+      auto tupleType = SGF.F.mapTypeIntoEnvironment(
                           SGF.getSILType(op.OuterResult, CanSILFunctionType()));
       auto tuple = SGF.B.createTuple(Loc, tupleType, elts);
       outerDirectResults.resize(firstEltIndex);
@@ -5401,7 +5568,7 @@ void ResultPlanner::execute(SmallVectorImpl<SILValue> &innerDirectResultStack,
 
     case Operation::InjectOptionalDirect: {
       SILValue value = outerDirectResults.pop_back_val();
-      auto tupleType = SGF.F.mapTypeIntoContext(
+      auto tupleType = SGF.F.mapTypeIntoEnvironment(
                           SGF.getSILType(op.OuterResult, CanSILFunctionType()));
       SILValue optValue = SGF.B.createEnum(Loc, value, op.SomeDecl, tupleType);
       outerDirectResults.push_back(optValue);
@@ -5456,16 +5623,25 @@ static void buildThunkBody(SILGenFunction &SGF, SILLocation loc,
   // isolated parameter preventing us from having to memcpy over the array.
   if (outputSubstType->isAsync()) {
     if (outputSubstType->getIsolation().getKind() ==
-        FunctionTypeIsolation::Kind::NonIsolatedCaller)
+        FunctionTypeIsolation::Kind::NonIsolatedNonsending)
       options |= ThunkGenFlag::ThunkHasImplicitIsolatedParam;
     if (inputSubstType->getIsolation().getKind() ==
-        FunctionTypeIsolation::Kind::NonIsolatedCaller)
+        FunctionTypeIsolation::Kind::NonIsolatedNonsending)
       options |= ThunkGenFlag::CalleeHasImplicitIsolatedParam;
   }
 
+  // Collect the thunk parameters. We don't need to collect the indirect
+  // error parameter because it'll be stored as IndirectErrorResult, which
+  // gets used implicitly by emitApplyWithRethrow.
   SmallVector<ManagedValue, 8> params;
   SmallVector<ManagedValue, 4> indirectResultParams;
-  SGF.collectThunkParams(loc, params, &indirectResultParams);
+  ManagedValue implicitIsolationParam;
+  SGF.collectThunkParams(loc, params, &indirectResultParams,
+                         /*indirect error params*/ nullptr,
+                         &implicitIsolationParam);
+
+  assert(bool(options & ThunkGenFlag::ThunkHasImplicitIsolatedParam)
+           == implicitIsolationParam.isValid());
 
   // Ignore the self parameter at the SIL level. IRGen will use it to
   // recover type metadata.
@@ -5503,7 +5679,7 @@ static void buildThunkBody(SILGenFunction &SGF, SILLocation loc,
   // don't need to do anything.  But if the input is synchronous and the
   // executor is asynchronous, we need to treat this like any other call
   // to a synchronous function from an asynchronous context.
-  bool hopToIsolatedParameter = false;
+  bool hopToIsolatedParameterForSync = false;
   if (outputSubstType->isAsync() && !inputSubstType->isAsync()) {
     auto inputIsolation = inputSubstType->getIsolation();
     switch (inputIsolation.getKind()) {
@@ -5511,14 +5687,16 @@ static void buildThunkBody(SILGenFunction &SGF, SILLocation loc,
     case FunctionTypeIsolation::Kind::NonIsolated:
       break;
 
-    case FunctionTypeIsolation::Kind::NonIsolatedCaller:
-      hopToIsolatedParameter = true;
-      break;
+    // For a function for caller isolation, we'll have to figure out what the
+    // output function's formal isolation is. This is quite doable, but we don't
+    // have to do it yet.
+    case FunctionTypeIsolation::Kind::NonIsolatedNonsending:
+      llvm_unreachable("synchronous function has caller isolation?");
 
     // For a function with parameter isolation, we'll have to dig the
     // argument out after translation but before making the call.
     case FunctionTypeIsolation::Kind::Parameter:
-      hopToIsolatedParameter = true;
+      hopToIsolatedParameterForSync = true;
       break;
 
     // For a function with global-actor isolation, hop to the appropriate
@@ -5535,17 +5713,15 @@ static void buildThunkBody(SILGenFunction &SGF, SILLocation loc,
       // If we're converting between @isolated(any) types, the isolation
       // value we captured for the output will be what we dug out of the
       // input function.
-      ManagedValue inputErasedIsolation;
       if (outputErasedIsolation) {
-        inputErasedIsolation = outputErasedIsolation;
+        SGF.B.createHopToExecutor(loc, outputErasedIsolation.getValue(),
+                                  /*mandatory*/false);
 
       // Otherwise, if we're statically erasing `@isolated(any)`, we'll need
       // to dig the input isolation out.
       } else {
-        inputErasedIsolation = SGF.emitLoadErasedIsolation(loc, fnValue);
+        (void)SGF.emitHopToErasedIsolation(loc, fnValue);
       }
-      SGF.B.createHopToExecutor(loc, inputErasedIsolation.getValue(),
-                                /*mandatory*/false);
       break;
     }
   }
@@ -5587,35 +5763,51 @@ static void buildThunkBody(SILGenFunction &SGF, SILLocation loc,
     argValues.push_back(*innerIndirectErrorAddr);
   }
 
-  // If we need to jump to an isolated parameter, do so before the call.
-  if (hopToIsolatedParameter) {
+  // If we need to jump to an isolated parameter for a synchronous function, do
+  // so before the call.
+  if (hopToIsolatedParameterForSync) {
     auto formalIsolatedIndex = getIsolatedParamIndex(inputSubstType);
     auto isolatedIndex = inputOrigType.getLoweredParamIndex(formalIsolatedIndex);
     SGF.B.createHopToExecutor(loc, args[isolatedIndex].getValue(),
                               /*mandatory*/false);
   }
 
-  // If we are thunking a nonisolated caller to nonisolated or global actor, we
-  // need to load the actor.
+  // If the input function has caller isolation (and thus is async), we need to
+  // fill in that argument with the formal isolation of the output function and
+  // hop to it so that it is able to assume that it does not need to hop in its
+  // prologue.
   if (options.contains(ThunkGenFlag::CalleeHasImplicitIsolatedParam)) {
-    auto outputIsolation = outputSubstType->getIsolation();
-    switch (outputIsolation.getKind()) {
-    case FunctionTypeIsolation::Kind::NonIsolated:
-      argValues.push_back(SGF.emitNonIsolatedIsolation(loc).getValue());
-      break;
-    case FunctionTypeIsolation::Kind::GlobalActor: {
-      auto globalActor =
-          outputIsolation.getGlobalActorType()->getCanonicalType();
-      argValues.push_back(
-          SGF.emitGlobalActorIsolation(loc, globalActor).getValue());
-      break;
-    }
-    case FunctionTypeIsolation::Kind::Parameter:
-    case FunctionTypeIsolation::Kind::Erased:
-    case FunctionTypeIsolation::Kind::NonIsolatedCaller:
-      llvm_unreachable("Should never see this");
-      break;
-    }
+    auto forwardedIsolationValue = [&]() -> SILValue {
+      auto outputIsolation = outputSubstType->getIsolation();
+      switch (outputIsolation.getKind()) {
+      case FunctionTypeIsolation::Kind::NonIsolated:
+      case FunctionTypeIsolation::Kind::Erased:
+        // Converting a caller-isolated function to @isolated(any) makes
+        // it @concurrent. In either case, emit a nil actor reference.
+        return SGF.emitNonIsolatedIsolation(loc).getValue();
+      case FunctionTypeIsolation::Kind::GlobalActor: {
+        auto globalActor =
+            outputIsolation.getGlobalActorType()->getCanonicalType();
+        return SGF.emitGlobalActorIsolation(loc, globalActor).getValue();
+      }
+      case FunctionTypeIsolation::Kind::NonIsolatedNonsending: {
+        return implicitIsolationParam.getValue();
+      }
+      case FunctionTypeIsolation::Kind::Parameter:
+        // This would require a conversion from a type with caller
+        // isolation to a type with parameter isolation, which is not
+        // currently allowed and probably won't ever be. Anyway, to
+        // implement it, we'd need to borrow the isolated parameter
+        // and wrap it up as an `Optional<any Actor>`.
+        llvm::report_fatal_error("Should never see this?!");
+      }
+      llvm_unreachable("covered switch");
+    }();
+
+    assert(forwardedIsolationValue);
+    SGF.B.createHopToExecutor(loc, forwardedIsolationValue, false);
+    argValues.push_back(
+        SGF.B.convertToImplicitActor(loc, forwardedIsolationValue));
   }
 
   // Add the rest of the arguments.
@@ -5623,6 +5815,16 @@ static void buildThunkBody(SILGenFunction &SGF, SILLocation loc,
 
   auto fun = fnType->isCalleeGuaranteed() ? fnValue.borrow(SGF, loc).getValue()
                                           : fnValue.forward(SGF);
+
+  // If our thunk is a caller isolated function, we need to insert a hop to
+  // return to our isolation so that our caller can assume that we preserve
+  // isolation.
+  if (auto isolatedArg = llvm::cast_or_null<SILFunctionArgument>(
+          SGF.F.maybeGetIsolatedArgument());
+      isolatedArg && isolatedArg->getKnownParameterInfo().hasOption(
+                         SILParameterInfo::ImplicitLeading)) {
+    SGF.emitScopedHopToTargetActor(loc, isolatedArg);
+  }
 
   SILValue innerResult =
       SGF.emitApplyWithRethrow(loc, fun,
@@ -5678,11 +5880,9 @@ static ManagedValue createPartialApplyOfThunk(SILGenFunction &SGF,
     thunkArgs.push_back(ManagedValue::forObjectRValueWithoutOwnership(value));
   }
 
-  return
-    SGF.B.createPartialApply(loc, thunkValue,
-                             interfaceSubs, thunkArgs,
-                             toType->getCalleeConvention(),
-                             toType->getIsolation());
+  return SGF.B.createPartialApply(
+      loc, thunkValue, interfaceSubs, thunkArgs, toType->getCalleeConvention(),
+      toType->getIsolation(), toType->getExecutionSemantics());
 }
 
 static ManagedValue createDifferentiableFunctionThunk(
@@ -5749,6 +5949,9 @@ static ManagedValue createThunk(SILGenFunction &SGF,
   assert(expectedType->getLanguage() ==
          fn.getType().castTo<SILFunctionType>()->getLanguage() &&
          "bridging in re-abstraction thunk?");
+  // We cannot reabstract coroutines (yet)
+  assert(!expectedType->isCoroutine() && !sourceType->isCoroutine() &&
+         "cannot reabstract a coroutine");
 
   // Declare the thunk.
   SubstitutionMap interfaceSubs;
@@ -5962,10 +6165,15 @@ static void buildWithoutActuallyEscapingThunkBody(SILGenFunction &SGF,
 
   FullExpr scope(SGF.Cleanups, CleanupLocation(loc));
 
+  using ThunkGenFlag = SILGenFunction::ThunkGenFlag;
+  auto options = SILGenFunction::ThunkGenOptions();
+
   SmallVector<ManagedValue, 8> params;
   SmallVector<ManagedValue, 8> indirectResults;
   SmallVector<ManagedValue, 1> indirectErrorResults;
-  SGF.collectThunkParams(loc, params, &indirectResults, &indirectErrorResults);
+  ManagedValue implicitIsolationParam;
+  SGF.collectThunkParams(loc, params, &indirectResults, &indirectErrorResults,
+                         &implicitIsolationParam);
 
   // Ignore the self parameter at the SIL level. IRGen will use it to
   // recover type metadata.
@@ -5986,8 +6194,14 @@ static void buildWithoutActuallyEscapingThunkBody(SILGenFunction &SGF,
   for (auto indirectError : indirectErrorResults)
     argValues.push_back(indirectError.getLValueAddress());
 
+  // Forward the implicit isolation parameter.
+  if (implicitIsolationParam.isValid()) {
+    argValues.push_back(implicitIsolationParam.getValue());
+    options |= ThunkGenFlag::CalleeHasImplicitIsolatedParam;
+  }
+
    // Add the rest of the arguments.
-  forwardFunctionArguments(SGF, loc, fnType, params, argValues);
+  forwardFunctionArguments(SGF, loc, fnType, params, argValues, options);
 
   auto fun = fnType->isCalleeGuaranteed() ? fnValue.borrow(SGF, loc).getValue()
                                           : fnValue.forward(SGF);
@@ -6124,8 +6338,8 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
       thunkType->getWithExtInfo(thunkType->getExtInfo().withNoEscape(false));
 
   // Get the thunk name.
-  auto fromInterfaceType = fromType->mapTypeOutOfContext()->getCanonicalType();
-  auto toInterfaceType = toType->mapTypeOutOfContext()->getCanonicalType();
+  auto fromInterfaceType = fromType->mapTypeOutOfEnvironment()->getCanonicalType();
+  auto toInterfaceType = toType->mapTypeOutOfEnvironment()->getCanonicalType();
   Mangle::ASTMangler mangler(getASTContext());
   std::string name;
   // If `self` is being reordered, it is an AD-specific self-reordering
@@ -6143,11 +6357,12 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
   }
 
   // Create the thunk.
+  auto thunkKind = reorderSelf ? IsThunk : IsReabstractionThunk;
   auto loc = F.getLocation();
   SILGenFunctionBuilder fb(SGM);
   auto *thunk = fb.getOrCreateSharedFunction(
-      loc, name, thunkDeclType, IsBare, IsTransparent, IsSerialized,
-      ProfileCounter(), IsReabstractionThunk, IsNotDynamic, IsNotDistributed,
+    loc, name, thunkDeclType, F.getActorIsolation(), IsBare, IsTransparent, IsSerialized,
+      ProfileCounter(), thunkKind, IsNotDynamic, IsNotDistributed,
       IsNotRuntimeAccessible);
 
   // Partially-apply the thunk to `linearMap` and return the thunked value.
@@ -6158,8 +6373,7 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
     if (linearMapFnType != linearMapUnsubstFnType) {
       auto unsubstType =
           SILType::getPrimitiveObjectType(linearMapUnsubstFnType);
-      linearMap = B.createConvertFunction(loc, linearMap, unsubstType,
-                                          /*withoutActuallyEscaping*/ false);
+      linearMap = B.createConvertFunction(loc, linearMap, unsubstType);
     }
     auto thunkedFn = createPartialApplyOfThunk(
         *this, loc, thunk, interfaceSubs, dynamicSelfType, toType, linearMap,
@@ -6175,6 +6389,7 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
     return getThunkedResult();
   thunk->setGenericEnvironment(genericEnv);
 
+  // FIXME: handle implicit isolation parameter here
   SILGenFunction thunkSGF(SGM, *thunk, FunctionDC);
   SmallVector<ManagedValue, 4> params;
   SmallVector<ManagedValue, 4> thunkIndirectResults;
@@ -6182,8 +6397,10 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
   thunkSGF.collectThunkParams(
       loc, params, &thunkIndirectResults, &thunkIndirectErrorResults);
 
-  SILFunctionConventions fromConv(fromType, getModule());
-  SILFunctionConventions toConv(toType, getModule());
+  SILAddressConventions silConv =
+      SILAddressConventions::forFunction(thunkSGF.F);
+  SILFunctionConventions fromConv(fromType, silConv);
+  SILFunctionConventions toConv(toType, silConv);
   if (!toConv.useLoweredAddresses()) {
     SmallVector<ManagedValue, 4> thunkArguments;
     for (auto indRes : thunkIndirectResults)
@@ -6382,7 +6599,7 @@ ManagedValue SILGenFunction::getThunkedAutoDiffLinearMap(
       auto paramTy = fromConv.getSILType(fromType->getParameters()[paramIdx],
                                          thunkSGF.getTypeExpansionContext());
       if (!paramTy.hasArchetype())
-        paramTy = thunk->mapTypeIntoContext(paramTy);
+        paramTy = thunk->mapTypeIntoEnvironment(paramTy);
       assert(paramTy.isAddress());
       auto toArg = (*toArgIter++).getValue();
       auto *buf = createAllocStack(toArg->getType());
@@ -6483,11 +6700,16 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
   auto customDerivativeFnTy = customDerivativeFn->getLoweredFunctionType();
   auto *thunkGenericEnv = customDerivativeFnTy->getSubstGenericSignature().getGenericEnvironment();
 
+  bool isDefaultDerivative =
+      isa<ProtocolDecl>(originalAFD->getDeclContext()) &&
+      !originalAFD->getAttrs().hasAttribute<DifferentiableAttr>();
   auto origFnTy = originalFn->getLoweredFunctionType();
   auto derivativeCanGenSig = config.derivativeGenericSignature.getCanonicalSignature();
   auto thunkFnTy = origFnTy->getAutoDiffDerivativeFunctionType(
       config.parameterIndices, config.resultIndices, kind, Types,
-      LookUpConformanceInModule(), derivativeCanGenSig);
+      LookUpConformanceInModule(), derivativeCanGenSig,
+      /*isReabstractionThunk*/ false, /* origTypeOfAbstraction */ CanType(),
+      isDefaultDerivative);
   assert(!thunkFnTy->getExtInfo().hasContext());
 
   Mangle::ASTMangler mangler(getASTContext());
@@ -6503,13 +6725,13 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
   // linkage of derivative thunks so we can serialize them (the original
   // function itself might be HiddenExternal in this case if we only have
   // declaration without definition).
-  auto linkage = originalFn->markedAsAlwaysEmitIntoClient()
+  auto linkage = originalFn->isAlwaysEmitIntoClient()
                      ? SILLinkage::PublicNonABI
                      : stripExternalFromLinkage(originalFn->getLinkage());
 
   auto *thunk = fb.getOrCreateFunction(
-      loc, name, linkage, thunkFnTy, IsBare, IsNotTransparent,
-      customDerivativeFn->getSerializedKind(),
+      loc, name, linkage, thunkFnTy, customDerivativeFn->getActorIsolation(),
+      IsBare, IsNotTransparent, customDerivativeFn->getSerializedKind(),
       customDerivativeFn->isDynamicallyReplaceable(),
       customDerivativeFn->isDistributed(),
       customDerivativeFn->isRuntimeAccessible(),
@@ -6517,12 +6739,13 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
       customDerivativeFn->getClassSubclassScope());
   // This thunk may be publicly exposed and cannot be transparent.
   // Instead, mark it as "always inline" for optimization.
-  thunk->setInlineStrategy(AlwaysInline);
+  thunk->setInlineStrategy(HeuristicAlwaysInline);
   if (!thunk->empty())
     return thunk;
   thunk->setGenericEnvironment(thunkGenericEnv);
 
   SILGenFunction thunkSGF(*this, *thunk, customDerivativeFn->getDeclContext());
+  // FIXME: handle implicit isolation parameter here
   SmallVector<ManagedValue, 4> params;
   SmallVector<ManagedValue, 4> indirectResults;
   SmallVector<ManagedValue, 1> indirectErrorResults;
@@ -6531,7 +6754,7 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
 
   auto *fnRef = thunkSGF.B.createFunctionRef(loc, customDerivativeFn);
   auto fnRefType =
-      thunkSGF.F.mapTypeIntoContext(fnRef->getType().mapTypeOutOfContext())
+      thunkSGF.F.mapTypeIntoEnvironment(fnRef->getType().mapTypeOutOfEnvironment())
           .castTo<SILFunctionType>()
           ->getUnsubstitutedType(M);
 
@@ -6557,7 +6780,7 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
     auto *classDecl = thunkFnTy->getParameters()
                           .back()
                           .getInterfaceType()
-                          ->getClassOrBoundGenericClass();
+                          ->getClassDecl();
     assert(classDecl && "Expected last argument to have class type");
     auto classMetatype = MetatypeType::get(
         classDecl->getDeclaredInterfaceType(), MetatypeRepresentation::Thick);
@@ -6591,6 +6814,12 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
     auto selfParamIndex = origFnTy->getNumParameters() - 1;
     if (!config.parameterIndices->contains(selfParamIndex))
       return false;
+    // A mutating self tangent is not returned from the reverse-mode pullback
+    // but passed as inout, so there is no self result to reorder.
+    // Forward-mode differentials still need this self-reordering.
+    if (kind == AutoDiffDerivativeFunctionKind::VJP &&
+        origFnTy->getSelfParameter().isIndirectMutating())
+      return false;
     return config.parameterIndices->getNumIndices() > 1;
   };
   bool reorderSelf = shouldReorderSelf();
@@ -6599,15 +6828,16 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
   // return the `apply` instruction.
   auto linearMapFnType = cast<SILFunctionType>(
       thunk
-          ->mapTypeIntoContext(
+          ->mapTypeIntoEnvironment(
               fnRefType->getResults().back().getInterfaceType())
           ->getCanonicalType());
   auto targetLinearMapFnType =
       thunk
-          ->mapTypeIntoContext(
+          ->mapTypeIntoEnvironment(
               thunkFnTy->getResults().back().getSILStorageInterfaceType())
           .castTo<SILFunctionType>();
-  SILFunctionConventions conv(thunkFnTy, thunkSGF.getModule());
+  SILFunctionConventions conv(
+      thunkFnTy, SILAddressConventions::forFunction(thunkSGF.F));
 
   // Create return instruction in the thunk, first deallocating local
   // allocations and freeing arguments-to-free.
@@ -6640,7 +6870,7 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
   SILType linearMapResultType =
       thunk
           ->getLoweredType(thunk
-                               ->mapTypeIntoContext(
+                               ->mapTypeIntoEnvironment(
                                    conv.getSILResultType(typeExpansionContext))
                                .getASTType())
           .getCategoryType(
@@ -6654,9 +6884,8 @@ SILFunction *SILGenModule::getOrCreateCustomDerivativeThunk(
   auto targetLinearMapUnsubstFnType =
       SILType::getPrimitiveObjectType(targetLinearMapFnType);
   if (linearMap.getType() != targetLinearMapUnsubstFnType) {
-    linearMap = thunkSGF.B.createConvertFunction(
-        loc, linearMap, targetLinearMapUnsubstFnType,
-        /*withoutActuallyEscaping*/ false);
+    linearMap = thunkSGF.B.createConvertFunction(loc, linearMap,
+                                                 targetLinearMapUnsubstFnType);
   }
 
   // Return original results and thunked differential/pullback.
@@ -6729,13 +6958,19 @@ ManagedValue Transform::transformFunction(ManagedValue fn,
   }
 
   // We do not, conversion is trivial.
+  //
+  // Only a thick function can have execution semantics; thin-to-thick adds
+  // them.
   auto expectedEI = expectedFnType->getExtInfo().intoBuilder();
-  auto newEI = expectedEI.withRepresentation(fnType->getRepresentation())
-                   .withNoEscape(fnType->getRepresentation() ==
-                                         SILFunctionType::Representation::Thick
-                                     ? fnType->isNoEscape()
-                                     : expectedFnType->isNoEscape())
-                   .build();
+  bool isThick =
+      fnType->getRepresentation() == SILFunctionType::Representation::Thick;
+  auto newEI =
+      expectedEI.withRepresentation(fnType->getRepresentation())
+          .withNoEscape(isThick ? fnType->isNoEscape()
+                                : expectedFnType->isNoEscape())
+          .withExecutionSemantics(
+              isThick ? expectedFnType->getExecutionSemantics() : std::nullopt)
+          .build();
   auto newFnType =
       adjustFunctionType(expectedFnType, newEI, fnType->getCalleeConvention(),
                          fnType->getWitnessMethodConformanceOrInvalid());
@@ -7046,49 +7281,66 @@ SILGenFunction::emitVTableThunk(SILDeclRef base,
   if (options.contains(ThunkGenFlag::CalleeHasImplicitIsolatedParam)) {
     auto baseIsolation =
         swift::getActorIsolation(base.getAbstractFunctionDecl());
-    switch (baseIsolation) {
-    case ActorIsolation::Unspecified:
-    case ActorIsolation::Nonisolated:
-    case ActorIsolation::NonisolatedUnsafe:
-      args.push_back(emitNonIsolatedIsolation(loc).getValue());
-      break;
-    case ActorIsolation::Erased:
-      llvm::report_fatal_error("Found erased actor isolation?!");
-      break;
-    case ActorIsolation::GlobalActor: {
-      auto globalActor = baseIsolation.getGlobalActor()->getCanonicalType();
-      args.push_back(emitGlobalActorIsolation(loc, globalActor).getValue());
-      break;
-    }
-    case ActorIsolation::ActorInstance:
-    case ActorIsolation::CallerIsolationInheriting: {
-      auto derivedIsolation =
-          swift::getActorIsolation(derived.getAbstractFunctionDecl());
-      switch (derivedIsolation) {
+    std::optional<ActorIsolation> derivedIsolationCache;
+    auto getDerivedIsolation = [&]() -> ActorIsolation {
+      if (!derivedIsolationCache) {
+        derivedIsolationCache =
+            swift::getActorIsolation(derived.getAbstractFunctionDecl());
+      }
+      return *derivedIsolationCache;
+    };
+
+    auto arg = [&]() -> SILValue {
+      switch (baseIsolation) {
       case ActorIsolation::Unspecified:
       case ActorIsolation::Nonisolated:
+      case ActorIsolation::NonisolatedConcurrent:
       case ActorIsolation::NonisolatedUnsafe:
-        args.push_back(emitNonIsolatedIsolation(loc).getValue());
-        break;
+        return emitNonIsolatedIsolation(loc).getValue();
       case ActorIsolation::Erased:
         llvm::report_fatal_error("Found erased actor isolation?!");
-        break;
+        return SILValue();
       case ActorIsolation::GlobalActor: {
-        auto globalActor =
-            derivedIsolation.getGlobalActor()->getCanonicalType();
-        args.push_back(emitGlobalActorIsolation(loc, globalActor).getValue());
-        break;
+        auto globalActor = baseIsolation.getGlobalActor()->getCanonicalType();
+        return emitGlobalActorIsolation(loc, globalActor).getValue();
       }
       case ActorIsolation::ActorInstance:
-      case ActorIsolation::CallerIsolationInheriting: {
-        auto isolatedArg = F.maybeGetIsolatedArgument();
-        assert(isolatedArg);
-        args.push_back(isolatedArg);
-        break;
+      case ActorIsolation::NonisolatedNonsending: {
+        auto derivedIsolation = getDerivedIsolation();
+        switch (derivedIsolation) {
+        case ActorIsolation::Unspecified:
+        case ActorIsolation::Nonisolated:
+        case ActorIsolation::NonisolatedConcurrent:
+        case ActorIsolation::NonisolatedUnsafe:
+          return emitNonIsolatedIsolation(loc).getValue();
+        case ActorIsolation::Erased:
+          llvm::report_fatal_error("Found erased actor isolation?!");
+          return SILValue();
+        case ActorIsolation::GlobalActor: {
+          auto globalActor =
+              derivedIsolation.getGlobalActor()->getCanonicalType();
+          return emitGlobalActorIsolation(loc, globalActor).getValue();
+        }
+        case ActorIsolation::ActorInstance:
+        case ActorIsolation::NonisolatedNonsending: {
+          auto isolatedArg = F.maybeGetIsolatedArgument();
+          assert(isolatedArg);
+          return isolatedArg;
+        }
+        }
       }
       }
-      break;
-    }
+      llvm_unreachable("covered switch");
+    }();
+
+    args.push_back(B.convertToImplicitActor(loc, arg));
+
+    // If our derived isolation is caller isolation inheriting and our base
+    // isn't, we need to insert a hop so that derived can assume that it does
+    // not have to hop in its prologue.
+    if (!baseIsolation.isNonisolatedNonsending() &&
+        getDerivedIsolation().isNonisolatedNonsending()) {
+      B.createHopToExecutor(loc, args.back(), false /*mandatory*/);
     }
   }
 
@@ -7108,6 +7360,15 @@ SILGenFunction::emitVTableThunk(SILDeclRef base,
     derivedRef = B.createFunctionRefFor(loc, implFn);
   }
 
+  // Check if our base was caller isolation inheriting. In such a case, we need
+  // to insert a hop back to our original actor.
+  if (auto isolatedArg = llvm::dyn_cast_or_null<SILFunctionArgument>(
+          F.maybeGetIsolatedArgument());
+      isolatedArg && isolatedArg->getKnownParameterInfo().hasOption(
+                         SILParameterInfo::ImplicitLeading)) {
+    emitScopedHopToTargetActor(loc, {isolatedArg});
+  }
+
   SILValue result;
 
   switch (coroutineKind) {
@@ -7116,6 +7377,7 @@ SILGenFunction::emitVTableThunk(SILDeclRef base,
       emitApplyWithRethrow(loc, derivedRef,
                             SILType::getPrimitiveObjectType(derivedFTy),
                             subs, args);
+    implResult = prepareGuaranteedResultForReturn(*this, loc, implResult);
 
     // Reabstract the return.
     result = resultPlanner->execute(implResult, derivedFTy);
@@ -7147,9 +7409,8 @@ SILGenFunction::emitVTableThunk(SILDeclRef base,
     }
 
     // End the inner coroutine normally.
-    emitEndApplyWithRethrow(loc, token, allocation);
-
-    result = B.createTuple(loc, {});
+    result = emitEndApplyWithRethrow(loc, token, allocation,
+                                     SILType::getEmptyTupleType(getASTContext()));
     break;
   }
 
@@ -7158,7 +7419,7 @@ SILGenFunction::emitVTableThunk(SILDeclRef base,
     result = B.createTuple(loc, {});
     break;
   }
-  
+
   scope.pop();
   B.createReturn(loc, result);
 
@@ -7281,7 +7542,10 @@ getWitnessFunctionRef(SILGenFunction &SGF,
           NormalDifferentiableFunctionTypeComponent(derivativeId->getKind()),
           diffFn);
     }
-    return SGF.emitGlobalFunctionRef(loc, witness);
+
+    return SGF.emitGlobalFunctionRef(
+        loc, SGF.SGM.getBackDeploymentEntryPoint(
+                 witness, SGF.F.getResilienceExpansion()));
   case WitnessDispatchKind::Dynamic:
     assert(!witness.getDerivativeFunctionIdentifier());
     return SGF.emitDynamicMethodRef(loc, witness, witnessFTy).getValue();
@@ -7347,6 +7611,14 @@ void SILGenFunction::emitProtocolWitness(
   // Grab the type of our thunk.
   auto thunkTy = F.getLoweredFunctionType();
 
+  // The protocol conditional conformance itself might bring some T :
+  // Differentiable conformances. They are already added to the derivative
+  // generic signature. Update witness substitution map generic signature to
+  // have them as well.
+  if (auto *derivativeId = witness.getDerivativeFunctionIdentifier())
+    witnessSubs = SubstitutionMap::get(derivativeId->getDerivativeGenericSignature(),
+                                       witnessSubs);
+  
   // Then get the type of the witness.
   auto witnessKind = getWitnessDispatchKind(witness, isSelfConformance);
   auto witnessInfo = getConstantInfo(getTypeExpansionContext(), witness);
@@ -7364,7 +7636,7 @@ void SILGenFunction::emitProtocolWitness(
         genericFnType->substGenericArgs(forwardingSubs)->getCanonicalType());
   } else {
     reqtSubstTy = cast<FunctionType>(
-        F.mapTypeIntoContext(reqtSubstTy)->getCanonicalType());
+        F.mapTypeIntoEnvironment(reqtSubstTy)->getCanonicalType());
   }
 
   assert(!reqtSubstTy->hasError());
@@ -7405,32 +7677,42 @@ void SILGenFunction::emitProtocolWitness(
   if (enterIsolation) {
     // If we are supposed to enter the actor, do so now by hopping to the
     // actor.
-    std::optional<ManagedValue> actorSelf;
+    std::optional<ManagedValue> actor;
 
-    // For an instance actor, get the actor 'self'.
-    if (*enterIsolation == ActorIsolation::ActorInstance) {
-      assert(enterIsolation->getActorInstanceParameter() == 0 && "Not self?");
-      auto actorSelfVal = origParams.back();
+    // If the requirement is isolated to an actor instance it could be either
+    // `self` or an `isolated` parameter.
+    if (enterIsolation->isActorInstanceIsolated()) {
+      ManagedValue actorParamVal;
+      if (enterIsolation->isActorInstanceForSelfParameter()) {
+        // Get the actor 'self'.
+        actorParamVal = origParams.back();
+      } else {
+        // Or `isolated` parameter.
+        unsigned formalIndex = enterIsolation->getActorInstanceParameterIndex();
+        actorParamVal =
+            origParams[reqtOrigTy.getLoweredParamIndex(formalIndex)];
+      }
 
-      if (actorSelfVal.getType().isAddress()) {
-        auto &actorSelfTL = getTypeLowering(actorSelfVal.getType());
-        if (!actorSelfTL.isAddressOnly()) {
-          actorSelfVal = emitManagedLoad(
-              *this, loc, actorSelfVal, actorSelfTL);
+      // Load the actor instance if necessary.
+      if (actorParamVal.getType().isAddress()) {
+        auto &actorInstanceTL = getTypeLowering(actorParamVal.getType());
+        if (!actorInstanceTL.getRecursiveProperties().isAddressOnly()) {
+          actorParamVal = emitManagedLoad(
+              *this, loc, actorParamVal, actorInstanceTL);
         }
       }
 
-      actorSelf = actorSelfVal;
+      actor = actorParamVal;
     }
 
     if (!F.isAsync()) {
       assert(isPreconcurrency);
 
       if (getASTContext().LangOpts.isDynamicActorIsolationCheckingEnabled()) {
-        emitPreconditionCheckExpectedExecutor(loc, *enterIsolation, actorSelf);
+        emitPreconditionCheckExpectedExecutor(loc, *enterIsolation, actor);
       }
     } else {
-      emitHopToTargetActor(loc, enterIsolation, actorSelf);
+      emitHopToTargetActor(loc, enterIsolation, actor);
     }
   }
 
@@ -7526,50 +7808,86 @@ void SILGenFunction::emitProtocolWitness(
   if (options.contains(ThunkGenFlag::CalleeHasImplicitIsolatedParam)) {
     auto reqtIsolation =
         swift::getActorIsolation(requirement.getAbstractFunctionDecl());
-    switch (reqtIsolation) {
-    case ActorIsolation::Unspecified:
-    case ActorIsolation::Nonisolated:
-    case ActorIsolation::NonisolatedUnsafe:
-      args.push_back(emitNonIsolatedIsolation(loc).getValue());
-      break;
-    case ActorIsolation::Erased:
-      llvm::report_fatal_error("Found erased actor isolation?!");
-      break;
-    case ActorIsolation::GlobalActor: {
-      auto globalActor = reqtIsolation.getGlobalActor()->getCanonicalType();
-      args.push_back(emitGlobalActorIsolation(loc, globalActor).getValue());
-      break;
-    }
-    case ActorIsolation::ActorInstance:
-    case ActorIsolation::CallerIsolationInheriting: {
-      auto witnessIsolation =
-          swift::getActorIsolation(witness.getAbstractFunctionDecl());
-      switch (witnessIsolation) {
+    std::optional<ActorIsolation> witnessIsolationCache;
+    auto getWitnessIsolation = [&]() -> ActorIsolation {
+      if (!witnessIsolationCache) {
+        witnessIsolationCache =
+            swift::getActorIsolation(witness.getAbstractFunctionDecl());
+      }
+      return *witnessIsolationCache;
+    };
+    auto arg = [&]() -> SILValue {
+      switch (reqtIsolation) {
       case ActorIsolation::Unspecified:
       case ActorIsolation::Nonisolated:
+      case ActorIsolation::NonisolatedConcurrent:
       case ActorIsolation::NonisolatedUnsafe:
-        args.push_back(emitNonIsolatedIsolation(loc).getValue());
-        break;
+        return emitNonIsolatedIsolation(loc).getValue();
       case ActorIsolation::Erased:
         llvm::report_fatal_error("Found erased actor isolation?!");
-        break;
+        return SILValue();
       case ActorIsolation::GlobalActor: {
-        auto globalActor =
-            witnessIsolation.getGlobalActor()->getCanonicalType();
-        args.push_back(emitGlobalActorIsolation(loc, globalActor).getValue());
-        break;
+        auto globalActor = reqtIsolation.getGlobalActor()->getCanonicalType();
+        return emitGlobalActorIsolation(loc, globalActor).getValue();
       }
-      case ActorIsolation::ActorInstance:
-      case ActorIsolation::CallerIsolationInheriting: {
+      case ActorIsolation::ActorInstance: {
+        // Copy rather than borrow because the witness might consume the
+        // isolated parameter.
         auto isolatedArg = F.maybeGetIsolatedArgument();
-        assert(isolatedArg);
-        args.push_back(isolatedArg);
-        break;
+        ASSERT(isolatedArg);
+        auto actor = emitManagedCopy(loc, isolatedArg);
+        return emitActorInstanceIsolation(loc, actor,
+                                          actor.getType().getASTType())
+            .getValue();
+      }
+      case ActorIsolation::NonisolatedNonsending: {
+        auto witnessIsolation = getWitnessIsolation();
+        switch (witnessIsolation) {
+        case ActorIsolation::Unspecified:
+        case ActorIsolation::Nonisolated:
+        case ActorIsolation::NonisolatedConcurrent:
+        case ActorIsolation::NonisolatedUnsafe:
+          return emitNonIsolatedIsolation(loc).getValue();
+        case ActorIsolation::Erased:
+          llvm::report_fatal_error("Found erased actor isolation?!");
+          return SILValue();
+        case ActorIsolation::GlobalActor: {
+          auto globalActor =
+              witnessIsolation.getGlobalActor()->getCanonicalType();
+          return emitGlobalActorIsolation(loc, globalActor).getValue();
+        }
+        case ActorIsolation::ActorInstance:
+        case ActorIsolation::NonisolatedNonsending: {
+          auto isolatedArg = F.maybeGetIsolatedArgument();
+          assert(isolatedArg);
+          return isolatedArg;
+        }
+        }
       }
       }
-      break;
+      llvm_unreachable("covered switch");
+    }();
+
+    args.push_back(B.convertToImplicitActor(loc, arg));
+
+    // If our reqtIsolation was not caller isolation inheriting, but our witness
+    // isolation is caller isolation inheriting, hop onto the reqtIsolation so
+    // that it is safe for our witness to assume that it is already on its
+    // actor.
+    if (!reqtIsolation.isNonisolatedNonsending() &&
+        getWitnessIsolation().isNonisolatedNonsending()) {
+      B.createHopToExecutor(loc, args.back(), false /*mandatory*/);
     }
-    }
+  }
+
+  // Check if our caller has an implicit isolated param. If so, we need to
+  // insert a hop at the end of the function to ensure that our caller can
+  // assume that we are going to be on its isolation.
+  if (auto isolatedArg =
+          cast_or_null<SILFunctionArgument>(F.maybeGetIsolatedArgument());
+      isolatedArg && isolatedArg->getKnownParameterInfo().hasOption(
+                         SILParameterInfo::ImplicitLeading)) {
+    emitScopedHopToTargetActor(loc, SILValue(isolatedArg));
   }
 
   //   - the rest of the arguments
@@ -7584,6 +7902,8 @@ void SILGenFunction::emitProtocolWitness(
   case SILCoroutineKind::None: {
     SILValue witnessResultValue =
       emitApplyWithRethrow(loc, witnessFnRef, witnessSILTy, witnessSubs, args);
+    witnessResultValue =
+        prepareGuaranteedResultForReturn(*this, loc, witnessResultValue);
 
     // Reabstract the result value.
     reqtResultValue = resultPlanner->execute(witnessResultValue, witnessFTy);
@@ -7613,9 +7933,8 @@ void SILGenFunction::emitProtocolWitness(
     }
 
     // End the inner coroutine normally.
-    emitEndApplyWithRethrow(loc, token, allocation);
-
-    reqtResultValue = B.createTuple(loc, {});
+    reqtResultValue = emitEndApplyWithRethrow(loc, token, allocation,
+                                             SILType::getEmptyTupleType(getASTContext()));
     break;
   }
 

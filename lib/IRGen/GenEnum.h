@@ -15,6 +15,7 @@
 
 #include "TypeInfo.h"
 #include "LoadableTypeInfo.h"
+#include <optional>
 
 namespace llvm {
   class BasicBlock;
@@ -239,13 +240,29 @@ public:
 
   /// Map the given element to the appropriate index in the
   /// discriminator type.
-  /// Returns -1 if this is not supported by the enum implementation.
-  virtual int64_t getDiscriminatorIndex(EnumElementDecl *target) const {
-    return -1;
+  /// `std::nullopt` signals an invalid index or that this is not supported by
+  /// the enum implementation.
+  virtual std::optional<uint64_t>
+  getDiscriminatorIndex(EnumElementDecl *target) const {
+    return std::nullopt;
   }
 
   /// Emit field names for enum reflection.
   virtual bool isReflectable() const;
+
+  /// The number of extra tag bytes after the payload area of a fixed-layout
+  /// enum with payload cases, or None if the enum has no payload cases or its
+  /// layout is not fixed.
+  virtual std::optional<unsigned> getFixedExtraTagByteCount() const {
+    return std::nullopt;
+  }
+
+  /// Whether this is a fixed-layout single-payload enum whose number of extra
+  /// tag bytes differs from what the runtime computes for its payload and
+  /// number of empty cases. Its tag can then only be accessed through its own
+  /// strategy, not through the payload's single-payload enum tag witnesses.
+  /// See getEnumTagBytesForTagCount in swift/ABI/Enum.h.
+  virtual bool hasNonRuntimeExtraTagByteCount() const { return false; }
 
   /// Return the bits used for discriminators for payload cases.
   ///

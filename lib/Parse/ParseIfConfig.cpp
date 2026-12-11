@@ -20,14 +20,11 @@
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/DiagnosticSuppression.h"
 #include "swift/AST/DiagnosticsParse.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/LangOptions.h"
 #include "swift/Basic/Version.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/ParseVersion.h"
 #include "llvm/ADT/StringSwitch.h"
-#include "llvm/Support/Compiler.h"
 #include "llvm/Support/SaveAndRestore.h"
 
 using namespace swift;
@@ -116,15 +113,24 @@ static llvm::VersionTuple getCanImportVersion(ArgumentList *args,
     return result;
   }
 
-  // VersionTuple supports a maximum of 4 components.
-  ssize_t excessComponents = verText.count('.') - 3;
+  // VersionTuple supports a maximum of 5 components.
+  ssize_t excessComponents = verText.count('.') - 4;
   if (excessComponents > 0) {
+    auto originalSize = verText.size();
     do {
       verText = verText.rsplit('.').first;
     } while (--excessComponents > 0);
     if (D) {
+      // Highlight the trailing dotted components that are about to be dropped,
+      // starting at the period that precedes the first ignored component.
+      SourceLoc verStart = isa<StringLiteralExpr>(subE)
+                               ? subE->getStartLoc().getAdvancedLoc(1)
+                               : subE->getStartLoc();
+      SourceLoc trailingStart = verStart.getAdvancedLoc(verText.size());
+      SourceLoc trailingEnd = verStart.getAdvancedLoc(originalSize);
       D->diagnose(subE->getLoc(), diag::canimport_version_too_many_components,
-                  verText);
+                  verText)
+          .highlightChars(trailingStart, trailingEnd);
     }
   }
 
@@ -385,7 +391,7 @@ public:
       return E;
     }
 
-    // ( 'os' | 'arch' | '_endian' | '_pointerBitWidth' | '_runtime' | '_hasAtomicBitWidth' ) '(' identifier ')''
+    // ( 'os' | 'arch' | '_endian' | '_pointerBitWidth' | '_runtime' | '_hasAtomicBitWidth' | 'objectFormat' ) '(' identifier ')''
     auto Kind = getPlatformConditionKind(*KindName);
     if (!Kind.has_value()) {
       D.diagnose(E->getLoc(), diag::unsupported_platform_condition_expression);
@@ -429,6 +435,8 @@ public:
         DiagName = "pointer authentication scheme"; break;
       case PlatformConditionKind::HasAtomicBitWidth:
         DiagName = "has atomic bit width"; break;
+      case PlatformConditionKind::ObjectFileFormat:
+        DiagName = "object file format"; break;
       case PlatformConditionKind::Runtime:
         llvm_unreachable("handled above");
       }
@@ -561,6 +569,10 @@ public:
     auto Name = getDeclRefStr(E);
     if (Name.empty())
       return false;
+
+    if (LangOptions::isCOMInteropModelConditionalCompilationFlag(Name))
+      return Name ==
+             Ctx.LangOpts.getCOMInteropModelConditionalCompilationFlag();
 
     if (Name.starts_with("$") && Ctx.LangOpts.hasFeature(Name.drop_front()))
       return true;

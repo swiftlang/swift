@@ -25,7 +25,9 @@
 #include "swift/SIL/AddressUseKind.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/InstructionUtils.h"
+#include "swift/SIL/OperandDatastructures.h"
 #include "swift/SIL/Projection.h"
+#include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILValue.h"
 
 namespace swift {
@@ -113,17 +115,8 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
   // When we exit, set the result to be invalidated so we can't use this again.
   SWIFT_DEFER { didInvalidate = true; };
 
-  StackList<Operand *> worklist(projectedAddress->getFunction());
-  SmallPtrSet<Operand *, 32> visitedOperands;
-
-  auto addToWorklist = [&](Operand *use) {
-    if (visitedOperands.insert(use).second)
-      worklist.push_back(use);
-  };
-
-  for (auto *use : projectedAddress->getUses()) {
-    addToWorklist(use);
-  }
+  OperandWorklist worklist(projectedAddress->getFunction());
+  worklist.pushResultOperandsIfNotVisited(projectedAddress);
 
   // Record all uses that aren't transitively followed. These are either
   // instantaneous uses of the address, or cause a pointer escape.
@@ -140,15 +133,15 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
     if (visitation == TransitiveUseVisitation::OnlyUser)
       return;
 
-    for (auto *use : svi->getUses())
-      addToWorklist(use);
+    worklist.pushResultOperandsIfNotVisited(svi);
   };
 
   while (!worklist.empty()) {
     if (result == AddressUseKind::Unknown)
       return AddressUseKind::Unknown;
 
-    auto *op = worklist.pop_back_val();
+    auto *op = worklist.pop();
+    assert(op);
 
     // Skip type dependent operands.
     if (op->isTypeDependent())
@@ -167,9 +160,8 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
         // a point escape.
         recordEscape(op);
         for (auto succBlockArgList : ti->getSuccessorBlockArgumentLists()) {
-          auto *succ = succBlockArgList[op->getOperandNumber()];
-          for (auto *use : succ->getUses())
-            addToWorklist(use);
+          worklist.pushResultOperandsIfNotVisited(
+              succBlockArgList[op->getOperandNumber()]);
         }
         continue;
 
@@ -185,6 +177,7 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
         llvm_unreachable("Never takes an address");
       // Point uses.
       case TermKind::ReturnInst:
+      case TermKind::ReturnBorrowInst:
       case TermKind::ThrowInst:
       case TermKind::YieldInst:
       case TermKind::TryApplyInst:
@@ -205,6 +198,14 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
       callVisitUse(op);
       continue;
     }
+    if (auto *pesi = dyn_cast<PackElementSetInst>(user)) {
+      // Storing an address into a pack escapes it: a later pack_element_get
+      // can read it back out, and its uses aren't followed.
+      if (op == pesi->getValueOperand())
+        recordEscape(op);
+      callVisitUse(op);
+      continue;
+    }
 
     // First, eliminate "end point uses" that we just need to check liveness at
     // and do not need to check transitive uses of.
@@ -214,22 +215,26 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
         isa<AssignInst>(user) || isa<LoadUnownedInst>(user) ||
         isa<StoreUnownedInst>(user) || isa<EndApplyInst>(user) ||
         isa<LoadWeakInst>(user) || isa<StoreWeakInst>(user) ||
-        isa<AssignByWrapperInst>(user) || isa<AssignOrInitInst>(user) ||
-        isa<BeginUnpairedAccessInst>(user) ||
+        isa<AssignOrInitInst>(user) || isa<BeginUnpairedAccessInst>(user) ||
         isa<EndUnpairedAccessInst>(user) || isa<WitnessMethodInst>(user) ||
-        isa<SelectEnumAddrInst>(user) || isa<InjectEnumAddrInst>(user) ||
-        isa<IsUniqueInst>(user) || isa<ValueMetatypeInst>(user) ||
-        isa<DebugValueInst>(user) || isa<EndBorrowInst>(user) ||
-        isa<ExplicitCopyAddrInst>(user) || isa<DeallocStackInst>(user) ||
-        isa<InitBlockStorageHeaderInst>(user) ||
+        isa<COMMethodInst>(user) || isa<SelectEnumAddrInst>(user) ||
+        isa<InjectEnumAddrInst>(user) || isa<IsUniqueInst>(user) ||
+        isa<ValueMetatypeInst>(user) || isa<DebugValueInst>(user) ||
+        isa<EndBorrowInst>(user) || isa<ExplicitCopyAddrInst>(user) ||
+        isa<DeallocStackInst>(user) || isa<InitBlockStorageHeaderInst>(user) ||
         isa<GetAsyncContinuationAddrInst>(user) ||
         isa<ExistentialMetatypeInst>(user) ||
+        isa<DiagnoseInst>(user) ||
         isa<UncheckedRefCastAddrInst>(user) || isa<KeyPathInst>(user) ||
         isa<RetainValueAddrInst>(user) || isa<ReleaseValueAddrInst>(user) ||
-        isa<PackElementSetInst>(user) || isa<PackElementGetInst>(user) ||
+        isa<PackElementGetInst>(user) ||
         isa<DeinitExistentialAddrInst>(user) || isa<LoadBorrowInst>(user) ||
         isa<TupleAddrConstructorInst>(user) || isa<DeallocPackInst>(user) ||
-        isa<MergeIsolationRegionInst>(user) || isa<EndCOWMutationAddrInst>(user)) {
+        isa<MergeIsolationRegionInst>(user) ||
+        isa<EndCOWMutationAddrInst>(user) || isa<EndFormalScopeInst>(user) ||
+        isa<MakeBorrowInst>(user) || isa<DereferenceBorrowInst>(user) ||
+        isa<MakeAddrBorrowInst>(user) || isa<DereferenceAddrBorrowInst>(user) ||
+        isa<InitBorrowAddrInst>(user) || isa<DereferenceBorrowAddrInst>(user)) {
       callVisitUse(op);
       continue;
     }
@@ -264,8 +269,11 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
       if (auto kind = builtin->getBuiltinKind()) {
         switch (*kind) {
         case BuiltinValueKind::TSanInoutAccess:
+        case BuiltinValueKind::GetSplitContinuationAddr:
         case BuiltinValueKind::ResumeThrowingContinuationReturning:
         case BuiltinValueKind::ResumeNonThrowingContinuationReturning:
+        case BuiltinValueKind::InitializeContinuationResult:
+        case BuiltinValueKind::InitializeContinuationUnboxedError:
         case BuiltinValueKind::GenericAdd:
         case BuiltinValueKind::GenericFAdd:
         case BuiltinValueKind::GenericAnd:
@@ -294,6 +302,17 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
         case BuiltinValueKind::AddressOfRawLayout:
         case BuiltinValueKind::FlowSensitiveSelfIsolation:
         case BuiltinValueKind::FlowSensitiveDistributedSelfIsolation:
+        case BuiltinValueKind::TaskLocalValuePush:
+        case BuiltinValueKind::AddTaskLocalValue:
+        case BuiltinValueKind::TaskPushDeadline:
+        case BuiltinValueKind::TaskCancellationShieldPush:
+        case BuiltinValueKind::TaskCancellationShieldPop:
+          callVisitUse(op);
+          continue;
+        // The continuation keeps the addresses of its result and error
+        // buffers, and its resumer writes the result or error there.
+        case BuiltinValueKind::CreateSplitContinuation:
+          recordEscape(op);
           callVisitUse(op);
           continue;
         default:
@@ -303,6 +322,11 @@ TransitiveAddressWalker<Impl>::walk(SILValue projectedAddress) {
     }
 
     if (auto fas = FullApplySite::isa(user)) {
+      // Visit transitive uses for borrow and mutate accessors
+      if (fas.hasAddressResult()) {
+        transitiveResultUses(op);
+        continue;
+      }
       callVisitUse(op);
       continue;
     }

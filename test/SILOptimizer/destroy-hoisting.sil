@@ -57,14 +57,14 @@ bb0(%0 : $Int):
   return %7
 } // end sil function '$s3nix6testitAA1SVyF'
 
-// CHECK-LABEL: sil [ossa] @no_hoisting_into_non_lexical_lifetime :
-// CHECK:         apply
+// CHECK-LABEL: sil [ossa] @hoisting_into_non_lexical_lifetime :
+// CHECK:         %2 = copy_value
 // CHECK-NEXT:    destroy_value %0
-// CHECK:       } // end sil function 'no_hoisting_into_non_lexical_lifetime'
-sil [ossa] @no_hoisting_into_non_lexical_lifetime : $@convention(thin) (@owned Klass, Int) -> @owned S {
+// CHECK:       } // end sil function 'hoisting_into_non_lexical_lifetime'
+sil [ossa] @hoisting_into_non_lexical_lifetime : $@convention(thin) (@owned Klass, Int) -> @owned S {
 bb0(%0 : @owned  $Klass, %1 : $Int):
-  %3 = copy_value %0
-  %4 = struct $S (%3, %1)
+  %2 = copy_value %0
+  %4 = struct $S (%2, %1)
   %5 = function_ref @deinit_barrier : $@convention(thin) () -> ()
   apply %5() : $@convention(thin) () -> () 
   destroy_value %0
@@ -273,7 +273,7 @@ bb3:
 }
 
 // CHECK-LABEL: sil [ossa] @not_lexical_access_base :
-// CHECK:         end_borrow
+// CHECK:         %1 = copy_value %0
 // CHECK-NEXT:    destroy_value %0
 // CHECK:       } // end sil function 'not_lexical_access_base'
 sil [ossa] @not_lexical_access_base : $@convention(method) (@owned Klass) -> () {
@@ -352,6 +352,8 @@ bb1:
 bb2:
   end_borrow %4
   dealloc_stack %3
+  destroy_value [dead_end] %2
+  destroy_value [dead_end] %0
   unreachable
 }
 
@@ -392,6 +394,267 @@ bb1:
 
 bb2:
   %10 = begin_borrow %1
+  end_borrow %10
+  debug_step
+  destroy_value [dead_end] %2
+  destroy_value [dead_end] %1
   unreachable
 }
 
+// CHECK-LABEL: sil [ossa] @handle_dead_end :
+// CHECK:         %1 = copy_value %0
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'handle_dead_end'
+sil [ossa] @handle_dead_end : $@convention(thin) (@owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass):
+  %1 = copy_value %0
+  cond_br undef, bb1, bb2
+bb1:
+  destroy_value %0
+  return %1
+bb2:
+  destroy_value [dead_end] %0
+  destroy_value [dead_end] %1
+  unreachable
+}
+
+// CHECK-LABEL: sil [ossa] @deadend_vs_not_deadend :
+// CHECK:       bb1:
+// CHECK-NEXT:    fix_lifetime
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    debug_step
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value [dead_end] %0
+// CHECK-NEXT:    debug_step
+// CHECK:       } // end sil function 'deadend_vs_not_deadend'
+sil [ossa] @deadend_vs_not_deadend : $@convention(thin) (@owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass):
+  %1 = copy_value %0
+  cond_br undef, bb1, bb2
+bb1:
+  fix_lifetime %0
+  debug_step
+  destroy_value %0
+  return %1
+bb2:
+  debug_step
+  destroy_value [dead_end] %0
+  destroy_value [dead_end] %1
+  unreachable
+}
+
+public struct Wrapper {
+  var _k: Klass
+  var i: Int
+}
+
+sil @get_wrapper : $@convention(thin) () -> @owned Wrapper
+sil @use_klass : $@convention(thin) (@guaranteed Klass) -> ()
+
+sil [ossa] @borrow_loadable_prop : $@convention(method) (@guaranteed Wrapper) -> @guaranteed Klass {
+bb0(%0 : @guaranteed $Wrapper):
+  %2 = struct_extract %0, #Wrapper._k
+  return %2
+}
+
+// CHECK-LABEL: sil [ossa] @test_borrow_accessor_noopt1 :
+// CHECK:  [[F:%.*]] = function_ref @use_klass : $@convention(thin) (@guaranteed Klass) -> ()
+// CHECK:  [[A:%.*]] = apply [[F]]({{.*}}) : $@convention(thin) (@guaranteed Klass) -> ()
+// CHECK:  end_borrow {{.*}}
+// CHECK:  destroy_value %0
+// CHECK-LABEL: } // end sil function 'test_borrow_accessor_noopt1'
+sil [ossa] @test_borrow_accessor_noopt1 : $@convention(thin) (@owned Wrapper) -> () {
+bb0(%0 : @owned $Wrapper):
+  %1 = begin_borrow %0
+  %2 = function_ref @borrow_loadable_prop : $@convention(method) (@guaranteed Wrapper) -> @guaranteed Klass
+  %3 = apply %2(%1) : $@convention(method) (@guaranteed Wrapper) -> @guaranteed Klass
+  %4 = function_ref @use_klass : $@convention(thin) (@guaranteed Klass) -> ()
+  %5 = apply %4(%3) : $@convention(thin) (@guaranteed Klass) -> ()
+  end_borrow %3
+  end_borrow %1
+  destroy_value %0
+  %6 = tuple ()
+  return %6
+}
+
+// CHECK-LABEL: sil [ossa] @test_borrow_accessor_noopt2 :
+// CHECK:  [[F:%.*]] = function_ref @use_klass : $@convention(thin) (@guaranteed Klass) -> ()
+// CHECK:  [[A:%.*]] = apply [[F]]({{.*}}) : $@convention(thin) (@guaranteed Klass) -> ()
+// CHECK:  end_borrow {{.*}}
+// CHECK:  destroy_value {{.*}}
+// CHECK-LABEL: } // end sil function 'test_borrow_accessor_noopt2'
+sil [ossa] @test_borrow_accessor_noopt2 : $@convention(thin) () -> () {
+bb0:
+  %1 = function_ref @get_wrapper : $@convention(thin) () -> @owned Wrapper
+  %2 = apply %1() : $@convention(thin) () -> @owned Wrapper
+  %3 = begin_borrow %2
+  %4 = function_ref @borrow_loadable_prop : $@convention(method) (@guaranteed Wrapper) -> @guaranteed Klass
+  %5 = apply %4(%3) : $@convention(method) (@guaranteed Wrapper) -> @guaranteed Klass
+  %6 = function_ref @use_klass : $@convention(thin) (@guaranteed Klass) -> ()
+  %7 = apply %6(%5) : $@convention(thin) (@guaranteed Klass) -> ()
+  end_borrow %5
+  end_borrow %3
+  destroy_value %2
+  %10 = tuple ()
+  return %10
+}
+
+
+sil [_semantics "realloc_array_buffer"] @consumeAndCreateNew : $@convention(thin) (@owned Klass) -> @owned Klass
+
+// A `br` forwards the value into the phi argument of the destination block. The phi keeps the
+// object alive, so the destroy can be hoisted above the deinit barrier.
+// CHECK-LABEL: sil [ossa] @forward_through_phi :
+// CHECK:         %1 = copy_value %0
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'forward_through_phi'
+sil [ossa] @forward_through_phi : $@convention(thin) (@owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass):
+  %1 = copy_value %0
+  br bb1(%1 : $Klass)
+
+bb1(%3 : @owned $Klass):
+  %4 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %5 = apply %4() : $@convention(thin) () -> ()
+  destroy_value %0
+  return %3
+}
+
+// The shape of an accumulator loop, e.g. `array.reduce([]) { $0 + $1 }`: the copy of the
+// loop-carried accumulator is forwarded through a join phi and the accumulator is destroyed after
+// that join. The destroy can be hoisted above the deinit barrier because the forwarded copy keeps
+// the object alive.
+// CHECK-LABEL: sil [ossa] @forward_through_loop_phi :
+// CHECK:       bb1([[ACC:%[0-9]+]] : @owned $Klass):
+// CHECK-NEXT:    copy_value [[ACC]]
+// CHECK-NEXT:    destroy_value [[ACC]]
+// CHECK:       } // end sil function 'forward_through_loop_phi'
+sil [ossa] @forward_through_loop_phi : $@convention(thin) (@owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass):
+  br bb1(%0 : $Klass)
+
+bb1(%2 : @owned $Klass):
+  %3 = copy_value %2
+  cond_br undef, bb2, bb3
+
+bb2:
+  br bb4(%3 : $Klass)
+
+bb3:
+  br bb4(%3 : $Klass)
+
+bb4(%7 : @owned $Klass):
+  %8 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %9 = apply %8() : $@convention(thin) () -> ()
+  destroy_value %2
+  cond_br undef, bb5, bb6
+
+bb5:
+  br bb1(%7 : $Klass)
+
+bb6:
+  return %7
+}
+
+// `begin_cow_mutation` and `end_cow_mutation` forward the ownership of their operand.
+// CHECK-LABEL: sil [ossa] @forward_through_cow_mutation :
+// CHECK:         %1 = copy_value %0
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'forward_through_cow_mutation'
+sil [ossa] @forward_through_cow_mutation : $@convention(thin) (@owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass):
+  %1 = copy_value %0
+  (%2, %3) = begin_cow_mutation %1 : $Klass
+  %4 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %5 = apply %4() : $@convention(thin) () -> ()
+  destroy_value %0
+  %7 = end_cow_mutation %3 : $Klass
+  return %7
+}
+
+// A function annotated with "realloc_array_buffer" keeps the object alive in its result.
+// CHECK-LABEL: sil [ossa] @forward_through_semantics_call :
+// CHECK:         %1 = copy_value %0
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'forward_through_semantics_call'
+sil [ossa] @forward_through_semantics_call : $@convention(thin) (@owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass):
+  %1 = copy_value %0
+  %2 = function_ref @consumeAndCreateNew : $@convention(thin) (@owned Klass) -> @owned Klass
+  %3 = apply %2(%1) : $@convention(thin) (@owned Klass) -> @owned Klass
+  %4 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %5 = apply %4() : $@convention(thin) () -> ()
+  destroy_value %0
+  return %3
+}
+
+// Without the semantics attribute the call is opaque: the destroy must not be hoisted.
+// CHECK-LABEL: sil [ossa] @no_forward_through_plain_call :
+// CHECK:         apply
+// CHECK:         apply
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'no_forward_through_plain_call'
+sil [ossa] @no_forward_through_plain_call : $@convention(thin) (@owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass):
+  %1 = copy_value %0
+  %2 = function_ref @takeAndCreateKlass : $@convention(thin) (@owned Klass) -> @owned Klass
+  %3 = apply %2(%1) : $@convention(thin) (@owned Klass) -> @owned Klass
+  %4 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %5 = apply %4() : $@convention(thin) () -> ()
+  destroy_value %0
+  return %3
+}
+
+sil [ossa] @takeAndCreateKlass : $@convention(thin) (@owned Klass) -> @owned Klass
+
+// A phi is only known to keep the object alive if *all* of its incoming values are part of the
+// forward-extended liverange. Here the phi is fed by the copy on one edge and by an unrelated value
+// on the other, so on the second path nothing keeps the object alive and the destroy must not be
+// hoisted above the deinit barrier.
+// CHECK-LABEL: sil [ossa] @no_forward_through_partially_fed_phi :
+// CHECK:         apply
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'no_forward_through_partially_fed_phi'
+sil [ossa] @no_forward_through_partially_fed_phi : $@convention(thin) (@owned Klass, @owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass, %1 : @owned $Klass):
+  %2 = copy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1
+  br bb3(%2 : $Klass)
+
+bb2:
+  destroy_value %2
+  br bb3(%1 : $Klass)
+
+bb3(%3 : @owned $Klass):
+  %4 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %5 = apply %4() : $@convention(thin) () -> ()
+  destroy_value %0
+  return %3
+}
+
+// If every incoming value of the phi is the forwarded copy, the phi does keep the object alive and
+// the destroy can be hoisted.
+// CHECK-LABEL: sil [ossa] @forward_through_fully_fed_phi :
+// CHECK:         %1 = copy_value %0
+// CHECK-NEXT:    destroy_value %0
+// CHECK:       } // end sil function 'forward_through_fully_fed_phi'
+sil [ossa] @forward_through_fully_fed_phi : $@convention(thin) (@owned Klass) -> @owned Klass {
+bb0(%0 : @owned $Klass):
+  %1 = copy_value %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  br bb3(%1 : $Klass)
+
+bb2:
+  br bb3(%1 : $Klass)
+
+bb3(%2 : @owned $Klass):
+  %3 = function_ref @deinit_barrier : $@convention(thin) () -> ()
+  %4 = apply %3() : $@convention(thin) () -> ()
+  destroy_value %0
+  return %2
+}

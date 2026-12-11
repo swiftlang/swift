@@ -19,25 +19,29 @@
 
 #include "ClangAdapter.h"
 #include "ClangSourceBufferImporter.h"
+#include "CxxUnsafetyReason.h"
 #include "ImportEnumInfo.h"
 #include "ImportName.h"
 #include "SwiftLookupTable.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ForeignErrorConvention.h"
+#include "swift/AST/Identifier.h"
 #include "swift/AST/LazyResolver.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/RequirementSignature.h"
 #include "swift/AST/Type.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/SourceLoc.h"
-#include "swift/Basic/StringExtras.h"
 #include "swift/ClangImporter/ClangImporter.h"
+#include "swift/ClangImporter/ClangImporterRequests.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
-#include "clang/AST/DeclVisitor.h"
+#include "clang/AST/DeclCXX.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Type.h"
+#include "clang/AST/TypeOrdering.h"
 #include "clang/Basic/IdentifierTable.h"
 #include "clang/Basic/Specifiers.h"
 #include "clang/Basic/TargetInfo.h"
@@ -45,29 +49,23 @@
 #include "clang/Lex/MacroInfo.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Serialization/ModuleFileExtension.h"
-#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Hashing.h"
-#include "llvm/ADT/IntrusiveRefCntPtr.h"
-#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/Support/Path.h"
 #include <functional>
-#include <set>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-namespace llvm {
-
-class SmallBitVector;
-
-}
-
 namespace clang {
 class APValue;
+class BuiltinType;
 class DeclarationName;
 class MangleContext;
 class ObjCInterfaceDecl;
@@ -77,7 +75,10 @@ class ParmVarDecl;
 class Parser;
 class QualType;
 class TypedefNameDecl;
-}
+namespace serialization {
+class ModuleFile;
+} // namespace serialization
+} // namespace clang
 
 namespace swift {
 
@@ -93,6 +94,11 @@ class Identifier;
 class Pattern;
 class SubscriptDecl;
 class ValueDecl;
+
+/// Check whether the given declaration context is from a system module.
+inline bool isInSystemModule(const DeclContext *D) {
+  return cast<ClangModuleUnit>(D->getModuleScopeContext())->isSystemModule();
+}
 
 /// Describes the kind of conversion to apply to a constant value.
 enum class ConstantConvertKind {
@@ -255,9 +261,9 @@ struct ImportDiagnostic {
   Diagnostic diag;
   clang::SourceLocation loc;
 
-  ImportDiagnostic(ImportDiagnosticTarget target, const Diagnostic &diag,
+  ImportDiagnostic(ImportDiagnosticTarget target, Diagnostic diag,
                    clang::SourceLocation loc)
-      : target(target), diag(diag), loc(loc) {}
+      : target(target), diag(std::move(diag)), loc(loc) {}
 
   bool operator==(const ImportDiagnostic &other) const {
     return target == other.target && loc == other.loc &&
@@ -314,8 +320,8 @@ enum class SpecialMethodKind {
   NSDictionarySubscriptGetter
 };
 
-#define SWIFT_PROTOCOL_SUFFIX "Protocol"
-#define SWIFT_CFTYPE_SUFFIX "Ref"
+constexpr static const llvm::StringLiteral ProtocolSuffix = "Protocol";
+constexpr static const llvm::StringLiteral CFTypeSuffix = "Ref";
 
 /// Describes whether to classify a factory method as an initializer.
 enum class FactoryAsInitKind {
@@ -330,12 +336,21 @@ enum class FactoryAsInitKind {
 namespace importer {
 struct PlatformAvailability {
 private:
-  PlatformKind platformKind;
+  /// The platform that compilation is targeting, or `nullopt` if the target
+  /// triple does not correspond to a platform.
+  std::optional<PlatformKind> platformKind;
 
 public:
+  /// Returns a non-optional `PlatformKind` corresponding to the platform name
+  /// if the given platform should be considered for availability on imported
+  /// declarations.
+  std::optional<PlatformKind> platformKindIfRelevant(StringRef platform) const;
+
   /// Returns true when the given platform should be considered for
-  /// availabilityon imported declarations.
-  bool isPlatformRelevant(StringRef platform) const;
+  /// availability on imported declarations.
+  bool isPlatformRelevant(StringRef platform) const {
+    return platformKindIfRelevant(platform).has_value();
+  }
 
   /// Returns true when the given declaration with the given deprecation
   /// should be included in the cutoff of imported deprecated APIs marked
@@ -358,7 +373,7 @@ private:
   PlatformAvailability(const PlatformAvailability&) = delete;
   PlatformAvailability &operator=(const PlatformAvailability &) = delete;
 };
-}
+} // namespace importer
 
 using LookupTableMap =
     llvm::DenseMap<StringRef, std::unique_ptr<SwiftLookupTable>>;
@@ -428,7 +443,7 @@ struct ImportDiagnosticHasher {
 };
 
 /// Implementation of the Clang importer.
-class LLVM_LIBRARY_VISIBILITY ClangImporter::Implementation 
+class LLVM_LIBRARY_VISIBILITY ClangImporter::Implementation final
   : public LazyMemberLoader,
     public LazyConformanceLoader
 {
@@ -436,27 +451,58 @@ class LLVM_LIBRARY_VISIBILITY ClangImporter::Implementation
   using Version = importer::ImportNameVersion;
 
 public:
-  Implementation(ASTContext &ctx, DependencyTracker *dependencyTracker,
-                 DWARFImporterDelegate *dwarfImporterDelegate);
+  Implementation(ASTContext &ctx, DependencyTracker *dependencyTracker);
   ~Implementation();
+
+  void setDWARFImporterDelegate(DWARFImporterDelegate *dwarfImporterDelegate) {
+    DWARFImporter = dwarfImporterDelegate;
+  }
 
   class DiagnosticWalker : public clang::RecursiveASTVisitor<DiagnosticWalker> {
   public:
     DiagnosticWalker(ClangImporter::Implementation &Impl);
     bool TraverseDecl(clang::Decl *D);
     bool TraverseParmVarDecl(clang::ParmVarDecl *D);
+    // Import diagnostics are never attached to anything in a function body or
+    // constructor initializer, so only walk the signature. This also avoids
+    // deserializing bodies of functions from modules.
+    bool TraverseFunctionDecl(clang::FunctionDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXMethodDecl(clang::CXXMethodDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXConstructorDecl(clang::CXXConstructorDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXDestructorDecl(clang::CXXDestructorDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXConversionDecl(clang::CXXConversionDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXDeductionGuideDecl(clang::CXXDeductionGuideDecl *D) {
+      return traverseFunctionSignature(D);
+    }
     bool VisitDecl(clang::Decl *D);
     bool VisitMacro(const clang::MacroInfo *MI);
     bool VisitObjCObjectPointerType(clang::ObjCObjectPointerType *T);
     bool VisitType(clang::Type *T);
 
   private:
+    bool traverseFunctionSignature(clang::FunctionDecl *D);
+
     Implementation &Impl;
     clang::SourceLocation TypeReferenceSourceLocation;
   };
 
   /// Swift AST context.
   ASTContext &SwiftContext;
+
+  /// Shared CAS instance from the swift CompilerInstance.
+  std::shared_ptr<llvm::cas::ObjectStore> CAS;
+  /// Shared ActionCache instance from the swift CompilerInstance.
+  std::shared_ptr<llvm::cas::ActionCache> ResultCache;
 
   // Associates a vector of import diagnostics with a ClangNode
   std::unordered_map<ImportDiagnosticTarget, std::vector<ImportDiagnostic>,
@@ -468,25 +514,39 @@ public:
   std::unordered_set<ImportDiagnostic, ImportDiagnosticHasher>
       CollectedDiagnostics;
 
-  // Keeps track of `clang::RecordDecl`s where diagnostics have already been
-  // emitted due to failed SWIFT_SHARED_REFERENCE inference.
-  std::unordered_set<const clang::RecordDecl *> DiagnosedCxxRefDecls;
+  // Tracks which function templates have already had a diagnostic emitted,
+  // to avoid duplicate diagnostics across instantiations.
+  llvm::DenseSet<std::pair<const clang::FunctionDecl *, DiagID>>
+      DiagnosedTemplateDiagnostics;
+
+  // Tracks already-emitted diagnostics associated with template arguments
+  // (e.g., from a malformed SWIFT_SELF_CONTAINED_IF) to avoid duplicate
+  // diagnostics.
+  llvm::DenseSet<
+      std::pair<const clang::ClassTemplateSpecializationDecl *, unsigned>>
+      DiagnosedConditionalAttrParams;
 
   const bool ImportForwardDeclarations;
   const bool DisableSwiftBridgeAttr;
   const bool BridgingHeaderExplicitlyRequested;
+  const bool BridgingHeaderIsInternal;
   const bool DisableOverlayModules;
   const bool EnableClangSPI;
+
+  const CArrayProjection VisibleCArrayProjection;
 
   bool IsReadingBridgingPCH;
   llvm::SmallVector<clang::serialization::SubmoduleID, 2> PCHImportedSubmodules;
 
   const Version CurrentVersion;
 
-  constexpr static const char * const moduleImportBufferName =
-    "<swift-imported-modules>";
-  constexpr static const char * const bridgingHeaderBufferName =
-    "<bridging-header-import>";
+  static constexpr llvm::StringLiteral moduleImportBufferName =
+      "<swift-imported-modules>";
+  static constexpr llvm::StringLiteral bridgingHeaderBufferName =
+      "<bridging-header-import>";
+  /// The name of system vfsoverlay.
+  static constexpr llvm::StringLiteral clangSystemVFSOverlayName =
+      "<clang-system-vfs-overlay>";
 
 private:
   DiagnosticWalker Walker;
@@ -554,8 +614,85 @@ public:
   /// The Swift lookup table for the bridging header.
   std::unique_ptr<SwiftLookupTable> BridgingHeaderLookupTable;
 
-  /// Mapping of already-imported declarations.
-  llvm::DenseMap<std::pair<const clang::Decl *, Version>, Decl *> ImportedDecls;
+  using ImportedDeclsKey = std::pair<const clang::Decl *, Version>;
+
+private:
+  /// Mapping of already-imported declarations, and whether each import is
+  /// complete. An importer may cache a declaration before it is completely
+  /// imported, so that recursive imports find it instead of looping.
+  llvm::DenseMap<ImportedDeclsKey, llvm::PointerIntPair<Decl *, 1, bool>>
+      ImportedDecls;
+
+public:
+  /// Returns the cached import of \p key, which is null if the declaration
+  /// could not be imported, or std::nullopt if nothing is cached (or if
+  /// \p requireCompletelyImported and the cached import is not complete).
+  std::optional<Decl *>
+  findImportedDecl(ImportedDeclsKey key,
+                   bool requireCompletelyImported = false) const {
+    auto it = ImportedDecls.find(key);
+    if (it == ImportedDecls.end())
+      return std::nullopt;
+    if (requireCompletelyImported && !it->second.getInt())
+      return std::nullopt;
+    return it->second.getPointer();
+  }
+
+  /// Caches \p decl as the import of \p key, replacing any cached import.
+  ///
+  /// Pass \p isComplete false to cache \p decl before it is completely
+  /// imported, then call \c markImportedDeclComplete once it is.
+  void cacheImportedDecl(ImportedDeclsKey key, Decl *decl,
+                         bool isComplete = true) {
+    ImportedDecls[key] = {decl, isComplete};
+  }
+
+  /// Marks the import cached for \p key complete, if any.
+  void markImportedDeclComplete(ImportedDeclsKey key) {
+    auto it = ImportedDecls.find(key);
+    if (it != ImportedDecls.end())
+      it->second.setInt(true);
+  }
+
+  /// Caches \p decl as the complete import of \p key, unless another import
+  /// is already cached. Returns the cached import.
+  Decl *cacheImportedDeclIfAbsent(ImportedDeclsKey key, Decl *decl) {
+    auto it = ImportedDecls.try_emplace(key, decl, true).first;
+    return it->second.getPointer();
+  }
+
+  void eraseImportedDecl(ImportedDeclsKey key) { ImportedDecls.erase(key); }
+
+  size_t getNumImportedDecls() const { return ImportedDecls.size(); }
+
+  /// Calls \p fn on each non-null imported declaration and its key.
+  void forEachImportedDecl(
+      llvm::function_ref<void(ImportedDeclsKey, Decl *)> fn) const {
+    for (auto &entry : ImportedDecls)
+      if (auto *decl = entry.second.getPointer())
+        fn(entry.first, decl);
+  }
+
+  /// Maps a canonical declaration and a type that only appears \em elsewhere
+  /// in its redeclaration chain to the declaration that should be used as part
+  /// of its \c ImportedDecls cache key. See \c getImportedDeclsKey()
+  /// for details.
+  llvm::DenseMap<std::pair<const clang::Decl *, clang::QualType>,
+                 const clang::NamedDecl *> AltCanonDecls;
+
+  /// Per-module count of Clang decls actually deserialized (materialized) into
+  /// the shared ASTContext, keyed by the owning serialized module. Populated by
+  /// the deserialization listener's DeclRead callback only when
+  /// \c CollectMemoryStats is set; used to attribute in-RAM AST cost per module
+  /// (the deserialized AST bytes themselves live in one shared allocator and
+  /// cannot be split).
+  llvm::DenseMap<const clang::serialization::ModuleFile *, uint64_t>
+      MaterializedDeclsPerModule;
+
+  /// When set, the deserialization listener records per-module materialized decl
+  /// counts. Enabled by \c -stats-output-dir or \c -print-clang-stats; off by
+  /// default to avoid per-decl overhead in normal builds.
+  bool CollectMemoryStats = false;
 
   /// The set of "special" typedef-name declarations, which are
   /// mapped to specific Swift types.
@@ -605,6 +742,26 @@ public:
   // Mapping from imported types to their raw value types.
   llvm::DenseMap<const NominalTypeDecl *, Type> RawTypes;
 
+  /// Why a declaration was given an implicit '@unsafe' by the lifetime
+  /// inference in VisitFunctionDecl, for diagnostics.
+  ///
+  /// Recorded where the attribute is added rather than recomputed later: the
+  /// conditions depend on local state of the import (which annotations were
+  /// skipped, which parameters were annotated) that cannot be re-derived from
+  /// the Clang declaration alone. Recording keeps the reason and the verdict on
+  /// the same code path, as elsewhere.
+  llvm::DenseMap<const Decl *, Diagnostic> LifetimeUnsafetyReasons;
+
+  /// The functions, or function templates, already diagnosed for a redundant
+  /// SWIFT_RETURNS_INDEPENDENT_VALUE. A function is imported once per Swift
+  /// version, and every instantiation of a template shares its annotation.
+  llvm::DenseSet<const clang::FunctionDecl *>
+      DiagnosedRedundantReturnsIndependentValue;
+
+  /// The declarations, or templates, with SWIFT_NOESCAPE annotations that were
+  /// already diagnosed. Unannotated declarations are not recorded.
+  llvm::DenseSet<const clang::Decl *> CheckedNoEscapeAnnotations;
+
   // Caches used by ObjCInterfaceAndImplementationRequest.
   llvm::DenseMap<Decl *, Decl *> ImplementationsByInterface;
   llvm::DenseMap<Decl *, llvm::TinyPtrVector<Decl*>> InterfacesByImplementation;
@@ -614,19 +771,14 @@ public:
   }
 
   /// Writes the mangled name of \p clangDecl to \p os.
-  void getMangledName(clang::MangleContext *mangler,
-                      const clang::NamedDecl *clangDecl, raw_ostream &os);
+  static void getMangledName(clang::MangleContext *mangler,
+                             const clang::NamedDecl *clangDecl,
+                             raw_ostream &os);
 
-  /// Whether the C++ interoperability compatibility version is at least
-  /// 'major'.
-  ///
-  /// Use the
-  /// `isCxxInteropCompatVersionAtLeast(version::getUpcomingCxxInteropCompatVersion())`
-  /// check when making a source breaking C++ interop change.
-  bool isCxxInteropCompatVersionAtLeast(unsigned major,
-                                        unsigned minor = 0) const {
-    return SwiftContext.LangOpts.isCxxInteropCompatVersionAtLeast(major, minor);
-  }
+  /// Writes the Itanium mangled name (even on platforms that do not use Itanium
+  /// mangling, such as Windows) of \p clangDecl to \p os.
+  static void getItaniumMangledName(const clang::NamedDecl *clangDecl,
+                                    raw_ostream &os);
 
 private:
   /// The Importer may be configured to load modules of a different OS Version
@@ -634,22 +786,25 @@ private:
   /// corresponding to the instantiating Swift compilation's triple. These are
   /// to be used by all IRGen/CodeGen clients of `ClangImporter`.
   std::unique_ptr<clang::TargetInfo> CodeGenTargetInfo;
+  /// - Important: Do not access directly. This field exists only to make sure
+  ///   we own the target options stored in `CodeGenTargetInfo` because
+  ///   `clang::TargetOptions` no longer co-owns them:
+  ///   https://github.com/llvm/llvm-project/pull/106271.
+  std::unique_ptr<clang::TargetOptions> TargetOpts;
   std::unique_ptr<clang::CodeGenOptions> CodeGenOpts;
 
-public:
-  void setSwiftTargetInfo(clang::TargetInfo *SwiftTargetInfo) {
-    CodeGenTargetInfo.reset(SwiftTargetInfo);
-  }
-  clang::TargetInfo *getSwiftTargetInfo() const {
-    return CodeGenTargetInfo.get();
-  }
+  /// Sets the target & code generation options for use by IRGen/CodeGen
+  /// clients of `ClangImporter`. If `CI` is null, the data is drawn from the
+  /// importer's invocation. When `IRGenOpts` is non-null, also applies the
+  /// AST-affecting CodeGen configuration (optimization level, debug info, ...)
+  /// to the Clang invocation and, if distinct, the IRGen-facing copy.
+  void configureOptionsForCodeGen(clang::DiagnosticsEngine &Diags,
+                                  const IRGenOptions *IRGenOpts,
+                                  clang::CompilerInvocation *CI = nullptr);
 
-  void setSwiftCodeGenOptions(clang::CodeGenOptions *SwiftCodeGenOpts) {
-    CodeGenOpts.reset(SwiftCodeGenOpts);
-  }
-  clang::CodeGenOptions *getSwiftCodeGenOptions() const {
-    return CodeGenOpts.get();
-  }
+  clang::TargetInfo &getCodeGenTargetInfo() const { return *CodeGenTargetInfo; }
+
+  clang::CodeGenOptions &getCodeGenOptions() const;
 
 private:
   /// Generation number that is used for crude versioning.
@@ -672,48 +827,343 @@ public:
       llvm::DenseMap<llvm::StringRef, std::pair<FuncDecl *, FuncDecl *>>>
       GetterSetterMap;
 
-  /// Keep track of getter/setter pairs for functions imported from C++
-  /// subscript operators based on the type in which they are declared and
-  /// the type of their parameter.
-  ///
-  /// `.first` corresponds to a getter
-  /// `.second` corresponds to a setter
-  llvm::MapVector<std::pair<NominalTypeDecl *, Type>,
-                  std::pair<FuncDecl *, FuncDecl *>> cxxSubscripts;
-
-  llvm::MapVector<NominalTypeDecl *, std::pair<FuncDecl *, FuncDecl *>>
-      cxxDereferenceOperators;
-
   llvm::SmallPtrSet<const clang::Decl *, 1> synthesizedAndAlwaysVisibleDecls;
+
+  /// For virtual methods of foreign reference types, whenever a virtual thunk
+  /// is generated, keep track of the original C++ method.
+  llvm::DenseMap<const FuncDecl *, FuncDecl *> virtualThunkToOriginal;
+
+  /// For constructors of foreign reference types, whenever a static factory
+  /// is synthesized, keep track of the C++ constructor it calls.
+  llvm::DenseMap<const clang::CXXMethodDecl *, const clang::CXXConstructorDecl *>
+      foreignReferenceFactoryToOriginalConstructor;
+
+  /// Accessors, operator functions and function template specialization thunks
+  /// synthesized around an imported function, mapped back to it.
+  llvm::DenseMap<const ValueDecl *, ValueDecl *> forwardingSources;
+
+  /// The C++ methods built by
+  /// \c SwiftDeclSynthesizer::synthesizeCXXForwardingMethod() , keyed by its
+  /// arguments (with flags packed into one integer).
+  llvm::DenseMap<
+      std::tuple<const clang::CXXRecordDecl *, const clang::CXXRecordDecl *,
+                 const clang::CXXMethodDecl *, uint8_t>,
+      clang::CXXMethodDecl *>
+      synthesizedForwardingMethods;
+
+  /// The C++ method that \p method , if it was built by
+  /// \c SwiftDeclSynthesizer::synthesizeCXXForwardingMethod() , forwards to.
+  /// This scans \c synthesizedForwardingMethods , so keep it off hot paths.
+  const clang::CXXMethodDecl *
+  getForwardedCXXMethod(const clang::CXXMethodDecl *method) const {
+    for (const auto &[key, forwarding] : synthesizedForwardingMethods)
+      if (forwarding == method)
+        return std::get<2>(key);
+    return nullptr;
+  }
 
 private:
   // Keep track of the decls that were already cloned for this specific class.
   llvm::DenseMap<std::pair<ValueDecl *, DeclContext *>, ValueDecl *>
       clonedBaseMembers;
 
-  // Store all methods that result from cloning a base member
-  llvm::DenseSet<ValueDecl *> clonedMembers;
+  // Map all cloned methods back to the original member
+  llvm::DenseMap<ValueDecl *, ValueDecl *> clonedMembers;
+  llvm::DenseSet<const ValueDecl *> membersSynthesizedPerType;
 
 public:
+  /// Attempt to lookup and import the synthesized .pointee computed property.
+  /// It also synthesizes __operatorStar(), which is used as the getter and
+  /// setter for .pointee.
+  //
+  /// Requires that \a Record is a (Swift) StructDecl and is imported from
+  /// a CXXRecordDecl.
+  //
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// .pointee and __operatorStar() methods that it returns are members of \a
+  /// Record.
+  std::tuple<VarDecl *, FuncDecl *, FuncDecl *>
+  lookupAndImportPointeeAndOperatorStar(NominalTypeDecl *Record);
+
+  /// Attempt to lookup and import the synthesized .pointee computed property.
+  ///
+  /// Requires that \a Record is a (Swift) StructDecl or ClassDecl that is
+  /// imported from a CXXRecordDecl.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// .pointee that it returns are members of \a Record.
+  VarDecl *lookupAndImportPointee(NominalTypeDecl *Record);
+
+  /// Attempt to lookup and import the synthesized .successor() method.
+  ///
+  /// Requires that \a Record is a (Swift) StructDecl and is imported from
+  /// a CXXRecordDecl.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// .successor() that it returns is a member of \a Record.
+  FuncDecl *lookupAndImportSuccessor(NominalTypeDecl *Record);
+
+  /// Attempt to lookup and import the synthesized .subscript members.
+  ///
+  /// Requires that \a Record is imported from a CXXRecordDecl.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// .subscript that it returns is a member of \a Record.
+  ///
+  /// If \a noSynthesize is set to true, then no .subscript members will be
+  /// synthesized, and an empty result will be cached. This parameter exists
+  /// specifically to support the prevention of .subscript synthesis for types
+  /// that conform to CxxDictionary, so that the Cxx overlay can provide its
+  /// own implementation of .subscript that returns a nil value instead of
+  /// default-initializing a new entry when given a non-existent key.
+  llvm::ArrayRef<SubscriptDecl *>
+  lookupAndImportSubscripts(NominalTypeDecl *Struct, bool noSynthesize = false);
+
+  /// Attempt to lookup and import the synthesized __convertToBool() method.
+  ///
+  /// Requires that \a Record is a (Swift) StructDecl and is imported from
+  /// a CXXRecordDecl.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// __convertToBool() that it returns is a member of \a Record.
+  FuncDecl *lookupAndImportOperatorBool(NominalTypeDecl *Struct);
+
+  /// Attempt to synthesize and import the static factories of a C++ foreign
+  /// reference type as Swift initializers, one for each constructor.
+  ///
+  /// Returns nothing unless \a Record is imported from a CXXRecordDecl, or if
+  /// it already provides its own SWIFT_NAME(init(...)) factories.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// factories that it returns are members of \a Record.
+  llvm::ArrayRef<ValueDecl *>
+  lookupAndImportSynthesizedFactories(ClassDecl *Record);
+
+  /// Define \a ctor if it is a defaulted or inheriting constructor that Clang
+  /// has declared but not defined, so that it can be called from Swift.
+  ///
+  /// Clang only defines these by itself when they are ODR-used from C++.
+  void defineConstructorIfNeeded(const clang::CXXConstructorDecl *ctor);
+
+  /// Declare the constructors of \a record that Clang only declares when they
+  /// are needed, so that they are among \a record's members.
+  void declareImplicitConstructors(const clang::CXXRecordDecl *record);
+
+  /// Info about a Clang record decl possibly annotated with REFCOUNTED_PTR.
+  ///
+  /// Records three pieces of information: the name of the toRawPtr operation,
+  /// the toRawPtr method decl, and the toSmartPtr constructor decl; as well as
+  /// any errors associated with those decls.
+  class RefCountedPtrInfo {
+  public:
+    /// The kinds of errors associated with toRawPtr and toSmartPtr
+    enum class Error : uint8_t {
+      NoError = 0,
+      Missing,
+      LookupFailure,
+      LookupAmbiguity,
+      NotAFunction,
+      WrongSignature,
+    };
+
+  private:
+    StringRef toRawPtrName;
+    llvm::PointerIntPair<ValueDecl *, 3, Error> toRawPtrAndError;
+    llvm::PointerIntPair<ConstructorDecl *, 3, Error> toSmartPtrAndError;
+
+  public:
+    /// A record that is not annotated with SWIFT_REFCOUNTED_PTR
+    static RefCountedPtrInfo notAnnotated() {
+      return {"", nullptr, Error::NoError, nullptr, Error::Missing};
+    }
+
+    /// An annotation that does not name a ToRawPointer function
+    static RefCountedPtrInfo missingRawPtr() {
+      return {"", nullptr, Error::Missing, nullptr, Error::NoError};
+    }
+
+    /// \p toRawPtr is what looking up the ToRawPointer function \p
+    /// toRawPtrName found, if anything. If it is not a function, the
+    /// ToRawPointer error is NotAFunction rather than \p toRawPtrError.
+    RefCountedPtrInfo(StringRef toRawPtrName, ValueDecl *toRawPtr,
+                      Error toRawPtrError, ConstructorDecl *toSmartPtr,
+                      Error toSmartPtrError)
+        : toRawPtrName(toRawPtrName), toRawPtrAndError(toRawPtr, toRawPtrError),
+          toSmartPtrAndError(toSmartPtr, toSmartPtrError) {
+      if (toRawPtr && !isa<FuncDecl>(toRawPtr))
+        toRawPtrAndError.setInt(Error::NotAFunction);
+    }
+
+    bool isAnnotated() const {
+      return toSmartPtrAndError.getInt() != Error::Missing;
+    }
+
+    /// Whether the record is not a valid SWIFT_REFCOUNTED_PTR, including when
+    /// it is not annotated at all.
+    bool hasError() const {
+      return toRawPtrAndError.getInt() != Error::NoError ||
+             toSmartPtrAndError.getInt() != Error::NoError;
+    }
+
+    StringRef getToRawPtrName() const { return toRawPtrName; }
+
+    /// The ToRawPointer function, or null if hasError().
+    FuncDecl *getToRawPtr() const {
+      return hasError() ? nullptr
+                        : cast<FuncDecl>(toRawPtrAndError.getPointer());
+    }
+
+    /// The constructor that converts a foreign reference to the smart pointer,
+    /// used by SILGen for implicit bridging, or null if hasError().
+    ConstructorDecl *getToSmartPtr() const {
+      return hasError() ? nullptr : toSmartPtrAndError.getPointer();
+    }
+
+    /// Emits a note on \p decl for each error in its annotation. Returns true
+    /// if it emitted any.
+    bool diagnose(Implementation &Impl, const clang::TagDecl *decl) const;
+  };
+
+  /// Validate the SWIFT_REFCOUNTED_PTR annotation of \a Record, if any.
+  RefCountedPtrInfo validateRefCountedPtr(NominalTypeDecl *Record);
+
+  /// Attempt to lookup and import the synthesized .asReference property of a
+  /// valid SWIFT_REFCOUNTED_PTR smart pointer, or of a C++ struct that
+  /// publicly inherits from one without being annotated itself.
+  VarDecl *lookupAndImportAsReference(NominalTypeDecl *Record);
+
+private:
+  /// Stores <.pointee, func __operatorStar(), mutating func __operatorStar()>
+  llvm::DenseMap<NominalTypeDecl *,
+                 std::tuple<VarDecl *, FuncDecl *, FuncDecl *>>
+      importedPointeeCache;
+  llvm::DenseMap<NominalTypeDecl *, FuncDecl *> importedSuccessorCache;
+  llvm::DenseMap<NominalTypeDecl *, llvm::SmallVector<SubscriptDecl *, 1>>
+      importedSubscriptsCache;
+  llvm::DenseMap<NominalTypeDecl *, FuncDecl *> importedOperatorBoolCache;
+  llvm::DenseMap<ClassDecl *, TinyPtrVector<ValueDecl *>> frtFactoryCache;
+  llvm::DenseMap<NominalTypeDecl *, RefCountedPtrInfo> refCountedPtrInfoCache;
+  llvm::DenseMap<NominalTypeDecl *, VarDecl *> importedAsReferenceCache;
+
+public:
+  /// Cache of synthesized derived-to-base pointer upcast functions,
+  /// keyed by the (derived, base) C++ record pair.
+  llvm::DenseMap<
+      std::pair<const clang::CXXRecordDecl *, const clang::CXXRecordDecl *>,
+      FuncDecl *>
+      synthesizedBaseCastFunctions;
+
   llvm::DenseMap<const clang::ParmVarDecl*, FuncDecl*> defaultArgGenerators;
 
   bool isDefaultArgSafeToImport(const clang::ParmVarDecl *param);
 
+  static bool needsClosureConstructor(const clang::CXXRecordDecl *recordDecl);
+
+  static bool isSwiftFunctionWrapper(const clang::RecordDecl *decl);
+
   ValueDecl *importBaseMemberDecl(ValueDecl *decl, DeclContext *newContext,
-                                  ClangInheritanceInfo inheritance);
+                                  ClangInheritanceInfo inherit);
 
-  bool isClonedMemberDecl(ValueDecl *decl);
+  /// Like three-arg \c importBaseMemberDecl() , but clones only the indicated
+  /// \p projection .
+  /// If \p memberAccess is given, it is used in place of the access \p decl
+  /// was declared with.
+  ValueDecl *
+  importBaseMemberDecl(ValueDecl *decl, DeclContext *newContext,
+                       ClangInheritanceInfo inherit,
+                       CArrayProjection projection,
+                       std::optional<AccessLevel> memberAccess = std::nullopt);
 
-  static size_t getImportedBaseMemberDeclArity(const ValueDecl *valueDecl);
+  /// Returns the operator that was synthesized from \p decl , a function
+  /// imported from a C++ operator (so its name starts with `__operator`), or
+  /// \c nullptr if there is none.
+  FuncDecl *getCXXSynthesizedOperatorFunc(const ValueDecl *decl);
+
+  ValueDecl *getOriginalForClonedMember(const ValueDecl *decl);
+  FuncDecl *getOriginalForVirtualThunk(const FuncDecl *decl);
+
+  void recordForwardingSource(const ValueDecl *decl, ValueDecl *source) {
+    forwardingSources[decl] = source;
+  }
+  /// The declaration \p decl was synthesized around, whether it is a clone of
+  /// a base class member, an accessor or operator built on an imported
+  /// function, or a thunk around a function template specialization.
+  ValueDecl *getForwardingSource(const ValueDecl *decl) {
+    if (auto *source = forwardingSources.lookup(decl))
+      return source;
+    return getOriginalForClonedMember(decl);
+  }
+
+  bool isMemberSynthesizedPerType(const ValueDecl *decl);
+  void markMemberSynthesizedPerType(const ValueDecl *decl);
 
   // Cache for already-specialized function templates and any thunks they may
-  // have.
-  llvm::DenseMap<clang::FunctionDecl *, ValueDecl *>
+  // have, per Swift declaration of the template: e.g. a member template and its
+  // '__<name>Unsafe' migration stub share a C++ specialization, but resolve to
+  // different Swift declarations.
+  llvm::DenseMap<std::pair<clang::FunctionDecl *, const ValueDecl *>,
+                 ValueDecl *>
       specializedFunctionTemplates;
 
   /// Keeps track of the Clang functions that have been turned into
   /// properties.
-  llvm::DenseMap<const clang::FunctionDecl *, VarDecl *> FunctionsAsProperties;
+  llvm::DenseMap<std::pair<const clang::FunctionDecl *, CArrayProjection>,
+                 VarDecl *>
+      FunctionsAsProperties;
+
+  /// Maps a foreign reference type's Clang record to the (retain, release)
+  /// Clang functions that implement its custom reference counting.
+  ///
+  /// The entry is populated by \c importer::checkRetainReleaseFunctions when an
+  /// FRT is imported, and consumed during IRGen. Three states are possible:
+  ///   - no entry: the record is not a (valid) foreign reference type;
+  ///   - {nullptr, nullptr}: an immortal FRT, which has no custom retain/release
+  ///     operations;
+  ///   - {retain, release}: a shared FRT, where both functions are the concrete
+  ///     Clang callees that IRGen should emit calls to.
+  llvm::DenseMap<const clang::RecordDecl *,
+                 std::pair<const clang::FunctionDecl *,
+                           const clang::FunctionDecl *>>
+      FRTRetainReleaseFunctions;
+
+  /// Records the (retain, release) Clang operations for the foreign reference
+  /// type \p classDecl. Passing null functions marks the type as immortal.
+  void setForeignReferenceTypeOperations(const clang::RecordDecl *decl,
+                                         const clang::FunctionDecl *retain,
+                                         const clang::FunctionDecl *release) {
+    FRTRetainReleaseFunctions[decl] = {retain, release};
+  }
+
+  /// Returns the (retain, release) Clang operations for the foreign reference
+  /// type \p decl, or {nullptr, nullptr} if it has no custom reference counting
+  /// (i.e. it is immortal or not a valid foreign reference type).
+  std::pair<const clang::FunctionDecl *, const clang::FunctionDecl *>
+  getForeignReferenceTypeOperations(const clang::RecordDecl *decl) {
+    auto it = FRTRetainReleaseFunctions.find(decl);
+    if (it == FRTRetainReleaseFunctions.end())
+      return {nullptr, nullptr};
+    return it->second;
+  }
+
+  /// Maps each type that exposes an unusable foreign type to that unusable
+  /// type and why.
+  ///
+  /// An unusable type maps to itself; other entries are added lazily.
+  /// FIXME: If a type exposes several unusable types, this only records one.
+  ///
+  /// Types known not to expose an unusable type are not in this map; they are
+  /// marked with \c NominalTypeDecl::setNoExposedUnusableForeignTypes instead.
+  llvm::DenseMap<const NominalTypeDecl *, UnusableForeignType>
+      UnusableForeignTypes;
+
+  /// Returns the unusable foreign type exposed by values of \p type, if any.
+  UnusableForeignType exposesUnusableForeignType(Type type);
+
+  /// Calling AbstractFunctionDecl::getLifetimeDependencies before we added
+  /// the conformances we want to all the imported types is problematic because
+  /// it will populate the conformance too early. To avoid the need for that we
+  /// store functions with interesting lifetimes.
+  llvm::DenseSet<const AbstractFunctionDecl *> returnsSelfDependentValue;
 
   importer::EnumInfo getEnumInfo(const clang::EnumDecl *decl) {
     return getNameImporter().getEnumInfo(decl);
@@ -721,6 +1171,15 @@ public:
   importer::EnumKind getEnumKind(const clang::EnumDecl *decl) {
     return getNameImporter().getEnumKind(decl);
   }
+
+private:
+  llvm::DenseMap<const clang::CXXRecordDecl *,
+                 llvm::SmallDenseSet<const clang::CXXMethodDecl *>>
+      ambiguousVirtualOverrides;
+
+public:
+  bool isAmbiguouslyOverridden(const clang::CXXRecordDecl *Record,
+                               const clang::CXXMethodDecl *Method);
 
 private:
   /// A mapping from imported declarations to their "alternate" declarations,
@@ -766,6 +1225,15 @@ public:
       if (alt == altDecl)
         return;
     vec.push_back(altDecl);
+  }
+
+  /// The maximum access level a declaration can have while still being
+  /// usable from the given C array projection, given whether it needs a
+  /// counterpart in the other projection to be fully available.
+  AccessLevel getMaxAccessLevel(CArrayProjection projection, bool needsBoth) {
+    if (needsBoth && VisibleCArrayProjection != projection)
+      return AccessLevel::Internal;
+    return AccessLevel::Open;
   }
 
 private:
@@ -818,6 +1286,11 @@ private:
 public:
   importer::PlatformAvailability platformAvailability;
 
+  /// The synthesized predicate functions for imported `VarDecl`s that represent
+  /// availability domains.
+  llvm::DenseMap<const clang::VarDecl *, FuncDecl *>
+      availabilityDomainPredicates;
+
 private:
   /// For importing names. This is initialized by the ClangImporter::create()
   /// after having set up a suitable Clang instance.
@@ -844,8 +1317,11 @@ public:
   /// Tracks included headers from the bridging header.
   llvm::DenseSet<clang::FileEntryRef> BridgeHeaderFiles;
 
+  /// The CASID for PCH file if applicable. Otherwise, it should be std::nullopt.
+  std::optional<std::string> CASIDForPCH = std::nullopt;
+
   void addBridgeHeaderTopLevelDecls(clang::Decl *D);
-  bool shouldIgnoreBridgeHeaderTopLevelDecl(clang::Decl *D);
+  static bool shouldIgnoreBridgeHeaderTopLevelDecl(clang::Decl *D);
 
 private:
   /// When set, ClangImporter is disabled, and all requests go to the
@@ -858,11 +1334,6 @@ private:
   /// The DWARF importer delegate, if installed.
   DWARFImporterDelegate *DWARFImporter = nullptr;
 
-public:
-  /// Only used for testing.
-  void setDWARFImporterDelegate(DWARFImporterDelegate &delegate);
-
-private:
   /// The list of Clang modules found in the debug info.
   llvm::DenseMap<Identifier, LoadedFile *> DWARFModuleUnits;
 
@@ -883,7 +1354,7 @@ public:
   ModuleDecl *loadModule(SourceLoc importLoc,
                          ImportPath::Module path);
 
-  void recordImplicitUnwrapForDecl(ValueDecl *decl, bool isIUO) {
+  static void recordImplicitUnwrapForDecl(ValueDecl *decl, bool isIUO) {
     if (!isIUO)
       return;
 
@@ -935,13 +1406,6 @@ public:
   /// Clang decl.
   ClangModuleUnit *getClangModuleForDecl(const clang::Decl *D,
                                          bool allowForwardDeclaration = false);
-
-  /// Returns the module \p MI comes from, or \c None if \p MI does not have
-  /// a valid associated module.
-  ///
-  /// The returned module may be null (but not \c None) if \p MI comes from
-  /// an imported header.
-  const clang::Module *getClangOwningModule(ClangNode Node) const;
 
   /// Whether NSUInteger can be imported as Int in certain contexts. If false,
   /// should always be imported as UInt.
@@ -1032,7 +1496,7 @@ public:
   /// the Swift name. If the Clang name does not start with this prefix,
   /// nothing is removed.
   Identifier importIdentifier(const clang::IdentifierInfo *identifier,
-                              StringRef removePrefix = "");
+                              StringRef removePrefix = "") const;
 
   /// Import an Objective-C selector.
   ObjCSelector importSelector(clang::Selector selector);
@@ -1058,7 +1522,8 @@ public:
   ///
   /// \returns The imported declaration, or null if the macro could not be
   /// translated into Swift.
-  ValueDecl *importMacro(Identifier name, ClangNode macroNode);
+  ValueDecl *importMacro(Identifier name, ClangNode macroNode,
+                         const clang::IdentifierInfo *II = nullptr);
 
   /// Map a Clang identifier name to its imported Swift equivalent.
   StringRef getSwiftNameFromClangName(StringRef name);
@@ -1072,15 +1537,6 @@ public:
   /// retrieving a chached source file as needed.
   void importNontrivialAttribute(Decl *MappedDecl, StringRef attributeText);
 
-  /// Utility function to import Clang attributes from a source Swift decl to
-  /// synthesized Swift decl.
-  ///
-  /// \param SourceDecl The Swift decl to copy the atteribute from.
-  /// \param SynthesizedDecl The synthesized Swift decl to attach attributes to.
-  void
-  importAttributesFromClangDeclToSynthesizedSwiftDecl(Decl *SourceDecl,
-                                                      Decl *SynthesizedDecl);
-
   /// Import attributes from the given Clang declaration to its Swift
   /// equivalent.
   ///
@@ -1091,8 +1547,36 @@ public:
   void importAttributes(const clang::NamedDecl *ClangDecl, Decl *MappedDecl,
                         const clang::ObjCContainerDecl *NewContext = nullptr);
 
+  /// The availability that \p decl needs at a minimum, without considering any
+  /// availability attributes on its clang node. In many cases it returns
+  ///  \c isAlwaysAvailable() .
+  AvailabilityRange getAvailabilityFloor(Decl *decl);
+
+  /// Add an \c @available attribute with the version returned by
+  /// \c getAvailabilityFloor(). Use this only for declarations that \em don't
+  /// pass through \c importAttributes() .
+  void applyAvailabilityFloor(Decl *decl);
+
   Type applyImportTypeAttrs(ImportTypeAttrs attrs, Type type,
                  llvm::function_ref<void(Diagnostic &&)> addImportDiagnosticFn);
+
+  /// Determines whether the given Clang declaration has conflicting
+  /// Swift attributes and emits diagnostics for any violations found.
+  ///
+  /// \param decl The Clang record or function declaration to validate.
+  void validateSwiftAttributes(const clang::NamedDecl *decl);
+
+  /// Diagnose \c SWIFT_NOESCAPE annotations on \p decl and its parameters that
+  /// are ignored, including the redundant ones on C++ references and on
+  /// member functions, or that contradict other lifetime annotations.
+  void diagnoseNoEscapeAnnotations(const clang::NamedDecl *decl);
+
+  /// Determines the key that should be used to store or look up \p ClangDecl
+  /// in \c ImportedDecls . This will usually canonicalize the decl, although
+  /// there are rare exceptions.
+  ImportedDeclsKey getImportedDeclsKey(const clang::NamedDecl *ClangDecl,
+                                       Version version,
+                                       bool UseCanonicalDecl = true);
 
   /// If we already imported a given decl, return the corresponding Swift decl.
   /// Otherwise, return nullptr.
@@ -1100,6 +1584,94 @@ public:
                                          Version version,
                                          bool UseCanonicalDecl = true);
 
+  /// If \p decl needs multiple C array projections, imports it for all of them,
+  /// registers them as counterparts, and returns the projection indicated by
+  /// \p version . Otherwise, imports \p decl only for the modern projection and
+  /// doesn't register it.
+  ///
+  /// \param importVersion Imports \p decl for the version it's given. It's
+  ///        passed a variant of \p version for each projection that should
+  ///        be imported, and should return \c nullptr if the requested
+  ///        projection of \p decl is unimportable, or if a \c HiddenStorage
+  ///        projection was requested for a declaration that doesn't have
+  ///        storage.
+  ///
+  /// \param addAlternate Whether to record the legacy projection as an
+  ///        alternate of the modern one.
+  ///
+  /// \returns The result of importing \p version, or null if that failed.
+  template <typename BodyFn>
+  auto forEachCArrayProjection(const clang::NamedDecl *decl, Version version,
+                               BodyFn &&importVersion,
+                               bool addAlternate = true) {
+    using DeclTy =
+        std::remove_pointer_t<std::invoke_result_t<BodyFn &, Version>>;
+    return cast_or_null<DeclTy>(forEachCArrayProjectionImpl(
+        decl, version, [&](Version v) -> Decl * { return importVersion(v); },
+        addAlternate));
+  }
+
+  /// If \p needsBoth is true, imports a declaration for both the modern and
+  /// legacy C array projections, registering them as counterparts of one
+  /// another. Otherwise, imports only a modern projection and does not
+  /// register it as a C array projection.
+  ///
+  /// \param importProjection Imports the declaration for the projection it's
+  ///        given. It's passed each projection that should be imported, and
+  ///        should return \c nullptr if the requested projection is
+  ///        unimportable, or if a \c HiddenStorage projection was requested for
+  ///        a declaration that doesn't have storage.
+  ///
+  /// \param addAlternate Whether to record the legacy projection as an
+  ///        alternate of the modern one.
+  ///
+  /// \returns The result of importing \c Modern, or null if that failed.
+  template <typename BodyFn>
+  auto forEachCArrayProjection(bool needsBoth, BodyFn &&importProjection,
+                               bool addAlternate = true) {
+    return forEachCArrayProjection(
+        needsBoth ? CArrayProjection::Legacy : CArrayProjection::Modern,
+        std::move(importProjection), addAlternate);
+  }
+
+  /// Imports a declaration for both the modern C array projection and
+  /// \p neededCounterpartProjection , registering them as counterparts of one
+  /// another. (If \p neededCounterpartProjection is \c Modern, only one
+  /// projection is imported and it is not registered.)
+  ///
+  /// \param importProjection Imports the declaration for the projection it's
+  ///        given. It's passed each projection that should be imported, and
+  ///        should return \c nullptr if the requested projection is
+  ///        unimportable, or if a \c HiddenStorage projection was requested for
+  ///        a declaration that doesn't have storage.
+  ///
+  /// \param addAlternate Whether to record the counterpart projection as an
+  ///        alternate of the modern one.
+  ///
+  /// \returns The result of importing \c Modern, or null if that failed.
+  template <typename BodyFn>
+  auto forEachCArrayProjection(CArrayProjection neededCounterpartProjection,
+                               BodyFn &&importProjection,
+                               bool addAlternate = true) {
+    using DeclTy =
+        std::remove_pointer_t<std::invoke_result_t<BodyFn &, CArrayProjection>>;
+    return cast_or_null<DeclTy>(forEachCArrayProjectionImpl(
+        neededCounterpartProjection,
+        [&](CArrayProjection p) -> Decl * { return importProjection(p); },
+        addAlternate));
+  }
+
+private:
+  Decl *forEachCArrayProjectionImpl(
+    const clang::NamedDecl *decl, Version version,
+    llvm::function_ref<Decl *(Version)> importVersion, bool addAlternate);
+
+  Decl *forEachCArrayProjectionImpl(
+      CArrayProjection neededProjection,
+      llvm::function_ref<Decl *(CArrayProjection)> importProjection,
+      bool addAlternate);
+
+public:
   Decl *importDeclImpl(const clang::NamedDecl *ClangDecl, Version version,
                        bool &TypedefIsSuperfluous, bool &HadForwardDeclaration);
 
@@ -1119,6 +1691,13 @@ public:
     return importDeclAndCacheImpl(ClangDecl, version,
                                   /*SuperfluousTypedefsAreTransparent=*/true,
                                   /*UseCanonicalDecl*/ UseCanonicalDecl);
+  }
+
+  Decl *lookupImportedDecl(const clang::NamedDecl *decl) {
+    auto Known = importDeclCached(decl, CurrentVersion, true);
+    if (Known.has_value())
+      return Known.value();
+    return nullptr;
   }
 
   /// Import the given Clang declaration into Swift.  Use this function
@@ -1188,6 +1767,9 @@ private:
                                  Version version,
                                  bool UseCanonicalDecl = true);
 
+  /// Recursion depth of importDecl[Real] calls.
+  int64_t importDeclRecursionDepth = 0;
+
 public:
   /// Import the declaration context of a given Clang declaration into
   /// Swift.
@@ -1197,7 +1779,8 @@ public:
   /// \returns The imported declaration context, or null if it could not
   /// be converted.
   DeclContext *importDeclContextOf(const clang::Decl *D,
-                                   EffectiveClangContext context);
+                                   EffectiveClangContext context,
+                                   bool allowForwardDeclaration = false);
 
   /// Determine whether the given declaration is considered
   /// 'unavailable' in Swift.
@@ -1209,6 +1792,21 @@ public:
   /// Add "Unavailable" annotation to the swift declaration.
   void markUnavailable(ValueDecl *decl, StringRef unavailabilityMsg);
 
+  /// Add an implicit \c @unsafe attribute to \p decl.
+  /// An existing \c @unsafe attribute is upgraded to \c @unsafe(always) when
+  /// needed.
+  void markUnsafe(ValueDecl *decl, bool always);
+
+  /// Whether \p method looks like a projection out of 'self' that Swift cannot
+  /// check, and is therefore unsafe. This is the '__<name>Unsafe' rename
+  /// heuristic, except that a method returning a non-escapable value is left
+  /// to the lifetime analysis: Swift checks the dependencies of its result.
+  ///
+  /// Returns the heuristic's reason, so a diagnostic can explain it, or nothing
+  /// when the method is not an unchecked projection.
+  std::optional<importer::CxxUnsafetyReason>
+  isUncheckedCxxProjection(const clang::CXXMethodDecl *method);
+
   /// Create a decl with error type and an "unavailable" attribute on it
   /// with the specified message.
   ValueDecl *createUnavailableDecl(Identifier name, DeclContext *dc, Type type,
@@ -1216,16 +1814,17 @@ public:
                                    ClangNode ClangN, AccessLevel access);
 
   /// Add a synthesized typealias to the given nominal type.
-  void addSynthesizedTypealias(NominalTypeDecl *nominal, Identifier name,
-                               Type underlyingType);
+  static void addSynthesizedTypealias(NominalTypeDecl *nominal, Identifier name,
+                                      Type underlyingType);
 
   void addSynthesizedProtocolAttrs(
       NominalTypeDecl *nominal,
       ArrayRef<KnownProtocolKind> synthesizedProtocolAttrs,
-      bool isUnchecked = false);
+      bool isUnchecked = false,
+      bool isSuppressed = false);
 
-  void makeComputed(AbstractStorageDecl *storage, AccessorDecl *getter,
-                    AccessorDecl *setter);
+  static void makeComputed(AbstractStorageDecl *storage, AccessorDecl *getter,
+                           AccessorDecl *setter);
 
   /// Retrieve the standard library module.
   ModuleDecl *getStdlibModule();
@@ -1236,6 +1835,8 @@ public:
   ///
   /// \returns The named module, or null if the module has not been imported.
   ModuleDecl *getNamedModule(StringRef name);
+
+  ImportPath::Builder getSwiftModulePath(const clang::Module *M) const;
 
   /// Returns the "Foundation" module, if it can be loaded.
   ///
@@ -1289,8 +1890,8 @@ public:
 
   /// Determines whether the type declared by the given declaration
   /// is over-aligned.
-  bool isOverAligned(const clang::TypeDecl *typeDecl);
-  bool isOverAligned(clang::QualType type);
+  bool isOverAligned(const clang::TypeDecl *typeDecl) const;
+  bool isOverAligned(clang::QualType type) const;
 
   /// Determines whether the given Clang type is serializable in a
   /// Swift AST.  This should only be called after successfully importing
@@ -1302,7 +1903,8 @@ public:
   /// Note that this will only check the requested sugaring of the given
   /// type (depending on \c checkCanonical); the canonical type may be
   /// serializable even if the non-canonical type is not, or vice-versa.
-  bool isSerializable(clang::QualType type, bool checkCanonical);
+  ClangModuleLoader::SerializableInfo isSerializable(clang::QualType type,
+                                                     bool checkCanonical);
 
   /// Try to find a stable Swift serialization path for the given Clang
   /// declaration.
@@ -1435,6 +2037,16 @@ public:
   ImportedType importFunctionReturnType(DeclContext *dc,
                                         const clang::FunctionDecl *clangDecl,
                                         bool allowNSUIntegerAsInt);
+
+  /// Computes the imported Swift type of the Clang `VarDecl` \p clangDecl,
+  /// without a corresponding Swift `VarDecl`.
+  ///
+  /// \param clangDecl The Clang `VarDecl` to import the type of.
+  /// \param inSystemModule Whether \p clangDecl is from a system module.
+  ///
+  /// \returns The imported Swift type, or a null `ImportedType` on failure.
+  ImportedType importClangVarType(const clang::VarDecl *clangDecl,
+                                  bool inSystemModule);
 
   /// Import the parameter list for a function
   ///
@@ -1589,7 +2201,7 @@ public:
 
   /// Return whether a global of the given type should be imported as a
   /// 'let' declaration as opposed to 'var'.
-  bool shouldImportGlobalAsLet(clang::QualType type);
+  static bool shouldImportGlobalAsLet(clang::QualType type);
 
   /// Record the set of imported protocols for the given declaration,
   /// to be used by member loading.
@@ -1629,28 +2241,25 @@ public:
     return found->second;
   }
 
-  virtual void
-  loadAllMembers(Decl *D, uint64_t unused) override;
+  virtual void loadStorageMembers(Decl *D, uint64_t unused) override;
+  virtual void loadNonStorageMembers(Decl *D, uint64_t unused) override;
 
   virtual TinyPtrVector<ValueDecl *>
   loadNamedMembers(const IterableDeclContext *IDC, DeclBaseName N,
                    uint64_t contextData) override;
 
+  void insertMembersAndAlternates(const clang::NamedDecl *nd,
+                                  SmallVectorImpl<Decl *> &members,
+                                  DeclContext *expectedDC = nullptr);
+
 private:
   void
   loadAllMembersOfObjcContainer(Decl *D,
                                 const clang::ObjCContainerDecl *objcContainer);
-  void loadAllMembersOfRecordDecl(NominalTypeDecl *swiftDecl,
-                                  const clang::RecordDecl *clangRecord,
-                                  ClangInheritanceInfo inheritance);
-
   void collectMembersToAdd(const clang::ObjCContainerDecl *objcContainer,
                            Decl *D, DeclContext *DC,
                            SmallVectorImpl<Decl *> &members);
-  void insertMembersAndAlternates(const clang::NamedDecl *nd,
-                                  SmallVectorImpl<Decl *> &members,
-                                  DeclContext *expectedDC = nullptr);
-  void loadAllMembersIntoExtension(Decl *D, uint64_t extra);
+  void loadAllMembersIntoExtension(ExtensionDecl *ext, uint64_t extra);
 
   /// Imports \p decl under \p nameVersion with the name \p newName, and adds
   /// it and its alternates to \p ext.
@@ -1694,6 +2303,11 @@ public:
     llvm_unreachable("unimplemented for ClangImporter");
   }
 
+  VarDecl *loadTailAllocatedCountsDecl(const TailAllocatedAttr *attr,
+                                       uint64_t contextData) override {
+    llvm_unreachable("unimplemented for ClangImporter");
+  }
+
   ValueDecl *loadTargetFunctionDecl(const AbstractSpecializeAttr *attr,
                                     uint64_t contextData) override {
     llvm_unreachable("unimplemented for ClangImporter");
@@ -1714,6 +2328,11 @@ public:
   void loadPrimaryAssociatedTypes(
       const ProtocolDecl *decl, uint64_t contextData,
       SmallVectorImpl<AssociatedTypeDecl *> &assocTypes) override {
+    llvm_unreachable("unimplemented for ClangImporter");
+  }
+
+  void finishOpaqueTypeDecl(OpaqueTypeDecl *decl,
+                            uint64_t contextData) override {
     llvm_unreachable("unimplemented for ClangImporter");
   }
 
@@ -1763,7 +2382,39 @@ public:
   }
 
   void importSwiftAttrAttributes(Decl *decl);
+
+  /// Add the explicit protocol conformance specified by the given swift_attr
+  /// attribute to the given nominal type.
+  void addExplicitProtocolConformance(
+      NominalTypeDecl *decl,
+      clang::SwiftAttrAttr *conformsToAttr,
+      llvm::SmallSet<ProtocolDecl *, 4> &alreadyAdded);
+
+  /// Add explicit protocol conformances from the bases of the given C++ class
+  /// declaration's swift_attr attributes to the given nominal type.
+  void addExplicitProtocolConformancesFromBases(
+      NominalTypeDecl *nominal,
+      const clang::CXXRecordDecl *cxxRecordDecl,
+      bool isBase);
+
+  /// Add implicit typealiases required when turning the given nominal type
+  /// into an option set.
+  void addOptionSetTypealiases(NominalTypeDecl *nominal) const;
+
   void swiftify(AbstractFunctionDecl *MappedDecl);
+
+  /// Tracks whether we have already warned the user that the loaded
+  /// _SwiftifyImport macro plugin lacks the `nullableAsEmptySpan`
+  /// parameter required by the `SafeInteropWrappersNullAsEmptySpan` feature.
+  /// Used to avoid emitting the same warning once per imported function.
+  bool DiagnosedMissingNullableAsEmptySpanParam = false;
+
+  void attachSafeFFImplPeerMacro(AbstractFunctionDecl *safeSwiftDecl,
+                                 DeclName introducedPeerName);
+
+  /// Create the internal _AddSafeFFImplPeer macro declaration for a single
+  /// attachment, whose peer introduces a peer with \p introducedName.
+  MacroDecl *createSafeFFImplMacroDecl(DeclName introducedName);
 
   /// Find the lookup table that corresponds to the given Clang module.
   ///
@@ -1773,6 +2424,14 @@ public:
 
   /// Find the lookup table that should contain the given Clang declaration.
   SwiftLookupTable *findLookupTable(const clang::Decl *decl);
+
+  /// Register a Clang declaration synthesized by the importer so that it is
+  /// discoverable by Swift name lookup and resolvable when a cross-reference
+  /// to it is deserialized. Marks it always-visible and adds it to the lookup
+  /// table(s) for \p anchorDecl (and its owning module, to handle
+  /// namespace-spanning C++ declarations).
+  void registerSynthesizedClangDecl(clang::FunctionDecl *synthesizedDecl,
+                                    const clang::Decl *anchorDecl);
 
   /// Visit each of the lookup tables in some deterministic order.
   ///
@@ -1787,8 +2446,8 @@ public:
   ///
   /// FIXME: this is an elaborate hack to badly reflect Clang's
   /// submodule visibility into Swift.
-  bool isVisibleClangEntry(const clang::NamedDecl *clangDecl);
-  bool isVisibleClangEntry(SwiftLookupTable::SingleEntry entry);
+  bool isVisibleClangEntry(const clang::NamedDecl *clangDecl) const;
+  bool isVisibleClangEntry(SwiftLookupTable::SingleEntry entry) const;
 
   /// Look for namespace-scope values with the given name in the given
   /// Swift lookup table.
@@ -1829,10 +2488,21 @@ public:
                            const clang::DeclContext *container);
 
   /// Emit any import diagnostics associated with the given Clang node.
-  void diagnoseTargetDirectly(ImportDiagnosticTarget target);
+  ///
+  /// \param visited Declarations already traversed for the current lookup, so
+  /// that a definition reachable from several entries is diagnosed once.
+  void diagnoseTargetDirectly(
+      ImportDiagnosticTarget target,
+      llvm::SmallPtrSetImpl<const clang::Decl *> &visited);
+
+  /// Emit any import diagnostics associated with the given Clang node.
+  void diagnoseTargetDirectly(ImportDiagnosticTarget target) {
+    llvm::SmallPtrSet<const clang::Decl *, 4> visited;
+    diagnoseTargetDirectly(target, visited);
+  }
 
 private:
-  ImportDiagnosticTarget importDiagnosticTargetFromLookupTableEntry(
+  static ImportDiagnosticTarget importDiagnosticTargetFromLookupTableEntry(
       SwiftLookupTable::SingleEntry entry);
 
   bool emitDiagnosticsForTarget(
@@ -1886,6 +2556,18 @@ public:
       return *SinglePCHImport;
     return StringRef();
   }
+
+  /// List decls and imports from the implementation file at \p filename.
+  llvm::Error
+  lookupImplementationFileDeclsFromFile(StringRef filename,
+    llvm::function_ref<void(const clang::Decl*)> receiver,
+    llvm::function_ref<void(const swift::ImportDecl *)> receiverImports) const;
+
+  /// List decls and imports from the bridging header respecting \p filter.
+  void
+  lookupImplementationFileDecls(llvm::function_ref<bool(ClangNode)> filter,
+    llvm::function_ref<void(const clang::Decl*)> receiver,
+    llvm::function_ref<void(const swift::ImportDecl *)> receiverImports) const;
 };
 
 class ImportDiagnosticAdder {
@@ -1905,19 +2587,81 @@ public:
 };
 
 namespace importer {
-
-/// Returns true if the given C/C++ record should be imported as a reference
-/// type into Swift.
-bool recordHasReferenceSemantics(const clang::RecordDecl *decl,
-                                 ClangImporter::Implementation *importerImpl);
-
-/// Returns true if the given C/C++ reference type uses "immortal"
-/// retain/release functions.
-bool hasImmortalAttrs(const clang::RecordDecl *decl);
-
 /// Whether this is a forward declaration of a type. We ignore forward
 /// declarations in certain cases, and instead process the real declarations.
 bool isForwardDeclOfType(const clang::Decl *decl);
+
+/// Checks whether this type is bool or is a C++ enum with a bool underlying
+/// type.
+bool isBoolOrBoolEnumType(Type ty);
+
+/// Determines which C array projection, besides the modern one, a declaration
+/// involving \p type needs. \c Modern indicates that no C arrays are involved.
+CArrayProjection getNeededCArrayCounterpartForType(clang::QualType type);
+
+/// If \p modernType is the modern type of an imported fixed-size C array
+/// ( \c InlineArray ), compute the legacy tuple type that would be used
+/// for \p projection.
+///
+/// \param projection The projection to compute the type for. Legacy by default.
+ImportedType
+computeLegacyCArrayType(ImportedType modernType,
+                        CArrayProjection projection = CArrayProjection::Legacy);
+
+/// Determines which C array projection, besides the modern one, \p decl needs.
+/// \c Modern indicates that no C array projections are involved.
+CArrayProjection getNeededCArrayCounterpart(const clang::NamedDecl *decl);
+
+/// The other C array projection of \p decl, or null if \p decl has none (or
+/// has no projections at all). To tell a declaration with no projections apart
+/// from one with a modern projection only, check for a
+/// \c CArrayProjectionAttr ; to get only a legacy or only a hidden storage
+/// projection, use \c getDeclForCArrayProjection() .
+template <typename DeclTy>
+DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
+  if (!decl)
+    return nullptr;
+  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
+  if (!attr || !attr->getCounterpart())
+    return nullptr;
+
+  return dyn_cast_or_null<DeclTy>(attr->getCounterpart());
+}
+
+/// Switch to the C array projection of \p decl that is \p projection.
+///
+/// \returns \p decl if it has no C array projections or is already the
+///          requested one; otherwise its counterpart if that is the requested
+///          projection, or null if the requested projection doesn't exist.
+template <typename DeclTy>
+DeclTy *getDeclForCArrayProjection(DeclTy *decl, CArrayProjection projection) {
+  if (!decl)
+    return nullptr;
+  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
+  if (!attr || attr->getProjection() == projection)
+    return decl;
+
+  auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
+  if (!counterpart)
+    return nullptr;
+  auto *counterpartAttr =
+      counterpart->getAttrs().template getAttribute<CArrayProjectionAttr>();
+  return counterpartAttr && counterpartAttr->getProjection() == projection
+             ? counterpart : nullptr;
+}
+
+/// Switch to the C array projection of \p decl that is the same as the
+/// projection of \p reference.
+///
+/// \returns \p decl if \p reference has no C array projections; otherwise the
+///          same thing as \c getDeclForCArrayProjection() .
+template <typename DeclTy>
+DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
+                                           const ValueDecl *reference) {
+  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
+  return attr ? getDeclForCArrayProjection(decl, attr->getProjection())
+              : decl;
+}
 
 /// Whether we should suppress the import of the given Clang declaration.
 bool shouldSuppressDeclImport(const clang::Decl *decl);
@@ -1926,11 +2670,36 @@ bool shouldSuppressDeclImport(const clang::Decl *decl);
 /// but are now renamed using the swift_name attribute.
 bool isSpecialUIKitStructZeroProperty(const clang::NamedDecl *decl);
 
+/// Identifies certain AppKit constants that have overlay equivalents but are
+/// also annotated with SwiftName API Notes attributes at the same time. Older
+/// Clang versions were silently dropping the API Notes attribute on those
+/// constants.
+bool isSpecialAppKitFunctionKeyProperty(const clang::NamedDecl *decl);
+
 /// \returns true if \p a has the same underlying type as \p b after removing
 /// any pointer/reference specifiers. Note that this does not currently look through
 /// nested types other than pointers or references.
 bool hasSameUnderlyingType(const clang::Type *a,
                            const clang::TemplateTypeParmDecl *b);
+
+/// Map a generic parameter through its environment to the archetype and
+/// return the archetype's existential (upper-bound) type, or a null type
+/// if the parameter cannot be mapped.
+Type getExistentialBoundForParam(GenericEnvironment *env, Type param);
+
+/// Map a `clang::BuiltinType` to its Swift stdlib counterpart as listed in
+/// `BuiltinMappedTypes.def`, if there is one.
+[[nodiscard]] std::optional<StringRef>
+getBuiltinTypeSwiftName(const clang::BuiltinType *bt);
+
+/// Return the Swift type name if `ty` is a `clang::BuiltinType` with a Swift
+/// counterpart.
+[[nodiscard]] std::optional<StringRef> static inline getBuiltinTypeSwiftName(
+    clang::QualType ty) {
+  if (const auto *bt = ty->getAs<clang::BuiltinType>())
+    return getBuiltinTypeSwiftName(bt);
+  return std::nullopt;
+}
 
 /// Add command-line arguments for a normal import of Clang code.
 void getNormalInvocationArguments(std::vector<std::string> &invocationArgStrs,
@@ -1940,11 +2709,12 @@ void getNormalInvocationArguments(std::vector<std::string> &invocationArgStrs,
 void addCommonInvocationArguments(std::vector<std::string> &invocationArgStrs,
                                   ASTContext &ctx,
                                   bool requiresBuiltinHeadersInSystemModules,
+                                  bool needSystemVFSOverlay,
                                   bool ignoreClangTarget);
 
 /// Finds a particular kind of nominal by looking through typealiases.
 template <typename T>
-static T *dynCastIgnoringCompatibilityAlias(Decl *D) {
+T *dynCastIgnoringCompatibilityAlias(Decl *D) {
   static_assert(std::is_base_of<NominalTypeDecl, T>::value,
                 "only meant for use with NominalTypeDecl and subclasses");
   if (auto *alias = dyn_cast_or_null<TypeAliasDecl>(D)) {
@@ -1957,7 +2727,7 @@ static T *dynCastIgnoringCompatibilityAlias(Decl *D) {
 
 /// Finds a particular kind of nominal by looking through typealiases.
 template <typename T>
-static T *castIgnoringCompatibilityAlias(Decl *D) {
+T *castIgnoringCompatibilityAlias(Decl *D) {
   static_assert(std::is_base_of<NominalTypeDecl, T>::value,
                 "only meant for use with NominalTypeDecl and subclasses");
   if (auto *alias = dyn_cast_or_null<TypeAliasDecl>(D)) {
@@ -1975,19 +2745,15 @@ class SwiftNameLookupExtension : public clang::ModuleFileExtension {
   ClangSourceBufferImporter &buffersForDiagnostics;
   const PlatformAvailability &availability;
 
-  ClangImporter::Implementation *importerImpl;
-
 public:
   SwiftNameLookupExtension(std::unique_ptr<SwiftLookupTable> &pchLookupTable,
                            LookupTableMap &tables, ASTContext &ctx,
                            ClangSourceBufferImporter &buffersForDiagnostics,
-                           const PlatformAvailability &avail,
-                           ClangImporter::Implementation *importerImpl)
+                           const PlatformAvailability &avail)
       : // Update in response to D97702 landing.
         clang::ModuleFileExtension(), pchLookupTable(pchLookupTable),
         lookupTables(tables), swiftCtx(ctx),
-        buffersForDiagnostics(buffersForDiagnostics), availability(avail),
-        importerImpl(importerImpl) {}
+        buffersForDiagnostics(buffersForDiagnostics), availability(avail) {}
 
   clang::ModuleFileExtensionMetadata getExtensionMetadata() const override;
   void hashExtension(ExtensionHashBuilder &HBuilder) const override;
@@ -2021,29 +2787,31 @@ static inline Type applyToFunctionType(
   if (auto funcType = type->getAs<FunctionType>()) {
     auto newExtInfo = transform(funcType->getExtInfo());
     if (!newExtInfo.isEqualTo(funcType->getExtInfo(), /*useClangTypes=*/true))
-      return FunctionType::get(funcType->getParams(), funcType->getResult(),
-                               newExtInfo);
+      return FunctionType::get(funcType->getParams(), /* yields */ {},
+                               funcType->getResult(), newExtInfo);
   }
 
   return type;
 }
 
 inline std::optional<const clang::EnumDecl *>
-findAnonymousEnumForTypedef(const ASTContext &ctx,
+findAnonymousEnumForTypedef(ClangImporter::Implementation &Impl,
                             const clang::TypedefType *typedefType) {
   auto *typedefDecl = typedefType->getDecl();
-  auto *lookupTable = ctx.getClangModuleLoader()->findLookupTable(typedefDecl->getOwningModule());
+  auto *lookupTable = Impl.findLookupTable(typedefDecl->getOwningModule());
 
   auto foundDecls = lookupTable->lookup(
       SerializedSwiftName(typedefDecl->getName()), EffectiveClangContext());
 
-  auto found = llvm::find_if(foundDecls, [](SwiftLookupTable::SingleEntry decl) {
-    return decl.is<clang::NamedDecl *>() &&
-        isa<clang::EnumDecl>(decl.get<clang::NamedDecl *>());
-  });
+  auto found =
+      llvm::find_if(foundDecls, [](SwiftLookupTable::SingleEntry decl) {
+        return isa<clang::NamedDecl *>(decl) &&
+               isa<clang::EnumDecl>(cast<clang::NamedDecl *>(decl));
+      });
 
-  if (found != foundDecls.end())
-    return cast<clang::EnumDecl>(found->get<clang::NamedDecl *>());
+  if (found != foundDecls.end()) {
+    return cast<clang::EnumDecl>(cast<clang::NamedDecl *>(*found));
+  }
 
   // If a swift_private attribute has been attached to the enum, its name will
   // be prefixed with two underscores
@@ -2051,19 +2819,20 @@ findAnonymousEnumForTypedef(const ASTContext &ctx,
   swiftPrivateName += "__";
   swiftPrivateName += typedefDecl->getName();
   foundDecls = lookupTable->lookup(
-      SerializedSwiftName(ctx.getIdentifier(swiftPrivateName)),
+      SerializedSwiftName(Impl.SwiftContext.getIdentifier(swiftPrivateName)),
       EffectiveClangContext());
 
   auto swiftPrivateFound =
       llvm::find_if(foundDecls, [](SwiftLookupTable::SingleEntry decl) {
-        return decl.is<clang::NamedDecl *>() &&
-               isa<clang::EnumDecl>(decl.get<clang::NamedDecl *>()) &&
-               decl.get<clang::NamedDecl *>()
+        return isa<clang::NamedDecl *>(decl) &&
+               isa<clang::EnumDecl>(cast<clang::NamedDecl *>(decl)) &&
+               cast<clang::NamedDecl *>(decl)
                    ->hasAttr<clang::SwiftPrivateAttr>();
       });
 
-  if (swiftPrivateFound != foundDecls.end())
-    return cast<clang::EnumDecl>(swiftPrivateFound->get<clang::NamedDecl *>());
+  if (swiftPrivateFound != foundDecls.end()) {
+    return cast<clang::EnumDecl>(cast<clang::NamedDecl *>(*swiftPrivateFound));
+  }
 
   return std::nullopt;
 }
@@ -2082,27 +2851,164 @@ Identifier getOperatorName(ASTContext &ctx, clang::OverloadedOperatorKind op);
 /// correspond to an overloaded C++ operator.
 Identifier getOperatorName(ASTContext &ctx, Identifier op);
 
+/// Alternative to \c NominalTypeDecl::lookupDirect for an imported C++ record,
+/// which does not load (and hence deserialize) extensions of \p decl.
+TinyPtrVector<ValueDecl *> lookupDirectWithoutExtensions(NominalTypeDecl *decl,
+                                                         DeclName name);
+
+/// Whether Clang can declare the implicit special members of \a record.
+/// Requires that \a record is complete and not dependent.
+bool canDeclareSpecialMembers(const clang::CXXRecordDecl *record);
+
+bool hasSwiftAttribute(const clang::Decl *decl, ArrayRef<StringRef> attrs);
 bool hasOwnedValueAttr(const clang::RecordDecl *decl);
 bool hasUnsafeAPIAttr(const clang::Decl *decl);
 bool hasIteratorAPIAttr(const clang::Decl *decl);
 
-bool hasNonEscapableAttr(const clang::RecordDecl *decl);
+/// Whether \p method is imported as a \c mutating Swift method.
+bool isCXXMethodMutating(const clang::CXXMethodDecl *method);
 
+/// Whether \p param is explicitly annotated as not escaping its function, with
+/// either \c [[clang::noescape]] or \c SWIFT_NOESCAPE. The two are treated the
+/// same, but \c SWIFT_NOESCAPE has no effect on the C++ function type, and it
+/// is ignored on C++ reference parameters, which Swift already treats as
+/// non-escaping, like the implicit object parameter of a member function. A
+/// reference to a block is the exception, since the block is imported as a
+/// closure.
+bool isNoEscapeParam(const clang::ParmVarDecl *param);
+
+bool hasNonEscapableAttr(const clang::RecordDecl *decl);
+bool hasNonCopyableAttr(const clang::RecordDecl *decl);
 bool hasEscapableAttr(const clang::RecordDecl *decl);
 
-bool isViewType(const clang::CXXRecordDecl *decl);
+/// Whether the C++ escapability of \p type is known to be non-Escapable. An
+/// unknown escapability does not count.
+bool isNonEscapable(Evaluator &evaluator, const clang::Type *type,
+                    ClangImporter::Implementation *impl);
 
-inline const clang::Type *desugarIfElaborated(const clang::Type *type) {
-  if (auto elaborated = dyn_cast<clang::ElaboratedType>(type))
-    return elaborated->desugar().getTypePtr();
-  return type;
-}
+/// The \c @_refCountedPtr attribute marking \p decl as a reference counting
+/// smart pointer, or null if it does not have one.
+CustomAttr *getRefCountedPtrAttr(Decl *decl);
 
-inline clang::QualType desugarIfElaborated(clang::QualType type) {
-  if (auto elaborated = dyn_cast<clang::ElaboratedType>(type))
-    return elaborated->desugar();
-  return type;
-}
+/// The macro that spells \p attr in a header, e.g. \c SWIFT_SELF_CONTAINED for
+/// \c swift_attr("Escapable"), for use in diagnostics. Falls back to the
+/// attribute string itself when it has no documented macro.
+StringRef getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr);
+
+/// Whether \p attr is an escapability annotation: SWIFT_SELF_CONTAINED,
+/// SWIFT_VIEW or SWIFT_SELF_CONTAINED_IF.
+bool isEscapabilityAnnotation(const clang::SwiftAttrAttr *attr);
+
+/// Whether \p attr is a copyability annotation: SWIFT_NONCOPYABLE (also spelled
+/// by SWIFT_NONCOPYABLE_WITH_DESTROY) or SWIFT_COPYABLE_IF.
+bool isCopyabilityAnnotation(const clang::SwiftAttrAttr *attr);
+
+CxxValueSemanticsKind
+getCxxValueSemanticsKind(const clang::Type *type,
+                         ClangImporter::Implementation &Impl);
+
+/// Create the implicit 'newValue' parameter of a synthesized setter.
+ParamDecl *createNewValueParam(ASTContext &ctx, Type type, DeclContext *dc);
+
+/// Build forwarding argument expressions for a set of clang parameters.
+/// Parameters with rvalue reference types or move-only value types are wrapped
+/// in a static_cast to preserve move semantics.
+SmallVector<clang::Expr *>
+buildClangForwardingArgs(clang::ASTContext &clangCtx, clang::Sema &clangSema,
+                         ArrayRef<clang::ParmVarDecl *> params,
+                         ClangImporter::Implementation &impl);
+
+/// Print the name of \p decl for a request's \c simple_display, falling back
+/// to a placeholder for an anonymous or otherwise unnamed record.
+void printRecordName(llvm::raw_ostream &out, const clang::RecordDecl *decl);
+
+/// Whether the type of any base class or field of \p decl satisfies \p pred.
+/// Bases are visited before fields; a non-C++ record has no bases.
+bool anySubobjectTypeSatisfies(
+    const clang::RecordDecl *decl,
+    llvm::function_ref<bool(clang::QualType)> pred);
+
+bool isViewType(clang::Sema &sema, const clang::CXXRecordDecl *decl);
+
+/// Determine whether \p type is a "direct view": a pointer or reference to a
+/// self-contained pointee, or a record (including a class template
+/// specialization) in which every field and base is either self-contained or
+/// itself a direct view. Here "self-contained" means escapable
+/// (SWIFT_SELF_CONTAINED or inferred), a foreign reference type, or a type
+/// with the import_owned attribute; a type explicitly marked unsafe is
+/// never self-contained. Incomplete/forward-declared types, `void` pointees,
+/// and function pointees are never direct views.
+///
+/// This is meant to be called on types that are imported as views, i.e. types
+/// that are non-escapable.
+bool isDirectViewType(const clang::Type *type, Evaluator &eval);
+bool isDirectViewType(const clang::Decl *decl, ASTContext &swiftCtx);
+
+/// Whether \p decl is a C++ record that is really a Swift class type exposed
+/// back to C++ (annotated with a Swift \c external_source_symbol attribute and
+/// derived from \c swift::RefCountedClass).
+bool isSwiftClassType(const clang::CXXRecordDecl *decl);
+
+/// Why \p recordDecl's escapability is unknown, or nothing when it is known --
+/// or when no reason could be attributed, since a note that cannot be justified
+/// is worse than none.
+///
+/// Shares the ClangTypeEscapability computation rather than repeating it.
+std::optional<CxxUnknownEscapability>
+explainUnknownEscapability(const clang::RecordDecl *recordDecl,
+                           ASTContext &ctx);
+
+/// Which part of \p recordDecl made it unsafe, or nothing when it is not.
+///
+/// Shares the ClangDeclExplicitSafety walk rather than repeating it, so the
+/// reason cannot contradict the verdict. \p isClass must match how the record is
+/// imported: besides its own annotations, a type imported as a class is unsafe
+/// only because of its bases and template arguments, never its fields, so
+/// asking under the wrong rules can answer that a record is safe when the
+/// compiler treats it as unsafe.
+std::optional<CxxUnsafetyExplanation>
+explainRecordUnsafety(const clang::RecordDecl *recordDecl, ASTContext &ctx,
+                      bool isClass);
+
+/// Whether the C++ method \p method can be safely used in Swift, i.e. it is not
+/// a projection that could yield a dangling pointer/reference/iterator. Methods
+/// that are not safe are imported under a \c __<name>Unsafe name and/or marked
+/// \c @unsafe. See also PrintOptions::SkipUnsafeCXXMethods.
+///
+/// Returns which rule decided that, so a diagnostic can explain it, or nothing
+/// when the method needs no rename. With \p ignoreReturnsIndependentValue, the
+/// answer is the one the method would get without
+/// SWIFT_RETURNS_INDEPENDENT_VALUE.
+std::optional<CxxUnsafetyReason>
+shouldRenameCXXMethodAsUnsafe(const clang::CXXMethodDecl *method,
+                              ASTContext &ctx,
+                              bool ignoreReturnsIndependentValue = false);
+
+/// Why SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on a function: its result
+/// cannot depend on the lifetime of anything.
+struct RedundantReturnsIndependentValue {
+  /// The order of the cases matches returns_independent_value_has_no_effect.
+  enum Kind : unsigned {
+    ReturnsEscapable,
+    ConstructsEscapable,
+    ReturnsPointerToForeignReference,
+    ReturnsReferenceToForeignReference,
+    ReturnsVoid,
+  } kind;
+  /// The Escapable type, the foreign reference type, or 'void'.
+  clang::QualType type;
+};
+
+/// Whether SWIFT_RETURNS_INDEPENDENT_VALUE on \p decl is redundant because its
+/// result is 'void', an Escapable value or a pointer or reference to a foreign
+/// reference type. Returns nothing if the annotation is absent or has an
+/// effect, and for a declaration the importer synthesized. A result type that
+/// depends on a template parameter is never reported, since another
+/// instantiation may need the annotation. Objective-C methods are not checked:
+/// the annotation is meant for C and C++ functions.
+std::optional<RedundantReturnsIndependentValue>
+getRedundantReturnsIndependentValue(const clang::FunctionDecl *decl,
+                                    ASTContext &ctx);
 
 inline clang::QualType desugarIfBoundsAttributed(clang::QualType type) {
   if (auto BAT = dyn_cast<clang::BoundsAttributedType>(type))
@@ -2129,6 +3035,83 @@ inline clang::QualType desugarIfBoundsAttributed(clang::QualType type) {
 /// If \a type is an elaborated type, it should be desugared first.
 ImportedType findOptionSetEnum(clang::QualType type,
                                ClangImporter::Implementation &Impl);
+
+/// Find value declarations in the same module as the given Clang declaration
+/// and with the given name.
+///
+/// The name we're looking for is the Swift name.
+TinyPtrVector<ValueDecl *> getValueDeclsForName(NominalTypeDecl *decl,
+                                                StringRef name);
+
+template <typename T>
+SmallVector<const T *, 1>
+getImplicitObjectParamAnnotations(const clang::FunctionDecl *FD) {
+  SmallVector<const T *, 1> result;
+  const clang::TypeSourceInfo *TSI = FD->getTypeSourceInfo();
+  if (!TSI)
+    return result;
+  clang::AttributedTypeLoc ATL;
+  for (clang::TypeLoc TL = TSI->getTypeLoc();
+       (ATL = TL.getAsAdjusted<clang::AttributedTypeLoc>());
+       TL = ATL.getModifiedLoc()) {
+    if (auto attr = ATL.getAttrAs<T>())
+      result.push_back(attr);
+  }
+  return result;
+}
+
+template <typename T>
+const T *getFirstImplicitObjectParamAnnotation(const clang::FunctionDecl *FD) {
+  auto attrs = getImplicitObjectParamAnnotations<T>(FD);
+  return attrs.empty() ? nullptr : attrs.front();
+}
+
+/// Whether \p method is the dereference operator of \c std::unique_ptr or
+/// \c std::shared_ptr, whose result is imported as depending on \c self.
+bool isSmartPointerDereference(const clang::CXXMethodDecl *method);
+
+/// Compute the foreign reference type info for \p decl without consulting or
+/// populating the \c ForeignReferenceTypeInfoRequest cache.
+///
+/// Prefer \c ForeignReferenceTypeInfoRequest in almost all cases. This function
+/// should only be used when the result must not be cached, with a Clang decl
+/// that belongs to a short-lived clang::ASTContext (caching that pointer can
+/// lead to spurious false cache hits).
+ForeignReferenceTypeInfo
+getUncachedForeignReferenceTypeInfo(const clang::RecordDecl *decl);
+
+/// Emit diagnostics related to foreign reference types for \a decl.
+bool diagnoseForeignReferenceType(const clang::CXXRecordDecl *decl,
+                                  ClangImporter::Implementation &Impl);
+
+/// Validate the custom retain/release operations of the foreign reference type
+/// \p classDecl, emitting diagnostics for any problems.
+///
+/// For an FRT that inherits its reference-counting operations from a base FRT,
+/// this function synthesizes and imports forwarding methods into \p classDecl.
+///
+/// On success, this records the resolved (retain, release) Clang functions
+/// (or null functions, for an immortal type) via
+/// \c ClangImporter::Implementation::setForeignReferenceTypeOperations so that
+/// they can be looked up during IRGen.
+void checkRetainReleaseFunctions(ClassDecl *classDecl,
+                                 ClangImporter::Implementation &Impl);
+
+/// Returns true if \p method overrides a virtual member retain or release operation.
+bool isOverrideOfRetainReleaseMethod(const clang::CXXMethodDecl *method,
+                                     StringRef swiftBaseName,
+                                     Evaluator &evaluator);
+
+/// Whether Swift copies and destroys values of \p nominal by copying and
+/// destroying its storage.
+bool hasExposedStorage(const NominalTypeDecl *nominal);
+
+/// Returns the module \p Node comes from, or \c nullptr if \p Node does not
+/// have a valid owning module.
+///
+/// Note that \p Node cannot itself be a clang::Module.
+const clang::Module *getClangOwningModule(ClangNode Node,
+                                          const clang::ASTContext &ClangCtx);
 } // end namespace importer
 } // end namespace swift
 

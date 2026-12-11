@@ -17,12 +17,12 @@
 #include "TypeCheckType.h"
 #include "TypeChecker.h"
 #include "swift/AST/ParameterList.h"
-#include "swift/AST/TypeWalker.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Sema/ConstraintGraph.h"
 #include "swift/Sema/ConstraintSystem.h"
+#include "swift/Sema/PreparedOverload.h"
 #include "swift/Sema/SolutionResult.h"
+#include "swift/Sema/TypeVariableType.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallSet.h"
@@ -32,7 +32,6 @@
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <memory>
-#include <tuple>
 
 using namespace swift;
 using namespace constraints;
@@ -43,7 +42,6 @@ using namespace constraints;
 #define DEBUG_TYPE "Constraint solver overall"
 #define JOIN2(X,Y) X##Y
 STATISTIC(NumSolutionAttempts, "# of solution attempts");
-STATISTIC(TotalNumTypeVariables, "# of type variables created");
 
 #define CS_STATISTIC(Name, Description) \
   STATISTIC(Overall##Name, Description);
@@ -55,16 +53,6 @@ STATISTIC(TotalNumTypeVariables, "# of type variables created");
   STATISTIC(Largest##Name, Description);
 #include "swift/Sema/ConstraintSolverStats.def"
 STATISTIC(LargestSolutionAttemptNumber, "# of the largest solution attempt");
-
-TypeVariableType *ConstraintSystem::createTypeVariable(
-                                     ConstraintLocator *locator,
-                                     unsigned options) {
-  ++TotalNumTypeVariables;
-  auto tv = TypeVariableType::getNew(getASTContext(), assignTypeVariableID(),
-                                     locator, options);
-  addTypeVariable(tv);
-  return tv;
-}
 
 Solution ConstraintSystem::finalize() {
   assert(solverState);
@@ -105,7 +93,16 @@ Solution ConstraintSystem::finalize() {
     solution.typeBindings[tv] = simplifyType(tv)->reconstituteSugar(false);
   }
 
+  // If constraint system held onto any merged/conflicted types,
+  // finalize them into solution
+  for (const auto &mBinding : ambiguousBindings.conflictMap) {
+    for (ConflictedType *mConflict : mBinding.second) {
+      solution.ambiguousBindings.conflictMap[mBinding.first].insert(mConflict);
+    }
+  }
+
   // Copy over the resolved overloads.
+  solution.overloadChoices.reserve(ResolvedOverloads.size());
   solution.overloadChoices.insert(ResolvedOverloads.begin(),
                                   ResolvedOverloads.end());
 
@@ -154,6 +151,7 @@ Solution ConstraintSystem::finalize() {
   }
 
   // Remember all of the argument/parameter matching choices we made.
+  solution.argumentMatchingChoices.reserve(argumentMatchingChoices.size());
   for (auto &argumentMatch : argumentMatchingChoices) {
     auto inserted = solution.argumentMatchingChoices.insert(argumentMatch);
     assert(inserted.second || inserted.first->second == argumentMatch.second);
@@ -203,9 +201,11 @@ Solution ConstraintSystem::finalize() {
   solution.DefaultedConstraints.insert(DefaultedConstraints.begin(),
                                        DefaultedConstraints.end());
 
+  solution.nodeTypes.reserve(NodeTypes.size());
   for (auto &nodeType : NodeTypes) {
     solution.nodeTypes.insert(nodeType);
   }
+  solution.keyPathComponentTypes.reserve(KeyPathComponentTypes.size());
   for (auto &keyPathComponentType : KeyPathComponentTypes) {
     solution.keyPathComponentTypes.insert(keyPathComponentType);
   }
@@ -251,8 +251,8 @@ Solution ConstraintSystem::finalize() {
     solution.argumentLists.insert(argListMapping);
   }
 
-  for (const auto &implicitRoot : ImplicitCallAsFunctionRoots) {
-    solution.ImplicitCallAsFunctionRoots.insert(implicitRoot);
+  for (const auto &implicitInfo : ImplicitCallAsFunctions) {
+    solution.ImplicitCallAsFunctions.insert(implicitInfo);
   }
 
   for (const auto &env : PackExpansionEnvironments) {
@@ -290,6 +290,13 @@ void ConstraintSystem::replaySolution(const Solution &solution,
       continue;
 
     assignFixedType(binding.first, binding.second, /*updateState=*/false);
+  }
+
+  // Register any merged/conflicted bindings from this solution
+  for (const auto &mBinding : solution.ambiguousBindings.conflictMap) {
+    for (auto *mConflict : mBinding.second) {
+      ambiguousBindings.conflictMap[mBinding.first].insert(mConflict);
+    }
   }
 
   // Register overload choices.
@@ -410,7 +417,7 @@ void ConstraintSystem::replaySolution(const Solution &solution,
   auto sites = ArrayRef(solution.potentialThrowSites);
   ASSERT(sites.size() >= potentialThrowSites.size());
   for (const auto &site : sites.slice(potentialThrowSites.size())) {
-    potentialThrowSites.push_back(site);
+    recordPotentialThrowSite(site.first, site.second);
   }
 
   for (auto param : solution.isolatedParams) {
@@ -449,9 +456,11 @@ void ConstraintSystem::replaySolution(const Solution &solution,
       recordArgumentList(argListMapping.first, argListMapping.second);
   }
 
-  for (auto &implicitRoot : solution.ImplicitCallAsFunctionRoots) {
-    if (ImplicitCallAsFunctionRoots.count(implicitRoot.first) == 0)
-      recordImplicitCallAsFunctionRoot(implicitRoot.first, implicitRoot.second);
+  for (auto &implicitInfo : solution.ImplicitCallAsFunctions) {
+    if (ImplicitCallAsFunctions.count(implicitInfo.first) == 0)
+      recordImplicitCallAsFunction(implicitInfo.first,
+                                   implicitInfo.second.Member,
+                                   implicitInfo.second.BaseArgs);
   }
 
   for (auto &synthesized : solution.SynthesizedConformances) {
@@ -562,40 +571,6 @@ bool ConstraintSystem::simplify() {
 
 namespace {
 
-template<typename T>
-void truncate(std::vector<T> &vec, unsigned newSize) {
-  assert(newSize <= vec.size() && "Not a truncation!");
-  vec.erase(vec.begin() + newSize, vec.end());
-}
-
-/// Truncate the given small vector to the given new size.
-template<typename T>
-void truncate(SmallVectorImpl<T> &vec, unsigned newSize) {
-  assert(newSize <= vec.size() && "Not a truncation!");
-  vec.erase(vec.begin() + newSize, vec.end());
-}
-
-template<typename T, unsigned N>
-void truncate(llvm::SmallSetVector<T, N> &vec, unsigned newSize) {
-  assert(newSize <= vec.size() && "Not a truncation!");
-  for (unsigned i = 0, n = vec.size() - newSize; i != n; ++i)
-    vec.pop_back();
-}
-
-template <typename K, typename V>
-void truncate(llvm::MapVector<K, V> &map, unsigned newSize) {
-  assert(newSize <= map.size() && "Not a truncation!");
-  for (unsigned i = 0, n = map.size() - newSize; i != n; ++i)
-    map.pop_back();
-}
-
-template <typename K, typename V, unsigned N>
-void truncate(llvm::SmallMapVector<K, V, N> &map, unsigned newSize) {
-  assert(newSize <= map.size() && "Not a truncation!");
-  for (unsigned i = 0, n = map.size() - newSize; i != n; ++i)
-    map.pop_back();
-}
-
 template <typename V>
 void truncate(llvm::SetVector<V> &vector, unsigned newSize) {
   while (vector.size() > newSize)
@@ -663,20 +638,27 @@ ConstraintSystem::SolverState::~SolverState() {
     CS.activateConstraint(constraint);
   }
 
+  auto &ctx = CS.getASTContext();
+
   // If global constraint debugging is off and we are finished logging the
   // current solution attempt, switch debugging back off.
-  const auto &tyOpts = CS.getASTContext().TypeCheckerOpts;
-  if (!tyOpts.DebugConstraintSolver &&
-      tyOpts.DebugConstraintSolverAttempt &&
-      tyOpts.DebugConstraintSolverAttempt == SolutionAttempt) {
+  if (!ctx.TypeCheckerOpts.DebugConstraintSolver &&
+      ctx.TypeCheckerOpts.DebugConstraintSolverAttempt &&
+      ctx.TypeCheckerOpts.DebugConstraintSolverAttempt == SolutionAttempt) {
     CS.Options -= ConstraintSystemFlags::DebugConstraints;
   }
 
   // This statistic is special because it's not a counter; we just update
   // it in one shot at the end.
-  ASTBytesAllocated = CS.getASTContext().getSolverMemory();
+  if (ctx.Stats) {
+    auto &counters = ctx.Stats->getFrontendCounters();
+    int64_t bytes = CS.getAllocator().getTotalMemory();
+    counters.NumSolverBytesAllocated += bytes;
+    counters.MaxSolverBytesAllocated =
+        std::max(counters.MaxSolverBytesAllocated, bytes);
+  }
 
-  // Write our local statistics back to the overall statistics.
+  // Write our local debug statistics back to the overall debug statistics.
   #define CS_STATISTIC(Name, Description) JOIN2(Overall,Name) += Name;
   #include "swift/Sema/ConstraintSolverStats.def"
 
@@ -763,7 +745,9 @@ void ConstraintSystem::SolverState::endScope(unsigned scopeNumber,
   ASSERT(depth > 0);
   --depth;
 
-  NumTrailSteps += (endTrailSteps - startTrailSteps);
+  unsigned steps = endTrailSteps - startTrailSteps;
+  NumTrailSteps += steps;
+  CS.NumTrailSteps += steps;
 
   unsigned countSolverScopes = NumSolverScopes - scopeNumber;
   if (countSolverScopes == 1)
@@ -792,562 +776,6 @@ ConstraintSystem::solveSingle(FreeTypeVariableBinding allowFreeTypeVariables,
     return std::optional<Solution>();
 
   return std::move(solutions[0]);
-}
-
-bool ConstraintSystem::Candidate::solve(
-    llvm::SmallSetVector<OverloadSetRefExpr *, 4> &shrunkExprs) {
-  // Don't attempt to solve candidate if there is closure
-  // expression involved, because it's handled specially
-  // by parent constraint system (e.g. parameter lists).
-  bool containsClosure = false;
-  E->forEachChildExpr([&](Expr *childExpr) -> Expr * {
-    if (isa<ClosureExpr>(childExpr)) {
-      containsClosure = true;
-      return nullptr;
-    }
-    return childExpr;
-  });
-
-  if (containsClosure)
-    return false;
-
-  auto cleanupImplicitExprs = [&](Expr *expr) {
-    expr->forEachChildExpr([&](Expr *childExpr) -> Expr * {
-      Type type = childExpr->getType();
-      if (childExpr->isImplicit() && type && type->hasTypeVariable())
-        childExpr->setType(Type());
-      return childExpr;
-    });
-  };
-
-  // Allocate new constraint system for sub-expression.
-  ConstraintSystem cs(DC, std::nullopt);
-
-  // Set up expression type checker timer for the candidate.
-  cs.startExpressionTimer(E);
-
-  // Generate constraints for the new system.
-  if (auto generatedExpr = cs.generateConstraints(E, DC)) {
-    E = generatedExpr;
-  } else {
-    // Failure to generate constraint system for sub-expression
-    // means we can't continue solving sub-expressions.
-    cleanupImplicitExprs(E);
-    return true;
-  }
-
-  // If this candidate is too complex given the number
-  // of the domains we have reduced so far, let's bail out early.
-  if (isTooComplexGiven(&cs, shrunkExprs))
-    return false;
-
-  auto &ctx = cs.getASTContext();
-  if (cs.isDebugMode()) {
-    auto &log = llvm::errs();
-    auto indent = cs.solverState ? cs.solverState->getCurrentIndent() : 0;
-    log.indent(indent) << "--- Solving candidate for shrinking at ";
-    auto R = E->getSourceRange();
-    if (R.isValid()) {
-      R.print(log, ctx.SourceMgr, /*PrintText=*/ false);
-    } else {
-      log << "<invalid range>";
-    }
-    log << " ---\n";
-
-    E->dump(log, indent);
-    log << '\n';
-    cs.print(log);
-  }
-
-  // If there is contextual type present, add an explicit "conversion"
-  // constraint to the system.
-  if (!CT.isNull()) {
-    auto constraintKind = ConstraintKind::Conversion;
-    if (CTP == CTP_CallArgument)
-      constraintKind = ConstraintKind::ArgumentConversion;
-    if (!CT->hasUnboundGenericType()) {
-      cs.addConstraint(constraintKind, cs.getType(E), CT,
-                       cs.getConstraintLocator(E), /*isFavored=*/true);
-    }
-  }
-
-  // Try to solve the system and record all available solutions.
-  llvm::SmallVector<Solution, 2> solutions;
-  {
-    SolverState state(cs, FreeTypeVariableBinding::Allow);
-
-    // Use solve which doesn't try to filter solution list.
-    // Because we want the whole set of possible domain choices.
-    cs.solveImpl(solutions);
-  }
-
-  if (cs.isDebugMode()) {
-    auto &log = llvm::errs();
-    auto indent = cs.solverState ? cs.solverState->getCurrentIndent() : 0;
-    if (solutions.empty()) {
-      log << "\n";
-      log.indent(indent) << "--- No Solutions ---\n";
-    } else {
-      log << "\n";
-      log.indent(indent) << "--- Solutions ---\n";
-      for (unsigned i = 0, n = solutions.size(); i != n; ++i) {
-        auto &solution = solutions[i];
-        log << "\n";
-        log.indent(indent) << "--- Solution #" << i << " ---\n";
-        solution.dump(log, indent);
-      }
-    }
-  }
-
-  // Record found solutions as suggestions.
-  this->applySolutions(solutions, shrunkExprs);
-
-  // Let's double-check if we have any implicit expressions
-  // with type variables and nullify their types.
-  cleanupImplicitExprs(E);
-
-  // No solutions for the sub-expression means that either main expression
-  // needs salvaging or it's inconsistent (read: doesn't have solutions).
-  return solutions.empty();
-}
-
-void ConstraintSystem::Candidate::applySolutions(
-    llvm::SmallVectorImpl<Solution> &solutions,
-    llvm::SmallSetVector<OverloadSetRefExpr *, 4> &shrunkExprs) const {
-  // A collection of OSRs with their newly reduced domains,
-  // it's domains are sets because multiple solutions can have the same
-  // choice for one of the type variables, and we want no duplication.
-  llvm::SmallDenseMap<OverloadSetRefExpr *, llvm::SmallSetVector<ValueDecl *, 2>>
-    domains;
-  for (auto &solution : solutions) {
-    auto &score = solution.getFixedScore();
-
-    // Avoid any solutions with implicit value conversions
-    // because they might get reverted later when more context
-    // becomes available.
-    if (score.Data[SK_ImplicitValueConversion] > 0)
-      continue;
-
-    for (auto choice : solution.overloadChoices) {
-      // Some of the choices might not have locators.
-      if (!choice.getFirst())
-        continue;
-
-      auto anchor = choice.getFirst()->getAnchor();
-      auto *OSR = getAsExpr<OverloadSetRefExpr>(anchor);
-      // Anchor is not available or expression is not an overload set.
-      if (!OSR)
-        continue;
-
-      auto overload = choice.getSecond().choice;
-      auto type = overload.getDecl()->getInterfaceType();
-
-      // One of the solutions has polymorphic type associated with one of its
-      // type variables. Such functions can only be properly resolved
-      // via complete expression, so we'll have to forget solutions
-      // we have already recorded. They might not include all viable overload
-      // choices.
-      if (type->is<GenericFunctionType>()) {
-        return;
-      }
-
-      domains[OSR].insert(overload.getDecl());
-    }
-  }
-
-  // Reduce the domains.
-  for (auto &domain : domains) {
-    auto OSR = domain.getFirst();
-    auto &choices = domain.getSecond();
-
-    // If the domain wasn't reduced, skip it.
-    if (OSR->getDecls().size() == choices.size()) continue;
-
-    // Update the expression with the reduced domain.
-    MutableArrayRef<ValueDecl *> decls(
-                                Allocator.Allocate<ValueDecl *>(choices.size()),
-                                choices.size());
-
-    std::uninitialized_copy(choices.begin(), choices.end(), decls.begin());
-    OSR->setDecls(decls);
-
-    // Record successfully shrunk expression.
-    shrunkExprs.insert(OSR);
-  }
-}
-
-void ConstraintSystem::shrink(Expr *expr) {
-  if (!performanceHacksEnabled())
-    return;
-
-  using DomainMap = llvm::SmallDenseMap<Expr *, ArrayRef<ValueDecl *>>;
-
-  // A collection of original domains of all of the expressions,
-  // so they can be restored in case of failure.
-  DomainMap domains;
-
-  struct ExprCollector : public ASTWalker {
-    Expr *PrimaryExpr;
-
-    // The primary constraint system.
-    ConstraintSystem &CS;
-
-    // All of the sub-expressions which are suitable to be solved
-    // separately from the main system e.g. binary expressions, collections,
-    // function calls, coercions etc.
-    llvm::SmallVector<Candidate, 4> Candidates;
-
-    // Counts the number of overload sets present in the tree so far.
-    // Note that the traversal is depth-first.
-    llvm::SmallVector<std::pair<Expr *, unsigned>, 4> ApplyExprs;
-
-    // A collection of original domains of all of the expressions,
-    // so they can be restored in case of failure.
-    DomainMap &Domains;
-
-    ExprCollector(Expr *expr, ConstraintSystem &cs, DomainMap &domains)
-        : PrimaryExpr(expr), CS(cs), Domains(domains) {}
-
-    MacroWalking getMacroWalkingBehavior() const override {
-      return MacroWalking::Arguments;
-    }
-
-    PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
-      // A dictionary expression is just a set of tuples; try to solve ones
-      // that have overload sets.
-      if (auto collectionExpr = dyn_cast<CollectionExpr>(expr)) {
-        visitCollectionExpr(collectionExpr,
-                            CS.getContextualType(expr, /*forConstraint=*/false),
-                            CS.getContextualTypePurpose(expr));
-        // Don't try to walk into the dictionary.
-        return Action::SkipNode(expr);
-      }
-
-      // Let's not attempt to type-check closures or expressions
-      // which constrain closures, because they require special handling
-      // when dealing with context and parameters declarations.
-      if (isa<ClosureExpr>(expr)) {
-        return Action::SkipNode(expr);
-      }
-
-      // Similar to 'ClosureExpr', 'TapExpr' has a 'VarDecl' the type of which
-      // is determined by type checking the parent interpolated string literal.
-      if (isa<TapExpr>(expr)) {
-        return Action::SkipNode(expr);
-      }
-
-      // Same as TapExpr and ClosureExpr, we'll handle SingleValueStmtExprs
-      // separately.
-      if (isa<SingleValueStmtExpr>(expr))
-        return Action::SkipNode(expr);
-
-      if (auto coerceExpr = dyn_cast<CoerceExpr>(expr)) {
-        if (coerceExpr->isLiteralInit())
-          ApplyExprs.push_back({coerceExpr, 1});
-        visitCoerceExpr(coerceExpr);
-        return Action::SkipNode(expr);
-      }
-
-      if (auto OSR = dyn_cast<OverloadSetRefExpr>(expr)) {
-        Domains[OSR] = OSR->getDecls();
-      }
-
-      if (auto applyExpr = dyn_cast<ApplyExpr>(expr)) {
-        auto func = applyExpr->getFn();
-        // Let's record this function application for post-processing
-        // as well as if it contains overload set, see walkToExprPost.
-        ApplyExprs.push_back(
-            {applyExpr, isa<OverloadSetRefExpr>(func) || isa<TypeExpr>(func)});
-      }
-
-      return Action::Continue(expr);
-    }
-
-    /// Determine whether this is an arithmetic expression comprised entirely
-    /// of literals.
-    static bool isArithmeticExprOfLiterals(Expr *expr) {
-      expr = expr->getSemanticsProvidingExpr();
-
-      if (auto prefix = dyn_cast<PrefixUnaryExpr>(expr))
-        return isArithmeticExprOfLiterals(prefix->getOperand());
-
-      if (auto postfix = dyn_cast<PostfixUnaryExpr>(expr))
-        return isArithmeticExprOfLiterals(postfix->getOperand());
-
-      if (auto binary = dyn_cast<BinaryExpr>(expr))
-        return isArithmeticExprOfLiterals(binary->getLHS()) &&
-               isArithmeticExprOfLiterals(binary->getRHS());
-
-      return isa<IntegerLiteralExpr>(expr) || isa<FloatLiteralExpr>(expr);
-    }
-
-    PostWalkResult<Expr *> walkToExprPost(Expr *expr) override {
-      auto isSrcOfPrimaryAssignment = [&](Expr *expr) -> bool {
-        if (auto *AE = dyn_cast<AssignExpr>(PrimaryExpr))
-          return expr == AE->getSrc();
-        return false;
-      };
-
-      if (expr == PrimaryExpr || isSrcOfPrimaryAssignment(expr)) {
-        // If this is primary expression and there are no candidates
-        // to be solved, let's not record it, because it's going to be
-        // solved regardless.
-        if (Candidates.empty())
-          return Action::Continue(expr);
-
-        auto contextualType = CS.getContextualType(expr,
-                                                   /*forConstraint=*/false);
-        // If there is a contextual type set for this expression.
-        if (!contextualType.isNull()) {
-          Candidates.push_back(Candidate(CS, PrimaryExpr, contextualType,
-                                         CS.getContextualTypePurpose(expr)));
-          return Action::Continue(expr);
-        }
-
-        // Or it's a function application or assignment with other candidates
-        // present. Assignment should be easy to solve because we'd get a
-        // contextual type from the destination expression, otherwise shrink
-        // might produce incorrect results without considering aforementioned
-        // destination type.
-        if (isa<ApplyExpr>(expr) || isa<AssignExpr>(expr)) {
-          Candidates.push_back(Candidate(CS, PrimaryExpr));
-          return Action::Continue(expr);
-        }
-      }
-
-      if (!isa<ApplyExpr>(expr))
-        return Action::Continue(expr);
-
-      unsigned numOverloadSets = 0;
-      // Let's count how many overload sets do we have.
-      while (!ApplyExprs.empty()) {
-        auto &application = ApplyExprs.back();
-        auto applyExpr = application.first;
-
-        // Add overload sets tracked by current expression.
-        numOverloadSets += application.second;
-        ApplyExprs.pop_back();
-
-        // We've found the current expression, so record the number of
-        // overloads.
-        if (expr == applyExpr) {
-          ApplyExprs.push_back({applyExpr, numOverloadSets});
-          break;
-        }
-      }
-
-      // If there are fewer than two overloads in the chain
-      // there is no point of solving this expression,
-      // because we won't be able to reduce its domain.
-      if (numOverloadSets > 1 && !isArithmeticExprOfLiterals(expr))
-        Candidates.push_back(Candidate(CS, expr));
-
-      return Action::Continue(expr);
-    }
-
-  private:
-    /// Extract type of the element from given collection type.
-    ///
-    /// \param collection The type of the collection container.
-    ///
-    /// \returns Null type, ErrorType or UnresolvedType on failure,
-    /// properly constructed type otherwise.
-    Type extractElementType(Type collection) {
-      auto &ctx = CS.getASTContext();
-      if (!collection || collection->hasError())
-        return collection;
-
-      auto base = collection.getPointer();
-      auto isInvalidType = [](Type type) -> bool {
-        return type.isNull() || type->hasUnresolvedType() ||
-               type->hasError();
-      };
-
-      // Array type.
-      if (auto array = dyn_cast<ArraySliceType>(base)) {
-        auto elementType = array->getBaseType();
-        // If base type is invalid let's return error type.
-        return elementType;
-      }
-
-      // Map or Set or any other associated collection type.
-      if (auto boundGeneric = dyn_cast<BoundGenericType>(base)) {
-        if (boundGeneric->hasUnresolvedType())
-          return boundGeneric;
-
-        // Avoid handling InlineArray, building a tuple would be wrong, and
-        // we want to eliminate shrink.
-        if (boundGeneric->getDecl() == ctx.getInlineArrayDecl())
-          return Type();
-
-        llvm::SmallVector<TupleTypeElt, 2> params;
-        for (auto &type : boundGeneric->getGenericArgs()) {
-          // One of the generic arguments in invalid or unresolved.
-          if (isInvalidType(type))
-            return type;
-
-          params.push_back(type);
-        }
-
-        // If there is just one parameter, let's return it directly.
-        if (params.size() == 1)
-          return params[0].getType();
-
-        return TupleType::get(params, ctx);
-      }
-
-      return Type();
-    }
-
-    bool isSuitableCollection(TypeRepr *collectionTypeRepr) {
-      // Only generic identifier, array or dictionary.
-      switch (collectionTypeRepr->getKind()) {
-      case TypeReprKind::UnqualifiedIdent:
-        return cast<UnqualifiedIdentTypeRepr>(collectionTypeRepr)
-            ->hasGenericArgList();
-
-      case TypeReprKind::Array:
-      case TypeReprKind::Dictionary:
-        return true;
-
-      default:
-        break;
-      }
-
-      return false;
-    }
-
-    void visitCoerceExpr(CoerceExpr *coerceExpr) {
-      auto subExpr = coerceExpr->getSubExpr();
-      // Coerce expression is valid only if it has sub-expression.
-      if (!subExpr) return;
-
-      unsigned numOverloadSets = 0;
-      subExpr->forEachChildExpr([&](Expr *childExpr) -> Expr * {
-        if (isa<OverloadSetRefExpr>(childExpr)) {
-          ++numOverloadSets;
-          return childExpr;
-        }
-
-        if (auto nestedCoerceExpr = dyn_cast<CoerceExpr>(childExpr)) {
-          visitCoerceExpr(nestedCoerceExpr);
-          // Don't walk inside of nested coercion expression directly,
-          // that is be done by recursive call to visitCoerceExpr.
-          return nullptr;
-        }
-
-        // If sub-expression we are trying to coerce to type is a collection,
-        // let's allow collector discover it with assigned contextual type
-        // of coercion, which allows collections to be solved in parts.
-        if (auto collectionExpr = dyn_cast<CollectionExpr>(childExpr)) {
-          auto *const typeRepr = coerceExpr->getCastTypeRepr();
-
-          if (typeRepr && isSuitableCollection(typeRepr)) {
-            const auto coercionType = TypeResolution::resolveContextualType(
-                typeRepr, CS.DC, std::nullopt,
-                // FIXME: Should we really be unconditionally complaining
-                // about unbound generics and placeholders here? For
-                // example:
-                // let foo: [Array<Float>] = [[0], [1], [2]] as [Array]
-                // let foo: [Array<Float>] = [[0], [1], [2]] as [Array<_>]
-                /*unboundTyOpener*/ nullptr, /*placeholderHandler*/ nullptr,
-                /*packElementOpener*/ nullptr);
-
-            // Looks like coercion type is invalid, let's skip this sub-tree.
-            if (coercionType->hasError())
-              return nullptr;
-
-            // Visit collection expression inline.
-            visitCollectionExpr(collectionExpr, coercionType,
-                                CTP_CoerceOperand);
-          }
-        }
-
-        return childExpr;
-      });
-
-      // It's going to be inefficient to try and solve
-      // coercion in parts, so let's just make it a candidate directly,
-      // if it contains at least a single overload set.
-
-      if (numOverloadSets > 0)
-        Candidates.push_back(Candidate(CS, coerceExpr));
-    }
-
-    void visitCollectionExpr(CollectionExpr *collectionExpr,
-                             Type contextualType = Type(),
-                             ContextualTypePurpose CTP = CTP_Unused) {
-      // If there is a contextual type set for this collection,
-      // let's propagate it to the candidate.
-      if (!contextualType.isNull()) {
-        auto elementType = extractElementType(contextualType);
-        // If we couldn't deduce element type for the collection, let's
-        // not attempt to solve it.
-        if (!elementType ||
-            elementType->hasError() ||
-            elementType->hasUnresolvedType())
-          return;
-
-        contextualType = elementType;
-      }
-
-      for (auto element : collectionExpr->getElements()) {
-        unsigned numOverloads = 0;
-        element->walk(OverloadSetCounter(numOverloads));
-
-        // There are no overload sets in the element; skip it.
-        if (numOverloads == 0)
-          continue;
-
-        // Record each of the collection elements, which passed
-        // number of overload sets rule, as a candidate for solving
-        // with contextual type of the collection.
-        Candidates.push_back(Candidate(CS, element, contextualType, CTP));
-      }
-    }
-  };
-
-  ExprCollector collector(expr, *this, domains);
-
-  // Collect all of the binary/unary and call sub-expressions
-  // so we can start solving them separately.
-  expr->walk(collector);
-
-  llvm::SmallSetVector<OverloadSetRefExpr *, 4> shrunkExprs;
-  for (auto &candidate : collector.Candidates) {
-    // If there are no results, let's forget everything we know about the
-    // system so far. This actually is ok, because some of the expressions
-    // might require manual salvaging.
-    if (candidate.solve(shrunkExprs)) {
-      // Let's restore all of the original OSR domains for this sub-expression,
-      // this means that we can still make forward progress with solving of the
-      // top sub-expressions.
-      candidate.getExpr()->forEachChildExpr([&](Expr *childExpr) -> Expr * {
-        if (auto OSR = dyn_cast<OverloadSetRefExpr>(childExpr)) {
-          auto domain = domains.find(OSR);
-          if (domain == domains.end())
-            return childExpr;
-
-          OSR->setDecls(domain->getSecond());
-          shrunkExprs.remove(OSR);
-        }
-
-        return childExpr;
-      });
-    }
-  }
-
-  // Once "shrinking" is done let's re-allocate final version of
-  // the candidate list to the permanent arena, so it could
-  // survive even after primary constraint system is destroyed.
-  for (auto &OSR : shrunkExprs) {
-    auto choices = OSR->getDecls();
-    auto decls =
-        getASTContext().AllocateUninitialized<ValueDecl *>(choices.size());
-
-    std::uninitialized_copy(choices.begin(), choices.end(), decls.begin());
-    OSR->setDecls(decls);
-  }
 }
 
 bool constraints::debugConstraintSolverForTarget(
@@ -1450,22 +878,11 @@ ConstraintSystem::solve(SyntacticElementTarget &target,
     }
 
     case SolutionResult::Error:
-      maybeProduceFallbackDiagnostic(target);
+      maybeProduceFallbackDiagnostic(target.getLoc());
       return std::nullopt;
 
     case SolutionResult::TooComplex: {
-      auto affectedRange = solution.getTooComplexAt();
-
-      // If affected range is unknown, let's use whole
-      // target.
-      if (!affectedRange)
-        affectedRange = target.getSourceRange();
-
-      getASTContext()
-          .Diags.diagnose(affectedRange->Start, diag::expression_too_complex)
-          .highlight(*affectedRange);
-
-      solution.markAsDiagnosed();
+      diagnoseTooComplex(target.getLoc(), solution);
       return std::nullopt;
     }
 
@@ -1481,21 +898,11 @@ ConstraintSystem::solve(SyntacticElementTarget &target,
         return std::nullopt;
       }
 
-      if (Options.contains(
-            ConstraintSystemFlags::AllowUnresolvedTypeVariables)) {
-        dumpSolutions(solution);
-        auto ambiguousSolutions = std::move(solution).takeAmbiguousSolutions();
-        std::vector<Solution> result(
-            std::make_move_iterator(ambiguousSolutions.begin()),
-            std::make_move_iterator(ambiguousSolutions.end()));
-        return std::move(result);
-      }
-
       LLVM_FALLTHROUGH;
 
     case SolutionResult::UndiagnosedError:
       if (stage == 1) {
-        diagnoseFailureFor(target);
+        produceFallbackDiagnostic(target.getLoc());
         reportSolutionsToSolutionCallback(solution);
         solution.markAsDiagnosed();
         return std::nullopt;
@@ -1508,6 +915,19 @@ ConstraintSystem::solve(SyntacticElementTarget &target,
   }
 
   llvm_unreachable("Loop always returns");
+}
+
+void ConstraintSystem::diagnoseTooComplex(SourceLoc fallbackLoc,
+                                          SolutionResult &result) {
+  auto affectedRange = result.getTooComplexAt();
+
+  SourceLoc loc = (affectedRange ? affectedRange->Start : fallbackLoc);
+  auto diag = getASTContext().Diags.diagnose(loc, diag::expression_too_complex);
+
+  if (affectedRange)
+    diag.highlight(*affectedRange);
+
+  result.markAsDiagnosed();
 }
 
 SolutionResult
@@ -1527,9 +947,8 @@ ConstraintSystem::solveImpl(SyntacticElementTarget &target,
 
   assert(!solverState && "cannot be used directly");
 
-  // Set up the expression type checker timer.
   if (Expr *expr = target.getAsExpr())
-    startExpressionTimer(expr);
+    startExpression(expr);
 
   if (generateConstraints(target, allowFreeTypeVariables))
     return SolutionResult::forError();
@@ -1585,10 +1004,6 @@ bool ConstraintSystem::solve(SmallVectorImpl<Solution> &solutions,
 
 void ConstraintSystem::solveImpl(SmallVectorImpl<Solution> &solutions) {
   assert(solverState);
-
-  setPhase(ConstraintSystemPhase::Solving);
-
-  SWIFT_DEFER { setPhase(ConstraintSystemPhase::Finalization); };
 
   // If constraint system failed while trying to
   // genenerate constraints, let's stop right here.
@@ -1714,10 +1129,7 @@ bool ConstraintSystem::solveForCodeCompletion(
     // Tell the constraint system what the contextual type is.
     setContextualInfo(expr, target.getExprContextualTypeInfo());
 
-    // Set up the expression type checker timer.
-    startExpressionTimer(expr);
-
-    shrink(expr);
+    startExpression(expr);
   }
 
   if (isDebugMode()) {
@@ -1733,266 +1145,15 @@ bool ConstraintSystem::solveForCodeCompletion(
   return true;
 }
 
-void ConstraintSystem::collectDisjunctions(
-    SmallVectorImpl<Constraint *> &disjunctions) {
-  for (auto &constraint : InactiveConstraints) {
-    if (constraint.getKind() == ConstraintKind::Disjunction)
-      disjunctions.push_back(&constraint);
-  }
-}
-
-ConstraintSystem::SolutionKind
-ConstraintSystem::filterDisjunction(
-    Constraint *disjunction, bool restoreOnFail,
-    llvm::function_ref<bool(Constraint *)> pred) {
+// If the given constraint is an applied disjunction, get the argument function
+// that the disjunction is applied to.
+FunctionType *
+ConstraintSystem::getAppliedDisjunctionArgumentFunction(const Constraint *disjunction) {
   assert(disjunction->getKind() == ConstraintKind::Disjunction);
-
-  SmallVector<Constraint *, 4> constraintsToRestoreOnFail;
-  unsigned choiceIdx = 0;
-  unsigned numEnabledTerms = 0;
-  ASTContext &ctx = getASTContext();
-  for (unsigned constraintIdx : indices(disjunction->getNestedConstraints())) {
-    auto constraint = disjunction->getNestedConstraints()[constraintIdx];
-
-    // Skip already-disabled constraints. Let's treat disabled
-    // choices which have a fix as "enabled" ones here, so we can
-    // potentially infer some type information from them.
-    if (constraint->isDisabled() && !constraint->getFix())
-      continue;
-
-    if (pred(constraint)) {
-      ++numEnabledTerms;
-      choiceIdx = constraintIdx;
-      continue;
-    }
-
-    if (isDebugMode()) {
-      auto indent = (solverState ? solverState->getCurrentIndent() : 0) + 4;
-      llvm::errs().indent(indent) << "(disabled disjunction term ";
-      constraint->print(llvm::errs(), &ctx.SourceMgr, indent);
-      llvm::errs().indent(indent) << ")\n";
-    }
-
-    if (!constraint->isDisabled()) {
-      if (restoreOnFail)
-        constraintsToRestoreOnFail.push_back(constraint);
-      else if (solverState)
-        solverState->disableConstraint(constraint);
-      else
-        constraint->setDisabled();
-    }
-  }
-
-  if (numEnabledTerms == 0)
-    return SolutionKind::Error;
-
-  if (restoreOnFail) {
-    for (auto constraint : constraintsToRestoreOnFail) {
-      if (solverState)
-        solverState->disableConstraint(constraint);
-      else
-        constraint->setDisabled();
-    }
-  }
-
-  if (numEnabledTerms == 1) {
-    // Only a single constraint remains. Retire the disjunction and make
-    // the remaining constraint active.
-    auto choice = disjunction->getNestedConstraints()[choiceIdx];
-
-    // This can only happen when subscript syntax is used to lookup
-    // something which doesn't exist in type marked with
-    // `@dynamicMemberLookup`.
-    // Since filtering currently runs as part of the `applicable function`
-    // constraint processing, "keypath dynamic member lookup" choice can't
-    // be attempted in-place because that would also try to operate on that
-    // constraint, so instead let's keep the disjunction, but disable all
-    // unviable choices.
-    if (choice->getOverloadChoice().isKeyPathDynamicMemberLookup()) {
-      // Early simplification of the "keypath dynamic member lookup" choice
-      // is impossible because it requires constraints associated with
-      // subscript index expression to be present.
-      if (Phase == ConstraintSystemPhase::ConstraintGeneration)
-        return SolutionKind::Unsolved;
-
-      for (auto *currentChoice : disjunction->getNestedConstraints()) {
-        if (currentChoice->isDisabled())
-          continue;
-
-        if (currentChoice != choice)
-          solverState->disableConstraint(currentChoice);
-      }
-      return SolutionKind::Solved;
-    }
-
-    // Retire the disjunction. It's been solved.
-    retireConstraint(disjunction);
-
-    // Note the choice we made and simplify it. This introduces the
-    // new constraint into the system.
-    if (disjunction->shouldRememberChoice()) {
-      recordDisjunctionChoice(disjunction->getLocator(), choiceIdx);
-    }
-
-    if (isDebugMode()) {
-      auto indent = (solverState ? solverState->getCurrentIndent() : 0) + 4;
-      llvm::errs().indent(indent)
-          << "(introducing single enabled disjunction term ";
-      choice->print(llvm::errs(), &ctx.SourceMgr, indent);
-      llvm::errs().indent(indent) << ")\n";
-    }
-
-    simplifyDisjunctionChoice(choice);
-
-    return failedConstraint ? SolutionKind::Unsolved : SolutionKind::Solved;
-  }
-
-  return SolutionKind::Unsolved;
-}
-
-// Attempt to find a disjunction of bind constraints where all options
-// in the disjunction are binding the same type variable.
-//
-// Prefer disjunctions where the bound type variable is also the
-// right-hand side of a conversion constraint, since having a concrete
-// type that we're converting to can make it possible to split the
-// constraint system into multiple ones.
-static Constraint *selectBestBindingDisjunction(
-    ConstraintSystem &cs, SmallVectorImpl<Constraint *> &disjunctions) {
-
-  if (disjunctions.empty())
+  auto found = AppliedDisjunctions.find(disjunction->getLocator());
+  if (found == AppliedDisjunctions.end())
     return nullptr;
-
-  auto getAsTypeVar = [&cs](Type type) {
-    return cs.simplifyType(type)->getRValueType()->getAs<TypeVariableType>();
-  };
-
-  Constraint *firstBindDisjunction = nullptr;
-  for (auto *disjunction : disjunctions) {
-    auto choices = disjunction->getNestedConstraints();
-    assert(!choices.empty());
-
-    auto *choice = choices.front();
-    if (choice->getKind() != ConstraintKind::Bind)
-      continue;
-
-    // We can judge disjunction based on the single choice
-    // because all of choices (of bind overload set) should
-    // have the same left-hand side.
-    // Only do this for simple type variable bindings, not for
-    // bindings like: ($T1) -> $T2 bind String -> Int
-    auto *typeVar = getAsTypeVar(choice->getFirstType());
-    if (!typeVar)
-      continue;
-
-    if (!firstBindDisjunction)
-      firstBindDisjunction = disjunction;
-
-    auto constraints = cs.getConstraintGraph().gatherNearbyConstraints(
-        typeVar,
-        [](Constraint *constraint) {
-          return constraint->getKind() == ConstraintKind::Conversion;
-        });
-
-    for (auto *constraint : constraints) {
-      if (typeVar == getAsTypeVar(constraint->getSecondType()))
-        return disjunction;
-    }
-  }
-
-  // If we had any binding disjunctions, return the first of
-  // those. These ensure that we attempt to bind types earlier than
-  // trying the elements of other disjunctions, which can often mean
-  // we fail faster.
-  return firstBindDisjunction;
-}
-
-std::optional<std::pair<Constraint *, unsigned>>
-ConstraintSystem::findConstraintThroughOptionals(
-    TypeVariableType *typeVar, OptionalWrappingDirection optionalDirection,
-    llvm::function_ref<bool(Constraint *, TypeVariableType *)> predicate) {
-  unsigned numOptionals = 0;
-  auto *rep = getRepresentative(typeVar);
-
-  SmallPtrSet<TypeVariableType *, 4> visitedVars;
-  while (visitedVars.insert(rep).second) {
-    // Look for a disjunction that binds this type variable to an overload set.
-    TypeVariableType *optionalObjectTypeVar = nullptr;
-    auto constraints = getConstraintGraph().gatherNearbyConstraints(
-        rep,
-        [&](Constraint *match) {
-          // If we have an "optional object of" constraint, we may need to
-          // look through it to find the constraint we're looking for.
-          if (match->getKind() != ConstraintKind::OptionalObject)
-            return predicate(match, rep);
-
-          switch (optionalDirection) {
-          case OptionalWrappingDirection::Promote: {
-            // We want to go from T to T?, so check if we're on the RHS, and
-            // move over to the LHS if we can.
-            auto rhsTypeVar = match->getSecondType()->getAs<TypeVariableType>();
-            if (rhsTypeVar && getRepresentative(rhsTypeVar) == rep) {
-              optionalObjectTypeVar =
-                  match->getFirstType()->getAs<TypeVariableType>();
-            }
-            break;
-          }
-          case OptionalWrappingDirection::Unwrap: {
-            // We want to go from T? to T, so check if we're on the LHS, and
-            // move over to the RHS if we can.
-            auto lhsTypeVar = match->getFirstType()->getAs<TypeVariableType>();
-            if (lhsTypeVar && getRepresentative(lhsTypeVar) == rep) {
-              optionalObjectTypeVar =
-                  match->getSecondType()->getAs<TypeVariableType>();
-            }
-            break;
-          }
-          }
-          // Don't include the optional constraint in the results.
-          return false;
-        });
-
-    // If we found a result, return it.
-    if (!constraints.empty())
-      return std::make_pair(constraints[0], numOptionals);
-
-    // If we found an "optional object of" constraint, follow it.
-    if (optionalObjectTypeVar && !getFixedType(optionalObjectTypeVar)) {
-      numOptionals += 1;
-      rep = getRepresentative(optionalObjectTypeVar);
-      continue;
-    }
-
-    // Otherwise we're done.
-    return std::nullopt;
-  }
-  return std::nullopt;
-}
-
-Constraint *ConstraintSystem::getUnboundBindOverloadDisjunction(
-    TypeVariableType *tyvar, unsigned *numOptionalUnwraps) {
-  assert(!getFixedType(tyvar));
-  auto result = findConstraintThroughOptionals(
-      tyvar, OptionalWrappingDirection::Promote,
-      [&](Constraint *match, TypeVariableType *currentRep) {
-        // Check to see if we have a bind overload disjunction that binds the
-        // type var we need.
-        if (match->getKind() != ConstraintKind::Disjunction ||
-            match->getNestedConstraints().front()->getKind() !=
-                ConstraintKind::BindOverload)
-          return false;
-
-        auto lhsTy = match->getNestedConstraints().front()->getFirstType();
-        auto *lhsTyVar = lhsTy->getAs<TypeVariableType>();
-        return lhsTyVar && currentRep == getRepresentative(lhsTyVar);
-      });
-  if (!result)
-    return nullptr;
-
-  if (numOptionalUnwraps)
-    *numOptionalUnwraps = result->second;
-
-  return result->first;
+  return found->second;
 }
 
 // Performance hack: if there are two generic overloads, and one is
@@ -2008,6 +1169,27 @@ tryOptimizeGenericDisjunction(ConstraintSystem &cs, Constraint *disjunction,
   if (cs.isForCodeCompletion()) {
     auto anchor = disjunction->getLocator()->getAnchor();
     if (cs.containsIDEInspectionTarget(cs.includingParentApply(anchor)))
+      return nullptr;
+  }
+
+  // Don't attempt this optimization if call has number literals.
+  // This is intended to narrowly fix situations like:
+  //
+  // func test<T: FloatingPoint>(_: T) { ... }
+  // func test<T: Numeric>(_: T) { ... }
+  //
+  // test(42)
+  //
+  // The call should use `<T: Numeric>` overload even though the
+  // `<T: FloatingPoint>` is a more specialized version because
+  // selecting `<T: Numeric>` doesn't introduce non-default literal
+  // types.
+  if (auto *argFnType = cs.getAppliedDisjunctionArgumentFunction(disjunction)) {
+    if (llvm::any_of(
+            argFnType->getParams(), [](const AnyFunctionType::Param &param) {
+              auto *typeVar = param.getPlainType()->getAs<TypeVariableType>();
+              return typeVar && typeVar->getImpl().isNumberLiteralType();
+            }))
       return nullptr;
   }
 
@@ -2039,10 +1221,16 @@ tryOptimizeGenericDisjunction(ConstraintSystem &cs, Constraint *disjunction,
     assert(decl);
 
     auto *AFD = dyn_cast<AbstractFunctionDecl>(decl);
-    if (!AFD || !AFD->isGeneric())
+    if (!AFD || !AFD->hasGenericParamList())
       return false;
 
     if (AFD->getAttrs().hasAttribute<DisfavoredOverloadAttr>())
+      return false;
+
+    // If a function has been converted to typed throws, let's ignore it
+    // when it's generic only over a thrown type now just like we would
+    // regular `throws` version.
+    if (isGenericOnlyOverThrownType(AFD))
       return false;
 
     auto funcType = AFD->getInterfaceType();
@@ -2076,178 +1264,6 @@ tryOptimizeGenericDisjunction(ConstraintSystem &cs, Constraint *disjunction,
     return nullptr;
   }
   llvm_unreachable("covered switch");
-}
-
-/// Populates the \c found vector with the indices of the given constraints
-/// that have a matching type to an existing operator binding elsewhere in
-/// the expression.
-///
-/// Operator bindings that have a matching type to an existing binding
-/// are attempted first by the solver because it's very common to chain
-/// operators of the same type together.
-static void existingOperatorBindingsForDisjunction(ConstraintSystem &CS,
-                                                   ArrayRef<Constraint *> constraints,
-                                                   SmallVectorImpl<unsigned> &found) {
-  auto *choice = constraints.front();
-  if (choice->getKind() != ConstraintKind::BindOverload)
-    return;
-
-  auto overload = choice->getOverloadChoice();
-  if (!overload.isDecl())
-    return;
-  auto decl = overload.getDecl();
-  if (!decl->isOperator())
-    return;
-
-  // For concrete operators, consider overloads that have the same type as
-  // an existing binding, because it's very common to write mixed operator
-  // expressions where all operands have the same type, e.g. `(x + 10) / 2`.
-  // For generic operators, only favor an exact overload that has already
-  // been bound, because mixed operator expressions are far less common, and
-  // computing generic canonical types is expensive.
-  SmallSet<CanType, 4> concreteTypesFound;
-  SmallSet<ValueDecl *, 4> genericDeclsFound;
-  for (auto overload : CS.getResolvedOverloads()) {
-    auto resolved = overload.second;
-    if (!resolved.choice.isDecl())
-      continue;
-
-    auto representativeDecl = resolved.choice.getDecl();
-    if (!representativeDecl->isOperator())
-      continue;
-
-    auto interfaceType = representativeDecl->getInterfaceType();
-    if (interfaceType->is<GenericFunctionType>()) {
-      genericDeclsFound.insert(representativeDecl);
-    } else {
-      concreteTypesFound.insert(interfaceType->getCanonicalType());
-    }
-  }
-
-  for (auto index : indices(constraints)) {
-    auto *constraint = constraints[index];
-    if (constraint->isFavored())
-      continue;
-
-    auto *decl = constraint->getOverloadChoice().getDecl();
-    auto interfaceType = decl->getInterfaceType();
-    bool isGeneric = interfaceType->is<GenericFunctionType>();
-    if ((isGeneric && genericDeclsFound.count(decl)) ||
-        (!isGeneric && concreteTypesFound.count(interfaceType->getCanonicalType())))
-      found.push_back(index);
-  }
-}
-
-void DisjunctionChoiceProducer::partitionGenericOperators(
-    SmallVectorImpl<unsigned>::iterator first,
-    SmallVectorImpl<unsigned>::iterator last) {
-  auto *argFnType = CS.getAppliedDisjunctionArgumentFunction(Disjunction);
-  if (!isOperatorDisjunction(Disjunction) || !argFnType)
-    return;
-
-  auto operatorName = Choices[0]->getOverloadChoice().getName();
-  if (!operatorName.getBaseIdentifier().isArithmeticOperator())
-    return;
-
-  SmallVector<unsigned, 4> concreteOverloads;
-  SmallVector<unsigned, 4> numericOverloads;
-  SmallVector<unsigned, 4> sequenceOverloads;
-  SmallVector<unsigned, 4> simdOverloads;
-  SmallVector<unsigned, 4> otherGenericOverloads;
-
-  auto &ctx = CS.getASTContext();
-
-  auto *additiveArithmeticProto = ctx.getProtocol(KnownProtocolKind::AdditiveArithmetic);
-  auto *sequenceProto = ctx.getProtocol(KnownProtocolKind::Sequence);
-  auto *simdProto = ctx.getProtocol(KnownProtocolKind::SIMD);
-
-  auto conformsTo = [&](Type type, ProtocolDecl *protocol) -> bool {
-    return protocol && bool(CS.lookupConformance(type, protocol));
-  };
-
-  auto refinesOrConformsTo = [&](NominalTypeDecl *nominal, ProtocolDecl *protocol) -> bool {
-    if (!nominal || !protocol)
-      return false;
-
-    if (auto *refined = dyn_cast<ProtocolDecl>(nominal))
-      return refined->inheritsFrom(protocol);
-
-    return conformsTo(nominal->getDeclaredInterfaceType(), protocol);
-  };
-
-  // Gather Numeric and Sequence overloads into separate buckets.
-  for (auto iter = first; iter != last; ++iter) {
-    unsigned index = *iter;
-    auto *decl = Choices[index]->getOverloadChoice().getDecl();
-    auto *nominal = decl->getDeclContext()->getSelfNominalTypeDecl();
-
-    if (isSIMDOperator(decl)) {
-      simdOverloads.push_back(index);
-    } else if (!decl->getInterfaceType()->is<GenericFunctionType>()) {
-      concreteOverloads.push_back(index);
-    } else if (refinesOrConformsTo(nominal, additiveArithmeticProto)) {
-      numericOverloads.push_back(index);
-    } else if (refinesOrConformsTo(nominal, sequenceProto)) {
-      sequenceOverloads.push_back(index);
-    } else {
-      otherGenericOverloads.push_back(index);
-    }
-  }
-
-  auto sortPartition = [&](SmallVectorImpl<unsigned> &partition) {
-    llvm::sort(partition, [&](unsigned lhs, unsigned rhs) -> bool {
-      auto *declA =
-          dyn_cast<ValueDecl>(Choices[lhs]->getOverloadChoice().getDecl());
-      auto *declB =
-          dyn_cast<ValueDecl>(Choices[rhs]->getOverloadChoice().getDecl());
-
-      return TypeChecker::isDeclRefinementOf(declA, declB);
-    });
-  };
-
-  // Sort sequence overloads so that refinements are attempted first.
-  // If the solver finds a solution with an overload, it can then skip
-  // subsequent choices that the successful choice is a refinement of.
-  sortPartition(sequenceOverloads);
-
-  // Attempt concrete overloads first.
-  first = std::copy(concreteOverloads.begin(), concreteOverloads.end(), first);
-
-  // Check if any of the known argument types conform to one of the standard
-  // arithmetic protocols. If so, the solver should attempt the corresponding
-  // overload choices first.
-  for (auto arg : argFnType->getParams()) {
-    auto argType = arg.getPlainType();
-    argType = CS.getFixedTypeRecursive(argType, /*wantRValue=*/true);
-
-    if (argType->isTypeVariableOrMember())
-      continue;
-
-    if (conformsTo(argType, additiveArithmeticProto)) {
-      first =
-          std::copy(numericOverloads.begin(), numericOverloads.end(), first);
-      numericOverloads.clear();
-      break;
-    }
-
-    if (conformsTo(argType, sequenceProto)) {
-      first =
-          std::copy(sequenceOverloads.begin(), sequenceOverloads.end(), first);
-      sequenceOverloads.clear();
-      break;
-    }
-
-    if (conformsTo(argType, simdProto)) {
-      first = std::copy(simdOverloads.begin(), simdOverloads.end(), first);
-      simdOverloads.clear();
-      break;
-    }
-  }
-
-  first = std::copy(otherGenericOverloads.begin(), otherGenericOverloads.end(), first);
-  first = std::copy(numericOverloads.begin(), numericOverloads.end(), first);
-  first = std::copy(sequenceOverloads.begin(), sequenceOverloads.end(), first);
-  first = std::copy(simdOverloads.begin(), simdOverloads.end(), first);
 }
 
 void DisjunctionChoiceProducer::partitionDisjunction(
@@ -2287,13 +1303,11 @@ void DisjunctionChoiceProducer::partitionDisjunction(
   // end of the partitioning.
   SmallVector<unsigned, 4> favored;
   SmallVector<unsigned, 4> everythingElse;
-  SmallVector<unsigned, 4> simdOperators;
+  // Disfavored choices are part of `everythingElse` but introduced at the end.
+  SmallVector<unsigned, 4> disfavored;
   SmallVector<unsigned, 4> disabled;
   SmallVector<unsigned, 4> unavailable;
 
-  // Add existing operator bindings to the main partition first. This often
-  // helps the solver find a solution fast.
-  existingOperatorBindingsForDisjunction(CS, Choices, everythingElse);
   for (auto index : everythingElse)
     taken.insert(Choices[index]);
 
@@ -2317,6 +1331,11 @@ void DisjunctionChoiceProducer::partitionDisjunction(
     if (auto *decl = getOverloadChoiceDecl(constraint)) {
       if (isa<VarDecl>(decl)) {
         everythingElse.push_back(index);
+        return true;
+      }
+
+      if (decl->getAttrs().hasAttribute<DisfavoredOverloadAttr>()) {
+        disfavored.push_back(index);
         return true;
       }
     }
@@ -2343,24 +1362,14 @@ void DisjunctionChoiceProducer::partitionDisjunction(
     });
   }
 
-  // Partition SIMD operators.
-  if (isOperatorDisjunction(Disjunction) &&
-      !Choices[0]->getOverloadChoice().getName().getBaseIdentifier().isArithmeticOperator()) {
-    forEachChoice(Choices, [&](unsigned index, Constraint *constraint) -> bool {
-      if (isSIMDOperator(constraint->getOverloadChoice().getDecl())) {
-        simdOperators.push_back(index);
-        return true;
-      }
-
-      return false;
-    });
-  }
-
   // Gather the remaining options.
   forEachChoice(Choices, [&](unsigned index, Constraint *constraint) -> bool {
     everythingElse.push_back(index);
     return true;
   });
+
+  // Introduce disfavored choices at the end.
+  everythingElse.append(disfavored);
 
   // Local function to create the next partition based on the options
   // passed in.
@@ -2374,66 +1383,10 @@ void DisjunctionChoiceProducer::partitionDisjunction(
 
   appendPartition(favored);
   appendPartition(everythingElse);
-  appendPartition(simdOperators);
   appendPartition(unavailable);
   appendPartition(disabled);
 
   assert(Ordering.size() == Choices.size());
-}
-
-Constraint *ConstraintSystem::selectDisjunction() {
-  SmallVector<Constraint *, 4> disjunctions;
-
-  collectDisjunctions(disjunctions);
-  if (disjunctions.empty())
-    return nullptr;
-
-  if (auto *disjunction = selectBestBindingDisjunction(*this, disjunctions))
-    return disjunction;
-
-  // Pick the disjunction with the smallest number of favored, then active choices.
-  auto cs = this;
-  auto minDisjunction = std::min_element(disjunctions.begin(), disjunctions.end(),
-      [&](Constraint *first, Constraint *second) -> bool {
-        unsigned firstActive = first->countActiveNestedConstraints();
-        unsigned secondActive = second->countActiveNestedConstraints();
-        unsigned firstFavored = first->countFavoredNestedConstraints();
-        unsigned secondFavored = second->countFavoredNestedConstraints();
-
-        if (!isOperatorDisjunction(first) || !isOperatorDisjunction(second))
-          return firstActive < secondActive;
-
-        if (firstFavored == secondFavored) {
-          // Look for additional choices that are "favored"
-          SmallVector<unsigned, 4> firstExisting;
-          SmallVector<unsigned, 4> secondExisting;
-
-          existingOperatorBindingsForDisjunction(*cs, first->getNestedConstraints(), firstExisting);
-          firstFavored += firstExisting.size();
-          existingOperatorBindingsForDisjunction(*cs, second->getNestedConstraints(), secondExisting);
-          secondFavored += secondExisting.size();
-        }
-
-        // Everything else equal, choose the disjunction with the greatest
-        // number of resolved argument types. The number of resolved argument
-        // types is always zero for disjunctions that don't represent applied
-        // overloads.
-        if (firstFavored == secondFavored) {
-          if (firstActive != secondActive)
-            return firstActive < secondActive;
-
-          return (first->countResolvedArgumentTypes(*this) > second->countResolvedArgumentTypes(*this));
-        }
-
-        firstFavored = firstFavored ? firstFavored : firstActive;
-        secondFavored = secondFavored ? secondFavored : secondActive;
-        return firstFavored < secondFavored;
-      });
-
-  if (minDisjunction != disjunctions.end())
-    return *minDisjunction;
-
-  return nullptr;
 }
 
 Constraint *ConstraintSystem::selectConjunction() {
@@ -2481,9 +1434,6 @@ Constraint *ConstraintSystem::selectConjunction() {
 bool DisjunctionChoice::attempt(ConstraintSystem &cs) const {
   cs.simplifyDisjunctionChoice(Choice);
 
-  if (ExplicitConversion)
-    propagateConversionInfo(cs);
-
   // Attempt to simplify current choice might result in
   // immediate failure, which is recorded in constraint system.
   return !cs.failedConstraint && !cs.simplify();
@@ -2522,71 +1472,10 @@ bool DisjunctionChoice::isUnaryOperator() const {
   return func->getParameters()->size() == 1;
 }
 
-void DisjunctionChoice::propagateConversionInfo(ConstraintSystem &cs) const {
-  assert(ExplicitConversion);
-
-  auto LHS = Choice->getFirstType();
-  auto typeVar = LHS->getAs<TypeVariableType>();
-  if (!typeVar)
-    return;
-
-  // Use the representative (if any) to lookup constraints
-  // and potentially bind the coercion type to.
-  typeVar = typeVar->getImpl().getRepresentative(nullptr);
-
-  // If the representative already has a type assigned to it
-  // we can't really do anything here.
-  if (typeVar->getImpl().getFixedType(nullptr))
-    return;
-
-  auto bindings = cs.getBindingsFor(typeVar);
-
-  auto numBindings =
-      bindings.Bindings.size() + bindings.getNumViableLiteralBindings();
-  if (bindings.isHole() || bindings.involvesTypeVariables() || numBindings != 1)
-    return;
-
-  Type conversionType;
-
-  // There is either a single direct/transitive binding, or
-  // a single literal default.
-  if (!bindings.Bindings.empty()) {
-    conversionType = bindings.Bindings[0].BindingType;
-  } else {
-    for (const auto &literal : bindings.Literals) {
-      if (literal.second.viableAsBinding()) {
-        conversionType = literal.second.getDefaultType();
-        break;
-      }
-    }
-  }
-
-  auto constraints = cs.CG.gatherNearbyConstraints(
-      typeVar,
-      [](Constraint *constraint) -> bool {
-        switch (constraint->getKind()) {
-        case ConstraintKind::Conversion:
-        case ConstraintKind::Defaultable:
-        case ConstraintKind::NonisolatedConformsTo:
-        case ConstraintKind::ConformsTo:
-        case ConstraintKind::LiteralConformsTo:
-        case ConstraintKind::TransitivelyConformsTo:
-          return false;
-
-        default:
-          return true;
-        }
-      });
-
-  if (constraints.empty())
-    cs.addConstraint(ConstraintKind::Bind, typeVar, conversionType,
-                     Choice->getLocator());
-}
-
 bool ConjunctionElement::attempt(ConstraintSystem &cs) const {
   // First, let's bring all referenced variables into scope.
   {
-    llvm::SmallPtrSet<TypeVariableType *, 4> referencedVars;
+    SmallPtrSetVector<TypeVariableType *, 4> referencedVars;
     findReferencedVariables(cs, referencedVars);
 
     if (cs.isDebugMode()) {

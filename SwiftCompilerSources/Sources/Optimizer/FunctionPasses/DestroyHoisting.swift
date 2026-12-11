@@ -62,6 +62,13 @@ let destroyHoisting = FunctionPass(name: "destroy-hoisting") {
     return
   }
 
+  // For very large functions this optimization can run into noticeable quadratic
+  // behavior. Therefore, ignore functions with more than 100000 SIL instructions.
+  // This limit is large enough to not affect most of real-world SIL functions.
+  if function.instructions.countExceeds(100000) {
+    return
+  }
+
   for block in function.blocks {
     for arg in block.arguments {
       optimize(value: arg, context)
@@ -83,7 +90,7 @@ let destroyHoisting = FunctionPass(name: "destroy-hoisting") {
 private func optimize(value: Value, _ context: FunctionPassContext) {
   guard value.ownership == .owned,
         // Avoid all the analysis effort if there are no destroys to hoist.
-        !value.uses.filterUsers(ofType: DestroyValueInst.self).isEmpty
+        !value.uses.filter(usersOfType: DestroyValueInst.self).isEmpty
   else {
     return
   }
@@ -100,7 +107,7 @@ private func optimize(value: Value, _ context: FunctionPassContext) {
   }
   defer { minimalLiverange.deinitialize() }
 
-  hoistDestroys(of: value, toEndOf: minimalLiverange, restrictingTo: &hoistableDestroys, context)
+  placeDestroys(of: value, atBoundaryOf: minimalLiverange, reusing: &hoistableDestroys, context)
 }
 
 private func selectHoistableDestroys(of value: Value, _ context: FunctionPassContext) -> (Bool, InstructionSet) {
@@ -108,16 +115,13 @@ private func selectHoistableDestroys(of value: Value, _ context: FunctionPassCon
   var forwardExtendedLiverange = InstructionRange(withForwardExtendedLiverangeOf: value, context)
   defer { forwardExtendedLiverange.deinitialize() }
 
-  let deadEndBlocks = context.deadEndBlocks
   var foundDestroys = false
   var hoistableDestroys = InstructionSet(context)
 
   for use in value.uses {
     if let destroy = use.instruction as? DestroyValueInst,
        // We can hoist all destroys for which another copy of the value is alive at the destroy.
-       forwardExtendedLiverange.contains(destroy),
-       // TODO: once we have complete OSSA lifetimes we don't need to handle dead-end blocks.
-       !deadEndBlocks.isDeadEnd(destroy.parentBlock)
+       forwardExtendedLiverange.contains(destroy)
     {
       foundDestroys = true
       hoistableDestroys.insert(destroy)
@@ -126,60 +130,87 @@ private func selectHoistableDestroys(of value: Value, _ context: FunctionPassCon
   return (foundDestroys, hoistableDestroys)
 }
 
-private func hoistDestroys(of value: Value,
-                           toEndOf minimalLiverange: InstructionRange,
-                           restrictingTo hoistableDestroys: inout InstructionSet,
-                           _ context: FunctionPassContext)
+/// Places the scope-ending instructions of `value` at the boundary of `liverange`.
+///
+/// Ends move in either direction: when `liverange` reaches beyond the existing ends they sink.
+/// `isEnd` recognizes an existing end among `value`'s uses and `createEnd` emits a new one at the
+/// builder's insertion point; parameterizing both is what lets this place `end_access` as well as
+/// `destroy_value`. Ends in `reusableEnds` are kept where the boundary already falls on them and
+/// erased otherwise.
+internal func placeScopeEnds(of value: Value,
+                             atBoundaryOf liverange: InstructionRange,
+                             reusing reusableEnds: inout InstructionSet,
+                             isEnd: (Operand) -> Bool,
+                             createEnd: (Builder) -> (),
+                             _ context: FunctionPassContext)
 {
-  createNewDestroys(for: value, atEndPointsOf: minimalLiverange, reusing: &hoistableDestroys, context)
+  createEnds(for: value, atEndPointsOf: liverange, reusing: &reusableEnds,
+             isEnd: isEnd, createEnd: createEnd, context)
 
-  createNewDestroys(for: value, atExitPointsOf: minimalLiverange, reusing: &hoistableDestroys, context)
+  createEnds(for: value, atExitPointsOf: liverange, reusing: &reusableEnds,
+             createEnd: createEnd, context)
 
-  removeDestroys(of: value, restrictingTo: hoistableDestroys, context)
+  removeEnds(of: value, restrictingTo: reusableEnds, isEnd: isEnd, context)
 }
 
-private func createNewDestroys(
+/// Places `destroy_value`s of the owned `value` at the boundary of `liverange`.
+internal func placeDestroys(of value: Value,
+                            atBoundaryOf liverange: InstructionRange,
+                            reusing reusableDestroys: inout InstructionSet,
+                            _ context: FunctionPassContext)
+{
+  let deadEndBlocks = context.deadEndBlocks
+  placeScopeEnds(of: value, atBoundaryOf: liverange, reusing: &reusableDestroys,
+                 isEnd: { $0.endsLifetime },
+                 createEnd: {
+                   $0.createDestroyValue(operand: value,
+                                         isDeadEnd: deadEndBlocks.isDeadEnd($0.insertionBlock!))
+                 },
+                 context)
+}
+
+private func createEnds(
   for value: Value,
   atEndPointsOf liverange: InstructionRange,
-  reusing hoistableDestroys: inout InstructionSet,
+  reusing reusableEnds: inout InstructionSet,
+  isEnd: (Operand) -> Bool,
+  createEnd: (Builder) -> (),
   _ context: FunctionPassContext
 ) {
-  let deadEndBlocks = context.deadEndBlocks
-
   for endInst in liverange.ends {
-    if !endInst.endsLifetime(of: value) {
-      Builder.insert(after: endInst, context) { builder in
-        builder.createDestroy(of: value, reusing: &hoistableDestroys, notIn: deadEndBlocks)
-      }
+    if endInst.operands.contains(where: { $0.value == value && isEnd($0) }) {
+      // The boundary already falls on an end of `value`. Keep that one instead of adding a
+      // duplicate next to it, and don't let `removeEnds` erase it.
+      reusableEnds.erase(endInst)
+      continue
+    }
+    Builder.insert(after: endInst, context) { builder in
+      builder.createEnd(reusing: &reusableEnds, createEnd)
     }
   }
 }
 
-private func createNewDestroys(
+private func createEnds(
   for value: Value,
   atExitPointsOf liverange: InstructionRange,
-  reusing hoistableDestroys: inout InstructionSet,
+  reusing reusableEnds: inout InstructionSet,
+  createEnd: (Builder) -> (),
   _ context: FunctionPassContext
 ) {
-  let deadEndBlocks = context.deadEndBlocks
-
   for exitBlock in liverange.exitBlocks {
     let builder = Builder(atBeginOf: exitBlock, context)
-    builder.createDestroy(of: value, reusing: &hoistableDestroys, notIn: deadEndBlocks)
+    builder.createEnd(reusing: &reusableEnds, createEnd)
   }
 }
 
-private func removeDestroys(
+private func removeEnds(
   of value: Value,
-  restrictingTo hoistableDestroys: InstructionSet,
+  restrictingTo reusableEnds: InstructionSet,
+  isEnd: (Operand) -> Bool,
   _ context: FunctionPassContext
 ) {
-  for use in value.uses {
-    if let destroy = use.instruction as? DestroyValueInst,
-       hoistableDestroys.contains(destroy)
-    {
-      context.erase(instruction: destroy)
-    }
+  for use in value.uses where isEnd(use) && reusableEnds.contains(use.instruction) {
+    context.erase(instruction: use.instruction)
   }
 }
 
@@ -195,15 +226,6 @@ private extension InstructionRange {
       return .continueWalk
     }
     defer { visitor.deinitialize() }
-
-    // This is important to visit begin_borrows which don't have an end_borrow in dead-end blocks.
-    // TODO: we can remove this once we have complete lifetimes.
-    visitor.innerScopeHandler = {
-      if let inst = $0.definingInstruction {
-        liverange.insert(inst)
-      }
-      return .continueWalk
-    }
 
     guard visitor.visitUses() == .continueWalk else {
       liverange.deinitialize()
@@ -239,18 +261,33 @@ private extension InstructionRange {
         case let termInst as TermInst & ForwardingInstruction:
           worklist.pushIfNotVisited(contentsOf: termInst.forwardedResults.lazy.filter({ $0.ownership != .none }))
 
-        case is ForwardingInstruction, is MoveValueInst:
+        case let branch as BranchInst:
+          self.insert(user)
+          let phi = branch.getPhi(for: use)
+          if phi.incomingValues.allSatisfy({ worklist.hasBeenPushed($0)}) {
+            worklist.pushIfNotVisited(phi.value)
+          }
+
+        // `begin_cow_mutation` and `end_cow_mutation` are not ForwardingInstructions, but they do
+        // forward the ownership of their operand to their (instance) result.
+        case is ForwardingInstruction, is MoveValueInst,
+             is BeginCOWMutationInst, is EndCOWMutationInst:
           if let result = user.results.lazy.filter({ $0.ownership != .none }).singleElement {
             worklist.pushIfNotVisited(result)
           }
 
-        default:
-          // We cannot extend a lexical liverange with a non-lexical liverange, because afterwards the
-          // non-lexical liverange could be shrunk over a deinit barrier which would let the original
-          // lexical liverange to be shrunk, too.
-          if !initialDef.isInLexicalLiverange(context) || value.isInLexicalLiverange(context) {
+        // A function which is annotated to forward its owned argument to its result keeps the
+        // referenced object(s) alive in its result, e.g. `_ArrayBuffer._consumeAndCreateNew`.
+        case let apply as ApplyInst
+               where apply.referencedFunction?.hasSemanticsAttribute("realloc_array_buffer") ?? false:
+          if apply.ownership == .owned {
+            worklist.pushIfNotVisited(apply)
+          } else {
             self.insert(user)
           }
+
+        default:
+          self.insert(user)
         }
       }
     }
@@ -264,13 +301,6 @@ private extension InstructionRange {
     let domTree = context.dominatorTree
 
     if initialDef.destroyUsers(dominatedBy: store.parentBlock, domTree).isEmpty {
-      return
-    }
-
-    // We have to take care of lexical lifetimes. See comment above.
-    if initialDef.isInLexicalLiverange(context) &&
-       !store.destination.accessBase.isInLexicalOrGlobalLiverange(context)
-    {
       return
     }
 
@@ -313,19 +343,14 @@ private func isTakeOrDestroy(
 }
 
 private extension Builder {
-  func createDestroy(of value: Value,
-                     reusing hoistableDestroys: inout InstructionSet,
-                     notIn deadEndBlocks: DeadEndBlocksAnalysis) {
+  func createEnd(reusing reusableEnds: inout InstructionSet, _ createEnd: (Builder) -> ()) {
     guard case .before(let insertionPoint) = insertionPoint else {
       fatalError("unexpected kind of insertion point")
     }
-    if deadEndBlocks.isDeadEnd(insertionPoint.parentBlock) {
-      return
-    }
-    if hoistableDestroys.contains(insertionPoint) {
-      hoistableDestroys.erase(insertionPoint)
+    if reusableEnds.contains(insertionPoint) {
+      reusableEnds.erase(insertionPoint)
     } else {
-      createDestroyValue(operand: value)
+      createEnd(self)
     }
   }
 }
@@ -345,37 +370,12 @@ private extension Value {
 }
 
 private extension Instruction {
-  func endsLifetime(of value: Value) -> Bool {
-    return operands.contains { $0.value == value && $0.endsLifetime }
-  }
-
   func mayTakeOrDestroy(address: Value, _ aliasAnalysis: AliasAnalysis) -> Bool {
     switch self {
     case is BeginAccessInst, is EndAccessInst, is EndBorrowInst:
       return false
     default:
       return mayWrite(toAddress: address, aliasAnalysis)
-    }
-  }
-}
-
-private extension AccessBase {
-  func isInLexicalOrGlobalLiverange(_ context: FunctionPassContext) -> Bool {
-    switch self {
-    case .box(let pbi):      return pbi.box.isInLexicalLiverange(context)
-    case .class(let rea):    return rea.instance.isInLexicalLiverange(context)
-    case .tail(let rta):     return rta.instance.isInLexicalLiverange(context)
-    case .stack(let asi):    return asi.isLexical
-    case .global:            return true
-    case .argument(let arg):
-      switch arg.convention {
-      case .indirectIn, .indirectInGuaranteed, .indirectInout, .indirectInoutAliasable:
-        return arg.isLexical
-      default:
-        return false
-      }
-    case .yield, .storeBorrow, .pointer, .index, .unidentified:
-      return false
     }
   }
 }

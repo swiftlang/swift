@@ -14,7 +14,10 @@
 #define SWIFT_SWIFT_DECL_SYNTHESIZER_H
 
 #include "ImporterImpl.h"
+#include "swift/AST/Decl.h"
 #include "swift/ClangImporter/ClangImporter.h"
+#include "swift/ClangImporter/ClangImporterRequests.h"
+#include "clang/AST/DeclCXX.h"
 
 namespace swift {
 
@@ -24,8 +27,8 @@ enum class MakeStructRawValuedFlags {
   /// whether to also create an unlabeled init
   MakeUnlabeledValueInit = 0x01,
 
-  /// whether the raw value should be a let
-  IsLet = 0x02,
+  /// whether the raw value should be read-only (`let` or no/private setter)
+  ReadOnly = 0x02,
 
   /// whether to mark the rawValue as implicit
   IsImplicit = 0x04,
@@ -35,14 +38,25 @@ using MakeStructRawValuedOptions = OptionSet<MakeStructRawValuedFlags>;
 inline MakeStructRawValuedOptions getDefaultMakeStructRawValuedOptions() {
   MakeStructRawValuedOptions opts;
   opts -= MakeStructRawValuedFlags::MakeUnlabeledValueInit; // default off
-  opts |= MakeStructRawValuedFlags::IsLet;                  // default on
+  opts |= MakeStructRawValuedFlags::ReadOnly;               // default on
   opts |= MakeStructRawValuedFlags::IsImplicit;             // default on
   return opts;
 }
 
-inline AccessLevel getOverridableAccessLevel(const DeclContext *dc) {
-  return (dc->getSelfClassDecl() ? AccessLevel::Open : AccessLevel::Public);
-}
+enum class ValueConstructorFlags {
+  /// If present, arguments should be labeled.
+  WantParamNames = 0x01,
+
+  /// If present, a synthesized AST body should be attached (otherwise the
+  /// implementation will be synthesized by SILGen).
+  WantBody = 0x02,
+
+  /// If present, \c self should be zero-initialized before the properties are
+  /// set (used for a legacy init when a property has a hidden storage
+  /// projection). Only meaningful together with \c WantBody.
+  WantZeroInitPrologue = 0x04,
+};
+using ValueConstructorOptions = OptionSet<ValueConstructorFlags>;
 
 enum class ReferenceReturnTypeBehaviorForBaseMethodSynthesis {
   KeepReference,
@@ -76,19 +90,11 @@ public:
   static Expr *synthesizeReturnReinterpretCast(ASTContext &ctx, Type givenType,
                                                Type exprType, Expr *baseExpr);
 
-  /// Create a new named constant with the given value.
-  ///
-  /// \param name The name of the constant.
-  /// \param dc The declaration context into which the name will be introduced.
-  /// \param type The type of the named constant.
-  /// \param value The value of the named constant.
-  /// \param convertKind How to convert the constant to the given type.
-  /// \param isStatic Whether the constant should be a static member of \p dc.
-  /// \param access What access level should be given to the constant.
-  ValueDecl *createConstant(Identifier name, DeclContext *dc, Type type,
-                            const clang::APValue &value,
-                            ConstantConvertKind convertKind, bool isStatic,
-                            ClangNode ClangN, AccessLevel access);
+  /// Clone \p param for a synthesized declaration whose body forwards it.
+  /// SILGen doesn't bind unnamed parameters, so an unnamed one is named
+  /// \p nameIfUnnamed.
+  static ParamDecl *cloneParamForForwarding(ASTContext &ctx, ParamDecl *param,
+                                            const Twine &nameIfUnnamed);
 
   /// Create a new named constant with the given value.
   ///
@@ -99,10 +105,24 @@ public:
   /// \param convertKind How to convert the constant to the given type.
   /// \param isStatic Whether the constant should be a static member of \p dc.
   /// \param access What access level should be given to the constant.
-  ValueDecl *createConstant(Identifier name, DeclContext *dc, Type type,
-                            StringRef value, ConstantConvertKind convertKind,
-                            bool isStatic, ClangNode ClangN,
-                            AccessLevel access);
+  VarDecl *createConstant(Identifier name, DeclContext *dc, Type type,
+                          const clang::APValue &value,
+                          ConstantConvertKind convertKind, bool isStatic,
+                          ClangNode ClangN, AccessLevel access);
+
+  /// Create a new named constant with the given value.
+  ///
+  /// \param name The name of the constant.
+  /// \param dc The declaration context into which the name will be introduced.
+  /// \param type The type of the named constant.
+  /// \param value The value of the named constant.
+  /// \param convertKind How to convert the constant to the given type.
+  /// \param isStatic Whether the constant should be a static member of \p dc.
+  /// \param access What access level should be given to the constant.
+  VarDecl *createConstant(Identifier name, DeclContext *dc, Type type,
+                          StringRef value, ConstantConvertKind convertKind,
+                          bool isStatic, ClangNode ClangN,
+                          AccessLevel access);
 
   /// Create a new named constant using the given expression.
   ///
@@ -113,10 +133,10 @@ public:
   /// \param convertKind How to convert the constant to the given type.
   /// \param isStatic Whether the constant should be a static member of \p dc.
   /// \param access What access level should be given to the constant.
-  ValueDecl *createConstant(Identifier name, DeclContext *dc, Type type,
-                            Expr *valueExpr, ConstantConvertKind convertKind,
-                            bool isStatic, ClangNode ClangN,
-                            AccessLevel access);
+  VarDecl *createConstant(Identifier name, DeclContext *dc, Type type,
+                          Expr *valueExpr, ConstantConvertKind convertKind,
+                          bool isStatic, ClangNode ClangN,
+                          AccessLevel access);
 
   /// Create a default constructor that initializes a struct to zero.
   ConstructorDecl *createDefaultConstructor(NominalTypeDecl *structDecl);
@@ -124,15 +144,17 @@ public:
   /// Create a constructor that initializes a struct from its members.
   ConstructorDecl *createValueConstructor(NominalTypeDecl *structDecl,
                                           ArrayRef<VarDecl *> members,
-                                          bool wantCtorParamNames,
-                                          bool wantBody);
+                                          ValueConstructorOptions options,
+                                          AccessLevel maxAccess =
+                                              AccessLevel::Open);
 
   /// Create a rawValue-ed constructor that bridges to its underlying storage.
-  ConstructorDecl *createRawValueBridgingConstructor(StructDecl *structDecl,
-                                                     VarDecl *computedRawValue,
-                                                     VarDecl *storedRawValue,
-                                                     bool wantLabel,
-                                                     bool wantBody);
+  ConstructorDecl *createRawValueBridgingConstructor(
+      StructDecl *structDecl, VarDecl *computedRawValue,
+      VarDecl *storedRawValue, ValueConstructorOptions options);
+
+  /// Create a constructor that initializes a class from a smart pointer.
+  VarDecl *createSmartPtrBridgingProperty(FuncDecl *bridgingFunction);
 
   /// Make a struct declaration into a raw-value-backed struct, with
   /// bridged computed rawValue property which differs from stored backing
@@ -150,25 +172,29 @@ public:
   void makeStructRawValuedWithBridge(
       StructDecl *structDecl, Type storedUnderlyingType, Type bridgedType,
       ArrayRef<KnownProtocolKind> synthesizedProtocolAttrs,
-      bool makeUnlabeledValueInit = false);
+      MakeStructRawValuedOptions options =
+         getDefaultMakeStructRawValuedOptions());
 
   /// Make a struct declaration into a raw-value-backed struct
   ///
   /// \param structDecl the struct to make a raw value for
   /// \param underlyingType the type of the raw value
   /// \param synthesizedProtocolAttrs synthesized protocol attributes to add
-  /// \param setterAccess the access level of the raw value's setter
+  /// \param neededProjection which counterpart of the modern projection of
+  ///        \p underlyingType is needed (see
+  ///        \c getNeededCArrayCounterpartForType()). \c Modern (the default)
+  ///        means no C arrays are involved.
   ///
   /// This will perform most of the work involved in making a new Swift struct
   /// be backed by a raw value. This will populated derived protocols and
   /// synthesized protocols, add the new variable and pattern bindings, and
   /// create the inits parameterized over a raw value
-  ///
   void makeStructRawValued(StructDecl *structDecl, Type underlyingType,
                            ArrayRef<KnownProtocolKind> synthesizedProtocolAttrs,
                            MakeStructRawValuedOptions options =
                                getDefaultMakeStructRawValuedOptions(),
-                           AccessLevel setterAccess = AccessLevel::Private);
+                           CArrayProjection neededProjection =
+                               CArrayProjection::Modern);
 
   /// Build the union field getter and setter.
   ///
@@ -209,28 +235,61 @@ public:
   /// Build the indirect field getter and setter.
   ///
   /// \code
-  /// struct SomeImportedIndirectField {
+  /// struct SomeImportedIndirectField {    // passed as `importedStructDecl`
   ///   struct __Unnamed_struct___Anonymous_field_1 {
-  ///     var myField : Int
+  ///     var myField : Int                 // located by name matching
   ///   }
-  ///   var __Anonymous_field_1 : __Unnamed_struct___Anonymous_field_1
-  ///   var myField : Int {
-  ///     get {
+  ///   var __Anonymous_field_1 :           // passed as `anonymousStorageDecl`
+  ///           __Unnamed_struct___Anonymous_field_1
+  ///   var myField : Int {                 // passed as `importedFieldDecl`
+  ///     get {                             // created, added, and returned
   ///       __Anonymous_field_1.myField
   ///     }
-  ///     set(newValue) {
+  ///     set(newValue) {                   // created, added, and returned
   ///       __Anonymous_field_1.myField = newValue
   ///     }
   ///   }
   /// }
   /// \endcode
   ///
+  /// \param importedStructDecl The type that \p importedFieldDecl is a member
+  ///        of.
+  /// \param importedFieldDecl The property created from the
+  ///        \c clang::IndirectFieldDecl ; the one that clients will directly
+  ///        use and that this function will install accessors on.
+  /// \param anonymousStorageDecl The property that contains the anonymous
+  ///        instance that the accessors should forward to.
+  ///
   /// \returns a pair of getter and setter function decls.
   std::pair<AccessorDecl *, AccessorDecl *>
-  makeIndirectFieldAccessors(const clang::IndirectFieldDecl *indirectField,
-                             ArrayRef<VarDecl *> members,
-                             NominalTypeDecl *importedStructDecl,
-                             VarDecl *importedFieldDecl);
+  makeIndirectFieldAccessors(NominalTypeDecl *importedStructDecl,
+                             VarDecl *importedFieldDecl,
+                             VarDecl *anonymousStorageDecl);
+
+  /// Turn \p forwardingDecl , one projection of an imported C array variable,
+  /// into a computed property whose accessors forward to \p storedDecl , the
+  /// other projection.
+  std::pair<AccessorDecl *, AccessorDecl *>
+  makeCArrayProjectionAccessors(DeclContext *dc,
+                                VarDecl *forwardingDecl,
+                                VarDecl *storedDecl);
+
+  /// Mark \p modern and \p counterpart (if non-null) as alternate projections
+  /// of the same declaration for the purposes of
+  /// \c Feature::ModernImportedCArrays , synthesizing forwarding accessors
+  /// between them if needed.
+  ///
+  /// \param addAlternate Whether to also record \p counterpart as an alternate
+  ///        declaration of \p modern . This should be \c false if the caller
+  ///        takes care of adding the counterpart itself.
+  ///
+  /// \param counterpartProjection What \p counterpart is: either the legacy
+  ///        projection, or, for a variable with no legacy projection, the
+  ///        hidden \c Builtin.FixedArray property that stores the array, which
+  ///        \p modern forwards to.
+  void registerCArrayProjections(
+      Decl *modern, Decl *counterpart, bool addAlternate = true,
+      CArrayProjection counterpartProjection = CArrayProjection::Legacy);
 
   /// Build the init(rawValue:) initializer for an imported NS_ENUM.
   ///
@@ -308,9 +367,10 @@ public:
   FuncDecl *makeOperator(FuncDecl *operatorMethod,
                          clang::OverloadedOperatorKind opKind);
   
-  // Synthesize a C++ method that invokes the method from the base
-  // class. This lets Clang take care of the cast from the derived class
-  // to the base class during the invocation of the method.
+  /// Synthesize a C++ method that invokes the method from the base
+  /// class. This lets Clang take care of the cast from the derived class
+  /// to the base class during the invocation of the method. Results are
+  /// memoized.
   clang::CXXMethodDecl *synthesizeCXXForwardingMethod(
       const clang::CXXRecordDecl *derivedClass,
       const clang::CXXRecordDecl *baseClass, const clang::CXXMethodDecl *method,
@@ -322,10 +382,11 @@ public:
 
   /// Given an overload of a C++ virtual method on a reference type, create a
   /// method that dispatches the call dynamically.
-  FuncDecl *makeVirtualMethod(const clang::CXXMethodDecl *clangMethodDecl);
+  FuncDecl *makeVirtualMethod(const clang::CXXMethodDecl *clangMethodDecl,
+                              StringRef swiftName);
 
   FuncDecl *makeInstanceToStaticOperatorCallMethod(
-      const clang::CXXMethodDecl *clangMethodDecl);
+      const clang::CXXMethodDecl *clangMethodDecl, CArrayProjection projection);
 
   VarDecl *makeComputedPropertyFromCXXMethods(FuncDecl *getter,
                                               FuncDecl *setter);
@@ -334,15 +395,49 @@ public:
                                 const swift::Type &swiftParamTy,
                                 SourceLoc paramLoc);
 
-  /// Synthesize a static factory method for a C++ foreign reference type,
-  /// returning a `CXXMethodDecl*` or `nullptr` if the required constructor or
-  /// allocation function is not found.
-  llvm::SmallVector<clang::CXXMethodDecl *, 4>
-  synthesizeStaticFactoryForCXXForeignRef(
-      const clang::CXXRecordDecl *cxxRecordDecl);
+  /// Synthesizes a constructor for a functional type imported from C++, which
+  /// takes a Swift closure as a single parameter.
+  static ConstructorDecl *makeClosureConstructor(NominalTypeDecl *decl);
+
+  /// Synthesize (and import) a C++ function that performs a `static_cast` from
+  /// a pointer to \p derivedClass to a pointer to \p baseClass, i.e.
+  ///
+  /// \code
+  /// static Base * _Nonnull __swift_interopStaticCast_...(
+  ///     Derived * _Nonnull from) {
+  ///   return static_cast<Base *>(from);
+  /// }
+  /// \endcode
+  ///
+  /// Returns `nullptr` on failure; result is cached per (derived, base) pair.
+  FuncDecl *
+  makeBaseClassPointerCastFunction(const clang::CXXRecordDecl *derivedClass,
+                                   const clang::CXXRecordDecl *baseClass);
+
+  /// Look for an explicitly-provided "destroy" operation. If one exists
+  /// and the type has been imported as noncopyable, add an explicit `deinit`
+  /// that calls that destroy operation.
+  void addExplicitDeinitIfRequired(
+      NominalTypeDecl *nominal, const clang::RecordDecl *clangType);
+
+  /// Synthesize a Swift function that calls the Clang runtime predicate
+  /// function for the availability domain represented by `var`.
+  FuncDecl *makeAvailabilityDomainPredicate(const clang::VarDecl *var);
+
+  bool isCGFloat(Type type);
+
+  bool isObjCBool(Type type);
+
+  bool isUnicodeScalar(Type type);
 
 private:
   Type getConstantLiteralType(Type type, ConstantConvertKind convertKind);
+
+  /// Find an explicitly-provided "destroy" operation specified for the
+  /// given Clang type and return it.
+  FuncDecl *findExplicitDestroy(
+      NominalTypeDecl *nominal, const clang::RecordDecl *clangType);
+
 };
 
 } // namespace swift

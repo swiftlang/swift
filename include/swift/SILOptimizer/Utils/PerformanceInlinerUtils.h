@@ -19,8 +19,8 @@
 #include "swift/SILOptimizer/Analysis/LoopAnalysis.h"
 #include "swift/SILOptimizer/Utils/ConstantFolding.h"
 #include "swift/SILOptimizer/Utils/SILInliner.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/ADT/SmallVector.h"
 
 
 using namespace swift;
@@ -112,8 +112,8 @@ class ConstantTracker {
   
   // Links between loaded and stored values.
   // The key is a load instruction, the value is the corresponding store
-  // instruction which stores the loaded value. Both, key and value can also
-  // be copy_addr instructions.
+  // instruction which stores the loaded value. The key can also be a
+  // load_borrow or a copy_addr, the value can also be a copy_addr.
   llvm::DenseMap<SILInstruction *, SILInstruction *> links;
   
   // The current stored values at memory addresses.
@@ -144,7 +144,7 @@ class ConstantTracker {
   SILValue scanProjections(SILValue addr,
                            SmallVectorImpl<Projection> *Result = nullptr);
   
-  // Get the stored value for a load. The loadInst can be either a real load
+  // Get the stored value for a load. The loadInst can be a load, a load_borrow
   // or a copy_addr.
   SILValue getStoredValue(SILInstruction *loadInst,
                           ProjectionPath &projStack);
@@ -420,7 +420,7 @@ public:
   /// Compute the distances. The function \p getApplyLength returns the length
   /// of a function call.
   template <typename Func>
-  void analyze(ColdBlockInfo &CBI, Func getApplyLength) {
+  void analyze(ColdBlockAnalysis *CBA, Func getApplyLength) {
     assert(!isValid());
     valid = true;
     unsigned numBlocks = F->size();
@@ -431,13 +431,13 @@ public:
       return;
 
     BlockInfoStorage.resize(numBlocks);
-    CBI.analyze(F);
+    ColdBlockInfo *CBI = CBA->get(F);
 
     // First step: compute the length of the blocks.
     unsigned BlockIdx = 0;
     for (SILBasicBlock &BB : *F) {
       int Length = 0;
-      if (CBI.isCold(&BB)) {
+      if (CBI->isCold(&BB)) {
         Length = ColdBlockLength;
       } else {
         for (SILInstruction &I : BB) {

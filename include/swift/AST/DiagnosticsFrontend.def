@@ -24,6 +24,9 @@
 WARNING(warning_no_such_sdk,none,
         "no such SDK: '%0'", (StringRef))
 
+WARNING(warning_darwin_sdk_invalid_settings, none,
+        "SDK settings were ignored as 'SDKSettings.json' could not be parsed", ())
+
 ERROR(error_no_frontend_args, none,
       "no arguments provided to '-frontend'", ())
 
@@ -37,15 +40,16 @@ ERROR(error_unsupported_target_arch, none,
       "unsupported target architecture: '%0'", (StringRef))
 
 WARNING(warning_upcoming_feature_on_by_default, none,
-        "upcoming feature '%0' is already enabled as of Swift version %1",
-        (StringRef, unsigned))
+        "upcoming feature '%0' already enabled as of the Swift %1 "
+        "language mode",
+        (StringRef, StringRef))
 
-GROUPED_WARNING(unrecognized_feature, StrictLanguageFeatures, DefaultIgnore,
+GROUPED_WARNING(unrecognized_feature, UnrecognizedStrictLanguageFeatures, none,
                 "'%0' is not a recognized "
                 "%select{experimental|upcoming}1 feature",
                 (StringRef, bool))
 
-GROUPED_WARNING(feature_not_experimental, StrictLanguageFeatures, DefaultIgnore,
+GROUPED_WARNING(feature_not_experimental, UnrecognizedStrictLanguageFeatures, none,
                 "'%0' is not an experimental feature, "
                 "use -%select{disable|enable}1-upcoming-feature instead",
                 (StringRef, bool))
@@ -67,11 +71,6 @@ GROUPED_WARNING(feature_does_not_support_migration_mode, StrictLanguageFeatures,
 ERROR(error_unknown_library_level, none,
       "unknown library level '%0', "
       "expected one of 'api', 'spi', 'ipi', or 'other'", (StringRef))
-
-ERROR(error_old_spi_only_import_unsupported, none,
-      "'-experimental-spi-imports' is unsupported in Swift 6, "
-      "use '@_spiOnly' instead",
-      ())
 
 ERROR(error_unknown_require_explicit_availability, none,
       "unknown argument '%0', passed to -require-explicit-availability, "
@@ -96,14 +95,22 @@ WARNING(warning_option_requires_specific_sanitizer, none,
       "option '%0' has no effect when '%1' sanitizer is disabled. Use -sanitize=%1 to "
       "enable the sanitizer", (StringRef, StringRef))
 
+WARNING(warning_reflection_metadata_disabled_with_debug_info, none,
+      "debug info is requested with option '%0' but option '%1' will prevent "
+      "variable inspection in the debugger", (StringRef, StringRef))
+
 ERROR(error_option_missing_required_argument, none,
       "option '%0' is missing a required argument (%1)", (StringRef, StringRef))
+ERROR(error_option_missing_required_output_kind, none,
+      "option '%0' is missing required '%1' output", (StringRef, StringRef))
 
 ERROR(cannot_open_file,none,
       "cannot open file '%0' (%1)", (StringRef, StringRef))
 ERROR(cannot_open_serialized_file,none,
       "cannot open file '%0' for diagnostics emission (%1)",
       (StringRef, StringRef))
+ERROR(cannot_serialize_sarif_diagnostics,none,
+      "cannot write SARIF diagnostics to '%0': %1", (StringRef, StringRef))
 ERROR(error_open_input_file,none,
       "error opening input file '%0' (%1)", (StringRef, StringRef))
 ERROR(error_clang_importer_create_fail,none,
@@ -117,6 +124,12 @@ GROUPED_WARNING(unknown_warning_group, UnknownWarningGroup, none,
                 "unknown warning group: '%0'", (StringRef))
 ERROR(error_invalid_arg_value,none,
       "invalid value '%1' in '%0'", (StringRef, StringRef))
+ERROR(error_missing_subcommand,none,
+      "missing subcommand; use '-help' to list the subcommands", ())
+WARNING(warning_user_module_version_fifth_component_ignored,none,
+      "fifth component of version '%0' is ignored: must be an integer in "
+      "[0, %1]",
+      (StringRef, unsigned))
 ERROR(error_invalid_arg_combination,none,
       "unsupported argument combination: '%0' and '%1'", (StringRef, StringRef))
 WARNING(warning_invalid_locale_code,none,
@@ -130,6 +143,9 @@ ERROR(error_cannot_explicit_interface_build_in_mode,none,
       "'-explicit-interface-module-build' only supported when building a module from interface ('-compile-module-from-interface' or '-typecheck-module-from-interface')'", ())
 ERROR(error_unsupported_option_argument,none,
       "unsupported argument '%1' to option '%0'", (StringRef, StringRef))
+ERROR(error_serialize_diagnostics_sarif_unsupported_build,none,
+      "serializing diagnostics to SARIF is not supported by this compiler "
+      "build", ())
 ERROR(error_swift_module_file_requires_delimeter,none,
       "-swift-module-file= argument requires format <name>=<path>, got: '%0'", (StringRef))
 ERROR(error_immediate_mode_missing_stdlib,none,
@@ -139,8 +155,14 @@ ERROR(error_immediate_mode_missing_library,none,
       (unsigned, StringRef))
 ERROR(error_immediate_mode_primary_file,none,
       "immediate mode is incompatible with -primary-file", ())
+ERROR(error_immediate_mode_unsupported_build,none,
+      "immediate mode (-interpret) is not supported by this compiler build", ())
 ERROR(error_missing_frontend_action,none,
       "no frontend action was selected", ())
+ERROR(error_driver_tool_unsupported_action,none,
+      "frontend action flags are not supported by this tool", ())
+ERROR(error_driver_tool_unexpected_input_file,none,
+      "unexpected input file '%0'", (StringRef))
 ERROR(error_invalid_source_location_str,none,
       "invalid source location string '%0'", (StringRef))
 ERROR(error_no_source_location_scope_map,none,
@@ -153,8 +175,11 @@ ERROR(error_load_resolved_plugin,none,
       "invalid value '%0' in '-load-resolved-plugin'; "
       "make sure to use format '<library path>#<plugin path>#<module names>' where library and plugin path can't both be empty", (StringRef))
 
-NOTE(note_valid_swift_versions, none,
-     "valid arguments to '-swift-version' are %0", (StringRef))
+NOTE(note_valid_language_modes, none,
+     "valid arguments to '-language-mode' are %0", (StringRef))
+
+ERROR(error_module_interface_requires_language_mode,none,
+      "emitting module interface files requires '-language-mode'", ())
 
 ERROR(error_mode_cannot_emit_dependencies,none,
       "this mode does not support emitting dependency files", ())
@@ -197,6 +222,12 @@ WARNING(ignoring_option_requires_option,none,
         "ignoring %0 (requires %1)", (StringRef, StringRef))
 WARNING(warn_ignore_option_overridden_by,none,
         "ignoring %0 (overridden by %1)", (StringRef, StringRef))
+GROUPED_WARNING(ignoring_option_obsolete_module_selectors,OptionObsoletedByModuleSelectors,none,
+        "ignoring '%0'; this option has been obsoleted by module selectors "
+        "(add '-disable-module-selectors-in-module-interface' to restore "
+        "original behavior)",
+        (StringRef))
+
 
 WARNING(warn_implicit_concurrency_import_failed,none,
         "unable to perform implicit import of \"_Concurrency\" module: no such module found", ())
@@ -211,6 +242,9 @@ ERROR(error_stdlib_module_name,none,
       "module name \"%0\" is reserved for the standard library"
       "%select{|; use -module-name flag to specify an alternate name}1",
       (StringRef, bool))
+WARNING(warn_multiple_module_inputs_same_name,none,
+        "multiple Swift module file inputs with identifier \"%0\": replacing '%1' with '%2'",
+        (StringRef, StringRef, StringRef))
 
 ERROR(error_bad_export_as_name,none,
       "export-as name \"%0\" is not a valid identifier",
@@ -299,26 +333,9 @@ REMARK(remark_indexing_system_module,none,
        "%select{|; skipping because of a broken swiftinterface}1",
        (StringRef, bool))
 
-ERROR(error_create_symbolic_interfaces_dir,none,
-      "creating symbolic interfaces directory: %0", (StringRef))
-ERROR(error_symbolic_interfaces_failed_status_check,none,
-      "failed file status check: %0", (StringRef))
-ERROR(error_write_symbolic_interface,none,
-      "writing symbolic interface file: %0", (StringRef))
-REMARK(remark_emitting_symbolic_interface_module,none,
-       "emitting symbolic interface at %0"
-       "%select{|; skipping because it's up to date}1",
-       (StringRef, bool))
-
 ERROR(error_wrong_number_of_arguments,none,
       "wrong number of '%0' arguments (expected %1, got %2)",
       (StringRef, int, int))
-
-ERROR(error_formatting_multiple_file_ranges,none,
-      "file ranges don't support multiple input files", ())
-
-ERROR(error_formatting_invalid_range,none,
-      "file range is invalid", ())
 
 WARNING(stats_disabled,none,
         "compiler was not built with support for collecting statistics", ())
@@ -340,6 +357,18 @@ ERROR(tbd_not_supported_with_cmo,none,
         "Test-Based InstallAPI (TBD) is not support with cross-module-optimization",
         ())
 
+ERROR(tbd_not_supported_with_empty_object_file,none,
+      "cannot emit a TBD file with '-emit-empty-object-file', which produces "
+      "an object file without any symbols",
+      ())
+
+ERROR(tbd_not_supported_with_inlinable_code_generation,none,
+      "cannot emit a TBD file with the 'inlinable' code generation model of "
+      "Embedded Swift; use '-enable-experimental-feature "
+      "CodeGenerationModel=interface' or '-enable-experimental-feature "
+      "CodeGenerationModel=implementation'",
+      ())
+
 WARNING(api_descriptor_only_supported_in_whole_module,none,
         "API descriptor generation is only supported when the whole module can be seen",
         ())
@@ -357,8 +386,8 @@ ERROR(explicit_swift_module_map_missing,none,
       (StringRef))
 
 ERROR(explicit_swift_module_map_corrupted,none,
-      "explicit Swift module map from %0 is malformed",
-      (StringRef))
+      "explicit Swift module map from %0 is malformed: %1",
+      (StringRef, StringRef))
 
 ERROR(const_extract_protocol_list_input_file_missing,none,
       "cannot open constant extraction protocol list input file from %0",
@@ -414,11 +443,11 @@ ERROR(error_opt_invalid_mapping, none,
 ERROR(invalid_vfs_overlay_file,none,
       "invalid virtual overlay file '%0'", (StringRef))
 
-WARNING(module_interface_scoped_import_unsupported,none,
+GROUPED_WARNING(module_interface_scoped_import_unsupported,UnsupportedScopedImport,none,
         "scoped imports are not yet supported in module interfaces",
         ())
 WARNING(warn_unsupported_module_interface_swift_version,none,
-        "module interfaces are only supported with Swift language version 5 "
+        "module interfaces are only supported with the Swift 5 language mode "
         "or later (currently using -swift-version %0)",
         (StringRef))
 WARNING(warn_unsupported_module_interface_library_evolution,none,
@@ -431,13 +460,6 @@ ERROR(unsupported_version_of_module_interface,none,
       (StringRef, llvm::VersionTuple))
 ERROR(error_opening_explicit_module_file,none,
       "failed to open explicit Swift module: %0", (StringRef))
-WARNING(warning_module_shadowing_may_break_module_interface,none,
-        "public %0 %1 shadows module %2, which may cause failures when "
-        "importing %3 or its clients in some configurations; please rename "
-        "either the %0 %1 or the module %2, or see "
-        "https://github.com/apple/swift/issues/56573 for workarounds",
-        (DescriptiveDeclKind, FullyQualified<Type>,
-        /*shadowedModule=*/ModuleDecl *, /*interfaceModule*/ModuleDecl *))
 REMARK(rebuilding_module_from_interface,none,
        "rebuilding module '%0' from interface '%1'", (StringRef, StringRef))
 NOTE(sdk_version_pbm_version,none,
@@ -511,9 +533,11 @@ REMARK(matching_output_produced,none,
 // Caching related diagnostics
 GROUPED_ERROR(error_caching_no_cas_fs, CompilationCaching, none,
     "caching is enabled without CAS file-system options, input is not immutable", ())
-ERROR(error_prefix_mapping, none, "cannot create scanner prefix mapping: '%0'", (StringRef))
+GROUPED_ERROR(error_option_incompatible, CompilationCaching, none,
+    "'%0' is incompatible with '%1'", (StringRef, StringRef))
 
-REMARK(replay_output, none, "replay output file '%0': key '%1'", (StringRef, StringRef))
+REMARK(replay_output, none, "replay output file '%0': id '%1'", (StringRef, StringRef))
+REMARK(output_cache_hit, none, "cache hit for input file '%0': key '%1'", (StringRef, StringRef))
 REMARK(output_cache_miss, none, "cache miss for input file '%0': key '%1'", (StringRef, StringRef))
 
 // CAS related diagnostics
@@ -521,7 +545,7 @@ GROUPED_ERROR(error_invalid_cas_id, CompilationCaching, none, "CAS cannot parse 
 GROUPED_ERROR(error_cas, CompilationCaching, none, "CAS error encountered during %0: %1", (StringRef, StringRef))
 GROUPED_ERROR(error_cas_fs_creation, CompilationCaching, none, "cannot create CAS filesystem: %0", (StringRef))
 GROUPED_ERROR(error_cache_key_creation, CompilationCaching, none, "cannot create cache key for compilation %0: %1", (StringRef, StringRef))
-GROUPED_ERROR(error_cas_file_ref, CompilationCaching, none, "cannot load file %0 from CAS filesystem", (StringRef))
+GROUPED_ERROR(error_cas_file_ref, CompilationCaching, none, "cannot load file %0 from CAS filesystem: %1", (StringRef, StringRef))
 GROUPED_ERROR(error_cas_conflict_options, CompilationCaching, none, "cannot setup CAS due to conflicting '-cas-*' options", ())
 GROUPED_ERROR(error_cas_initialization, CompilationCaching, none, "CAS cannot be initialized from the specified '-cas-*' options: %0", (StringRef))
 GROUPED_ERROR(error_cas_malformed_input, CompilationCaching, none, "CAS input '%0' is malformed: %1", (StringRef, StringRef))
@@ -533,6 +557,13 @@ GROUPED_ERROR(error_replay_cached_diag, CompilationCaching, none, "failed to rep
 GROUPED_ERROR(error_load_input_from_cas, CompilationCaching, none, "failed to load input '%0' from CAS", (StringRef))
 
 GROUPED_ERROR(error_wrong_input_num_for_input_file_key, CompilationCaching, none, "-input-file-key only support one input file", ())
+
+ERROR(error_gen_reproducer_not_caching, none, "-gen-reproducer only supports swift caching (-cache-compile-job)", ())
+ERROR(error_cannot_create_reproducer_dir, none, "failed to create reproducer directory '%0': %1", (StringRef, StringRef))
+ERROR(error_cannot_write_reproducer_file, none, "failed to write '%0' into reproducer: %1", (StringRef, StringRef))
+WARNING(warn_cannot_capture_reproducer_file, none, "failed to capture '%0' in reproducer: %1", (StringRef, StringRef))
+
+NOTE(note_reproducer, none, "reproducer is available at: %0", (StringRef))
 
 // Dependency Verifier Diagnostics
 ERROR(missing_member_dependency,none,
@@ -557,9 +588,6 @@ WARNING(module_incompatible_with_skip_function_bodies,none,
         "-experimental-skip-*-function-bodies* flags; they have "
         "been automatically disabled", (StringRef))
 
-WARNING(access_notes_file_io_error,none,
-        "ignored access notes file at '%0' because it cannot be read: %1",
-        (StringRef, StringRef))
 WARNING(error_in_access_notes_file,none,
         "ignored access notes file because it cannot be parsed: %0",
         (StringRef))
@@ -591,18 +619,37 @@ ERROR(wmo_with_embedded,none,
       "Whole module optimization (wmo) must be enabled with embedded Swift.", ())
 ERROR(objc_with_embedded,none,
       "Objective-C interoperability cannot be enabled with embedded Swift.", ())
+ERROR(typed_allocation_requires_64_bit,none,
+      "the 'TypedAllocation' feature is only supported on 64-bit targets", ())
 ERROR(no_allocations_without_embedded,none,
       "-no-allocations is only applicable with embedded Swift.", ())
 ERROR(min_ptr_value_without_embedded,none,
       "-min-valid-pointer-value is only applicable with embedded Swift.", ())
+ERROR(non_pic_without_embedded,none,
+      "position-independent code can only be disabled with embedded Swift.", ())
 ERROR(no_swift_sources_with_embedded,none,
       "embedded swift cannot be enabled in a compiler built without Swift sources", ())
-
+WARNING(embedded_dynamic_exclusivity_staging,none,
+        "'-enforce-exclusivity=checked' is ignored in Embedded Swift unless also enabled by '-enable-experimental-feature EmbeddedDynamicExclusivity'", ())
 ERROR(package_cmo_requires_library_evolution, none,
         "Library evolution must be enabled for Package CMO", ())
 
+ERROR(error_invalid_clang_header_access_level, none,
+      "invalid minimum clang header access level '%0'; chose from "
+      "'public'|'package'|'internal'",
+      (StringRef))
+
 ERROR(experimental_not_supported_in_production,none,
       "experimental feature '%0' cannot be enabled in production compiler",
+      (StringRef))
+
+ERROR(code_generation_model_requires_embedded,none,
+      "experimental feature 'CodeGenerationModel' can only be used in "
+      "Embedded Swift mode", ())
+
+ERROR(invalid_code_generation_model,none,
+      "invalid value '%0' for experimental feature 'CodeGenerationModel'; "
+      "expected 'interface', 'implementation', or 'inlinable'",
       (StringRef))
 
 GROUPED_WARNING(command_line_conflicts_with_strict_safety,StrictMemorySafety,none,
@@ -628,6 +675,12 @@ NOTE(dependency_scan_unexpected_variant_module_map_note, none,
 NOTE(dependency_scan_unexpected_variant_extra_arg_note, none,
      "%select{first|second}0 module command-line has extra argument: '%1'", (bool, StringRef))
 
+ERROR(bridging_header_and_pch_internal_mismatch,none,
+      "bridging header and precompiled header options mismatch on internal vs. public import", ())
+
+ERROR(clang_header_underlying_module_headers_not_found,none,
+      "could not determine the headers of underlying Clang module '%0' to "
+      "import in the generated Objective-C header", (StringRef))
 
 #define UNDEFINE_DIAGNOSTIC_MACROS
 #include "DefineDiagnosticMacros.h"

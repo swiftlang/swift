@@ -29,19 +29,6 @@
 
 using namespace swift;
 
-bool DerivedConformance::canDeriveIdentifiable(
-    NominalTypeDecl *nominal, DeclContext *dc) {
-  // we only synthesize for concrete 'distributed actor' decls (which are class)
-  if (!isa<ClassDecl>(nominal))
-    return false;
-
-  auto &C = nominal->getASTContext();
-  if (!C.getLoadedModule(C.Id_Distributed))
-    return false;
-
-  return nominal->isDistributedActor();
-}
-
 bool DerivedConformance::canDeriveDistributedActor(
     NominalTypeDecl *nominal, DeclContext *dc) {
   auto &C = nominal->getASTContext();
@@ -55,6 +42,10 @@ bool DerivedConformance::canDeriveDistributedActor(
 bool DerivedConformance::canDeriveDistributedActorSystem(
     NominalTypeDecl *nominal, DeclContext *dc) {
   auto &C = nominal->getASTContext();
+
+  // A 'distributed actor' cannot implement the actor system itself
+  if (nominal->isDistributedActor())
+    return false;
 
   // Make sure ad-hoc requirements that we'll use in synthesis are present, before we try to use them.
   // This leads to better error reporting because we already have errors happening (missing witnesses).
@@ -89,9 +80,6 @@ static FuncDecl *deriveDistributedActor_resolve(DerivedConformance &derived) {
 
   auto idType = getDistributedActorIDType(decl);
   auto actorSystemType = getDistributedActorSystemType(decl);
-
-  if (!idType || !actorSystemType)
-    return nullptr;
 
   // (id: Self.ID, using system: Self.ActorSystem)
   auto *params = ParameterList::create(
@@ -171,8 +159,7 @@ deriveBodyDistributed_doInvokeOnReturn(AbstractFunctionDecl *afd, void *arg) {
                          new (C) DeclRefExpr(ConcreteDeclRef(returnTypeParam),
                                              dloc, implicit))}));
 
-    if (C.LangOpts.hasFeature(Feature::StrictMemorySafety, /*allowMigration=*/true))
-      resultLoadCall = new (C) UnsafeExpr(sloc, resultLoadCall, Type(), true);
+    resultLoadCall = new (C) UnsafeExpr(sloc, resultLoadCall, Type(), true);
 
     auto resultPattern = NamedPattern::createImplicit(C, resultVar);
     auto resultPB = PatternBindingDecl::createImplicit(
@@ -267,7 +254,7 @@ static FuncDecl* createLocalFunc_doInvokeOnReturn(
                             {resultGenericParamDecl->getDeclaredInterfaceType()
                                  ->castTo<GenericTypeParamType>()},
                             std::move(requirements),
-                            /*allowInverses=*/true);
+                            ExpandDefaults);
 
   FuncDecl *doInvokeOnReturnFunc = FuncDecl::createImplicit(
       C, swift::StaticSpellingKind::None,
@@ -302,6 +289,10 @@ deriveBodyDistributed_invokeHandlerOnReturn(AbstractFunctionDecl *afd,
   const SourceLoc sloc = SourceLoc();
   const DeclNameLoc dloc = DeclNameLoc();
 
+  // `invokeHandlerOnReturn` requirement is not present in Embedded Swift.
+  ASSERT(!C.LangOpts.hasFeature(Feature::Embedded) &&
+         "invokeHandlerOnReturn is unavailable in Embedded Swift; ");
+
   NominalTypeDecl *nominal = dyn_cast<NominalTypeDecl>(DC);
   assert(nominal);
 
@@ -332,17 +323,24 @@ deriveBodyDistributed_invokeHandlerOnReturn(AbstractFunctionDecl *afd,
     metatypeVar->setImplicit();
     metatypeVar->setSynthesized();
 
+    // If the SerializationRequirement requires it, we need to emit a cast:
     // metatype as! <<concrete SerializationRequirement.Type>>
+    bool serializationRequirementIsAny =
+      serializationRequirementMetaTypeTy->getMetatypeInstanceType()->isEqual(
+            C.getAnyExistentialType());
+
     auto metatypeRef =
         new (C) DeclRefExpr(ConcreteDeclRef(metatypeParam), dloc, implicit);
-    auto metatypeSRCastExpr = ForcedCheckedCastExpr::createImplicit(
-        C, metatypeRef, serializationRequirementMetaTypeTy);
-
     auto metatypePattern = NamedPattern::createImplicit(C, metatypeVar);
-    auto metatypePB = PatternBindingDecl::createImplicit(
-        C, swift::StaticSpellingKind::None, metatypePattern,
-        /*expr=*/metatypeSRCastExpr, func);
 
+    PatternBindingDecl *metatypePB = serializationRequirementIsAny ?
+      PatternBindingDecl::createImplicit(
+          C, swift::StaticSpellingKind::None, metatypePattern,
+          /*expr=*/metatypeRef, func) :
+      PatternBindingDecl::createImplicit(
+          C, swift::StaticSpellingKind::None, metatypePattern,
+          /*expr=*/ForcedCheckedCastExpr::createImplicit(
+          C, metatypeRef, serializationRequirementMetaTypeTy), func);
     stmts.push_back(metatypePB);
     stmts.push_back(metatypeVar);
   }
@@ -399,7 +397,6 @@ static FuncDecl *deriveDistributedActorSystem_invokeHandlerOnReturn(
   auto system = derived.Nominal;
   auto &C = system->getASTContext();
 
-  // auto serializationRequirementType = getDistributedActorSystemType(decl);
   auto resultHandlerType = getDistributedActorSystemResultHandlerType(system);
   auto unsafeRawPointerType = C.getUnsafeRawPointerType();
   auto anyTypeType = ExistentialMetatypeType::get(C.TheAnyType); // Any.Type
@@ -415,7 +412,7 @@ static FuncDecl *deriveDistributedActorSystem_invokeHandlerOnReturn(
       {
           ParamDecl::createImplicit(
               C, C.Id_handler, C.Id_handler,
-              system->mapTypeIntoContext(resultHandlerType), system),
+              system->mapTypeIntoEnvironment(resultHandlerType), system),
           ParamDecl::createImplicit(
               C, C.Id_resultBuffer, C.Id_resultBuffer,
               unsafeRawPointerType, system),
@@ -436,84 +433,13 @@ static FuncDecl *deriveDistributedActorSystem_invokeHandlerOnReturn(
                                /*throws=*/true,
                                /*ThrownType=*/Type(),
                                /*genericParams=*/nullptr, params,
-                               /*returnType*/ TupleType::getEmpty(C), system);
+                               /*returnType=*/TupleType::getEmpty(C), system);
   funcDecl->setSynthesized(true);
   funcDecl->copyFormalAccessFrom(system, /*sourceIsParentContext=*/true);
   funcDecl->setBodySynthesizer(deriveBodyDistributed_invokeHandlerOnReturn);
 
   derived.addMembersToConformanceContext({funcDecl});
   return funcDecl;
-}
-
-/******************************************************************************/
-/******************************* PROPERTIES ***********************************/
-/******************************************************************************/
-
-static ValueDecl *deriveDistributedActor_id(DerivedConformance &derived) {
-  assert(derived.Nominal->isDistributedActor());
-  auto &C = derived.Context;
-
-  // ```
-  // nonisolated let id: Self.ID // Self.ActorSystem.ActorID
-  // ```
-  auto propertyType = getDistributedActorIDType(derived.Nominal);
-
-  VarDecl *propDecl;
-  PatternBindingDecl *pbDecl;
-  std::tie(propDecl, pbDecl) = derived.declareDerivedProperty(
-      DerivedConformance::SynthesizedIntroducer::Let, C.Id_id, propertyType,
-      /*isStatic=*/false, /*isFinal=*/true);
-
-  // mark as nonisolated, allowing access to it from everywhere
-  propDecl->getAttrs().add(NonisolatedAttr::createImplicit(C));
-
-  derived.addMemberToConformanceContext(pbDecl, /*insertAtHead=*/true);
-  derived.addMemberToConformanceContext(propDecl, /*insertAtHead=*/true);
-  return propDecl;
-}
-
-static ValueDecl *deriveDistributedActor_actorSystem(
-    DerivedConformance &derived) {
-  auto &C = derived.Context;
-
-  auto classDecl = dyn_cast<ClassDecl>(derived.Nominal);
-  assert(classDecl && derived.Nominal->isDistributedActor());
-
-  if (!C.getLoadedModule(C.Id_Distributed))
-    return nullptr;
-
-  // ```
-  // nonisolated let actorSystem: ActorSystem
-  // ```
-  // (no need for @actorIndependent because it is an immutable let)
-  auto propertyType = getDistributedActorSystemType(classDecl);
-
-  VarDecl *propDecl;
-  PatternBindingDecl *pbDecl;
-  std::tie(propDecl, pbDecl) = derived.declareDerivedProperty(
-      DerivedConformance::SynthesizedIntroducer::Let, C.Id_actorSystem,
-      propertyType, /*isStatic=*/false, /*isFinal=*/true);
-
-  // mark as nonisolated, allowing access to it from everywhere
-  propDecl->getAttrs().add(NonisolatedAttr::createImplicit(C));
-
-  // IMPORTANT: `id` MUST be the first field of a distributed actor, and
-  // `actorSystem` MUST be the second field, because for a remote instance
-  // we don't allocate memory after those two fields, so their order is very
-  // important. The `hint` below makes sure the system is inserted right after.
-  if (auto id = derived.Nominal->getDistributedActorIDProperty()) {
-    derived.addMemberToConformanceContext(propDecl, /*hint=*/id);
-    derived.addMemberToConformanceContext(pbDecl, /*hint=*/id);
-  } else {
-    // `id` will be synthesized next, and will insert at head,
-    // so in order for system to be SECOND (as it must be),
-    // we'll insert at head right now and as id gets synthesized we'll get
-    // the correct order: id, actorSystem.
-    derived.addMemberToConformanceContext(propDecl, /*insertAtHead=*/true);
-    derived.addMemberToConformanceContext(pbDecl, /*insertAtHead==*/true);
-  }
-
-  return propDecl;
 }
 
 /******************************************************************************/
@@ -548,28 +474,20 @@ deriveDistributedActorType_ActorSystem(
   if (!defaultDistributedActorSystemTypeDecl)
     return nullptr;
 
-  // Return the default system type.
-  return defaultDistributedActorSystemTypeDecl->getDeclaredInterfaceType();
-}
+  auto defaultSystemTy =
+      defaultDistributedActorSystemTypeDecl->getDeclaredInterfaceType();
 
-static Type
-deriveDistributedActorType_ID(
-    DerivedConformance &derived) {
-  if (!derived.Nominal->isDistributedActor())
-    return nullptr;
-
-  // Look for a type DefaultDistributedActorSystem within the parent context.
-  auto systemTy = getDistributedActorSystemType(derived.Nominal);
-
-  // There is no known actor system type, so fail to synthesize.
-  if (!systemTy || systemTy->hasError())
-    return nullptr;
-
-  if (auto systemNominal = systemTy->getAnyNominal()) {
-    return getDistributedActorSystemActorIDType(systemNominal);
+  // A 'distributed actor' cannot double as the actor system it is using,
+  // so don't adopt such module-wide default. Doing so would make the actor
+  // its own actor system, and we'd crash looking for the system's
+  // associated types on a distributed actor
+  if (auto systemNominal = defaultSystemTy->getAnyNominal()) {
+    if (systemNominal->isDistributedActor())
+      return nullptr;
   }
 
-  return nullptr;
+  // Return the default system type.
+  return defaultSystemTy;
 }
 
 static Type
@@ -589,8 +507,14 @@ deriveDistributedActorType_SerializationRequirement(
   if (!DAS)
     return nullptr;
 
-  if (auto systemNominal = systemTy->getAnyNominal())
+  if (auto systemNominal = systemTy->getAnyNominal()) {
+    // A 'distributed actor' cannot be its own actor system; this is diagnosed
+    // elsewhere, so just fail to synthesize here
+    if (systemNominal->isDistributedActor())
+      return nullptr;
+
     return getDistributedActorSystemSerializationType(systemNominal);
+  }
 
   return nullptr;
 }
@@ -684,11 +608,12 @@ deriveBodyDistributedActor_unownedExecutor(AbstractFunctionDecl *getter, void *)
   //   return buildDefaultDistributedRemoteActorExecutor(self)
   // }
   auto isLocalActorDecl = ctx.getIsLocalDistributedActor();
-  DeclRefExpr *isLocalActorExpr =
-      new (ctx) DeclRefExpr(ConcreteDeclRef(isLocalActorDecl), DeclNameLoc(), /*implicit=*/true,
-                            AccessSemantics::Ordinary,
-                            FunctionType::get({AnyFunctionType::Param(ctx.getAnyObjectType())},
-                                              ctx.getBoolType()));
+  DeclRefExpr *isLocalActorExpr = new (ctx) DeclRefExpr(
+      ConcreteDeclRef(isLocalActorDecl), DeclNameLoc(), /*implicit=*/true,
+      AccessSemantics::Ordinary,
+      FunctionType::get(
+          {AnyFunctionType::Param::bodyAccess(ctx.getAnyObjectType())},
+          /* yields */ {}, ctx.getBoolType()));
   Expr *selfForIsLocalArg = DerivedConformance::createSelfDeclRef(getter);
   selfForIsLocalArg->setType(selfType);
 
@@ -790,23 +715,15 @@ static ValueDecl *deriveDistributedActor_unownedExecutor(DerivedConformance &der
       executorType, /*static*/ false, /*final*/ false);
   auto property = propertyPair.first;
   property->setSynthesized(true);
-  property->getAttrs().add(new (ctx) SemanticsAttr(SEMANTICS_DEFAULT_ACTOR,
-                                                   SourceLoc(), SourceRange(),
-                                                   /*implicit*/ true));
-  property->getAttrs().add(NonisolatedAttr::createImplicit(ctx));
+  property->addAttribute(new (ctx) SemanticsAttr(SEMANTICS_DEFAULT_ACTOR,
+                                                 SourceLoc(), SourceRange(),
+                                                 /*implicit*/ true));
+  property->addAttribute(NonisolatedAttr::createImplicit(ctx));
 
   // Make the property implicitly final.
-  property->getAttrs().add(new (ctx) FinalAttr(/*IsImplicit=*/true));
+  property->addAttribute(new (ctx) FinalAttr(/*IsImplicit=*/true));
   if (property->getFormalAccess() == AccessLevel::Open)
     property->overwriteAccess(AccessLevel::Public);
-
-  // Infer availability.
-  SmallVector<const Decl *, 2> asAvailableAs;
-  asAvailableAs.push_back(executorDecl);
-  if (auto enclosingDecl = property->getInnermostDeclWithAvailability())
-    asAvailableAs.push_back(enclosingDecl);
-
-  AvailabilityInference::applyInferredAvailableAttrs(property, asAvailableAs);
 
   auto getter = derived.addGetterToReadOnlyDerivedProperty(property);
   getter->setBodySynthesizer(deriveBodyDistributedActor_unownedExecutor);
@@ -832,6 +749,26 @@ static ValueDecl *deriveDistributedActor_unownedExecutor(DerivedConformance &der
 }
 
 /******************************************************************************/
+/*********** EXECUTE-DISTRIBUTED-TARGET FUNCTION (EMBEDDED ONLY) **************/
+/******************************************************************************/
+
+/// Derive the witness for the Embedded-only
+/// `_executeDistributedTarget(target:invocationDecoder:resultHandler:)`
+/// requirement.
+static FuncDecl *
+deriveDistributedActor_executeDistributedTarget(DerivedConformance &derived) {
+  auto *classDecl = dyn_cast<ClassDecl>(derived.Nominal);
+  assert(classDecl && classDecl->isDistributedActor());
+
+  auto *fn = createEmbeddedDistributedReceiveDispatch(classDecl);
+  if (!fn)
+    return nullptr;
+
+  derived.addMembersToConformanceContext({fn});
+  return fn;
+}
+
+/******************************************************************************/
 /**************************** ENTRY POINTS ************************************/
 /******************************************************************************/
 
@@ -842,26 +779,19 @@ static ValueDecl *deriveDistributedActor_unownedExecutor(DerivedConformance &der
 
 ValueDecl *DerivedConformance::deriveDistributedActor(ValueDecl *requirement) {
   if (auto var = dyn_cast<VarDecl>(requirement)) {
-    ValueDecl *derivedValue = nullptr;
-    if (var->getName() == Context.Id_id) {
-      derivedValue = deriveDistributedActor_id(*this);
-    } else if (var->getName() == Context.Id_actorSystem) {
-      derivedValue = deriveDistributedActor_actorSystem(*this);
-    } else if (var->getName() == Context.Id_unownedExecutor) {
-      derivedValue = deriveDistributedActor_unownedExecutor(*this);
-    }
+    if (var->getName() == Context.Id_unownedExecutor)
+      return deriveDistributedActor_unownedExecutor(*this);
 
-    if (derivedValue) {
-      assertRequiredSynthesizedPropertyOrder(Context, Nominal);
-    }
-    return derivedValue;
+    return nullptr;
   }
 
   if (auto func = dyn_cast<FuncDecl>(requirement)) {
-    // just a simple name check is enough here,
-    // if we are invoked here we know for sure it is for the "right" function
     if (func->getName().getBaseName() == Context.Id_resolve) {
       return deriveDistributedActor_resolve(*this);
+    }
+
+    if (func->getName().getBaseName() == Context.Id_executeDistributedTarget) {
+      return deriveDistributedActor_executeDistributedTarget(*this);
     }
   }
 
@@ -881,10 +811,6 @@ std::pair<Type, TypeDecl *> DerivedConformance::deriveDistributedActor(
   if (assocType->getName() == Context.Id_SerializationRequirement) {
     return std::make_pair(
         deriveDistributedActorType_SerializationRequirement(*this), nullptr);
-  }
-
-  if (assocType->getName() == Context.Id_ID) {
-    return std::make_pair(deriveDistributedActorType_ID(*this), nullptr);
   }
 
   Context.Diags.diagnose(assocType->getLoc(),

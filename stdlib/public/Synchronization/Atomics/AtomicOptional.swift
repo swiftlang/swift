@@ -42,7 +42,7 @@ public protocol AtomicOptionalRepresentable: AtomicRepresentable {
   ///   representation used in atomic operations on `Optional` back into the
   ///   logical type for normal use, `Self?`.
   ///
-  /// - Parameter storage: The optional storage representation for `Self?`
+  /// - Parameter representation: The optional storage representation for `Self?`
   ///   that's used within atomic operations on `Optional`.
   /// - Returns: The newly decoded logical type `Self?`.
   static func decodeAtomicOptionalRepresentation(
@@ -77,7 +77,7 @@ where
   ///   destroyed to encode an instance of its `AtomicOptionalRepresentation`.
   /// - Returns: The newly encoded `AtomicOptionalRepresentation` storage.
   @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public static func encodeAtomicOptionalRepresentation(
     _ value: consuming Self?
@@ -101,11 +101,11 @@ where
   ///   representation used in atomic operations on `Optional` back into the
   ///   logical type for normal use, `Self?`.
   ///
-  /// - Parameter storage: The optional storage representation for `Self?`
+  /// - Parameter representation: The optional storage representation for `Self?`
   ///   that's used within atomic operations on `Optional`.
   /// - Returns: The newly decoded logical type `Self?`.
   @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public static func decodeAtomicOptionalRepresentation(
     _ representation: consuming RawValue.AtomicOptionalRepresentation
@@ -138,7 +138,7 @@ extension Optional: AtomicRepresentable where Wrapped: AtomicOptionalRepresentab
   ///   to encode an instance of its `AtomicRepresentation`.
   /// - Returns: The newly encoded `AtomicRepresentation` storage.
   @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public static func encodeAtomicRepresentation(
     _ value: consuming Wrapped?
@@ -153,11 +153,11 @@ extension Optional: AtomicRepresentable where Wrapped: AtomicOptionalRepresentab
   ///   representation used in atomic operations back into the logical type for
   ///   normal use, `Self`.
   ///
-  /// - Parameter storage: The storage representation for `Self` that's used
+  /// - Parameter representation: The storage representation for `Self` that's used
   ///   within atomic operations.
   /// - Returns: The newly decoded logical type `Self`.
   @available(SwiftStdlib 6.0, *)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @_transparent
   public static func decodeAtomicRepresentation(
     _ representation: consuming AtomicRepresentation

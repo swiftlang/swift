@@ -16,7 +16,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "TypeCheckType.h"
+#include "LiteralExpressionFolding.h"
+#include "MiscDiagnostics.h"
 #include "NonisolatedNonsendingByDefaultMigration.h"
+#include "TypeCheckAccess.h"
 #include "TypeCheckAvailability.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckInvertible.h"
@@ -25,13 +28,16 @@
 #include "TypoCorrection.h"
 
 #include "swift/AST/ASTDemangler.h"
-#include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
+#include "swift/AST/Attr.h"
+#include "swift/AST/AttrKind.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DiagnosticsParse.h"
+#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
-#include "swift/AST/ForeignErrorConvention.h"
+#include "swift/AST/ExtInfo.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/LookupKinds.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/PackExpansionMatcher.h"
@@ -40,27 +46,26 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SILLayout.h"
 #include "swift/AST/SourceFile.h"
+#include "swift/AST/Type.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeLoc.h"
-#include "swift/AST/TypeMatcher.h"
 #include "swift/AST/TypeRepr.h"
 #include "swift/AST/TypeResolutionStage.h"
+#include "swift/AST/TypeWalker.h"
+#include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/EnumMap.h"
 #include "swift/Basic/FixedBitSet.h"
+#include "swift/Basic/LanguageMode.h"
 #include "swift/Basic/SourceManager.h"
 #include "swift/Basic/Statistic.h"
-#include "swift/Basic/StringExtras.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Sema/SILTypeResolutionContext.h"
-#include "swift/Strings.h"
 #include "swift/Subsystems.h"
-#include "clang/AST/ASTContext.h"
-#include "clang/AST/DeclBase.h"
 #include "clang/AST/DeclTemplate.h"
 #include "llvm/ADT/APInt.h"
-#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
@@ -77,36 +82,40 @@ TypeResolution::forStructural(DeclContext *dc, TypeResolutionOptions options,
                               HandlePlaceholderTypeReprFn placeholderHandler,
                               OpenPackElementFn packElementOpener) {
   return TypeResolution(dc, {}, TypeResolutionStage::Structural, options,
-                        unboundTyOpener, placeholderHandler, packElementOpener);
+                        unboundTyOpener, placeholderHandler, packElementOpener,
+                        /*requirementOpener*/ nullptr);
 }
 
 TypeResolution
 TypeResolution::forInterface(DeclContext *dc, TypeResolutionOptions options,
                              OpenUnboundGenericTypeFn unboundTyOpener,
                              HandlePlaceholderTypeReprFn placeholderHandler,
-                             OpenPackElementFn packElementOpener) {
+                             OpenPackElementFn packElementOpener,
+                             OpenRequirementFn requirementOpener) {
   return forInterface(dc, dc->getGenericSignatureOfContext(), options,
-                      unboundTyOpener, placeholderHandler, packElementOpener);
+                      unboundTyOpener, placeholderHandler, packElementOpener,
+                      requirementOpener);
 }
 
-TypeResolution
-TypeResolution::forInterface(DeclContext *dc, GenericSignature genericSig,
-                             TypeResolutionOptions options,
-                             OpenUnboundGenericTypeFn unboundTyOpener,
-                             HandlePlaceholderTypeReprFn placeholderHandler,
-                             OpenPackElementFn packElementOpener) {
+TypeResolution TypeResolution::forInterface(
+    DeclContext *dc, GenericSignature genericSig, TypeResolutionOptions options,
+    OpenUnboundGenericTypeFn unboundTyOpener,
+    HandlePlaceholderTypeReprFn placeholderHandler,
+    OpenPackElementFn packElementOpener, OpenRequirementFn requirementOpener) {
   return TypeResolution(dc, genericSig, TypeResolutionStage::Interface, options,
-                        unboundTyOpener, placeholderHandler, packElementOpener);
+                        unboundTyOpener, placeholderHandler, packElementOpener,
+                        requirementOpener);
 }
 
 TypeResolution TypeResolution::withOptions(TypeResolutionOptions opts) const {
   return TypeResolution(dc, genericSig, stage, opts, unboundTyOpener,
-                        placeholderHandler, packElementOpener);
+                        placeholderHandler, packElementOpener,
+                        requirementOpener);
 }
 
 TypeResolution TypeResolution::withoutPackElementOpener() const {
   return TypeResolution(dc, genericSig, stage, options, unboundTyOpener,
-                        placeholderHandler, {});
+                        placeholderHandler, {}, requirementOpener);
 }
 
 ASTContext &TypeResolution::getASTContext() const {
@@ -177,146 +186,11 @@ static unsigned getGenericRequirementKind(TypeResolutionOptions options) {
   case TypeResolverContext::AbstractFunctionDecl:
   case TypeResolverContext::CustomAttr:
   case TypeResolverContext::Inverted:
-  case TypeResolverContext::ValueGenericArgument:
   case TypeResolverContext::RawLayoutAttr:
     break;
   }
 
   llvm_unreachable("Invalid type resolution context");
-}
-
-Type TypeResolution::resolveDependentMemberType(
-    Type baseTy, DeclContext *DC, SourceRange baseRange,
-    QualifiedIdentTypeRepr *repr) const {
-  // FIXME(ModQual): Reject qualified names immediately; they cannot be
-  // dependent member types.
-  Identifier refIdentifier = repr->getNameRef().getBaseIdentifier();
-  ASTContext &ctx = DC->getASTContext();
-
-  switch (stage) {
-  case TypeResolutionStage::Structural:
-    return DependentMemberType::get(baseTy, refIdentifier);
-
-  case TypeResolutionStage::Interface:
-    // Handled below.
-    break;
-  }
-
-  assert(stage == TypeResolutionStage::Interface);
-  auto genericSig = getGenericSignature();
-  if (!genericSig)
-    return ErrorType::get(baseTy);
-
-  // Look for a nested type with the given name.
-  if (auto nestedType = genericSig->lookupNestedType(baseTy, refIdentifier)) {
-    if (options.isGenericRequirement()) {
-      if (auto *protoDecl = nestedType->getDeclContext()->getExtendedProtocolDecl()) {
-        if (!options.contains(TypeResolutionFlags::SilenceErrors)) {
-          unsigned kind = getGenericRequirementKind(options);
-          ctx.Diags.diagnose(repr->getNameLoc(),
-                             diag::protocol_extension_in_where_clause,
-                             nestedType->getName(), protoDecl->getName(), kind);
-          if (protoDecl->getLoc() && nestedType->getLoc()) {
-            ctx.Diags.diagnose(nestedType->getLoc(),
-                               diag::protocol_extension_in_where_clause_note,
-                               nestedType->getName(), protoDecl->getName());
-          }
-        }
-
-        return ErrorType::get(ctx);
-      }
-    }
-
-    // Record the type we found.
-    repr->setValue(nestedType, nullptr);
-  } else {
-    // Resolve the base to a potential archetype.
-    // Perform typo correction.
-    TypoCorrectionResults corrections(repr->getNameRef(), repr->getNameLoc());
-    TypeChecker::performTypoCorrection(DC, DeclRefKind::Ordinary,
-                                       MetatypeType::get(baseTy),
-                                       defaultMemberLookupOptions,
-                                       corrections, genericSig);
-
-    // Check whether we have a single type result.
-    auto singleType = cast_or_null<TypeDecl>(
-      corrections.getUniqueCandidateMatching([](ValueDecl *result) {
-        return isa<TypeDecl>(result);
-      }));
-
-    // If we don't have a single result, complain and fail.
-    if (!singleType) {
-      auto name = repr->getNameRef();
-      auto nameLoc = repr->getNameLoc();
-      const auto kind = describeDeclOfType(baseTy);
-      ctx.Diags.diagnose(nameLoc, diag::invalid_member_type, name, kind, baseTy)
-          .highlight(baseRange);
-      corrections.noteAllCandidates();
-
-      return ErrorType::get(ctx);
-    }
-
-    // We have a single type result. Suggest it.
-    ctx.Diags
-        .diagnose(repr->getNameLoc(), diag::invalid_member_type_suggest, baseTy,
-                  repr->getNameRef(), singleType)
-        .fixItReplace(repr->getNameLoc().getSourceRange(),
-                      singleType->getBaseName().userFacingName());
-
-    // Correct to the single type result.
-    repr->setValue(singleType, nullptr);
-  }
-
-  auto *concrete = repr->getBoundDecl();
-
-  if (auto concreteBase = genericSig->getConcreteType(baseTy)) {
-    bool hasUnboundOpener = !!getUnboundTypeOpener();
-    switch (TypeChecker::isUnsupportedMemberTypeAccess(concreteBase, concrete,
-                                                       hasUnboundOpener)) {
-    case TypeChecker::UnsupportedMemberTypeAccessKind::TypeAliasOfExistential:
-      ctx.Diags.diagnose(repr->getNameLoc(),
-                         diag::typealias_outside_of_protocol,
-                         repr->getNameRef(), concreteBase);
-      break;
-    case TypeChecker::UnsupportedMemberTypeAccessKind::AssociatedTypeOfExistential:
-      ctx.Diags.diagnose(repr->getNameLoc(),
-                         diag::assoc_type_outside_of_protocol,
-                         repr->getNameRef(), concreteBase);
-      break;
-    default:
-      break;
-    };
-  }
-
-  // If the nested type has been resolved to an associated type, use it.
-  if (auto assocType = dyn_cast<AssociatedTypeDecl>(concrete)) {
-    return DependentMemberType::get(baseTy, assocType);
-  }
-
-  // There are two situations possible here:
-  //
-  // 1. Member comes from the protocol, which means that it has been
-  //    found through a conformance constraint placed on base e.g. `T: P`.
-  //    In this case member is a `typealias` declaration located in
-  //    protocol or protocol extension.
-  //
-  // 2. Member comes from struct/enum/class type, which means that it
-  //    has been found through same-type constraint on base e.g. `T == Q`.
-  //
-  // If this is situation #2 we need to make sure to switch base to
-  // a concrete type (according to equivalence class) otherwise we'd
-  // end up using incorrect generic signature while attempting to form
-  // a substituted type for the member we found.
-  if (!concrete->getDeclContext()->getSelfProtocolDecl()) {
-    if (auto concreteTy = genericSig->getConcreteType(baseTy))
-      baseTy = concreteTy;
-    else {
-      baseTy = genericSig->getSuperclassBound(baseTy);
-      assert(baseTy);
-    }
-  }
-
-  return TypeChecker::substMemberTypeWithBase(concrete, baseTy);
 }
 
 bool TypeResolution::areSameType(Type type1, Type type2) const {
@@ -443,7 +317,8 @@ Type TypeResolution::resolveTypeInContext(TypeDecl *typeDecl,
         type, cast<TypeAliasDecl>(typeDecl), fromDC, options);
   };
 
-  if (!isSpecialized) {
+  if (!isSpecialized &&
+        !options.contains(TypeResolutionFlags::HasModuleSelector)) {
     // If we are referring to a type within its own context, and we have either
     // a generic type with no generic arguments or a non-generic type, use the
     // type within the context.
@@ -477,6 +352,10 @@ Type TypeResolution::resolveTypeInContext(TypeDecl *typeDecl,
             if (auto *ugAliasDecl =
                     dyn_cast<TypeAliasDecl>(unboundGeneric->getAnyGeneric())) {
               if (ugAliasDecl == aliasDecl) {
+                // For an unbound type we have a "passthrough" alias and so
+                // can return the interface type of the typealias directly
+                // since any generic parameters it has will match the underlying
+                // type exactly.
                 if (getStage() == TypeResolutionStage::Structural &&
                     aliasDecl->getUnderlyingTypeRepr() != nullptr) {
                   return adjustAliasType(aliasDecl->getStructuralType());
@@ -490,13 +369,14 @@ Type TypeResolution::resolveTypeInContext(TypeDecl *typeDecl,
           }
           if (auto *aliasType =
                   dyn_cast<TypeAliasType>(extendedType.getPointer())) {
-            if (aliasType->getDecl() == aliasDecl) {
-              if (getStage() == TypeResolutionStage::Structural &&
-                  aliasDecl->getUnderlyingTypeRepr() != nullptr) {
-                return adjustAliasType(aliasDecl->getStructuralType());
-              }
-              return adjustAliasType(aliasDecl->getDeclaredInterfaceType());
-            }
+            // For a bound typealias type, we need to return the extended type
+            // directly. We can't return the interface type of the typealias
+            // itself since the generic signature of the extension does *not*
+            // contain any of the typealiases generic parameters, only those of
+            // the underlying nominal.
+            if (aliasType->getDecl() == aliasDecl)
+              return adjustAliasType(aliasType);
+
             extendedType = aliasType->getParent();
             continue;
           }
@@ -546,57 +426,685 @@ Type TypeResolution::resolveTypeInContext(TypeDecl *typeDecl,
   // context is a protocol type, in which case we might have
   // to use the existential type or superclass bound as a
   // parent type instead.
-  Type selfType;
-  if (isa<NominalTypeDecl>(typeDecl) &&
-      typeDecl->getDeclContext()->getSelfProtocolDecl()) {
-    // When looking up a nominal type declaration inside of a
-    // protocol extension, always use the nominal type and
-    // not the protocol 'Self' type. This is invalid and will
-    // be diagnosed anyway, but we want to avoid an invariant
-    // violation from trying to construct a nominal type with
-    // a generic parameter as its parent type.
-    selfType = foundDC->getDeclaredInterfaceType();
-  } else {
-    // Otherwise, we want the protocol 'Self' type for
-    // substituting into alias types and associated types.
-    selfType = foundDC->getSelfInterfaceType();
-
-    if (selfType->is<GenericTypeParamType>()) {
-      if (auto assocType = dyn_cast<AssociatedTypeDecl>(typeDecl)) {
-        if (getStage() == TypeResolutionStage::Structural) {
-          return DependentMemberType::get(selfType, typeDecl->getName());
-        }
-
-        typeDecl = assocType->getAssociatedTypeAnchor();
-      } else if (auto *aliasDecl = dyn_cast<TypeAliasDecl>(typeDecl)) {
-        if (isa<ProtocolDecl>(typeDecl->getDeclContext()) &&
-            getStage() == TypeResolutionStage::Structural) {
-          if (aliasDecl && !aliasDecl->isGeneric()) {
-            return adjustAliasType(aliasDecl->getStructuralType());
-          }
-        }
+  Type selfType = foundDC->getSelfInterfaceType();
+  if (selfType->is<GenericTypeParamType>()) {
+    if (auto assocType = dyn_cast<AssociatedTypeDecl>(typeDecl)) {
+      if (getStage() == TypeResolutionStage::Structural) {
+        return DependentMemberType::get(selfType, typeDecl->getName());
       }
 
-      if (typeDecl->getDeclContext()->getSelfClassDecl()) {
-        // We found a member of a class from a protocol or protocol
-        // extension.
-        //
-        // Get the superclass of the 'Self' type parameter.
-        auto sig = foundDC->getGenericSignatureOfContext();
-        if (!sig)
-          return ErrorType::get(ctx);
-        auto superclassType = sig->getSuperclassBound(selfType);
-        if (!superclassType)
-          return ErrorType::get(ctx);
-
-        selfType = superclassType;
+      typeDecl = assocType->getAssociatedTypeAnchor();
+    } else if (auto *aliasDecl = dyn_cast<TypeAliasDecl>(typeDecl)) {
+      if (typeDecl->getDeclContext()->getSelfProtocolDecl() &&
+          getStage() == TypeResolutionStage::Structural &&
+          !aliasDecl->hasGenericParamList()) {
+        return adjustAliasType(aliasDecl->getStructuralType());
       }
+    }
+
+    if (!typeDecl->getDeclContext()->getSelfProtocolDecl()) {
+      // We found a member of a concrete type from a protocol or protocol
+      // extension.
+      auto genericSig = foundDC->getGenericSignatureOfContext();
+      selfType = genericSig->getSuperclassBound(selfType);
+      if (!selfType)
+        return ErrorType::get(ctx);
     }
   }
 
   // Finally, substitute the base type into the member type.
   return TypeChecker::substMemberTypeWithBase(
       typeDecl, selfType, /*useArchetypes=*/false);
+}
+
+namespace {
+const auto DefaultParameterConvention = ParameterConvention::Direct_Unowned;
+const auto DefaultResultConvention = ResultConvention::Unowned;
+
+/// A wrapper that ensures that the returned type from
+/// \c TypeResolver::resolveType is never the null \c Type. It otherwise
+/// tries to behave like \c Type, so it provides the proper conversion and
+/// arrow operators.
+class NeverNullType final {
+public:
+  /// Forbid default construction.
+  NeverNullType() = delete;
+  /// Forbid construction from \c nullptr.
+  NeverNullType(std::nullptr_t) = delete;
+
+public:
+  /// Construct a never-null Type. If \p Ty is null, a fatal error is thrown.
+  NeverNullType(Type Ty) : WrappedTy(Ty) {
+    if (WrappedTy.isNull()) {
+      llvm::report_fatal_error("Resolved to null type!");
+    }
+  }
+
+  /// Construct a never-null Type. If \p TyB is null, a fatal error is thrown.
+  NeverNullType(TypeBase *TyB) : NeverNullType(Type(TyB)) {}
+
+  operator Type() const { return WrappedTy; }
+  Type get() const { return WrappedTy; }
+
+  TypeBase *operator->() const { return WrappedTy.operator->(); }
+
+private:
+  Type WrappedTy;
+};
+
+using ContextualTypeAttrResolver =
+    llvm::function_ref<bool(TypeAttribute *attr)>;
+
+class TypeAttrSet;
+
+class TypeResolver {
+  const TypeResolution &resolution;
+
+  /// Used in SIL mode.
+  SILTypeResolutionContext *silContext;
+
+public:
+  explicit TypeResolver(const TypeResolution &resolution,
+                        SILTypeResolutionContext *silContext = nullptr)
+      : resolution(resolution), silContext(silContext) {}
+
+  NeverNullType resolveType(TypeRepr *repr, TypeResolutionOptions options);
+
+private:
+  ASTContext &getASTContext() const { return resolution.getASTContext(); }
+  DeclContext *getDeclContext() { return resolution.getDeclContext(); }
+  const DeclContext *getDeclContext() const {
+    return resolution.getDeclContext();
+  }
+
+  bool isSILSourceFile() const {
+    auto SF = getDeclContext()->getParentSourceFile();
+    return (SF && SF->Kind == SourceFileKind::SIL);
+  }
+
+  bool isInterfaceFile() const {
+    return getDeclContext()->isInSwiftinterface();
+  }
+
+  /// Short-hand to query the current stage of type resolution.
+  bool inStage(TypeResolutionStage stage) const {
+    return resolution.getStage() == stage;
+  }
+
+private:
+  template <typename... ArgTypes>
+  InFlightDiagnostic diagnose(ArgTypes &&...Args) const {
+    auto &diags = getASTContext().Diags;
+    return diags.diagnose(std::forward<ArgTypes>(Args)...);
+  }
+
+  template <typename... ArgTypes>
+  InFlightDiagnostic diagnoseInvalid(TypeRepr *repr, ArgTypes &&...Args) const {
+    auto &diags = getASTContext().Diags;
+    repr->setInvalid();
+    return diags.diagnose(std::forward<ArgTypes>(Args)...);
+  }
+
+  InFlightDiagnostic diagnose(SourceLoc Loc, DiagID ID,
+                              ArrayRef<DiagnosticArgument> Args) {
+    auto &diags = getASTContext().Diags;
+    return diags.diagnose(Loc, ID, Args);
+  }
+
+  bool diagnoseDisallowedExistential(TypeRepr *repr);
+
+  bool diagnoseInvalidPlaceHolder(OpaqueReturnTypeRepr *repr);
+
+  Type resolveGlobalActor(SourceLoc loc, TypeResolutionOptions options,
+                          CustomAttr *&attr, TypeAttrSet &attrs);
+
+  const clang::Type *tryParseClangType(ConventionTypeAttr *conv,
+                                       bool hasConventionCOrBlock);
+
+  NeverNullType resolveAttributedTypeRepr(AttributedTypeRepr *repr,
+                                          TypeResolutionOptions options);
+
+  NeverNullType resolveAttributedType(TypeRepr *underlyingRepr,
+                                      TypeResolutionOptions options,
+                                      TypeAttrSet &attrs);
+
+  NeverNullType resolveOpenedExistentialArchetype(TypeRepr *repr,
+                                                  TypeResolutionOptions options,
+                                                  OpenedTypeAttr *attr);
+
+  NeverNullType resolvePackElementArchetype(TypeRepr *repr,
+                                            TypeResolutionOptions options,
+                                            PackElementTypeAttr *attr);
+
+  NeverNullType resolveASTFunctionType(FunctionTypeRepr *repr,
+                                       TypeResolutionOptions options,
+                                       TypeAttrSet *attrs);
+  ArrayRef<Located<ScopeName>> claimScopeParams(TypeAttrSet *attrs,
+                                                TypeResolutionOptions options);
+  SmallVector<AnyFunctionType::Param, 8>
+  resolveASTFunctionTypeParams(TupleTypeRepr *inputRepr,
+                               TypeResolutionOptions options,
+                               DifferentiabilityKind diffKind);
+
+  NeverNullType resolveSILFunctionType(FunctionTypeRepr *repr,
+                                       TypeResolutionOptions options,
+                                       TypeAttrSet *attrs);
+  SILParameterInfo resolveSILParameter(TypeRepr *repr,
+                                       TypeResolutionOptions options,
+                                       TypeAttrSet *yieldAttrs = nullptr);
+  SILYieldInfo resolveSILYield(TypeRepr *repr, TypeResolutionOptions options,
+                               TypeAttrSet &remainingAttrs);
+  bool resolveSILResults(TypeRepr *repr, TypeResolutionOptions options,
+                         SmallVectorImpl<SILYieldInfo> &yields,
+                         SmallVectorImpl<SILResultInfo> &results,
+                         std::optional<SILResultInfo> &errorResult);
+  bool resolveSingleSILResult(TypeRepr *repr, TypeResolutionOptions options,
+                              SmallVectorImpl<SILYieldInfo> &yields,
+                              SmallVectorImpl<SILResultInfo> &results,
+                              std::optional<SILResultInfo> &errorResult);
+
+  /// Resolve a reference to a member type of the given (dependent) base and
+  /// name.
+  NeverNullType resolveDependentMemberType(Type baseTy, SourceRange baseRange,
+                                           QualifiedIdentTypeRepr *repr,
+                                           TypeResolutionOptions options);
+
+  /// Resolve the given identifier type representation as a qualified
+  /// lookup within the given parent type, returning the type it
+  /// references.
+  NeverNullType resolveQualifiedIdentTypeRepr(Type parentTy,
+                                              QualifiedIdentTypeRepr *repr,
+                                              TypeResolutionOptions options);
+
+  /// Resolve the given identifier type representation as an unqualified type,
+  /// returning the type it references.
+  NeverNullType resolveUnqualifiedIdentTypeRepr(UnqualifiedIdentTypeRepr *repr,
+                                                TypeResolutionOptions options);
+
+  NeverNullType resolveTypeDecl(TypeDecl *typeDecl, DeclContext *foundDC,
+                                UnqualifiedIdentTypeRepr *repr,
+                                TypeResolutionOptions options);
+
+  NeverNullType applyGenericArguments(Type type, DeclRefTypeRepr *repr,
+                                      TypeResolutionOptions options);
+
+  /// Diagnose a reference to an unknown type.
+  ///
+  /// This routine diagnoses a reference to an unknown type, and
+  /// attempts to fix the reference via various means.
+  ///
+  /// \returns either the corrected type, if possible, or an error type to
+  /// that correction failed.
+  NeverNullType diagnoseUnknownType(Type parentType, SourceRange parentRange,
+                                    DeclRefTypeRepr *repr,
+                                    NLOptions lookupOptions,
+                                    TypeResolutionOptions options);
+
+  void maybeDiagnoseBadConformanceRef(Type parentTy, SourceLoc loc,
+                                      TypeDecl *typeDecl);
+
+  /// Returns true on error.
+  bool resolveGenericArguments(ValueDecl *decl, const GenericContext *genCtx,
+                               DeclRefTypeRepr *repr,
+                               TypeResolutionOptions options,
+                               SmallVectorImpl<Type> &args);
+
+  void diagnoseUnboundGenericType(Type ty, SourceLoc loc);
+
+  void diagnoseGenericArgumentsOnSelf(UnqualifiedIdentTypeRepr *repr,
+                                      DeclContext *typeDC);
+
+  void diagnoseAmbiguousMemberType(Type baseTy, SourceRange baseRange,
+                                   DeclNameRef name, DeclNameLoc nameLoc,
+                                   LookupTypeResult &lookup);
+
+  NeverNullType resolveDeclRefTypeReprRec(DeclRefTypeRepr *repr,
+                                          TypeResolutionOptions options);
+  NeverNullType resolveDeclRefTypeRepr(DeclRefTypeRepr *repr,
+                                       TypeResolutionOptions options);
+  NeverNullType resolveOwnershipTypeRepr(OwnershipTypeRepr *repr,
+                                         TypeResolutionOptions options);
+  NeverNullType resolveIsolatedTypeRepr(IsolatedTypeRepr *repr,
+                                        TypeResolutionOptions options);
+  NeverNullType resolveSendingTypeRepr(SendingTypeRepr *repr,
+                                       TypeResolutionOptions options,
+                                       TypeAttrSet *attrs);
+  NeverNullType resolveNonisolatedNonsendingTypeRepr(NonisolatedNonsendingTypeRepr *repr,
+                                              TypeResolutionOptions options);
+  NeverNullType
+  resolveCompileTimeLiteralTypeRepr(CompileTimeLiteralTypeRepr *repr,
+                                    TypeResolutionOptions options);
+  NeverNullType resolveConstValueTypeRepr(ConstValueTypeRepr *repr,
+                                          TypeResolutionOptions options);
+  NeverNullType
+  resolveLifetimeDependentTypeRepr(LifetimeDependentTypeRepr *repr,
+                                   TypeResolutionOptions options);
+  NeverNullType resolveYieldTypeRepr(YieldTypeRepr *repr,
+                                     TypeResolutionOptions options);
+  NeverNullType
+  resolveGenericArgumentExprTypeRepr(GenericArgumentExprTypeRepr *repr,
+                                     DeclContext *dc,
+                                     TypeResolutionOptions options);
+  NeverNullType resolveArrayType(ArrayTypeRepr *repr,
+                                 TypeResolutionOptions options);
+  NeverNullType resolveInlineArrayType(InlineArrayTypeRepr *repr,
+                                       TypeResolutionOptions options);
+  NeverNullType resolveDictionaryType(DictionaryTypeRepr *repr,
+                                      TypeResolutionOptions options);
+  NeverNullType resolveOptionalType(OptionalTypeRepr *repr,
+                                    TypeResolutionOptions options);
+  NeverNullType resolveImplicitlyUnwrappedOptionalType(
+      ImplicitlyUnwrappedOptionalTypeRepr *repr, TypeResolutionOptions options,
+      bool isDirect);
+  NeverNullType resolveVarargType(VarargTypeRepr *repr,
+                                  TypeResolutionOptions options);
+  NeverNullType resolvePackType(PackTypeRepr *repr,
+                                TypeResolutionOptions options,
+                                TypeAttrSet *attrs = nullptr);
+  NeverNullType resolvePackExpansionType(PackExpansionTypeRepr *repr,
+                                         TypeResolutionOptions options);
+  NeverNullType resolvePackElement(PackElementTypeRepr *repr,
+                                   TypeResolutionOptions options);
+  NeverNullType resolveTupleType(TupleTypeRepr *repr,
+                                 TypeResolutionOptions options);
+  NeverNullType validateCOMExistential(Type constraintType, TypeRepr *repr,
+                                       TypeResolutionOptions options);
+  NeverNullType resolveCompositionType(CompositionTypeRepr *repr,
+                                       TypeResolutionOptions options);
+  NeverNullType resolveExistentialType(ExistentialTypeRepr *repr,
+                                       TypeResolutionOptions options);
+  NeverNullType resolveMetatypeType(MetatypeTypeRepr *repr,
+                                    TypeResolutionOptions options);
+  NeverNullType resolveInverseType(InverseTypeRepr *repr,
+                                   TypeResolutionOptions options);
+  NeverNullType resolveProtocolType(ProtocolTypeRepr *repr,
+                                    TypeResolutionOptions options);
+  NeverNullType resolveSILBoxType(SILBoxTypeRepr *repr,
+                                  TypeResolutionOptions options,
+                                  TypeAttrSet *attrs);
+  NeverNullType resolveSILReferenceStorage(TypeAttribute *attr,
+                                           NeverNullType ty);
+
+  NeverNullType resolveSILMetatype(TypeRepr *repr,
+                                   TypeResolutionOptions options,
+                                   TypeAttribute *thicknessAttr);
+  NeverNullType
+  buildMetatypeType(MetatypeTypeRepr *repr, Type instanceType,
+                    std::optional<MetatypeRepresentation> storedRepr);
+  NeverNullType
+  buildProtocolType(ProtocolTypeRepr *repr, Type instanceType,
+                    std::optional<MetatypeRepresentation> storedRepr);
+
+  NeverNullType resolveOpaqueReturnType(TypeRepr *repr, StringRef mangledName,
+                                        unsigned ordinal,
+                                        TypeResolutionOptions options);
+};
+
+/// A helper class to change to a new generic context in a scope when
+/// parsing SIL.
+class SILInnerGenericContextRAII {
+  SILTypeResolutionContext *silContext;
+  GenericParamList *savedParams;
+
+public:
+  SILInnerGenericContextRAII(SILTypeResolutionContext *silContext,
+                             GenericParamList *newParams)
+      : silContext(silContext), savedParams(silContext->GenericParams) {
+    silContext->GenericParams = newParams;
+  }
+
+  SILInnerGenericContextRAII(const SILInnerGenericContextRAII &) = delete;
+  SILInnerGenericContextRAII &
+  operator=(const SILInnerGenericContextRAII &) = delete;
+
+  ~SILInnerGenericContextRAII() { silContext->GenericParams = savedParams; }
+};
+
+class TypeAttrSet {
+  const ASTContext &ctx;
+
+  /// FIXME:
+  ///  `nonisolated(nonsending)` is modeled as a separate `TypeRepr`, but
+  ///  needs to be considered together with subsequent attributes.
+  NonisolatedNonsendingTypeRepr *nonisolatedNonsendingAttr;
+
+  llvm::TinyPtrVector<CustomAttr *> customAttrs;
+  EnumMap<TypeAttrKind, llvm::TinyPtrVector<TypeAttribute *>> typeAttrs;
+
+  llvm::SmallBitVector claimedCustomAttrs;
+  FixedBitSet<NumTypeAttrKinds> claimedTypeAttrs;
+
+  /// The use-site TypeRepr after stripping attributes. Set by \c accumulate
+  /// to enable inline expansion fix-its for aliases in diagnostics.
+  TypeRepr *useSiteRepr = nullptr;
+
+#ifndef NDEBUG
+  bool diagnosedUnclaimed = false;
+#endif
+
+public:
+  TypeAttrSet(const ASTContext &ctx,
+              NonisolatedNonsendingTypeRepr *nonisolatedNonsendingAttr = nullptr)
+      : ctx(ctx), nonisolatedNonsendingAttr(nonisolatedNonsendingAttr) {}
+
+  TypeAttrSet(const TypeAttrSet &) = delete;
+  TypeAttrSet &operator=(const TypeAttrSet &) = delete;
+
+  ~TypeAttrSet() { assert(diagnosedUnclaimed); }
+
+  static TypeAttrKind getRepresentative(TypeAttrKind attrKind);
+
+  /// Accumulate attributes from a chain of attributed type reprs,
+  /// and return the first non-attribute type repr.
+  TypeRepr *accumulate(AttributedTypeRepr *typeRepr);
+
+  /// Accumulate attributes from the given array.  Duplicate attributes
+  /// will be diagnosed.
+  void accumulate(ArrayRef<TypeOrCustomAttr> attrs);
+
+  NonisolatedNonsendingTypeRepr *getNonisolatedNonsendingAttr() const {
+    return nonisolatedNonsendingAttr;
+  }
+
+  /// Return all of the custom attributes.
+  ArrayRef<CustomAttr *> getCustomAttrs() const { return customAttrs; }
+
+  /// Claim a custom attribute.  It will not be diagnosed as unused.
+  void claim(CustomAttr *attr) {
+    auto it = std::find(customAttrs.begin(), customAttrs.end(), attr);
+    assert(it != customAttrs.end() && "attribute not in set");
+    claimedCustomAttrs.set(it - customAttrs.begin());
+  }
+
+  ArrayRef<TypeAttribute *> getWithoutClaiming(TypeAttrKind attrKind) {
+    auto it = typeAttrs.find(attrKind);
+    if (it != typeAttrs.end()) {
+      return *it;
+    } else {
+      return {};
+    }
+  }
+
+  /// Claim the attribute matching the given representative kind.
+  /// It will not be diagnosed as unused.
+  ArrayRef<TypeAttribute *> claim(TypeAttrKind attrKind) {
+    assert(getRepresentative(attrKind) == attrKind);
+    auto it = typeAttrs.find(attrKind);
+    if (it != typeAttrs.end()) {
+      claimedTypeAttrs.insert(it - typeAttrs.begin());
+      return *it;
+    } else {
+      return {};
+    }
+  }
+
+  /// Claim all attributes for which the given function returns true.
+  void claimAllWhere(ContextualTypeAttrResolver resolver) {
+    size_t i = 0;
+    for (auto &attrVector : typeAttrs) {
+      // Only claim the attribute if the resolver matches for every instance
+      // of it.
+      if (llvm::all_of(attrVector, resolver))
+        claimedTypeAttrs.insert(i);
+      i++;
+    }
+  }
+
+  /// Claim all attributes for which the given function returns true,
+  /// but process them in reverse source order.
+  void reversedClaimAllWhere(ContextualTypeAttrResolver resolver) {
+    for (size_t i = typeAttrs.size(); i > 0; --i) {
+      auto &attrVector = typeAttrs.begin()[i - 1];
+      // Only claim the attribute if the resolver matches for every instance
+      // of it.
+      if (llvm::all_of(attrVector, resolver))
+        claimedTypeAttrs.insert(i - 1);
+    }
+  }
+
+  /// Diagnose any unclaimed attributes left in the set.
+  void diagnoseUnclaimed(const TypeResolution &resolution,
+                         TypeResolutionOptions options,
+                         NeverNullType resolvedType);
+
+private:
+  void diagnoseConflict(TypeAttrKind representativeKind,
+                        TypeAttribute *firstAttr, TypeAttribute *secondAttr);
+
+  void diagnoseUnclaimed(CustomAttr *attr, const TypeResolution &resolution,
+                         TypeResolutionOptions options,
+                         NeverNullType resolvedType);
+
+  void diagnoseUnclaimed(TypeAttribute *attr, const TypeResolution &resolution,
+                         TypeResolutionOptions options,
+                         NeverNullType resolvedType,
+                         bool downgradeToWarning = false);
+
+  template <typename... ArgTypes>
+  InFlightDiagnostic diagnose(ArgTypes &&...Args) const {
+    auto &diags = ctx.Diags;
+    return diags.diagnose(std::forward<ArgTypes>(Args)...);
+  }
+};
+
+template <TypeAttrKind Kind>
+auto claim(TypeAttrSet &attrs) {
+  auto attrVector = attrs.claim(Kind);
+  if constexpr (!TypeAttribute::allowMultipleAttributes(Kind)) {
+    return attrVector.empty() ? nullptr : attrVector.front();
+  } else {
+    return attrVector;
+  }
+}
+
+template <class AttrClass>
+auto claim(TypeAttrSet &attrs) {
+  ArrayRef<TypeAttribute *> attrVector = attrs.claim(AttrClass::StaticKind);
+  if constexpr (!TypeAttribute::allowMultipleAttributes(
+                    AttrClass::StaticKind)) {
+    return attrVector.empty() ? nullptr
+                              : cast_or_null<AttrClass>(attrVector.front());
+  } else {
+    // The type attributes in attrVector are all instances of the type
+    // attribute that corresponds to the claimed type attribute kind (i.e.
+    // AttrClass) so casting the data pointer should always be safe. Since we
+    // cannot statically prove this, perform a paranoid check.
+    if (llvm::all_of(attrVector, [](TypeAttribute *attr) {
+          return isa<AttrClass>(attr);
+        })) {
+      return ArrayRef<AttrClass *>(
+          reinterpret_cast<AttrClass *const *>(attrVector.data()),
+          attrVector.size());
+    } else {
+      return ArrayRef<AttrClass *>{};
+    }
+  }
+}
+
+template <class AttrClass>
+auto claim(TypeAttrSet *attrs) {
+  return (attrs ? claim<AttrClass>(*attrs)
+                : decltype(claim<AttrClass>(*attrs)){});
+}
+
+template <class AttrClass>
+auto getWithoutClaiming(TypeAttrSet &attrs) {
+  auto attrVector = attrs.getWithoutClaiming(AttrClass::StaticKind);
+  if constexpr (!TypeAttribute::allowMultipleAttributes(
+                    AttrClass::StaticKind)) {
+    return attrVector.empty() ? nullptr
+                              : cast_or_null<AttrClass>(attrVector.front());
+  } else {
+    return attrVector;
+  }
+}
+
+template <class AttrClass>
+auto getWithoutClaiming(TypeAttrSet *attrs) {
+  return (attrs ? getWithoutClaiming<AttrClass>(*attrs)
+                : decltype(getWithoutClaiming<AttrClass>(*attrs)){});
+}
+
+template <>
+auto getWithoutClaiming<NonisolatedNonsendingTypeRepr>(TypeAttrSet *attrs) {
+  return attrs ? attrs->getNonisolatedNonsendingAttr() : nullptr;
+}
+} // end anonymous namespace
+
+NeverNullType
+TypeResolver::resolveDependentMemberType(Type baseTy,
+                                         SourceRange baseRange,
+                                         QualifiedIdentTypeRepr *repr,
+                                         TypeResolutionOptions options) {
+  Identifier refIdentifier = repr->getNameRef().getBaseIdentifier();
+  ASTContext &ctx = getASTContext();
+
+  if (repr->getNameRef().hasModuleSelector()) {
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
+      diagnose(repr->getNameLoc().getModuleSelectorLoc(),
+               diag::module_selector_dependent_member_type_not_allowed)
+          .fixItRemoveChars(repr->getNameLoc().getModuleSelectorLoc(),
+                            repr->getNameLoc().getBaseNameLoc());
+      // If we can check if `refIdentifier` is a protocol ext's concrete type:
+      // FIXME: Conditionally emit fix-it replacing base type with protocol
+    }
+    return ErrorType::get(baseTy);
+  }
+
+  switch (resolution.getStage()) {
+  case TypeResolutionStage::Structural:
+    return DependentMemberType::get(baseTy, refIdentifier);
+
+  case TypeResolutionStage::Interface:
+    // Handled below.
+    break;
+  }
+
+  assert(inStage(TypeResolutionStage::Interface));
+  auto genericSig = resolution.getGenericSignature();
+  if (!genericSig)
+    return ErrorType::get(baseTy);
+
+  // Ad-hoc circularity check.
+  if (ctx.isRecursivelyConstructingRequirementMachine(
+        genericSig.getCanonicalSignature())) {
+    // FIXME: Terrible diagnostic.
+    diagnose(repr->getLoc(), diag::circular_reference);
+    return ErrorType::get(baseTy);
+  }
+
+  // Look for a nested type with the given name.
+  if (auto nestedType = genericSig->lookupNestedType(baseTy, refIdentifier)) {
+    if (options.isGenericRequirement()) {
+      if (auto *protoDecl =
+              nestedType->getDeclContext()->getExtendedProtocolDecl()) {
+        if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
+          unsigned kind = getGenericRequirementKind(options);
+          diagnose(repr->getNameLoc(), diag::protocol_extension_in_where_clause,
+                   nestedType->getName(), protoDecl->getName(), kind);
+          if (protoDecl->getLoc() && nestedType->getLoc()) {
+            diagnose(nestedType->getLoc(),
+                     diag::protocol_extension_in_where_clause_note,
+                     nestedType->getName(), protoDecl->getName());
+          }
+        }
+
+        return ErrorType::get(ctx);
+      }
+    }
+
+    // Record the type we found.
+    repr->setValue(nestedType, nullptr);
+  } else {
+    // If we have a concrete equivalence to an error type, avoid diagnosing the
+    // missing member.
+    if (auto concreteBase = genericSig->getConcreteType(baseTy)) {
+      if (concreteBase->hasError())
+        return ErrorType::get(baseTy);
+    }
+
+    // Resolve the base to a potential archetype.
+    // Perform typo correction.
+    TypoCorrectionResults corrections(repr->getNameRef(), repr->getNameLoc());
+    TypeChecker::performTypoCorrection(
+        getDeclContext(), DeclRefKind::Ordinary, MetatypeType::get(baseTy),
+        defaultMemberLookupOptions, corrections, genericSig);
+
+    // Check whether we have a single type result.
+    auto singleType =
+        cast_or_null<TypeDecl>(corrections.getUniqueCandidateMatching(
+            [](ValueDecl *result) { return isa<TypeDecl>(result); }));
+
+    // If we don't have a single result, complain and fail.
+    if (!singleType) {
+      auto name = repr->getNameRef();
+      auto nameLoc = repr->getNameLoc();
+      const auto kind = describeDeclOfType(baseTy);
+      diagnose(nameLoc, diag::invalid_member_type, name, kind, baseTy)
+          .highlight(baseRange);
+      corrections.noteAllCandidates();
+
+      return ErrorType::get(ctx);
+    }
+
+    // We have a single type result. Suggest it.
+    diagnose(repr->getNameLoc(), diag::invalid_member_type_suggest, baseTy,
+             repr->getNameRef(), singleType)
+        .fixItReplace(repr->getNameLoc().getSourceRange(),
+                      singleType->getBaseName().userFacingName());
+
+    // Correct to the single type result.
+    repr->setValue(singleType, nullptr);
+  }
+
+  auto *concrete = repr->getBoundDecl();
+
+  if (auto concreteBase = genericSig->getConcreteType(baseTy)) {
+    bool hasUnboundOpener = !!resolution.getUnboundTypeOpener();
+    switch (TypeChecker::isUnsupportedMemberTypeAccess(concreteBase, concrete,
+                                                       hasUnboundOpener)) {
+    case TypeChecker::UnsupportedMemberTypeAccessKind::TypeAliasOfExistential:
+      diagnose(repr->getNameLoc(), diag::typealias_outside_of_protocol,
+               repr->getNameRef(), concreteBase);
+      break;
+    case TypeChecker::UnsupportedMemberTypeAccessKind::AssociatedTypeOfExistential:
+      diagnose(repr->getNameLoc(), diag::assoc_type_outside_of_protocol,
+               repr->getNameRef(), concreteBase);
+      break;
+    default:
+      break;
+    };
+  }
+
+  // If the nested type has been resolved to an associated type, use it.
+  if (auto assocType = dyn_cast<AssociatedTypeDecl>(concrete)) {
+    return DependentMemberType::get(baseTy, assocType);
+  }
+
+  // There are two situations possible here:
+  //
+  // 1. Member comes from the protocol, which means that it has been
+  //    found through a conformance constraint placed on base e.g. `T: P`.
+  //    In this case member is a `typealias` declaration located in
+  //    protocol or protocol extension.
+  //
+  // 2. Member comes from struct/enum/class type, which means that it
+  //    has been found through same-type constraint on base e.g. `T == Q`.
+  //
+  // If this is situation #2 we need to make sure to switch base to
+  // a concrete type (according to equivalence class) otherwise we'd
+  // end up using incorrect generic signature while attempting to form
+  // a substituted type for the member we found.
+  if (!concrete->getDeclContext()->getSelfProtocolDecl()) {
+    if (auto concreteTy = genericSig->getConcreteType(baseTy))
+      baseTy = concreteTy;
+    else {
+      baseTy = genericSig->getSuperclassBound(baseTy);
+      assert(baseTy);
+    }
+  }
+
+  return TypeChecker::substMemberTypeWithBase(concrete, baseTy);
 }
 
 /// This function checks if a bound generic type is UnsafePointer<Void> or
@@ -606,7 +1114,7 @@ Type TypeResolution::resolveTypeInContext(TypeDecl *typeDecl,
 static bool isPointerToVoid(ASTContext &Ctx, Type Ty, bool &IsMutable) {
   if (Ty.isNull())
     return false;
-  auto *BGT = Ty->getAs<BoundGenericType>();
+  auto *BGT = Ty->getAs<NominalType>();
   if (!BGT)
     return false;
   if (!BGT->isUnsafePointer() && !BGT->isUnsafeMutablePointer())
@@ -616,6 +1124,11 @@ static bool isPointerToVoid(ASTContext &Ctx, Type Ty, bool &IsMutable) {
   return BGT->getGenericArgs().front()->isVoid();
 }
 
+/// Given a nested type declaration that doesn't introduce its own
+/// generic parameters, check that the given parent type satisfies the
+/// requirements of the nested type's generic signature. This can
+/// happen if the nested type adds extra requirements on its
+/// enclosing type parameters.
 bool TypeChecker::checkContextualRequirements(GenericTypeDecl *decl,
                                               Type parentTy, SourceLoc loc,
                                               GenericSignature contextSig) {
@@ -632,15 +1145,42 @@ bool TypeChecker::checkContextualRequirements(GenericTypeDecl *decl,
 
   auto *dc = decl->getDeclContext();
 
+  // If we have an invalid extension parent, don't bother checking requirements.
+  auto *nominalParent = dc->getSelfNominalTypeDecl();
+  if (!nominalParent)
+    return true;
+
+  // Type definitions cannot be validly nested within protocols, and
+  // the possibility messes up our check below about matching genericity,
+  // so just skip checking requirements when we see this. But we do get
+  // here when naming protocol associated types, so we need to check
+  // specifically for a nominal member type.
+  if (isa<ProtocolDecl>(nominalParent) && isa<NominalTypeDecl>(decl))
+    return true;
+
   const auto genericSig = decl->getGenericSignature();
 
+  // The common case is that the nested type doesn't add any generic
+  // requirements, in which case its generic signature should perfectly
+  // match the signature of the parent type. In this case, we have nothing
+  // new to check.
   if (genericSig.getPointer() ==
-      dc->getSelfNominalTypeDecl()->getGenericSignature().getPointer()) {
+      nominalParent->getGenericSignature().getPointer()) {
     return true;
   }
 
-  // Otherwise, our decl has a where clause of its own, or its inside of a
-  // constrained extension.
+  // Otherwise, our declaration either has a where clause of its own or
+  // is inside of a constrained extension. We'd better not be adding
+  // to the set of generic parameters, though, because we won't have
+  // a binding for the new ones that we can check.
+  assert(nominalParent->getGenericSignature().getGenericParams().size()
+           == genericSig.getGenericParams().size() &&
+         "expected nested type to be non-generic");
+
+  // Use a source location associated with the declaration unless we're
+  // inside a constrained extension and the signature of the declaration
+  // matches the signature of the extension (in which case we didn't
+  // add meaningful requirements on the declaration).
   SourceLoc noteLoc;
   {
     const auto ext = dyn_cast<ExtensionDecl>(dc);
@@ -662,7 +1202,7 @@ bool TypeChecker::checkContextualRequirements(GenericTypeDecl *decl,
       if (contextSig) {
         // Avoid building this generic environment unless we need it.
         auto *genericEnv = contextSig.getGenericEnvironment();
-        return genericEnv->mapTypeIntoContext(result);
+        return genericEnv->mapTypeIntoEnvironment(result);
       }
     }
     return result;
@@ -740,93 +1280,224 @@ void swift::diagnoseInvalidGenericArguments(SourceLoc loc,
   decl->diagnose(diag::decl_declared_here_with_kind, decl);
 }
 
-namespace {
-  /// Visits a generic parameter and the type attempting to substitute for it
-  /// to see if it's a valid parameter for integer arguments or other value
-  /// generic parameters.
-  class ValueMatchVisitor : public TypeMatcher<ValueMatchVisitor> {
-    ValueMatchVisitor() {}
+/// Returns true if this generic argument is not valid for the given
+/// parameter type.
+static bool checkValueGenericArgument(GenericTypeParamType *paramType, Type argType) {
+  if (paramType->isValue()) {
+    if (auto *secondType = argType->getAs<GenericTypeParamType>()) {
+      // If we're substituting a non-value generic parameter for a value generic
+      // parameter, we have an error.
+      if (!secondType->isValue())
+        return true;
 
-  public:
-    static bool check(ASTContext &ctx, Type paramTy, Type argTy,
-                      SourceLoc loc) {
-      auto matcher = ValueMatchVisitor();
-      if (argTy->hasError() || matcher.match(paramTy, argTy))
+      // Both are value parameters.
+
+      // If either value parameter has an error, we've already diagnosed the issue.
+      if (paramType->getValueType()->hasError() ||
+          secondType->getValueType()->hasError())
         return false;
 
-      // If the parameter is a value, then we're trying to substitute a
-      // non-value type like 'Int' or 'T' to our value.
-      if (paramTy->isValueParameter()) {
-        ctx.Diags.diagnose(loc, diag::cannot_pass_type_for_value_generic,
-                           argTy, paramTy);
+      // If we have two value parameters with distinct value types, we have
+      // an error.
+      return !paramType->getValueType()->isEqual(secondType->getValueType());
+    }
+
+    // The argument type must be an integer, placeholder, or type variable.
+    //
+    // For type variable substitutions, the constraint system should
+    // handle any mismatches (currently this only happens for unbound
+    // opening though).
+    if (argType->is<IntegerType>() ||
+        argType->is<PlaceholderType>() ||
+        argType->isTypeVariableOrMember()) {
+      return false;
+    }
+
+    // Anything else is an error.
+    return true;
+  }
+
+  // We have a non-value parameter. If the argument is another value parameter
+  // or an integer, we have an error.
+  if (argType->isValueParameter() ||
+      argType->is<IntegerType>())
+    return true;
+
+  // All good.
+  return false;
+}
+
+static bool diagnoseValueGenericArgument(ASTContext &ctx,
+                                         GenericTypeParamType *paramType,
+                                         Type argType, SourceLoc loc) {
+  if (argType->hasError())
+    return false;
+
+  // For parameter packs, check each element in the pack individually.
+  if (auto *packType = argType->getAs<PackType>()) {
+    bool hadError = false;
+
+    for (auto eltType : packType->getElementTypes()) {
+      // Look through pack expansions to the pattern type.
+      if (auto *expType = eltType->getAs<PackExpansionType>())
+        eltType = expType->getPatternType();
+      if (diagnoseValueGenericArgument(ctx, paramType, eltType, loc))
+        hadError = true;
+    }
+
+    return hadError;
+  }
+
+  if (!checkValueGenericArgument(paramType, argType))
+    return false;
+
+  // If the parameter is a value, then we're trying to substitute a
+  // non-value type like 'Int' or 'T' to our value.
+  if (paramType->isValueParameter()) {
+    ctx.Diags.diagnose(loc, diag::cannot_pass_type_for_value_generic,
+                       argType, paramType);
+  } else {
+    // Otherwise, we're trying to use a value type (either an integer
+    // directly or another generic value parameter) for a non-value
+    // parameter.
+    ctx.Diags.diagnose(loc, diag::value_type_used_in_type_parameter,
+                       argType, paramType);
+  }
+
+  return true;
+}
+
+bool TypeResolver::resolveGenericArguments(ValueDecl *decl,
+                                           const GenericContext *genCtx,
+                                           DeclRefTypeRepr *repr,
+                                           TypeResolutionOptions options,
+                                           SmallVectorImpl<Type> &args) {
+  auto &ctx = getASTContext();
+
+  auto genericParams = genCtx->getGenericParams();
+  auto hasParameterPack = llvm::any_of(*genericParams, [](auto *paramDecl) {
+    return paramDecl->isParameterPack();
+  });
+
+  // If the type declares at least one parameter pack, allow pack expansions
+  // anywhere in the argument list. We'll use the PackMatcher to ensure that
+  // everything lines up. Otherwise, don't allow pack expansions to appear
+  // at all.
+  auto argOptions = options.withoutContext().withContext(
+      hasParameterPack ? TypeResolverContext::VariadicGenericArgument
+                       : TypeResolverContext::ScalarGenericArgument);
+  auto genericResolution = resolution.withOptions(argOptions);
+
+  // In SIL mode, Optional<T> interprets T as a SIL type.
+  if (options.contains(TypeResolutionFlags::SILType)) {
+    if (auto nominal = dyn_cast<NominalTypeDecl>(genCtx)) {
+      if (nominal->isOptionalDecl()) {
+        genericResolution = resolution.withOptions(options);
+      }
+    }
+  }
+
+  auto genericArgs = repr->getGenericArgs();
+  auto loc = repr->getNameLoc().getBaseNameLoc();
+
+  // Resolve the types of the generic arguments.
+  for (auto tyR : genericArgs) {
+    // Propagate failure.
+    Type substTy = genericResolution.resolveType(tyR, silContext);
+    if (!substTy || substTy->hasError())
+      return true;
+
+    // TODO: Support elided scopes in generic arguments.
+    // Earlier stages, like requirement inference, don't apply scopes.
+    if (ctx.LangOpts.hasFeature(Feature::ScopeRestrictions) &&
+        inStage(TypeResolutionStage::Interface) &&
+        hasScopeUnsaturatedType(substTy)) {
+      if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
+        diagnose(tyR->getStartLoc(),
+                 diag::scoped_nonescapable_in_generic_argument);
+      return true;
+    }
+
+    args.push_back(substTy);
+  }
+
+  // Make sure we have the right number of generic arguments.
+  if (!hasParameterPack) {
+    // For generic types without type parameter packs, we require
+    // the number of declared generic parameters match the number of
+    // arguments.
+    if (genericArgs.size() != genericParams->size()) {
+      if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
+        diagnoseInvalidGenericArguments(
+            loc, decl, genericArgs.size(), genericParams->size(),
+            /*hasParameterPack=*/false, repr->getAngleBrackets());
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  // For generic types with type parameter packs, we only require
+  // that the number of arguments is enough to saturate the number of
+  // regular generic parameters. The parameter pack will absorb
+  // zero or arguments.
+  SmallVector<Type, 2> params;
+  for (auto paramDecl : genericParams->getParams()) {
+    auto paramType = paramDecl->getDeclaredInterfaceType();
+    params.push_back(paramDecl->isParameterPack()
+                     ? PackExpansionType::get(paramType, paramType)
+                     : paramType);
+  }
+
+  PackMatcher matcher(params, args, ctx);
+  if (matcher.match() || matcher.pairs.size() != params.size()) {
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
+      diagnoseInvalidGenericArguments(
+          loc, decl, genericArgs.size(), genericParams->size(),
+          /*hasParameterPack=*/true, repr->getAngleBrackets());
+    }
+    return true;
+  }
+
+  args.clear();
+  for (unsigned i : indices(params)) {
+    auto found = std::find_if(matcher.pairs.begin(),
+                              matcher.pairs.end(),
+                              [&](const MatchedPair &pair) -> bool {
+                                return pair.lhsIdx == i;
+                              });
+    assert(found != matcher.pairs.end());
+
+    auto arg = found->rhs;
+
+    // PackMatcher will always produce a PackExpansionType as the
+    // arg for a pack parameter, if necessary by wrapping a PackType
+    // in one.  (It's a weird representation.)  Look for that pattern
+    // and unwrap the pack.  Otherwise, we must have matched with a
+    // single component which happened to be an expansion; wrap that
+    // in a PackType.  In either case, we always want arg to end up
+    // a PackType.
+    if (auto *expansionType = arg->getAs<PackExpansionType>()) {
+      auto pattern = expansionType->getPatternType();
+      if (auto pack = pattern->getAs<PackType>()) {
+        arg = pack;
       } else {
-        // Otherwise, we're trying to use a value type (either an integer
-        // directly or another generic value parameter) for a non-value
-        // parameter.
-        ctx.Diags.diagnose(loc, diag::value_type_used_in_type_parameter,
-                           argTy, paramTy);
+        arg = PackType::get(ctx, {expansionType});
       }
-      return true;
     }
 
-    bool mismatch(TypeBase *firstType, TypeBase *secondType,
-                  Type sugaredFirstType) {
-      return true;
-    }
+    args.push_back(arg);
+  }
 
-    bool mismatch(GenericTypeParamType *paramType, TypeBase *secondType,
-                  Type sugaredFirstType) {
-      if (paramType->isValue()) {
-        if (secondType->is<IntegerType>())
-          return true;
-
-        if (secondType->is<PlaceholderType>())
-          return true;
-
-        // For type variable substitutions, the constraint system should
-        // handle any mismatches (currently this only happens for unbound
-        // opening though).
-        if (secondType->isTypeVariableOrMember())
-          return true;
-
-        return false;
-      }
-
-      if (secondType->is<IntegerType>())
-        return false;
-
-      return true;
-    }
-
-    bool mismatch(GenericTypeParamType *paramType,
-                  GenericTypeParamType *secondType, Type sugaredFirstType) {
-      // If either of these is a value parameter and the other is not, bail.
-      if (paramType->isValue() != secondType->isValue())
-        return false;
-
-      // If both of these aren't values then we're good.
-      if (!paramType->isValue())
-        return true;
-
-      // Both of these generic type parameters are values, but they may not have
-      // underlying value types associated with them. This can occur when a
-      // parameter doesn't declare a value type and we're going to diagnose it
-      // later.
-      if (!paramType->getValueType() || !secondType->getValueType())
-        return true;
-
-      // Otherwise, these are both value parameters and check that both their
-      // value types are the same.
-      return paramType->getValueType()->isEqual(secondType->getValueType());
-    }
-
-    bool alwaysMismatchTypeParameters() const { return true; }
-  };
+  return false;
 }
 
 /// Apply generic arguments to the given type.
 ///
-/// If the type is itself not generic, this does nothing.
+/// If the type is not itself generic, we just check to check whether it's
+/// a nested type that might have imposed any new requirements on the
+/// outer generic parameters.
 ///
 /// This function emits diagnostics about an invalid type or the wrong number
 /// of generic arguments, whereas
@@ -834,20 +1505,17 @@ namespace {
 /// to be in a correct and valid form.
 ///
 /// \param type The generic type to which to apply arguments.
-/// \param resolution The type resolution to perform.
-/// \param silContext Used to look up generic parameters in SIL mode.
 /// \param repr The syntactic representation of \p type, with a possible
 /// generic argument list to apply.
-/// \returns A BoundGenericType bound to the given arguments, or null on
+/// \returns A NominalType bound to the given arguments, or ErrorType on
 /// error.
 ///
 /// \see TypeResolution::applyUnboundGenericArguments
-static Type applyGenericArguments(Type type,
-                                  const TypeResolution &resolution,
-                                  SILTypeResolutionContext *silContext,
-                                  DeclRefTypeRepr *repr) {
-  auto options = resolution.getOptions();
-  auto dc = resolution.getDeclContext();
+NeverNullType
+TypeResolver::applyGenericArguments(Type type, DeclRefTypeRepr *repr,
+                                    TypeResolutionOptions options) {
+  auto resolution = this->resolution.withOptions(options);
+  auto *dc = getDeclContext();
   auto loc = repr->getNameLoc().getBaseNameLoc();
 
   if (!repr->hasGenericArgList()) {
@@ -866,15 +1534,20 @@ static Type applyGenericArguments(Type type,
       }
     }
 
-    if (resolution.getStage() == TypeResolutionStage::Structural)
+    if (inStage(TypeResolutionStage::Structural))
       return type;
 
+    // If we have a nested non-generic type, check the outer requirements. We
+    // can skip this for generic types since we'll check the requirements when
+    // applying the args.
     GenericTypeDecl *decl;
     Type parentTy;
-    if (auto *aliasTy = dyn_cast<TypeAliasType>(type.getPointer())) {
+    if (auto *aliasTy = dyn_cast<TypeAliasType>(type.getPointer());
+        aliasTy && aliasTy->getDirectGenericArgs().empty()) {
       decl = aliasTy->getDecl();
       parentTy = aliasTy->getParent();
-    } else if (auto *nominalTy = type->getAs<NominalType>()) {
+    } else if (auto *nominalTy = type->getAs<NominalType>();
+               nominalTy && !nominalTy->hasGenericArgs()) {
       decl = nominalTy->getDecl();
       parentTy = nominalTy->getParent();
     } else {
@@ -889,7 +1562,7 @@ static Type applyGenericArguments(Type type,
             decl, parentTy, loc, resolution.getGenericSignature()))
       return type;
 
-    return ErrorType::get(resolution.getASTContext());
+    return ErrorType::get(getASTContext());
   }
 
   if (type->hasError()) {
@@ -897,8 +1570,7 @@ static Type applyGenericArguments(Type type,
     return type;
   }
 
-  auto &ctx = dc->getASTContext();
-  auto &diags = ctx.Diags;
+  auto &ctx = getASTContext();
 
   const auto genericArgs = repr->getGenericArgs();
 
@@ -908,21 +1580,19 @@ static Type applyGenericArguments(Type type,
 
     auto assocTypes = protoDecl->getPrimaryAssociatedTypes();
     if (assocTypes.empty()) {
-      diags.diagnose(loc, diag::protocol_does_not_have_primary_assoc_type,
-                     protoType)
-           .fixItRemove(repr->getAngleBrackets());
-      if (!protoDecl->isImplicit()) {
-        diags.diagnose(protoDecl, diag::decl_declared_here, protoDecl);
-      }
+      diagnose(loc, diag::protocol_does_not_have_primary_assoc_type, protoType)
+          .fixItRemove(repr->getAngleBrackets());
+      if (!protoDecl->isImplicit())
+        diagnose(protoDecl, diag::decl_declared_here, protoDecl);
+
       return ErrorType::get(ctx);
     }
 
     // Make sure we have the right number of generic arguments.
     if (genericArgs.size() != assocTypes.size()) {
-      diags.diagnose(loc,
-                     diag::parameterized_protocol_type_argument_count_mismatch,
-                     protoType, genericArgs.size(), assocTypes.size(),
-                     (genericArgs.size() < assocTypes.size()) ? 1 : 0);
+      diagnose(loc, diag::parameterized_protocol_type_argument_count_mismatch,
+               protoType, genericArgs.size(), assocTypes.size(),
+               (genericArgs.size() < assocTypes.size()) ? 1 : 0);
 
       return ErrorType::get(ctx);
     }
@@ -951,8 +1621,8 @@ static Type applyGenericArguments(Type type,
   // Builtins have special handling.
   if (auto bug = type->getAs<BuiltinUnboundGenericType>()) {
     // We don't have any variadic builtins yet, but we do have value arguments.
-    auto argOptions = options.withoutContext()
-      .withContext(TypeResolverContext::ValueGenericArgument);
+    auto argOptions = options.withoutContext().withContext(
+        TypeResolverContext::ScalarGenericArgument);
     auto genericResolution = resolution.withOptions(argOptions);
 
     // Resolve the types of the generic arguments.
@@ -973,7 +1643,7 @@ static Type applyGenericArguments(Type type,
     auto bound = bug->getBound(subs);
     
     if (bound->hasError()) {
-      diags.diagnose(loc, diag::invalid_generic_builtin_type, type);
+      diagnose(loc, diag::invalid_generic_builtin_type, type);
       return ErrorType::get(ctx);
     }
     return bound;
@@ -981,8 +1651,8 @@ static Type applyGenericArguments(Type type,
 
   // We must either have an unbound generic type, or a generic type alias.
   if (!type->is<UnboundGenericType>()) {
-     if (!options.contains(TypeResolutionFlags::SilenceErrors)) {
-      auto diag = diags.diagnose(loc, diag::not_a_generic_type, type);
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
+      auto diag = diagnose(loc, diag::not_a_generic_type, type);
 
       // Don't add fixit on module type; that isn't the right type regardless
       // of whether it had generic arguments.
@@ -1002,112 +1672,10 @@ static Type applyGenericArguments(Type type,
   auto *unboundType = type->castTo<UnboundGenericType>();
   auto *decl = unboundType->getDecl();
 
-  auto genericParams = decl->getGenericParams();
-  auto hasParameterPack = llvm::any_of(*genericParams, [](auto *paramDecl) {
-    return paramDecl->isParameterPack();
-  });
-  auto hasValueParam = llvm::any_of(*genericParams, [](auto *paramDecl) {
-    return paramDecl->isValue();
-  });
-
-  // If the type declares at least one parameter pack, allow pack expansions
-  // anywhere in the argument list. We'll use the PackMatcher to ensure that
-  // everything lines up. Otherwise, don't allow pack expansions to appear
-  // at all.
-  auto argOptions = options.withoutContext().withContext(
-      hasParameterPack
-      ? TypeResolverContext::VariadicGenericArgument
-      : TypeResolverContext::ScalarGenericArgument);
-  if (hasValueParam)
-    argOptions = argOptions.withContext(TypeResolverContext::ValueGenericArgument);
-  auto genericResolution = resolution.withOptions(argOptions);
-
-  // In SIL mode, Optional<T> interprets T as a SIL type.
-  if (options.contains(TypeResolutionFlags::SILType)) {
-    if (auto nominal = dyn_cast<NominalTypeDecl>(decl)) {
-      if (nominal->isOptionalDecl()) {
-        genericResolution = resolution;
-      }
-    }
-  }
-
   // Resolve the types of the generic arguments.
   SmallVector<Type, 2> args;
-  for (auto tyR : genericArgs) {
-    // Propagate failure.
-    Type substTy = genericResolution.resolveType(tyR, silContext);
-    if (!substTy || substTy->hasError())
-      return ErrorType::get(ctx);
-
-    args.push_back(substTy);
-  }
-
-  // Make sure we have the right number of generic arguments.
-  if (!hasParameterPack) {
-    // For generic types without type parameter packs, we require
-    // the number of declared generic parameters match the number of
-    // arguments.
-    if (genericArgs.size() != genericParams->size()) {
-      if (!options.contains(TypeResolutionFlags::SilenceErrors)) {
-        diagnoseInvalidGenericArguments(
-            loc, decl, genericArgs.size(), genericParams->size(),
-            /*hasParameterPack=*/false, repr->getAngleBrackets());
-      }
-      return ErrorType::get(ctx);
-    }
-  } else {
-    // For generic types with type parameter packs, we only require
-    // that the number of arguments is enough to saturate the number of
-    // regular generic parameters. The parameter pack will absorb
-    // zero or arguments.
-    SmallVector<Type, 2> params;
-    for (auto paramDecl : genericParams->getParams()) {
-      auto paramType = paramDecl->getDeclaredInterfaceType();
-      params.push_back(paramDecl->isParameterPack()
-                       ? PackExpansionType::get(paramType, paramType)
-                       : paramType);
-    }
-
-    PackMatcher matcher(params, args, ctx);
-    if (matcher.match() || matcher.pairs.size() != params.size()) {
-      if (!options.contains(TypeResolutionFlags::SilenceErrors)) {
-        diagnoseInvalidGenericArguments(
-            loc, decl, genericArgs.size(), genericParams->size(),
-            /*hasParameterPack=*/true, repr->getAngleBrackets());
-      }
-      return ErrorType::get(ctx);
-    }
-
-    args.clear();
-    for (unsigned i : indices(params)) {
-      auto found = std::find_if(matcher.pairs.begin(),
-                                matcher.pairs.end(),
-                                [&](const MatchedPair &pair) -> bool {
-                                  return pair.lhsIdx == i;
-                                });
-      assert(found != matcher.pairs.end());
-
-      auto arg = found->rhs;
-
-      // PackMatcher will always produce a PackExpansionType as the
-      // arg for a pack parameter, if necessary by wrapping a PackType
-      // in one.  (It's a weird representation.)  Look for that pattern
-      // and unwrap the pack.  Otherwise, we must have matched with a
-      // single component which happened to be an expansion; wrap that
-      // in a PackType.  In either case, we always want arg to end up
-      // a PackType.
-      if (auto *expansionType = arg->getAs<PackExpansionType>()) {
-        auto pattern = expansionType->getPatternType();
-        if (auto pack = pattern->getAs<PackType>()) {
-          arg = pack;
-        } else {
-          arg = PackType::get(ctx, {expansionType});
-        }
-      }
-
-      args.push_back(arg);
-    }
-  }
+  if (resolveGenericArguments(decl, decl, repr, options, args))
+    return ErrorType::get(ctx);
 
   // Construct the substituted type.
   const auto result = resolution.applyUnboundGenericArguments(
@@ -1116,17 +1684,19 @@ static Type applyGenericArguments(Type type,
   // Migration hack.
   bool isMutablePointer;
   if (isPointerToVoid(dc->getASTContext(), result, isMutablePointer)) {
-    if (isMutablePointer)
-      diags.diagnose(loc, diag::use_of_void_pointer, "Mutable").
-        fixItReplace(repr->getSourceRange(), "UnsafeMutableRawPointer");
-    else
-      diags.diagnose(loc, diag::use_of_void_pointer, "").
-        fixItReplace(repr->getSourceRange(), "UnsafeRawPointer");
+    if (isMutablePointer) {
+      diagnose(loc, diag::use_of_void_pointer, "Mutable")
+        .fixItReplace(repr->getSourceRange(), "UnsafeMutableRawPointer");
+    } else {
+      diagnose(loc, diag::use_of_void_pointer, "")
+        .fixItReplace(repr->getSourceRange(), "UnsafeRawPointer");
+    }
   }
 
   if (auto clangDecl = decl->getClangDecl()) {
     if (auto classTemplateDecl =
             dyn_cast<clang::ClassTemplateDecl>(clangDecl)) {
+      // FIXME: Why does this resolve the types twice?
       SmallVector<Type, 2> typesOfGenericArgs;
       for (auto typeRepr : genericArgs) {
         typesOfGenericArgs.push_back(resolution.resolveType(typeRepr));
@@ -1144,9 +1714,8 @@ static Type applyGenericArguments(Type type,
         llvm::interleaveComma(error->failedTypes, failedTypesStrStream);
         // TODO: This error message should not reference implementation details.
         // See: https://github.com/apple/swift/pull/33053#discussion_r477003350
-        ctx.Diags.diagnose(
-            loc, diag::unable_to_convert_generic_swift_types.ID,
-            {classTemplateDecl->getName(), StringRef(failedTypesStr)});
+        diagnose(loc, diag::unable_to_convert_generic_swift_types.ID,
+                 {classTemplateDecl->getName(), StringRef(failedTypesStr)});
         return ErrorType::get(ctx);
       }
 
@@ -1158,7 +1727,7 @@ static Type applyGenericArguments(Type type,
         instantiatedDecl->setTemplateInstantiationType(result);
         return instantiatedDecl->getDeclaredInterfaceType();
       } else {
-        diags.diagnose(loc, diag::cxx_class_instantiation_failed);
+        diagnose(loc, diag::cxx_class_instantiation_failed);
         return ErrorType::get(ctx);
       }
     }
@@ -1169,23 +1738,43 @@ static Type applyGenericArguments(Type type,
 /// Apply generic arguments to the given type.
 Type TypeResolution::applyUnboundGenericArguments(
     GenericTypeDecl *decl, Type parentTy, SourceLoc loc,
-    ArrayRef<Type> genericArgs) const {
+    ArrayRef<Type> genericArgs, bool *diagnosedRequirementFailure) const {
   assert(genericArgs.size() == decl->getGenericParams()->size() &&
          "invalid arguments, use applyGenericArguments to emit diagnostics "
          "and collect arguments to pack generic parameters");
 
   auto &ctx = getASTContext();
-  TypeSubstitutionMap subs;
 
   // Get the interface type for the declaration. We will be substituting
   // type parameters that appear inside this type with the provided
   // generic arguments.
-  auto resultType = decl->getDeclaredInterfaceType();
+  Type resultType;
+
+  auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(decl);
+  if (typeAliasDecl) {
+    if (stage == TypeResolutionStage::Structural) {
+      // Use the structural type if possible, to avoid requesting generic
+      // signatures.
+      resultType = typeAliasDecl->getStructuralType();
+
+      // However, fall back to the interface type if the structural type
+      // contains unbound dependent member types. We cannot substitute
+      // those.
+      if (resultType->findUnresolvedDependentMemberType() != nullptr)
+        resultType = typeAliasDecl->getUnderlyingType();
+
+    } else {
+      resultType = typeAliasDecl->getUnderlyingType();
+    }
+  } else {
+    resultType = decl->getDeclaredInterfaceType();
+  }
 
   // If types involved in requirements check have either type variables
   // or unbound generics, let's skip the check here, and let the solver
   // do it when missing types are deduced.
   bool skipRequirementsCheck = false;
+  bool hasTypeVariables = false;
   if (options.contains(TypeResolutionFlags::SILType)) {
     if (auto nominal = dyn_cast<NominalTypeDecl>(decl)) {
       if (nominal->isOptionalDecl()) {
@@ -1194,6 +1783,8 @@ Type TypeResolution::applyUnboundGenericArguments(
     }
   }
 
+  TypeSubstitutionMap subs;
+
   // Get the substitutions for outer generic parameters from the parent
   // type.
   if (parentTy) {
@@ -1201,22 +1792,32 @@ Type TypeResolution::applyUnboundGenericArguments(
       // If we're working with a nominal type declaration, just construct
       // a bound generic type without checking the generic arguments.
       if (auto *nominalDecl = dyn_cast<NominalTypeDecl>(decl)) {
-        return BoundGenericType::get(nominalDecl, parentTy, genericArgs);
+        return NominalType::get(nominalDecl, parentTy, genericArgs, ctx);
       }
 
-      if (!resultType->hasTypeParameter())
-        return resultType;
+      if (resultType->hasTypeParameter()) {
+        // We have a generic type alias referenced with an unbound generic
+        // base, which is only valid if all of the unbound generic type's
+        // generic parameters are fixed to concrete types by the generic
+        // signature of the type alias, eg:
+        //
+        // struct G<T> {
+        //   typealias A<U> = Int where T == String
+        // }
+        auto genericSig = decl->getGenericSignature();
+        auto parentSig = decl->getDeclContext()->getGenericSignatureOfContext();
+        for (auto gp : parentSig.getGenericParams()) {
+          if (auto sub = genericSig->getConcreteType(gp))
+            subs[gp->getCanonicalType()->castTo<GenericTypeParamType>()] = sub;
+        }
+      }
 
-      auto genericSig = decl->getGenericSignature();
-      auto parentSig = decl->getDeclContext()->getGenericSignatureOfContext();
-      for (auto gp : parentSig.getGenericParams())
-        subs[gp->getCanonicalType()->castTo<GenericTypeParamType>()] =
-            genericSig->getConcreteType(gp);
+      skipRequirementsCheck = true;
     } else {
       subs = parentTy->getContextSubstitutions(decl->getDeclContext());
     }
 
-    skipRequirementsCheck |= parentTy->hasTypeVariable();
+    hasTypeVariables |= parentTy->hasTypeVariable();
 
   // Fill in substitutions for outer generic parameters if we have a local
   // type in generic context. This isn't actually supported all the way,
@@ -1228,43 +1829,36 @@ Type TypeResolution::applyUnboundGenericArguments(
     }
   }
 
-  // Realize the types of the generic arguments and add them to the
+  // Next, resolve the types of the generic arguments and add them to the
   // substitution map.
   auto innerParams = decl->getGenericParams()->getParams();
   for (unsigned i : indices(innerParams)) {
-    auto origTy = innerParams[i]->getDeclaredInterfaceType();
-    auto paramTy = origTy->getCanonicalType()->castTo<GenericTypeParamType>();
+    auto origTy = innerParams[i]->getDeclaredInterfaceType()
+        ->castTo<GenericTypeParamType>();
+    auto paramTy = origTy->getCanonicalType()
+        ->castTo<GenericTypeParamType>();
 
     auto substTy = genericArgs[i];
 
-    // Ensure the value-ness of the argument matches the parameter.
-    if (ValueMatchVisitor::check(ctx, origTy, substTy, loc))
+    if (diagnoseValueGenericArgument(ctx, origTy, substTy, loc))
       substTy = ErrorType::get(ctx);
 
     // Enter the substitution.
     subs[paramTy] = substTy;
 
-    skipRequirementsCheck |=
-        substTy->hasTypeVariable() || substTy->hasUnboundGenericType();
+    hasTypeVariables |= substTy->hasTypeVariable();
+    skipRequirementsCheck |= substTy->hasUnboundGenericType();
   }
 
   // Check the generic arguments against the requirements of the declaration's
   // generic signature.
   if (!skipRequirementsCheck && getStage() == TypeResolutionStage::Interface) {
-    // Check the generic arguments against the requirements of the declaration's
-    // generic signature.
-
-    SourceLoc noteLoc = decl->getLoc();
-    if (noteLoc.isInvalid())
-      noteLoc = loc;
-
-    auto genericSig = decl->getGenericSignature();
     const auto substitutions = [&](SubstitutableType *type) -> Type {
       auto result = QueryTypeSubstitutionMap{subs}(type);
       if (result->hasTypeParameter()) {
         if (const auto contextSig = getGenericSignature()) {
           auto *genericEnv = contextSig.getGenericEnvironment();
-          // FIXME: This should just use mapTypeIntoContext(), but we can't yet
+          // FIXME: This should just use mapTypeIntoEnvironment(), but we can't yet
           // because we sometimes have type parameters here that are invalid for
           // our generic signature. This can happen if the type parameter was
           // found via unqualified lookup, but the current context's
@@ -1278,39 +1872,47 @@ Type TypeResolution::applyUnboundGenericArguments(
       return result;
     };
 
-    const auto result = TypeChecker::checkGenericArgumentsForDiagnostics(
-        genericSig, substitutions);
-    switch (result.getKind()) {
-    case CheckRequirementsResult::RequirementFailure:
-      if (loc.isValid()) {
-        TypeChecker::diagnoseRequirementFailure(
-            result.getRequirementFailureInfo(), loc, noteLoc,
-            UnboundGenericType::get(decl, parentTy, ctx),
-            genericSig.getGenericParams(), substitutions);
-      }
+    if (hasTypeVariables) {
+      ASSERT(requirementOpener && "Must have requirement opener for type vars");
+      requirementOpener(decl, substitutions);
+    } else {
+      SourceLoc noteLoc = decl->getLoc();
+      if (noteLoc.isInvalid())
+        noteLoc = loc;
 
-      LLVM_FALLTHROUGH;
-    case CheckRequirementsResult::SubstitutionFailure:
-      return ErrorType::get(ctx);
-    case CheckRequirementsResult::Success:
-      break;
+      auto genericSig = decl->getGenericSignature();
+
+      const auto result = TypeChecker::checkGenericArgumentsForDiagnostics(
+          genericSig, substitutions);
+      switch (result.getKind()) {
+      case CheckRequirementsResult::RequirementFailure:
+        if (loc.isValid()) {
+          TypeChecker::diagnoseRequirementFailure(
+              result.getRequirementFailureInfo(), loc, noteLoc,
+              UnboundGenericType::get(decl, parentTy, ctx),
+              genericSig.getGenericParams(), substitutions);
+          if (diagnosedRequirementFailure)
+            *diagnosedRequirementFailure = true;
+        }
+
+        LLVM_FALLTHROUGH;
+      case CheckRequirementsResult::SubstitutionFailure:
+        return ErrorType::get(ctx);
+      case CheckRequirementsResult::Success:
+        break;
+      }
     }
   }
 
-  // For a typealias, use the underlying type. We'll wrap up the result
-  // later.
-  auto typealias = dyn_cast<TypeAliasDecl>(decl);
-  if (typealias) {
-    resultType = typealias->getUnderlyingType();
+  // Apply the substitution map to the interface type of the declaration.
+  if (resultType->hasTypeParameter()) {
+    resultType = resultType.subst(QueryTypeSubstitutionMap{subs},
+                                  LookUpConformanceInModule());
   }
 
-  // Apply the substitution map to the interface type of the declaration.
-  resultType = resultType.subst(QueryTypeSubstitutionMap{subs},
-                                LookUpConformanceInModule());
-
-  // Form a sugared typealias reference.
-  if (typealias && (!parentTy || !parentTy->isAnyExistentialType())) {
-    resultType = TypeAliasType::get(typealias, parentTy, genericArgs,
+  // Form a sugared typealias reference if necessary.
+  if (typeAliasDecl && TypeAliasType::isValidParent(parentTy)) {
+    resultType = TypeAliasType::get(typeAliasDecl, parentTy, genericArgs,
                                     resultType);
   }
 
@@ -1318,8 +1920,7 @@ Type TypeResolution::applyUnboundGenericArguments(
 }
 
 /// Diagnose a use of an unbound generic type.
-static void diagnoseUnboundGenericType(Type ty, SourceLoc loc) {
-  auto &ctx = ty->getASTContext();
+void TypeResolver::diagnoseUnboundGenericType(Type ty, SourceLoc loc) {
   if (auto unbound = ty->getAs<UnboundGenericType>()) {
     auto *decl = unbound->getDecl();
     {
@@ -1331,18 +1932,16 @@ static void diagnoseUnboundGenericType(Type ty, SourceLoc loc) {
           TypeChecker::getDefaultGenericArgumentsString(genericArgsToAdd,
                                                         decl);
 
-      auto diag = ctx.Diags.diagnose(loc,
-          diag::generic_type_requires_arguments, ty);
+      auto diag = diagnose(loc, diag::generic_type_requires_arguments, ty);
       if (hasGenericArgsToAdd)
         diag.fixItInsertAfter(loc, genericArgsToAdd);
     }
 
-    decl->diagnose(diag::decl_declared_here_with_kind, decl);
+    diagnose(decl, diag::decl_declared_here_with_kind, decl);
   } else {
     ty.findIf([&](Type t) -> bool {
       if (t->is<UnboundGenericType>()) {
-        ctx.Diags.diagnose(loc,
-            diag::generic_type_requires_arguments, t);
+        diagnose(loc, diag::generic_type_requires_arguments, t);
         return true;
       }
 
@@ -1355,11 +1954,9 @@ static void diagnoseUnboundGenericType(Type ty, SourceLoc loc) {
 // associated type but the type itself was erroneous. We'll produce a
 // diagnostic here if the diagnostic for the bad type witness would show up in
 // a different context.
-static void maybeDiagnoseBadConformanceRef(DeclContext *dc,
-                                           Type parentTy,
-                                           SourceLoc loc,
-                                           TypeDecl *typeDecl) {
-  auto protocol = dyn_cast<ProtocolDecl>(typeDecl->getDeclContext());
+void TypeResolver::maybeDiagnoseBadConformanceRef(Type parentTy, SourceLoc loc,
+                                                  TypeDecl *typeDecl) {
+  auto *protocol = dyn_cast<ProtocolDecl>(typeDecl->getDeclContext());
 
   // If we weren't given a conformance, go look it up.
   ProtocolConformance *conformance = nullptr;
@@ -1371,7 +1968,7 @@ static void maybeDiagnoseBadConformanceRef(DeclContext *dc,
 
   // If any errors have occurred, don't bother diagnosing this cross-file
   // issue.
-  ASTContext &ctx = dc->getASTContext();
+  ASTContext &ctx = getASTContext();
   if (ctx.Diags.hadAnyError())
     return;
 
@@ -1383,26 +1980,23 @@ static void maybeDiagnoseBadConformanceRef(DeclContext *dc,
   ctx.Diags.diagnose(loc, diagCode, typeDecl, parentTy);
 }
 
-/// Returns a valid type or ErrorType in case of an error.
-static Type resolveTypeDecl(TypeDecl *typeDecl, DeclContext *foundDC,
-                            const TypeResolution &resolution,
-                            SILTypeResolutionContext *silContext,
-                            UnqualifiedIdentTypeRepr *repr) {
+NeverNullType TypeResolver::resolveTypeDecl(TypeDecl *typeDecl,
+                                            DeclContext *foundDC,
+                                            UnqualifiedIdentTypeRepr *repr,
+                                            TypeResolutionOptions options) {
   // Resolve the type declaration to a specific type. How this occurs
   // depends on the current context and where the type was found.
-  Type type = resolution.resolveTypeInContext(typeDecl, foundDC,
-                                              repr->hasGenericArgList());
+  Type type = resolution.withOptions(options).resolveTypeInContext(
+      typeDecl, foundDC, repr->hasGenericArgList());
 
   if (type->hasError() && foundDC &&
       (isa<AssociatedTypeDecl>(typeDecl) || isa<TypeAliasDecl>(typeDecl))) {
-    auto fromDC = resolution.getDeclContext();
-    assert(fromDC && "No declaration context for type resolution?");
-    maybeDiagnoseBadConformanceRef(fromDC, foundDC->getDeclaredInterfaceType(),
+    maybeDiagnoseBadConformanceRef(foundDC->getDeclaredInterfaceType(),
                                    repr->getNameLoc().getBaseNameLoc(),
                                    typeDecl);
   }
 
-  return applyGenericArguments(type, resolution, silContext, repr);
+  return applyGenericArguments(type, repr, options);
 }
 
 static std::string getDeclNameFromContext(DeclContext *dc,
@@ -1435,35 +2029,20 @@ static std::string getDeclNameFromContext(DeclContext *dc,
   }
 }
 
-/// Diagnose a reference to an unknown type.
-///
-/// This routine diagnoses a reference to an unknown type, and
-/// attempts to fix the reference via various means.
-///
-/// \returns either the corrected type, if possible, or an error type to
-/// that correction failed.
-static Type diagnoseUnknownType(const TypeResolution &resolution,
-                                Type parentType,
-                                SourceRange parentRange,
-                                DeclRefTypeRepr *repr,
-                                NameLookupOptions lookupOptions) {
+NeverNullType
+TypeResolver::diagnoseUnknownType(Type parentType, SourceRange parentRange,
+                                  DeclRefTypeRepr *repr,
+                                  NLOptions lookupOptions,
+                                  TypeResolutionOptions options) {
   assert(parentType || isa<UnqualifiedIdentTypeRepr>(repr));
 
-  auto dc = resolution.getDeclContext();
-  ASTContext &ctx = dc->getASTContext();
-  auto &diags = ctx.Diags;
+  auto *dc = getDeclContext();
+  ASTContext &ctx = getASTContext();
 
   // Unqualified lookup case.
   if (parentType.isNull()) {
-    // Tailored diagnostic for custom attributes.
-    if (resolution.getOptions().is(TypeResolverContext::CustomAttr)) {
-      diags.diagnose(repr->getNameLoc(), diag::unknown_attr_name,
-                     repr->getNameRef().getBaseIdentifier().str());
-
-      return ErrorType::get(ctx);
-    }
-
-    if (repr->isSimpleUnqualifiedIdentifier(ctx.Id_Self)) {
+    if (!options.is(TypeResolverContext::CustomAttr) &&
+        repr->isSimpleUnqualifiedIdentifier(ctx.Id_Self)) {
       DeclContext *nominalDC = nullptr;
       NominalTypeDecl *nominal = nullptr;
       if ((nominalDC = dc->getInnermostTypeContext()) &&
@@ -1474,28 +2053,39 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
 
           // Produce a Fix-It replacing 'Self' with the nominal type name.
           auto name = getDeclNameFromContext(dc, nominal);
-          diags.diagnose(repr->getNameLoc(), diag::dynamic_self_invalid, name)
+          diagnose(repr->getNameLoc(), diag::dynamic_self_invalid, name)
               .fixItReplace(repr->getNameLoc().getSourceRange(), name);
 
           repr->setValue(nominal, nominalDC->getParent());
 
           return dc->getInnermostTypeContext()->getSelfInterfaceType();
         } else {
-          diags.diagnose(repr->getNameLoc(), diag::cannot_find_type_in_scope,
-                         repr->getNameRef());
+          diagnose(repr->getNameLoc(), diag::cannot_find_type_in_scope,
+                   repr->getNameRef());
           return ErrorType::get(ctx);
         }
       }
       // Attempt to refer to 'Self' from a free function.
-      diags.diagnose(repr->getNameLoc(), diag::dynamic_self_non_method,
-                     dc->getParent()->isLocalContext());
+      diagnose(repr->getNameLoc(), diag::dynamic_self_non_method,
+               dc->getParent()->isLocalContext());
 
       return ErrorType::get(ctx);
     }
 
+    // Is there an incorrect module selector?
+    if (repr->getNameRef().hasModuleSelector()) {
+      auto anyModuleName = DeclNameRef(repr->getNameRef().getFullName());
+      ModuleSelectorCorrection correction(
+        TypeChecker::lookupUnqualifiedType(dc, anyModuleName, repr->getLoc(),
+                                           lookupOptions));
+      if (correction.diagnose(ctx, repr->getNameLoc(), repr->getNameRef())) {
+        // FIXME: Can we recover by assuming the first/best result is correct?
+        return ErrorType::get(ctx);
+      }
+    }
+
     // Try ignoring access control.
-    NameLookupOptions relookupOptions = lookupOptions;
-    relookupOptions |= NameLookupFlags::IgnoreAccessControl;
+    NLOptions relookupOptions = lookupOptions | NLFlags::IgnoreAccessControl;
     auto inaccessibleResults = TypeChecker::lookupUnqualifiedType(
         dc, repr->getNameRef(), repr->getLoc(), relookupOptions);
     if (!inaccessibleResults.empty()) {
@@ -1503,17 +2093,27 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
       auto first = cast<TypeDecl>(inaccessibleResults.front().getValueDecl());
       auto formalAccess = first->getFormalAccess();
       auto nameLoc = repr->getNameLoc();
-      diags.diagnose(nameLoc, diag::candidate_inaccessible, first,
-                     formalAccess);
+      diagnose(nameLoc, diag::candidate_inaccessible, first, formalAccess);
 
       // FIXME: If any of the candidates (usually just one) are in the same
       // module we could offer a fix-it.
       for (auto lookupResult : inaccessibleResults)
-        lookupResult.getValueDecl()->diagnose(diag::kind_declared_here,
-                                              DescriptiveDeclKind::Type);
+        diagnose(lookupResult.getValueDecl(), diag::kind_declared_here,
+                 DescriptiveDeclKind::Type);
 
       // Don't try to recover here; we'll get more access-related diagnostics
       // downstream if we do.
+      return ErrorType::get(ctx);
+    }
+
+    // Tailored diagnostic for custom attributes.
+    if (options.is(TypeResolverContext::CustomAttr)) {
+      SmallString<64> scratch;
+      llvm::raw_svector_ostream scratchOS(scratch);
+      repr->getNameRef().printPretty(scratchOS);
+
+      diagnose(repr->getNameLoc(), diag::unknown_attr_name, scratch);
+
       return ErrorType::get(ctx);
     }
 
@@ -1527,9 +2127,8 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
     auto I = Remapped.find(TypeName);
     if (I != Remapped.end()) {
       auto RemappedTy = I->second->getString();
-      diags
-          .diagnose(L, diag::cannot_find_type_in_scope_did_you_mean,
-                    repr->getNameRef(), RemappedTy)
+      diagnose(L, diag::cannot_find_type_in_scope_did_you_mean,
+               repr->getNameRef(), RemappedTy)
           .highlight(R)
           .fixItReplace(R, RemappedTy);
 
@@ -1538,27 +2137,26 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
 
       // HACK: 'NSUInteger' suggests both 'UInt' and 'Int'.
       if (TypeName == swift::getSwiftName(KnownFoundationEntity::NSUInteger)) {
-        diags.diagnose(L, diag::note_remapped_type, "UInt")
-          .fixItReplace(R, "UInt");
+        diagnose(L, diag::note_remapped_type, "UInt").fixItReplace(R, "UInt");
       }
 
       return I->second;
     }
     
     // type-casting operators such as 'is' and 'as'.
-    if (resolution.getOptions().is(TypeResolverContext::ExplicitCastExpr)) {
+    if (options.is(TypeResolverContext::ExplicitCastExpr)) {
       auto lookupResult = TypeChecker::lookupUnqualified(
           dc, repr->getNameRef(), repr->getLoc(), lookupOptions);
       if (!lookupResult.empty()) {
         auto first = lookupResult.front().getValueDecl();
-        diags.diagnose(L, diag::cannot_find_type_in_cast_expression, first)
-          .highlight(R);
-        diags.diagnose(first, diag::decl_declared_here, first);
+        diagnose(L, diag::cannot_find_type_in_cast_expression, first)
+            .highlight(R);
+        diagnose(first, diag::decl_declared_here, first);
         return ErrorType::get(ctx);
       }
     }
 
-    diags.diagnose(L, diag::cannot_find_type_in_scope, repr->getNameRef())
+    diagnose(L, diag::cannot_find_type_in_scope, repr->getNameRef())
         .highlight(R);
     if (!ctx.LangOpts.DisableExperimentalClangImporterDiagnostics) {
       ctx.getClangModuleLoader()->diagnoseTopLevelValue(
@@ -1571,9 +2169,8 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
   // Qualified lookup case.
   if (!parentType->mayHaveMembers()) {
     const auto kind = describeDeclOfType(parentType);
-    diags
-        .diagnose(repr->getNameLoc(), diag::invalid_member_type,
-                  repr->getNameRef(), kind, parentType)
+    diagnose(repr->getNameLoc(), diag::invalid_member_type, repr->getNameRef(),
+             kind, parentType)
         .highlight(parentRange);
 
     if (!ctx.LangOpts.DisableExperimentalClangImporterDiagnostics) {
@@ -1584,9 +2181,21 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
     return ErrorType::get(ctx);
   }
 
+  // Is there an incorrect module selector?
+  if (repr->getNameRef().hasModuleSelector()) {
+    auto anyModuleName = DeclNameRef(repr->getNameRef().getFullName());
+    ModuleSelectorCorrection correction(
+      TypeChecker::lookupMemberType(dc, parentType, anyModuleName,
+                                    repr->getLoc(), lookupOptions));
+    
+    if (correction.diagnose(ctx, repr->getNameLoc(), repr->getNameRef())) {
+      // FIXME: Can we recover by assuming the first/best result is correct?
+      return ErrorType::get(ctx);
+    }
+  }
+
   // Try ignoring access control.
-  NameLookupOptions relookupOptions = lookupOptions;
-  relookupOptions |= NameLookupFlags::IgnoreAccessControl;
+  NLOptions relookupOptions = lookupOptions | NLFlags::IgnoreAccessControl;
   auto inaccessibleMembers = TypeChecker::lookupMemberType(
       dc, parentType, repr->getNameRef(),
       repr->getLoc(), relookupOptions);
@@ -1595,14 +2204,14 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
     const TypeDecl *first = inaccessibleMembers.front().Member;
     auto formalAccess = first->getFormalAccess();
     auto nameLoc = repr->getNameLoc();
-    diags.diagnose(nameLoc, diag::candidate_inaccessible, first, formalAccess);
+    diagnose(nameLoc, diag::candidate_inaccessible, first, formalAccess);
 
     // FIXME: If any of the candidates (usually just one) are in the same module
     // we could offer a fix-it.
-    for (auto lookupResult : inaccessibleMembers)
-      lookupResult.Member->diagnose(diag::kind_declared_here,
-                                    DescriptiveDeclKind::Type);
-
+    for (auto lookupResult : inaccessibleMembers) {
+      diagnose(lookupResult.Member, diag::kind_declared_here,
+               DescriptiveDeclKind::Type);
+    }
     // Don't try to recover here; we'll get more access-related diagnostics
     // downstream if we do.
     return ErrorType::get(ctx);
@@ -1612,15 +2221,15 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
 
   // Lookup into a type.
   if (auto moduleType = parentType->getAs<ModuleType>()) {
-    diags.diagnose(repr->getNameLoc(), diag::no_module_type, repr->getNameRef(),
-                   moduleType->getModule()->getName());
+    diagnose(repr->getNameLoc(), diag::no_module_type, repr->getNameRef(),
+             moduleType->getModule()->getName());
   } else {
     LookupResult memberLookup;
     // Let's try to look any member of the parent type with the given name,
     // even if it is not a type, allowing for a more precise diagnostic.
-    NLOptions memberLookupOptions = (NL_QualifiedDefault |
-                                     NL_IgnoreAccessControl |
-                                     NL_IgnoreMissingImports);
+    NLOptions memberLookupOptions = {NLFlags::QualifiedDefault,
+                                     NLFlags::IgnoreAccessControl,
+                                     NLFlags::IgnoreMissingImports};
     SmallVector<ValueDecl *, 2> results;
     dc->lookupQualified(parentType, repr->getNameRef(), repr->getLoc(),
                         memberLookupOptions, results);
@@ -1628,15 +2237,13 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
     // Looks like this is not a member type, but simply a member of parent type.
     if (!results.empty()) {
       auto member = results[0];
-      diags
-          .diagnose(repr->getNameLoc(), diag::invalid_member_reference,
-                    member, parentType)
+      diagnose(repr->getNameLoc(), diag::invalid_member_reference, member,
+               parentType)
           .highlight(parentRange);
     } else {
       const auto kind = describeDeclOfType(parentType);
-      diags
-          .diagnose(repr->getNameLoc(), diag::invalid_member_type,
-                    repr->getNameRef(), kind, parentType)
+      diagnose(repr->getNameLoc(), diag::invalid_member_type,
+               repr->getNameRef(), kind, parentType)
           .highlight(parentRange);
 
       if (!ctx.LangOpts.DisableExperimentalClangImporterDiagnostics) {
@@ -1646,9 +2253,8 @@ static Type diagnoseUnknownType(const TypeResolution &resolution,
 
       // Note where the type was defined, this can help diagnose if the user
       // expected name lookup to find a module when there's a conflicting type.
-      if (auto typeDecl = parentType->getNominalOrBoundGenericNominal()) {
-        ctx.Diags.diagnose(typeDecl, diag::decl_declared_here, typeDecl);
-      }
+      if (auto typeDecl = parentType->getNominalDecl())
+        diagnose(typeDecl, diag::decl_declared_here, typeDecl);
     }
   }
   return ErrorType::get(ctx);
@@ -1703,39 +2309,27 @@ static SelfTypeKind getSelfTypeKind(DeclContext *dc,
   }
 }
 
-static void diagnoseGenericArgumentsOnSelf(const TypeResolution &resolution,
-                                           UnqualifiedIdentTypeRepr *repr,
-                                           DeclContext *typeDC) {
-  ASTContext &ctx = resolution.getASTContext();
-  auto &diags = ctx.Diags;
-
+void TypeResolver::diagnoseGenericArgumentsOnSelf(
+    UnqualifiedIdentTypeRepr *repr, DeclContext *typeDC) {
   auto *selfNominal = typeDC->getSelfNominalTypeDecl();
+  if (!selfNominal)
+    return;
   auto declaredType = selfNominal->getDeclaredType();
 
-  diags.diagnose(repr->getNameLoc(), diag::cannot_specialize_self);
+  diagnose(repr->getNameLoc(), diag::cannot_specialize_self);
 
-  if (selfNominal->isGeneric() && !isa<ProtocolDecl>(selfNominal)) {
-    diags
-        .diagnose(repr->getNameLoc(), diag::specialize_explicit_type_instead,
-                  declaredType)
+  if (selfNominal->hasGenericParamList() && !isa<ProtocolDecl>(selfNominal)) {
+    diagnose(repr->getNameLoc(), diag::specialize_explicit_type_instead,
+             declaredType)
         .fixItReplace(repr->getNameLoc().getSourceRange(),
                       declaredType.getString());
   }
 }
 
-/// Resolve the given identifier type representation as an unqualified type,
-/// returning the type it references.
-/// \param silContext Used to look up generic parameters in SIL mode.
-///
-/// \returns Either the resolved type or a null type, the latter of
-/// which indicates that some dependencies were unsatisfied.
-static Type
-resolveUnqualifiedIdentTypeRepr(const TypeResolution &resolution,
-                                SILTypeResolutionContext *silContext,
-                                UnqualifiedIdentTypeRepr *repr) {
-  const auto options = resolution.getOptions();
-  ASTContext &ctx = resolution.getASTContext();
-  auto &diags = ctx.Diags;
+NeverNullType
+TypeResolver::resolveUnqualifiedIdentTypeRepr(UnqualifiedIdentTypeRepr *repr,
+                                              TypeResolutionOptions options) {
+  ASTContext &ctx = getASTContext();
 
   // Short-circuiting.
   if (repr->isInvalid()) return ErrorType::get(ctx);
@@ -1744,13 +2338,27 @@ resolveUnqualifiedIdentTypeRepr(const TypeResolution &resolution,
   // that now.
   if (auto *typeDecl = repr->getBoundDecl()) {
     // Resolve the type declaration within this context.
-    return resolveTypeDecl(typeDecl, repr->getDeclContext(), resolution,
-                           silContext, repr);
+    return resolveTypeDecl(typeDecl, repr->getDeclContext(), repr, options);
   }
 
   // Resolve the representation using unqualified name lookup.
-  auto DC = resolution.getDeclContext();
+  auto *DC = getDeclContext();
   auto id = repr->getNameRef();
+
+  // A protocol metatype extension has no generic signature and its members are
+  // static members of the protocol metatype, so they cannot reference 'Self'.
+  // Diagnose before name lookup binds it to the protocol's 'Self', which would
+  // leave the member's interface type carrying an unanchored type parameter.
+  if (id.isSimpleName(ctx.Id_Self)) {
+    if (auto *typeDC = DC->getInnermostTypeContext()) {
+      if (typeDC->isMetatypeExtension()) {
+        if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
+          diagnose(repr->getLoc(), diag::metatype_extension_self);
+        repr->setInvalid();
+        return ErrorType::get(ctx);
+      }
+    }
+  }
 
   // In SIL mode, we bind generic parameters here, since name lookup
   // won't find them.
@@ -1759,13 +2367,13 @@ resolveUnqualifiedIdentTypeRepr(const TypeResolution &resolution,
     if (auto *paramDecl = silContext->GenericParams->lookUpGenericParam(name)) {
       repr->setValue(paramDecl, DC);
 
-      return resolveTypeDecl(paramDecl, DC, resolution, silContext, repr);
+      return resolveTypeDecl(paramDecl, DC, repr, options);
     }
   }
 
-  NameLookupOptions lookupOptions = defaultUnqualifiedLookupOptions;
+  NLOptions lookupOptions = defaultUnqualifiedLookupOptions;
   if (options.contains(TypeResolutionFlags::AllowUsableFromInline))
-    lookupOptions |= NameLookupFlags::IncludeUsableFromInline;
+    lookupOptions |= NLFlags::IncludeUsableFromInline;
   auto globals =
       TypeChecker::lookupUnqualifiedType(DC, id, repr->getLoc(), lookupOptions);
 
@@ -1774,27 +2382,10 @@ resolveUnqualifiedIdentTypeRepr(const TypeResolution &resolution,
   bool didIgnoreMissingImports = false;
   if (!globals && ctx.LangOpts.hasFeature(Feature::MemberImportVisibility,
                                           /*allowMigration=*/true)) {
-    lookupOptions |= NameLookupFlags::IgnoreMissingImports;
+    lookupOptions |= NLFlags::IgnoreMissingImports;
     globals = TypeChecker::lookupUnqualifiedType(DC, id, repr->getLoc(),
                                                  lookupOptions);
     didIgnoreMissingImports = true;
-  }
-
-  // If we're doing structural resolution and one of the results is an
-  // associated type, ignore any other results found from the same
-  // DeclContext; they are going to be protocol typealiases, possibly
-  // from constrained extensions, and trying to compute their type in
-  // resolveTypeInContext() might hit request cycles since structural
-  // resolution is performed while computing the requirement signature
-  // of the protocol.
-  DeclContext *assocTypeDC = nullptr;
-  if (resolution.getStage() == TypeResolutionStage::Structural) {
-    for (const auto &entry : globals) {
-      if (isa<AssociatedTypeDecl>(entry.getValueDecl())) {
-        assocTypeDC = entry.getDeclContext();
-        break;
-      }
-    }
   }
 
   // Process the names we found.
@@ -1806,14 +2397,25 @@ resolveUnqualifiedIdentTypeRepr(const TypeResolution &resolution,
     auto *foundDC = entry.getDeclContext();
     auto *typeDecl = cast<TypeDecl>(entry.getValueDecl());
 
-    // See the comment above.
-    if (assocTypeDC != nullptr &&
-        foundDC == assocTypeDC && !isa<AssociatedTypeDecl>(typeDecl))
-      continue;
+    // As with 'Self' above, a member of a protocol metatype extension cannot
+    // reference the extended protocol's associated types: doing so would root
+    // the member's interface type at an unanchored 'Self'.  Diagnose before
+    // resolving the reference, which would otherwise assert while substituting.
+    if (isa<AssociatedTypeDecl>(typeDecl)) {
+      if (auto *typeDC = DC->getInnermostTypeContext()) {
+        if (typeDC->isMetatypeExtension()) {
+          if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
+            diagnose(repr->getLoc(), diag::metatype_extension_associated_type,
+                     typeDecl->getName());
+          repr->setInvalid();
+          return ErrorType::get(ctx);
+        }
+      }
+    }
 
     // Compute the type of the found declaration when referenced from this
     // location.
-    Type type = resolveTypeDecl(typeDecl, foundDC, resolution, silContext, repr);
+    Type type = resolveTypeDecl(typeDecl, foundDC, repr, options);
     if (type->is<ErrorType>())
       return type;
 
@@ -1831,21 +2433,28 @@ resolveUnqualifiedIdentTypeRepr(const TypeResolution &resolution,
       break;
     }
 
-    // We have a found multiple type aliases that refer to the same thing.
-    // Ignore the duplicate.
+    // We have found multiple declarations that refer to the same type, e.g. a
+    // type and a typealias to it reached through different imports. Prefer
+    // the strictly more accessible one from here so that access checking
+    // does not depend on import order.
+    auto currentScope = currentDecl->getFormalAccessScope(DC);
+    auto newScope = typeDecl->getFormalAccessScope(DC);
+    if (currentScope != newScope && currentScope.isChildOf(newScope)) {
+      current = type;
+      currentDecl = typeDecl;
+      currentDC = foundDC;
+    }
   }
 
   // Complain about any ambiguities we detected.
   // FIXME: We could recover by looking at later components.
   if (isAmbiguous) {
-    if (!options.contains(TypeResolutionFlags::SilenceErrors)) {
-      diags
-          .diagnose(repr->getNameLoc(), diag::ambiguous_type_base,
-                    repr->getNameRef())
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
+      diagnose(repr->getNameLoc(), diag::ambiguous_type_base,
+               repr->getNameRef())
           .highlight(repr->getNameLoc().getSourceRange());
-      for (auto entry : globals) {
-        entry.getValueDecl()->diagnose(diag::found_candidate);
-      }
+      for (auto entry : globals)
+        diagnose(entry.getValueDecl(), diag::found_candidate);
     }
 
     repr->setInvalid();
@@ -1878,7 +2487,7 @@ resolveUnqualifiedIdentTypeRepr(const TypeResolution &resolution,
       // We don't allow generic arguments on 'Self'.
       if (selfTypeKind != SelfTypeKind::InvalidSelf &&
           repr->hasGenericArgList()) {
-        diagnoseGenericArgumentsOnSelf(resolution, repr, typeDC);
+        diagnoseGenericArgumentsOnSelf(repr, typeDC);
       }
 
       switch (selfTypeKind) {
@@ -1893,59 +2502,52 @@ resolveUnqualifiedIdentTypeRepr(const TypeResolution &resolution,
   }
 
   // If we're not allowed to complain, bail out.
-  if (options.contains(TypeResolutionFlags::SilenceErrors))
+  if (options.contains(TypeResolutionFlags::SilenceDiagnostics))
     return ErrorType::get(ctx);
 
   // Complain and give ourselves a chance to recover.
-  return diagnoseUnknownType(resolution, nullptr, SourceRange(), repr,
-                             lookupOptions);
+  return diagnoseUnknownType(/*parent*/ nullptr, SourceRange(), repr,
+                             lookupOptions, options);
 }
 
-static void diagnoseAmbiguousMemberType(Type baseTy, SourceRange baseRange,
-                                        DeclNameRef name, DeclNameLoc nameLoc,
-                                        LookupTypeResult &lookup) {
-  ASTContext &ctx = baseTy->getASTContext();
-  auto &diags = ctx.Diags;
+void TypeResolver::diagnoseAmbiguousMemberType(Type baseTy,
+                                               SourceRange baseRange,
+                                               DeclNameRef name,
+                                               DeclNameLoc nameLoc,
+                                               LookupTypeResult &lookup) {
   if (auto moduleTy = baseTy->getAs<ModuleType>()) {
-    diags.diagnose(nameLoc, diag::ambiguous_module_type, name,
-                   moduleTy->getModule()->getName())
-      .highlight(baseRange);
+    diagnose(nameLoc, diag::ambiguous_module_type, name,
+             moduleTy->getModule()->getName())
+        .highlight(baseRange);
   } else {
-    diags.diagnose(nameLoc, diag::ambiguous_member_type, name, baseTy)
-      .highlight(baseRange);
+    diagnose(nameLoc, diag::ambiguous_member_type, name, baseTy)
+        .highlight(baseRange);
   }
-  for (const auto &member : lookup) {
-    member.Member->diagnose(diag::found_candidate_type, member.MemberType);
-  }
+  for (const auto &member : lookup)
+    diagnose(member.Member, diag::found_candidate_type, member.MemberType);
 }
 
-/// Resolve the given identifier type representation as a qualified
-/// lookup within the given parent type, returning the type it
-/// references.
-/// \param silContext Used to look up generic parameters in SIL mode.
-static Type resolveQualifiedIdentTypeRepr(const TypeResolution &resolution,
-                                          SILTypeResolutionContext *silContext,
-                                          Type parentTy,
-                                          QualifiedIdentTypeRepr *repr) {
-  const auto options = resolution.getOptions();
-  auto DC = resolution.getDeclContext();
-  auto &ctx = DC->getASTContext();
-  auto &diags = ctx.Diags;
+NeverNullType
+TypeResolver::resolveQualifiedIdentTypeRepr(Type parentTy,
+                                            QualifiedIdentTypeRepr *repr,
+                                            TypeResolutionOptions options) {
+  auto *DC = getDeclContext();
+  auto &ctx = getASTContext();
   const auto parentRange = repr->getBase()->getSourceRange();
   auto isExtensionBinding = options.is(TypeResolverContext::ExtensionBinding);
 
-  auto maybeDiagnoseBadMemberType = [&](TypeDecl *member, Type memberType,
-                                        AssociatedTypeDecl *inferredAssocType) {
+  auto maybeDiagnoseBadMemberType =
+      [&](TypeDecl *member, Type memberType,
+          AssociatedTypeDecl *inferredAssocType) -> NeverNullType {
     bool hasUnboundOpener = !!resolution.getUnboundTypeOpener();
 
     // Type aliases might require adjustment due to @preconcurrency.
     if (auto aliasDecl = dyn_cast<TypeAliasDecl>(member)) {
-      memberType = adjustTypeAliasTypeInContext(
-          memberType, aliasDecl, resolution.getDeclContext(),
-          resolution.getOptions());
+      memberType = adjustTypeAliasTypeInContext(memberType, aliasDecl,
+                                                getDeclContext(), options);
     }
 
-    if (options.contains(TypeResolutionFlags::SilenceErrors)) {
+    if (options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
       if (TypeChecker::isUnsupportedMemberTypeAccess(
               parentTy, member, hasUnboundOpener, isExtensionBinding) !=
           TypeChecker::UnsupportedMemberTypeAccessKind::None)
@@ -1964,13 +2566,13 @@ static Type resolveQualifiedIdentTypeRepr(const TypeResolution &resolution,
       return ErrorType::get(ctx);
 
     case TypeChecker::UnsupportedMemberTypeAccessKind::TypeAliasOfExistential:
-      diags.diagnose(repr->getNameLoc(), diag::typealias_outside_of_protocol,
-                     repr->getNameRef(), parentTy);
+      diagnose(repr->getNameLoc(), diag::typealias_outside_of_protocol,
+               repr->getNameRef(), parentTy);
       return ErrorType::get(ctx);
 
     case TypeChecker::UnsupportedMemberTypeAccessKind::AssociatedTypeOfExistential:
-      diags.diagnose(repr->getNameLoc(), diag::assoc_type_outside_of_protocol,
-                     repr->getNameRef(), parentTy);
+      diagnose(repr->getNameLoc(), diag::assoc_type_outside_of_protocol,
+               repr->getNameRef(), parentTy);
       return ErrorType::get(ctx);
     }
 
@@ -1978,7 +2580,7 @@ static Type resolveQualifiedIdentTypeRepr(const TypeResolution &resolution,
     // be an unbound generic.
     if (options.is(TypeResolverContext::TypeAliasDecl)) {
       if (parentTy->is<UnboundGenericType>()) {
-        if (!options.contains(TypeResolutionFlags::SilenceErrors))
+        if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
           diagnoseUnboundGenericType(parentTy, parentRange.End);
 
         return ErrorType::get(ctx);
@@ -1986,35 +2588,48 @@ static Type resolveQualifiedIdentTypeRepr(const TypeResolution &resolution,
     }
 
     // Diagnose a bad conformance reference if we need to.
-    if (!options.contains(TypeResolutionFlags::SilenceErrors) &&
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics) &&
         inferredAssocType && memberType->hasError()) {
-      maybeDiagnoseBadConformanceRef(DC, parentTy, repr->getLoc(),
+      maybeDiagnoseBadConformanceRef(parentTy, repr->getLoc(),
                                      inferredAssocType);
     }
 
     // If there are generic arguments, apply them now.
-    return applyGenericArguments(memberType, resolution, silContext, repr);
+    return applyGenericArguments(memberType, repr, options);
   };
 
   // Short-circuiting.
   if (repr->isInvalid()) return ErrorType::get(ctx);
+  // Reject member type access only when the base is both explicitly written as
+  // an opaque type and resolves to an opaque archetype, e.g. `(some P).T` in
+  // result/binding position. Accessing a member on an opaque parameter,
+  // e.g. `func foo(_: (some P).S)`, is sugar for a generic parameter and is
+  // well-formed.
+  auto *baseRepr = repr->getBase()->getWithoutParens();
+  if (isa<OpaqueReturnTypeRepr>(baseRepr) &&
+      parentTy->is<OpaqueTypeArchetypeType>()) {
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
+      diagnose(repr->getNameLoc(), diag::opaque_type_member_type,
+               repr->getNameRef(), parentTy)
+          .highlight(parentRange);
+    }
+    return ErrorType::get(ctx);
+  }
 
   // If the parent is a type parameter, the member is a dependent member,
   // and we skip much of the work below.
   if (parentTy->isTypeParameter()) {
-    if (auto memberType = resolution.resolveDependentMemberType(
-            parentTy, DC, parentRange, repr)) {
-      // Hack -- if we haven't resolved this to a declaration yet, don't
-      // attempt to apply generic arguments, since this will emit a
-      // diagnostic, and its possible that this type will become a concrete
-      // type later on.
-      if (!memberType->is<DependentMemberType>() ||
-          memberType->castTo<DependentMemberType>()->getAssocType()) {
-        return applyGenericArguments(memberType, resolution, silContext, repr);
-      }
-
-      return memberType;
+    auto memberType = resolveDependentMemberType(parentTy, parentRange, repr,
+                                                 options);
+    // Hack -- if we haven't resolved this to a declaration yet, don't
+    // attempt to apply generic arguments, since this will emit a
+    // diagnostic, and its possible that this type will become a concrete
+    // type later on.
+    if (!memberType->is<DependentMemberType>() ||
+        memberType->castTo<DependentMemberType>()->getAssocType()) {
+      return applyGenericArguments(memberType, repr, options);
     }
+    return memberType;
   }
 
   // Phase 2: If a declaration has already been bound, use it.
@@ -2027,9 +2642,9 @@ static Type resolveQualifiedIdentTypeRepr(const TypeResolution &resolution,
   // Phase 1: Find and bind the type declaration.
 
   // Look for member types with the given name.
-  NameLookupOptions lookupOptions = defaultMemberLookupOptions;
+  NLOptions lookupOptions = defaultMemberLookupOptions;
   if (options.contains(TypeResolutionFlags::AllowUsableFromInline))
-    lookupOptions |= NameLookupFlags::IncludeUsableFromInline;
+    lookupOptions |= NLFlags::IncludeUsableFromInline;
   LookupTypeResult memberTypes;
   if (parentTy->mayHaveMembers()) {
     memberTypes = TypeChecker::lookupMemberType(
@@ -2038,7 +2653,7 @@ static Type resolveQualifiedIdentTypeRepr(const TypeResolution &resolution,
     // If no members were found, try ignoring missing imports.
     if (!memberTypes && ctx.LangOpts.hasFeature(Feature::MemberImportVisibility,
                                                 /*allowMigration=*/true)) {
-      lookupOptions |= NameLookupFlags::IgnoreMissingImports;
+      lookupOptions |= NLFlags::IgnoreMissingImports;
       memberTypes = TypeChecker::lookupMemberType(
           DC, parentTy, repr->getNameRef(), repr->getLoc(), lookupOptions);
 
@@ -2054,7 +2669,7 @@ static Type resolveQualifiedIdentTypeRepr(const TypeResolution &resolution,
   // FIXME: Could try to apply generic arguments first, and see whether
   // that resolves things. But do we really want that to succeed?
   if (memberTypes.size() > 1) {
-    if (!options.contains(TypeResolutionFlags::SilenceErrors))
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
       diagnoseAmbiguousMemberType(parentTy, parentRange, repr->getNameRef(),
                                   repr->getNameLoc(), memberTypes);
     return ErrorType::get(ctx);
@@ -2067,11 +2682,11 @@ static Type resolveQualifiedIdentTypeRepr(const TypeResolution &resolution,
   if (!memberTypes) {
     // If we're not allowed to complain or we couldn't fix the
     // source, bail out.
-    if (options.contains(TypeResolutionFlags::SilenceErrors))
+    if (options.contains(TypeResolutionFlags::SilenceDiagnostics))
       return ErrorType::get(ctx);
 
-    memberType = diagnoseUnknownType(resolution, parentTy, parentRange, repr,
-                                     lookupOptions);
+    memberType = diagnoseUnknownType(parentTy, parentRange, repr, lookupOptions,
+                                     options);
     member = repr->getBoundDecl();
     if (!member)
       return ErrorType::get(ctx);
@@ -2096,22 +2711,16 @@ static Type applyNonEscapingIfNecessary(Type ty,
                                         TypeResolutionOptions options) {
   bool defaultNoEscape = isDefaultNoEscapeContext(options);
 
-  // Desugar here
-  auto *funcTy = ty->castTo<FunctionType>();
-  auto extInfo = funcTy->getExtInfo();
-  if (defaultNoEscape && !extInfo.isNoEscape()) {
-    extInfo = extInfo.withNoEscape();
+  if (!defaultNoEscape)
+    return ty;
 
-    // We lost the sugar to flip the isNoEscape bit.
-    //
-    // FIXME(https://github.com/apple/swift/issues/45125): It would be better
-    // to add a new AttributedType sugared type, which would wrap the
-    // TypeAliasType and apply the isNoEscape bit when de-sugaring.
-    return FunctionType::get(funcTy->getParams(), funcTy->getResult(), extInfo);
-  }
+  return ty.transformRec([](TypeBase *ty) -> std::optional<Type> {
+    // dyn_cast (not castTo) to avoid desugaring through type alias.
+    if (auto fnTy = dyn_cast<FunctionType>(ty))
+      return fnTy->withExtInfo(fnTy->getExtInfo().withNoEscape());
 
-  // Note: original sugared type
-  return ty;
+    return std::nullopt;
+  });
 }
 
 /// Validate whether type associated with @autoclosure attribute is correct,
@@ -2142,12 +2751,19 @@ static bool validateAutoClosureAttributeUse(DiagnosticEngine &Diags,
   if (!TR || TR->isInvalid())
     return false;
 
-  // If is a parameter declaration marked as @autoclosure.
+  // Check if is a parameter declaration marked as @autoclosure.
   if (options.is(TypeResolverContext::FunctionInput)) {
-    if (auto *ATR = dyn_cast<AttributedTypeRepr>(TR)) {
+    auto *nestedTR = TR;
+
+    if (auto *STR = dyn_cast<SpecifierTypeRepr>(nestedTR))
+      nestedTR = STR->getBase();
+
+    while (auto *ATR = dyn_cast<AttributedTypeRepr>(nestedTR)) {
       const auto attrLoc = ATR->getAttrLoc(TypeAttrKind::Autoclosure);
       if (attrLoc.isValid())
         return validateAutoClosureAttr(Diags, attrLoc, type);
+
+      nestedTR = ATR->getTypeRepr();
     }
   }
 
@@ -2170,420 +2786,29 @@ static bool validateAutoClosureAttributeUse(DiagnosticEngine &Diags,
   return !isValid;
 }
 
-namespace {
-  const auto DefaultParameterConvention = ParameterConvention::Direct_Unowned;
-  const auto DefaultResultConvention = ResultConvention::Unowned;
-
-  /// A wrapper that ensures that the returned type from
-  /// \c TypeResolver::resolveType is never the null \c Type. It otherwise
-  /// tries to behave like \c Type, so it provides the proper conversion and
-  /// arrow operators.
-  class NeverNullType final {
-  public:
-    /// Forbid default construction.
-    NeverNullType() = delete;
-    /// Forbid construction from \c nullptr.
-    NeverNullType(std::nullptr_t) = delete;
-
-  public:
-    /// Construct a never-null Type. If \p Ty is null, a fatal error is thrown.
-    NeverNullType(Type Ty) : WrappedTy(Ty) {
-      if (WrappedTy.isNull()) {
-        llvm::report_fatal_error("Resolved to null type!");
-      }
-    }
-
-    /// Construct a never-null Type. If \p TyB is null, a fatal error is thrown.
-    NeverNullType(TypeBase *TyB) : NeverNullType(Type(TyB)) {}
-
-    operator Type() const { return WrappedTy; }
-    Type get() const { return WrappedTy; }
-
-    TypeBase *operator->() const { return WrappedTy.operator->(); }
-
-  private:
-    Type WrappedTy;
-  };
-
-  using ContextualTypeAttrResolver =
-    llvm::function_ref<bool(TypeAttribute *attr)>;
-
-  class TypeAttrSet;
-
-  class TypeResolver {
-    const TypeResolution &resolution;
-
-    /// Used in SIL mode.
-    SILTypeResolutionContext *silContext;
-
-  public:
-    explicit TypeResolver(const TypeResolution &resolution,
-                          SILTypeResolutionContext *silContext = nullptr)
-        : resolution(resolution), silContext(silContext) {}
-
-    NeverNullType resolveType(TypeRepr *repr, TypeResolutionOptions options);
-
-  private:
-    ASTContext &getASTContext() const { return resolution.getASTContext(); }
-    DeclContext *getDeclContext() { return resolution.getDeclContext(); }
-    const DeclContext *getDeclContext() const {
-      return resolution.getDeclContext();
-    }
-
-    bool isSILSourceFile() const {
-      auto SF = getDeclContext()->getParentSourceFile();
-      return (SF && SF->Kind == SourceFileKind::SIL);
-    }
-
-    bool isInterfaceFile() const {
-      return getDeclContext()->isInSwiftinterface();
-    }
-
-    /// Short-hand to query the current stage of type resolution.
-    bool inStage(TypeResolutionStage stage) const {
-      return resolution.getStage() == stage;
-    }
-
-  private:
-    template<typename ...ArgTypes>
-    InFlightDiagnostic diagnose(ArgTypes &&...Args) const {
-      auto &diags = getASTContext().Diags;
-      return diags.diagnose(std::forward<ArgTypes>(Args)...);
-    }
-
-    template <typename... ArgTypes>
-    InFlightDiagnostic diagnoseInvalid(TypeRepr *repr,
-                                       ArgTypes &&... Args) const {
-      auto &diags = getASTContext().Diags;
-      repr->setInvalid();
-      return diags.diagnose(std::forward<ArgTypes>(Args)...);
-    }
-    
-    bool diagnoseDisallowedExistential(TypeRepr *repr);
-    
-    bool diagnoseInvalidPlaceHolder(OpaqueReturnTypeRepr *repr);
-
-    Type resolveGlobalActor(SourceLoc loc, TypeResolutionOptions options,
-                            CustomAttr *&attr, TypeAttrSet &attrs);
-
-    const clang::Type *tryParseClangType(ConventionTypeAttr *conv,
-                                         bool hasConventionCOrBlock);
-
-    NeverNullType resolveAttributedTypeRepr(AttributedTypeRepr *repr,
-                                            TypeResolutionOptions options);
-
-    NeverNullType resolveAttributedType(TypeRepr *underlyingRepr,
-                                        TypeResolutionOptions options,
-                                        TypeAttrSet &attrs);
-
-    NeverNullType resolveOpenedExistentialArchetype(
-        TypeRepr *repr, TypeResolutionOptions options, OpenedTypeAttr *attr);
-
-    NeverNullType resolvePackElementArchetype(
-        TypeRepr *repr, TypeResolutionOptions options, PackElementTypeAttr *attr);
-
-    NeverNullType
-    resolveASTFunctionType(FunctionTypeRepr *repr,
-                           TypeResolutionOptions options,
-                           TypeAttrSet *attrs);
-    SmallVector<AnyFunctionType::Param, 8>
-    resolveASTFunctionTypeParams(TupleTypeRepr *inputRepr,
-                                 TypeResolutionOptions options,
-                                 DifferentiabilityKind diffKind);
-
-    NeverNullType resolveSILFunctionType(
-        FunctionTypeRepr *repr, TypeResolutionOptions options,
-        TypeAttrSet *attrs);
-    SILParameterInfo resolveSILParameter(TypeRepr *repr,
-                                         TypeResolutionOptions options,
-                                         TypeAttrSet *yieldAttrs = nullptr);
-    SILYieldInfo resolveSILYield(TypeRepr *repr, TypeResolutionOptions options,
-                                 TypeAttrSet &remainingAttrs);
-    bool resolveSILResults(TypeRepr *repr, TypeResolutionOptions options,
-                           SmallVectorImpl<SILYieldInfo> &yields,
-                           SmallVectorImpl<SILResultInfo> &results,
-                           std::optional<SILResultInfo> &errorResult);
-    bool resolveSingleSILResult(TypeRepr *repr, TypeResolutionOptions options,
-                                SmallVectorImpl<SILYieldInfo> &yields,
-                                SmallVectorImpl<SILResultInfo> &results,
-                                std::optional<SILResultInfo> &errorResult);
-    NeverNullType resolveDeclRefTypeReprRec(DeclRefTypeRepr *repr,
-                                            TypeResolutionOptions options);
-    NeverNullType resolveDeclRefTypeRepr(DeclRefTypeRepr *repr,
-                                         TypeResolutionOptions options);
-    NeverNullType resolveOwnershipTypeRepr(OwnershipTypeRepr *repr,
-                                           TypeResolutionOptions options);
-    NeverNullType resolveIsolatedTypeRepr(IsolatedTypeRepr *repr,
-                                          TypeResolutionOptions options);
-    NeverNullType resolveSendingTypeRepr(SendingTypeRepr *repr,
-                                         TypeResolutionOptions options);
-    NeverNullType resolveCallerIsolatedTypeRepr(CallerIsolatedTypeRepr *repr,
-                                                TypeResolutionOptions options);
-    NeverNullType
-    resolveCompileTimeLiteralTypeRepr(CompileTimeLiteralTypeRepr *repr,
-                                      TypeResolutionOptions options);
-    NeverNullType
-    resolveConstValueTypeRepr(ConstValueTypeRepr *repr,
-                              TypeResolutionOptions options);
-    NeverNullType
-    resolveLifetimeDependentTypeRepr(LifetimeDependentTypeRepr *repr,
-                                     TypeResolutionOptions options);
-    NeverNullType resolveIntegerTypeRepr(IntegerTypeRepr *repr,
-                                         TypeResolutionOptions options);
-    NeverNullType resolveArrayType(ArrayTypeRepr *repr,
-                                   TypeResolutionOptions options);
-    NeverNullType resolveInlineArrayType(InlineArrayTypeRepr *repr,
-                                         TypeResolutionOptions options);
-    NeverNullType resolveDictionaryType(DictionaryTypeRepr *repr,
-                                        TypeResolutionOptions options);
-    NeverNullType resolveOptionalType(OptionalTypeRepr *repr,
-                                      TypeResolutionOptions options);
-    NeverNullType resolveImplicitlyUnwrappedOptionalType(
-        ImplicitlyUnwrappedOptionalTypeRepr *repr,
-        TypeResolutionOptions options, bool isDirect);
-    NeverNullType resolveVarargType(VarargTypeRepr *repr,
-                                    TypeResolutionOptions options);
-    NeverNullType resolvePackType(PackTypeRepr *repr,
-                                  TypeResolutionOptions options,
-                                  TypeAttrSet *attrs = nullptr);
-    NeverNullType resolvePackExpansionType(PackExpansionTypeRepr *repr,
-                                           TypeResolutionOptions options);
-    NeverNullType resolvePackElement(PackElementTypeRepr *repr,
-                                     TypeResolutionOptions options);
-    NeverNullType resolveTupleType(TupleTypeRepr *repr,
-                                   TypeResolutionOptions options);
-    NeverNullType resolveCompositionType(CompositionTypeRepr *repr,
-                                         TypeResolutionOptions options);
-    NeverNullType resolveExistentialType(ExistentialTypeRepr *repr,
-                                         TypeResolutionOptions options);
-    NeverNullType resolveMetatypeType(MetatypeTypeRepr *repr,
-                                      TypeResolutionOptions options);
-    NeverNullType resolveInverseType(InverseTypeRepr *repr,
-                                     TypeResolutionOptions options);
-    NeverNullType resolveProtocolType(ProtocolTypeRepr *repr,
-                                      TypeResolutionOptions options);
-    NeverNullType resolveSILBoxType(SILBoxTypeRepr *repr,
-                                    TypeResolutionOptions options,
-                                    TypeAttrSet *attrs);
-    NeverNullType resolveSILReferenceStorage(TypeAttribute *attr,
-                                             NeverNullType ty);
-
-    NeverNullType resolveSILMetatype(TypeRepr *repr,
-                                     TypeResolutionOptions options,
-                                     TypeAttribute *thicknessAttr);
-    NeverNullType
-    buildMetatypeType(MetatypeTypeRepr *repr, Type instanceType,
-                      std::optional<MetatypeRepresentation> storedRepr);
-    NeverNullType
-    buildProtocolType(ProtocolTypeRepr *repr, Type instanceType,
-                      std::optional<MetatypeRepresentation> storedRepr);
-
-    NeverNullType resolveOpaqueReturnType(TypeRepr *repr, StringRef mangledName,
-                                          unsigned ordinal,
-                                          TypeResolutionOptions options);
-  };
-
-  /// A helper class to change to a new generic context in a scope when
-  /// parsing SIL.
-  class SILInnerGenericContextRAII {
-    SILTypeResolutionContext *silContext;
-    GenericParamList *savedParams;
-
-  public:
-    SILInnerGenericContextRAII(SILTypeResolutionContext *silContext,
-                               GenericParamList *newParams)
-      : silContext(silContext),
-        savedParams(silContext->GenericParams) {
-      silContext->GenericParams = newParams;
-    }
-
-    SILInnerGenericContextRAII(const SILInnerGenericContextRAII &) = delete;
-    SILInnerGenericContextRAII &operator=(const SILInnerGenericContextRAII &) = delete;
-
-    ~SILInnerGenericContextRAII() {
-      silContext->GenericParams = savedParams;
-    }
-  };
-
-  class TypeAttrSet {
-    const ASTContext &ctx;
-
-    /// FIXME:
-    ///  `nonisolated(nonsending)` is modeled as a separate `TypeRepr`, but
-    ///  needs to be considered together with subsequent attributes.
-    CallerIsolatedTypeRepr *nonisolatedNonsendingAttr;
-
-    llvm::TinyPtrVector<CustomAttr*> customAttrs;
-    EnumMap<TypeAttrKind, TypeAttribute *> typeAttrs;
-
-    llvm::SmallBitVector claimedCustomAttrs;
-    FixedBitSet<NumTypeAttrKinds> claimedTypeAttrs;
-
-#ifndef NDEBUG
-    bool diagnosedUnclaimed = false;
-#endif
-
-  public:
-    TypeAttrSet(const ASTContext &ctx,
-                CallerIsolatedTypeRepr *nonisolatedNonsendingAttr = nullptr)
-        : ctx(ctx), nonisolatedNonsendingAttr(nonisolatedNonsendingAttr) {}
-
-    TypeAttrSet(const TypeAttrSet &) = delete;
-    TypeAttrSet &operator=(const TypeAttrSet &) = delete;
-
-    ~TypeAttrSet() {
-      assert(diagnosedUnclaimed);
-    }
-
-    static TypeAttrKind getRepresentative(TypeAttrKind attrKind);
-
-    /// Accumulate attributes from a chain of attributed type reprs,
-    /// and return the first non-attribute type repr.
-    TypeRepr *accumulate(AttributedTypeRepr *typeRepr);
-
-    /// Accumulate attributes from the given array.  Duplicate attributes
-    /// will be diagnosed.
-    void accumulate(ArrayRef<TypeOrCustomAttr> attrs);
-
-    CallerIsolatedTypeRepr *getNonisolatedNonsendingAttr() const {
-      return nonisolatedNonsendingAttr;
-    }
-
-    /// Return all of the custom attributes.
-    ArrayRef<CustomAttr*> getCustomAttrs() const {
-      return customAttrs;
-    }
-
-    /// Claim a custom attribute.  It will not be diagnosed as unused.
-    void claim(CustomAttr *attr) {
-      auto it = std::find(customAttrs.begin(), customAttrs.end(), attr);
-      assert(it != customAttrs.end() && "attribute not in set");
-      claimedCustomAttrs.set(it - customAttrs.begin());
-    }
-
-    TypeAttribute *getWithoutClaiming(TypeAttrKind attrKind) {
-      auto it = typeAttrs.find(attrKind);
-      if (it != typeAttrs.end()) {
-        return *it;
-      } else {
-        return nullptr;
-      }
-    }
-
-    /// Claim the attribute matching the given representative kind.
-    /// It will not be diagnosed as unused.
-    TypeAttribute *claim(TypeAttrKind attrKind) {
-      assert(getRepresentative(attrKind) == attrKind);
-      auto it = typeAttrs.find(attrKind);
-      if (it != typeAttrs.end()) {
-        claimedTypeAttrs.insert(it - typeAttrs.begin());
-        return *it;
-      } else {
-        return nullptr;
-      }
-    }
-
-    /// Claim all attributes for which the given function returns true.
-    void claimAllWhere(ContextualTypeAttrResolver resolver) {
-      size_t i = 0;
-      for (TypeAttribute *attr : typeAttrs) {
-        if (resolver(attr))
-          claimedTypeAttrs.insert(i);
-        i++;
-      }
-    }
-
-    /// Claim all attributes for which the given function returns true,
-    /// but process them in reverse source order.
-    void reversedClaimAllWhere(ContextualTypeAttrResolver resolver) {
-      for (size_t i = typeAttrs.size(); i > 0; --i) {
-        TypeAttribute *attr = typeAttrs.begin()[i - 1];
-        if (resolver(attr))
-          claimedTypeAttrs.insert(i - 1);
-      }
-    }
-
-    /// Diagnose any unclaimed attributes left in the set.
-    void diagnoseUnclaimed(const TypeResolution &resolution,
-                           TypeResolutionOptions options,
-                           NeverNullType resolvedType);
-
-  private:
-    void diagnoseConflict(TypeAttrKind representativeKind,
-                          TypeAttribute *firstAttr,
-                          TypeAttribute *secondAttr);
-
-    void diagnoseUnclaimed(CustomAttr *attr,
-                           const TypeResolution &resolution,
-                           TypeResolutionOptions options,
-                           NeverNullType resolvedType);
-
-    void diagnoseUnclaimed(TypeAttribute *attr,
-                           const TypeResolution &resolution,
-                           TypeResolutionOptions options,
-                           NeverNullType resolvedType);
-
-    template<typename ...ArgTypes>
-    InFlightDiagnostic diagnose(ArgTypes &&...Args) const {
-      auto &diags = ctx.Diags;
-      return diags.diagnose(std::forward<ArgTypes>(Args)...);
-    }
-  };
-
-  template <class AttrClass>
-  AttrClass *claim(TypeAttrSet &attrs) {
-    auto attr = attrs.claim(AttrClass::StaticKind);
-    return cast_or_null<AttrClass>(attr);
-  }
-
-  template <class AttrClass>
-  AttrClass *claim(TypeAttrSet *attrs) {
-    return (attrs ? claim<AttrClass>(*attrs) : nullptr);
-  }
-
-  template <class AttrClass>
-  AttrClass *getWithoutClaiming(TypeAttrSet &attrs) {
-    auto attr = attrs.getWithoutClaiming(AttrClass::StaticKind);
-    return cast_or_null<AttrClass>(attr);
-  }
-
-  template <class AttrClass>
-  std::enable_if_t<std::is_base_of_v<TypeAttribute, AttrClass>, AttrClass *>
-  getWithoutClaiming(TypeAttrSet *attrs) {
-    return (attrs ? getWithoutClaiming<AttrClass>(*attrs) : nullptr);
-  }
-
-  template <class AttrClass>
-  std::enable_if_t<std::is_same_v<AttrClass, CallerIsolatedTypeRepr>,
-                   CallerIsolatedTypeRepr *>
-  getWithoutClaiming(TypeAttrSet *attrs) {
-    return attrs ? attrs->getNonisolatedNonsendingAttr() : nullptr;
-  }
-} // end anonymous namespace
-
 Type TypeResolution::resolveContextualType(
     TypeRepr *TyR, DeclContext *dc, TypeResolutionOptions opts,
     OpenUnboundGenericTypeFn unboundTyOpener,
     HandlePlaceholderTypeReprFn placeholderHandler,
-    OpenPackElementFn packElementOpener,
+    OpenPackElementFn packElementOpener, OpenRequirementFn requirementOpener,
     SILTypeResolutionContext *silContext) {
-  return resolveContextualType(TyR, dc, dc->getGenericSignatureOfContext(),
-                               opts, unboundTyOpener, placeholderHandler,
-                               packElementOpener, silContext);
+  return resolveContextualType(
+      TyR, dc, dc->getGenericSignatureOfContext(), opts, unboundTyOpener,
+      placeholderHandler, packElementOpener, requirementOpener, silContext);
 }
 
 Type TypeResolution::resolveContextualType(
     TypeRepr *TyR, DeclContext *dc, GenericSignature genericSig,
     TypeResolutionOptions opts, OpenUnboundGenericTypeFn unboundTyOpener,
     HandlePlaceholderTypeReprFn placeholderHandler,
-    OpenPackElementFn packElementOpener,
+    OpenPackElementFn packElementOpener, OpenRequirementFn requirementOpener,
     SILTypeResolutionContext *silContext) {
   const auto resolution = TypeResolution::forInterface(
       dc, genericSig, opts, unboundTyOpener, placeholderHandler,
-      packElementOpener);
+      packElementOpener, requirementOpener);
   const auto ty = resolution.resolveType(TyR, silContext);
 
-  return GenericEnvironment::mapTypeIntoContext(
+  return GenericEnvironment::mapTypeIntoEnvironment(
       resolution.getGenericSignature().getGenericEnvironment(), ty);
 }
 
@@ -2630,11 +2855,13 @@ static Type evaluateTypeResolution(const TypeResolution *resolution,
       TypeResolver(*resolution, silContext)
           .resolveType(TyR, resolution->getOptions());
 
-  // If we resolved down to an error, make sure to mark the typeRepr as invalid
-  // so we don't produce a redundant diagnostic.
+  // If we resolved down to an error, and we haven't silenced diagnostics, make
+  // sure to mark the typeRepr as invalid so we don't produce a redundant
+  // diagnostic.
   if (result->hasError()) {
-    TyR->setInvalid();
-    return result;
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
+      TyR->setInvalid();
+    return ErrorType::get(ctx);
   }
 
   auto loc = TyR->getLoc();
@@ -2653,7 +2880,7 @@ static Type evaluateTypeResolution(const TypeResolution *resolution,
 
 bool TypeResolver::diagnoseDisallowedExistential(TypeRepr *repr) {
   auto options = resolution.getOptions();
-  if (!(options & TypeResolutionFlags::SilenceErrors) &&
+  if (!(options & TypeResolutionFlags::SilenceDiagnostics) &&
       options.contains(TypeResolutionFlags::DisallowOpaqueTypes)) {
     // We're specifically looking at an existential type `any P<some Q>`,
     // so emit a tailored diagnostic. We don't emit an ErrorType here
@@ -2690,11 +2917,11 @@ bool swift::diagnoseMissingOwnership(ParamSpecifier ownership,
 
   // The parameter type is written with respect to the surrounding
   // generic environment.
-  ty = GenericEnvironment::mapTypeIntoContext(
+  ty = GenericEnvironment::mapTypeIntoEnvironment(
              resolution.getGenericSignature().getGenericEnvironment(),
              ty);
 
-  if (ty->hasError() || !ty->isNoncopyable())
+  if (ty->hasError() || ty->isCopyable())
     return false; // copyable types do not need ownership
 
   if (ownership != ParamSpecifier::Default)
@@ -2704,27 +2931,19 @@ bool swift::diagnoseMissingOwnership(ParamSpecifier ownership,
   auto loc = repr->getLoc();
   repr->setInvalid();
 
-  // We don't yet support any ownership specifiers for parameters of subscript
-  // decls, give a tailored error message saying you simply can't use a
-  // noncopyable type here.
-  if (options.hasBase(TypeResolverContext::SubscriptDecl)) {
-    diags.diagnose(loc, diag::noncopyable_parameter_subscript_unsupported);
-  } else {
-    // general error diagnostic
-    diags.diagnose(loc, diag::noncopyable_parameter_requires_ownership, ty);
+  diags.diagnose(loc, diag::noncopyable_parameter_requires_ownership, ty);
 
-    diags.diagnose(loc, diag::noncopyable_parameter_ownership_suggestion,
-                   "borrowing", "for an immutable reference")
-        .fixItInsert(repr->getStartLoc(), "borrowing ");
+  diags.diagnose(loc, diag::noncopyable_parameter_ownership_suggestion,
+                 "borrowing", "for an immutable reference")
+      .fixItInsert(repr->getStartLoc(), "borrowing ");
 
-    diags.diagnose(loc, diag::noncopyable_parameter_ownership_suggestion,
-                   "inout", "for a mutable reference")
-        .fixItInsert(repr->getStartLoc(), "inout ");
+  diags.diagnose(loc, diag::noncopyable_parameter_ownership_suggestion,
+                 "inout", "for a mutable reference")
+      .fixItInsert(repr->getStartLoc(), "inout ");
 
-    diags.diagnose(loc, diag::noncopyable_parameter_ownership_suggestion,
-                   "consuming", "to take the value from the caller")
-        .fixItInsert(repr->getStartLoc(), "consuming ");
-  }
+  diags.diagnose(loc, diag::noncopyable_parameter_ownership_suggestion,
+                 "consuming", "to take the value from the caller")
+      .fixItInsert(repr->getStartLoc(), "consuming ");
 
   return true;
 }
@@ -2745,7 +2964,7 @@ NeverNullType TypeResolver::resolveType(TypeRepr *repr,
       !isa<AttributedTypeRepr>(repr) && !isa<FunctionTypeRepr>(repr) &&
       !isa<DeclRefTypeRepr>(repr) && !isa<PackExpansionTypeRepr>(repr) &&
       !isa<ImplicitlyUnwrappedOptionalTypeRepr>(repr) &&
-      !isa<CallerIsolatedTypeRepr>(repr)) {
+      !isa<NonisolatedNonsendingTypeRepr>(repr)) {
     options.setContext(std::nullopt);
   }
 
@@ -2757,7 +2976,6 @@ NeverNullType TypeResolver::resolveType(TypeRepr *repr,
 
   switch (repr->getKind()) {
   case TypeReprKind::Error:
-    cast<ErrorTypeRepr>(repr)->dischargeDiagnostic(getASTContext());
     return ErrorType::get(getASTContext());
 
   case TypeReprKind::Attributed:
@@ -2767,9 +2985,9 @@ NeverNullType TypeResolver::resolveType(TypeRepr *repr,
   case TypeReprKind::Isolated:
     return resolveIsolatedTypeRepr(cast<IsolatedTypeRepr>(repr), options);
   case TypeReprKind::Sending:
-    return resolveSendingTypeRepr(cast<SendingTypeRepr>(repr), options);
-  case TypeReprKind::CallerIsolated:
-    return resolveCallerIsolatedTypeRepr(cast<CallerIsolatedTypeRepr>(repr),
+    return resolveSendingTypeRepr(cast<SendingTypeRepr>(repr), options, /*attrs=*/nullptr);
+  case TypeReprKind::NonisolatedNonsending:
+    return resolveNonisolatedNonsendingTypeRepr(cast<NonisolatedNonsendingTypeRepr>(repr),
                                          options);
   case TypeReprKind::CompileTimeLiteral:
       return resolveCompileTimeLiteralTypeRepr(cast<CompileTimeLiteralTypeRepr>(repr),
@@ -2881,13 +3099,13 @@ NeverNullType TypeResolver::resolveType(TypeRepr *repr,
     }
     if (!repr->isInvalid() && !hasInvalidPlaceholder){
       // We are not inside an `OpaqueTypeDecl`, so diagnose an error.
-      if (!(options & TypeResolutionFlags::SilenceErrors)) {
+      if (!(options & TypeResolutionFlags::SilenceDiagnostics)) {
         diagnose(opaqueRepr->getOpaqueLoc(),
                  diag::unsupported_opaque_type);
       }
     }
     // Try to resolve the constraint upper bound type as a placeholder.
-    options |= TypeResolutionFlags::SilenceErrors;
+    options |= TypeResolutionFlags::SilenceDiagnostics;
     auto constraintType = resolveType(opaqueRepr->getConstraint(),
                                       options);
 
@@ -2900,48 +3118,6 @@ NeverNullType TypeResolver::resolveType(TypeRepr *repr,
     return resolveExistentialType(existential, options);
   }
 
-  case TypeReprKind::NamedOpaqueReturn: {
-    // If the named opaque result type is in a valid position, resolution
-    // should happen in the context of an `OpaqueTypeDecl`. This decl is
-    // implicit in the source and is created in such contexts by evaluation of
-    // an `OpaqueResultTypeRequest`.
-    auto opaqueRepr = cast<NamedOpaqueReturnTypeRepr>(repr);
-    if (auto opaqueDecl = dyn_cast<OpaqueTypeDecl>(getDeclContext())) {
-      // Resolve the base type within this context.
-
-      // FIXME: Temporary hack to resolve an identifier type to one of the
-      // generic parameters of the opaque return type. This should be subsumed
-      // be proper name lookup, OF COURSE.
-      auto *unqualIdentRepr =
-          dyn_cast<UnqualifiedIdentTypeRepr>(opaqueRepr->getBase());
-      if (unqualIdentRepr && !unqualIdentRepr->hasGenericArgList()) {
-        Identifier name = unqualIdentRepr->getNameRef().getBaseIdentifier();
-        if (auto gpDecl = opaqueRepr->getGenericParams()
-                ->lookUpGenericParam(name)) {
-          auto outerGenericSignature = opaqueDecl->getNamingDecl()
-                                           ->getInnermostDeclContext()
-                                           ->getGenericSignatureOfContext();
-
-          SubstitutionMap subs;
-          if (outerGenericSignature)
-            subs = outerGenericSignature->getIdentitySubstitutionMap();
-
-          return OpaqueTypeArchetypeType::get(
-              opaqueDecl, gpDecl->getDeclaredInterfaceType(), subs);
-        }
-      }
-
-      return resolveType(opaqueRepr->getBase(), options);
-    }
-
-    // We are not inside an `OpaqueTypeDecl`, so diagnose an error.
-    if (!(options & TypeResolutionFlags::SilenceErrors)) {
-      diagnose(repr->getStartLoc(), diag::unsupported_opaque_type);
-    }
-
-    return ErrorType::get(getASTContext());
-  }
-
   case TypeReprKind::Placeholder: {
     auto &ctx = getASTContext();
     // Fill in the placeholder if there's an appropriate handler.
@@ -2950,10 +3126,8 @@ NeverNullType TypeResolver::resolveType(TypeRepr *repr,
         return ty;
 
     // Complain if we're allowed to and bail out with an error.
-    if (!options.contains(TypeResolutionFlags::SilenceErrors)) {
-      ctx.Diags.diagnose(repr->getLoc(),
-                         diag::placeholder_type_not_allowed);
-    }
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
+      diagnose(repr->getLoc(), diag::placeholder_type_not_allowed);
 
     return ErrorType::get(resolution.getASTContext());
   }
@@ -2968,8 +3142,12 @@ NeverNullType TypeResolver::resolveType(TypeRepr *repr,
     return resolveLifetimeDependentTypeRepr(
         cast<LifetimeDependentTypeRepr>(repr), options);
 
-  case TypeReprKind::Integer:
-    return resolveIntegerTypeRepr(cast<IntegerTypeRepr>(repr), options);
+  case TypeReprKind::Yield:
+    return resolveYieldTypeRepr(cast<YieldTypeRepr>(repr), options);
+
+  case TypeReprKind::GenericArgumentExpr:
+    return resolveGenericArgumentExprTypeRepr(
+        cast<GenericArgumentExprTypeRepr>(repr), getDeclContext(), options);
   }
   llvm_unreachable("all cases should be handled");
 }
@@ -2986,7 +3164,7 @@ static Type rebuildWithDynamicSelf(ASTContext &Context, Type ty) {
   }
 }
 
-/// In SIL, handle '@opened(UUID, constraintType) interfaceType',
+/// In SIL, handle '@opened(ID, constraintType) interfaceType',
 /// which creates an opened archetype.
 NeverNullType
 TypeResolver::resolveOpenedExistentialArchetype(
@@ -3038,23 +3216,23 @@ TypeResolver::resolveOpenedExistentialArchetype(
     // into a new opened generic environment.
     auto *env = GenericEnvironment::forOpenedExistential(
         constraintType->getCanonicalType(),
-        openedAttr->getUUID());
+        openedAttr->getID());
 
     // Rewrite the interface type into one with the correct depth.
     interfaceType = Type(interfaceType).subst(
         [&](SubstitutableType *type) -> Type {
           return env->getGenericSignature().getGenericParams().back();
         },
-        MakeAbstractConformanceForGenericType());
+        LookUpConformanceInModule());
 
-    archetypeType = env->mapTypeIntoContext(interfaceType);
+    archetypeType = env->mapTypeIntoEnvironment(interfaceType);
     ASSERT(archetypeType->is<ExistentialArchetypeType>());
   }
 
   return archetypeType;
 }
 
-/// In SIL, handle '@pack_element(UUID) interfaceType',
+/// In SIL, handle '@pack_element(ID) interfaceType',
 /// which creates an opened archetype.
 NeverNullType
 TypeResolver::resolvePackElementArchetype(
@@ -3067,7 +3245,7 @@ TypeResolver::resolvePackElementArchetype(
 
   const SILTypeResolutionContext::OpenedPackElement *entry = nullptr;
   if (const auto *openedPacksMap = silContext->OpenedPackElements) {
-    auto it = openedPacksMap->find(attr->getUUID());
+    auto it = openedPacksMap->find(attr->getID());
     if (it != openedPacksMap->end()) {
       entry = &it->second;
     }
@@ -3149,6 +3327,7 @@ static constexpr TypeAttrKind TAR_SILCoroutine = TypeAttrKind::YieldOnce;
 static constexpr TypeAttrKind TAR_SILCalleeConvention =
     TypeAttrKind::CalleeOwned;
 static constexpr TypeAttrKind TAR_SILReferenceStorage = TypeAttrKind::SILWeak;
+static constexpr TypeAttrKind TAR_ExecutionSemantics = TypeAttrKind::Once;
 
 TypeAttrKind TypeAttrSet::getRepresentative(TypeAttrKind kind) {
   switch (kind) {
@@ -3163,6 +3342,7 @@ TypeAttrKind TypeAttrSet::getRepresentative(TypeAttrKind kind) {
   case TypeAttrKind::InoutAliasable:
   case TypeAttrKind::Owned:
   case TypeAttrKind::Guaranteed:
+  case TypeAttrKind::GuaranteedAddress:
   case TypeAttrKind::PackOwned:
   case TypeAttrKind::PackGuaranteed:
   case TypeAttrKind::PackInout:
@@ -3192,6 +3372,11 @@ TypeAttrKind TypeAttrSet::getRepresentative(TypeAttrKind kind) {
 #include "swift/AST/ReferenceStorage.def"
     return TAR_SILReferenceStorage;
 
+  // A function type has at most one kind of execution semantics.
+  case TypeAttrKind::Once:
+  case TypeAttrKind::Callable:
+    return TAR_ExecutionSemantics;
+
   // These are total transforms on the type, and one of them can apply
   // at once.
   case TypeAttrKind::Opened:
@@ -3201,24 +3386,41 @@ TypeAttrKind TypeAttrSet::getRepresentative(TypeAttrKind kind) {
   };
 }
 
+/// Claims the `@once` or `@callable(once)` attribute of a function type, if
+/// any. The two are mutually exclusive, so \c TypeAttrSet::accumulate already
+/// diagnosed a second one.
+static TypeAttribute *claimExecutionSemanticsAttr(TypeAttrSet *attrs) {
+  return attrs ? claim<TAR_ExecutionSemantics>(*attrs) : nullptr;
+}
+
+/// Returns the execution semantics that \p attr, an `@once` or
+/// `@callable(once)` attribute, gives a function type.
+static ExecutionSemantics getExecutionSemantics(TypeAttribute *attr) {
+  return isa<OnceTypeAttr>(attr) ? ExecutionSemantics::Once
+                                 : ExecutionSemantics::AtMostOnce;
+}
+
 TypeRepr *TypeAttrSet::accumulate(AttributedTypeRepr *attrRepr) {
   while (true) {
     accumulate(attrRepr->getAttrs());
     auto underlyingRepr = attrRepr->getTypeRepr();
     attrRepr = dyn_cast<AttributedTypeRepr>(underlyingRepr);
-    if (!attrRepr) return underlyingRepr;
+    if (!attrRepr) {
+      useSiteRepr = underlyingRepr;
+      return underlyingRepr;
+    }
   }
 }
 
 void TypeAttrSet::accumulate(ArrayRef<TypeOrCustomAttr> attrs) {
   for (auto attr : attrs) {
     // Just put custom attributes into a separate list.
-    if (auto customAttr = attr.dyn_cast<CustomAttr*>()) {
+    if (auto customAttr = dyn_cast<CustomAttr *>(attr)) {
       customAttrs.push_back(customAttr);
       continue;
     }
 
-    auto typeAttr = attr.get<TypeAttribute*>();
+    auto typeAttr = cast<TypeAttribute *>(attr);
     auto representativeKind = getRepresentative(typeAttr->getKind());
 
     // Try to insert the attribute in the set under its representative
@@ -3226,8 +3428,15 @@ void TypeAttrSet::accumulate(ArrayRef<TypeOrCustomAttr> attrs) {
     auto insertResult = typeAttrs.insert(representativeKind, typeAttr);
     if (insertResult.second) continue;
 
+    // If an attribute with the same kind already exists, only add this one if
+    // there can be more than one.
+    if (TypeAttribute::allowMultipleAttributes(representativeKind)) {
+      insertResult.first->push_back(typeAttr);
+      continue;
+    }
+
     // Dignose the conflict.
-    TypeAttribute *previousAttr = *insertResult.first;
+    TypeAttribute *previousAttr = insertResult.first->front();
 
     diagnoseConflict(representativeKind, previousAttr, typeAttr);
   }
@@ -3282,13 +3491,30 @@ void TypeAttrSet::diagnoseUnclaimed(const TypeResolution &resolution,
     diagnoseUnclaimed(customAttr, resolution, options, resolvedType);
   }
 
-  // Type attributes
-  size_t i = 0;
-  for (auto attr : typeAttrs) {
-    if (claimedTypeAttrs.contains(i)) continue;
-    i++;
+  // NOTE: In a previous version of this function, the index to claimedTypeAttrs
+  // was conditionally incremented only when an unclaimed type attr was found at
+  // i. The index would not be incremented if a claimed attribute was at i. This
+  // resulted in behavior where unclaimed attributes would only be reported if
+  // they preceded a claimed attribute; once i pointed to a claimed attribute,
+  // it would no longer get incremented and subsequent unclaimed attributes
+  // would be incorrectly skipped as though they were claimed and accepted. To
+  // avoid breaking previously accepted code in dependencies, unclaimed
+  // attributes that follow a claimed attribute need to be downgraded to a
+  // warning.
 
-    diagnoseUnclaimed(attr, resolution, options, resolvedType);
+  bool followsClaimed = false;
+
+  // Type attributes
+  for (const auto &[i, attrVector] :
+       llvm::enumerate(std::as_const(typeAttrs))) {
+    if (claimedTypeAttrs.contains(i)) {
+      followsClaimed = true;
+      continue;
+    }
+
+    for (auto attr : attrVector)
+      diagnoseUnclaimed(attr, resolution, options, resolvedType,
+                        followsClaimed);
   }
 }
 
@@ -3314,7 +3540,7 @@ void TypeAttrSet::diagnoseUnclaimed(CustomAttr *attr,
   diagnose(attr->getLocation(), diag::unknown_attr_name, typeName);
 }
 
-static bool isFunctionAttribute(TypeAttrKind attrKind) {
+static bool isFunctionAttribute(const TypeAttribute *attr) {
   static const TypeAttrKind FunctionAttrs[] = {
       TypeAttrKind::Convention,
       TypeAttrKind::Pseudogeneric,
@@ -3330,8 +3556,22 @@ static bool isFunctionAttribute(TypeAttrKind attrKind) {
       TypeAttrKind::YieldOnce2,
       TypeAttrKind::YieldMany,
       TypeAttrKind::Async,
+      TypeAttrKind::Isolated,
+      TypeAttrKind::Once,
+      TypeAttrKind::Callable,
+      TypeAttrKind::ScopeParams,
   };
-  return llvm::any_of(FunctionAttrs, [attrKind](TypeAttrKind functionAttr) {
+  return llvm::any_of(FunctionAttrs,
+                      [attrKind = attr->getKind()](TypeAttrKind functionAttr) {
+                        return functionAttr == attrKind;
+                      });
+}
+
+static bool isConcurrencyAttribute(const TypeAttribute *attr) {
+  static const TypeAttrKind ConcurrencyAttrs[] = {TypeAttrKind::Sendable,
+                                                  TypeAttrKind::Isolated};
+  return llvm::any_of(ConcurrencyAttrs,
+                      [attrKind = attr->getKind()](TypeAttrKind functionAttr) {
                         return functionAttr == attrKind;
                       });
 }
@@ -3339,48 +3579,112 @@ static bool isFunctionAttribute(TypeAttrKind attrKind) {
 void TypeAttrSet::diagnoseUnclaimed(TypeAttribute *attr,
                                     const TypeResolution &resolution,
                                     TypeResolutionOptions options,
-                                    NeverNullType resolvedType) {
-  if (attr->isInvalid()) return;
+                                    NeverNullType resolvedType,
+                                    bool downgradeToWarning) {
+  if (attr->isInvalid())
+    return;
 
   attr->setInvalid();
 
   // Use a special diagnostic for SIL attributes.
   if (!(options & TypeResolutionFlags::SILType) &&
       TypeAttribute::isSilOnly(attr->getKind())) {
-    diagnose(attr->getStartLoc(), diag::unknown_type_attr, attr);
+    diagnose(attr->getStartLoc(), diag::unknown_type_attr, attr)
+        .warnUntilLanguageModeIf(downgradeToWarning, LanguageMode::future);
     return;
   }
 
   // Recognize function attributes being applied to non-functions.
-  if (isFunctionAttribute(attr->getKind()) &&
-      !resolvedType->is<AnyFunctionType>()) {
-    auto escapingAttr = dyn_cast<EscapingTypeAttr>(attr);
+  if (isFunctionAttribute(attr)) {
+    if (!resolvedType->is<AnyFunctionType>()) {
+      auto escapingAttr = dyn_cast<EscapingTypeAttr>(attr);
 
-    // Try to recognize `@escaping` placed on optional types.
-    if (escapingAttr) {
-      Type optionalObjectType = resolvedType->getOptionalObjectType();
-      if (optionalObjectType && optionalObjectType->is<AnyFunctionType>()) {
-        diagnose(escapingAttr->getAttrLoc(),
-                 diag::escaping_optional_type_argument)
-          .fixItRemove(attr->getSourceRange());
-        return;
+      // Try to recognize `@escaping` placed on optional types.
+      if (escapingAttr) {
+        Type optionalObjectType = resolvedType->getOptionalObjectType();
+        if (optionalObjectType && optionalObjectType->is<AnyFunctionType>()) {
+          diagnose(escapingAttr->getAttrLoc(),
+                   diag::escaping_optional_type_argument)
+              .warnUntilLanguageModeIf(downgradeToWarning, LanguageMode::future)
+              .fixItRemove(attr->getSourceRange());
+          return;
+        }
       }
-    }
 
-    auto diagnostic = diagnose(attr->getStartLoc(),
-                               diag::type_attr_requires_function_type, attr);
-    if (isa<EscapingTypeAttr>(attr))
-      diagnostic.fixItRemove(attr->getSourceRange());
-    return;
+      auto diagnostic = diagnose(attr->getStartLoc(),
+                                 diag::type_attr_requires_function_type, attr);
+      diagnostic.warnUntilLanguageModeIf(downgradeToWarning,
+                                         LanguageMode::future);
+      if (isa<EscapingTypeAttr>(attr))
+        diagnostic.fixItRemove(attr->getSourceRange());
+      return;
+    }
+    // If the function attribute is on an alias of a function type, emit a
+    // tailored diagnostic.
+    if (auto *alias =
+            dyn_cast<TypeAliasType>(resolvedType.get().getPointer())) {
+      diagnose(attr->getStartLoc(), diag::attribute_part_of_type, attr)
+          .warnUntilLanguageModeIf(downgradeToWarning, LanguageMode::future);
+
+      auto *aliasDecl = alias->getDecl();
+
+      // Suggest editing the typealias declaration when we can find it.
+      if (auto *aliasTypeRepr = aliasDecl->getUnderlyingTypeRepr()) {
+        // Unless the attribute is already on the type alias, then simply
+        // suggest removing it and bail.
+        auto *attributed = dyn_cast<AttributedTypeRepr>(aliasTypeRepr);
+        if (attributed && attributed->has(attr->getKind())) {
+          diagnose(attr->getStartLoc(), diag::redundant_attribute_on_alias,
+                   attr, alias)
+              .fixItRemove(attr->getSourceRange());
+          return;
+        }
+
+        auto note = diagnose(aliasDecl->getLoc(),
+                             diag::add_attribute_to_alias_def, attr, alias);
+
+        // Remove the attribute from the use of the alias.
+        note.fixItRemove(attr->getSourceRange());
+
+        // We need to get the underlying string to handle cases like
+        // @isolated(any)
+        auto &SM = ctx.SourceMgr;
+        auto CSR = Lexer::getCharSourceRangeFromSourceRange(
+            SM, attr->getSourceRange());
+        if (CSR.isValid()) {
+          auto attrText = SM.extractText(CSR);
+
+          // Add the attribute to the alias type.
+          note.fixItInsert(aliasTypeRepr->getStartLoc(),
+                           (attrText + " ").str());
+        }
+
+        // Fix-it should include preconcurrency to not change mangling when
+        // adding concurrency attributes.
+        if (isConcurrencyAttribute(attr) && !aliasDecl->preconcurrency()) {
+          note.fixItInsert(
+              aliasDecl->getAttributeInsertionLoc(/*forModifier=*/false),
+              "@preconcurrency ");
+        }
+      }
+      // Suggest inlining the alias if we got a use site.
+      if (useSiteRepr) {
+        diagnose(useSiteRepr->getLoc(), diag::expand_type_alias, alias, attr)
+            .fixItReplace(useSiteRepr->getSourceRange(),
+                          resolvedType->getDesugaredType()->getString());
+      }
+      return;
+    }
   }
 
-  ctx.Diags.diagnose(attr->getStartLoc(), diag::attribute_does_not_apply_to_type);
+  diagnose(attr->getStartLoc(), diag::attribute_does_not_apply_to_type)
+      .warnUntilLanguageModeIf(downgradeToWarning, LanguageMode::future);
 }
 
 Type TypeResolver::resolveGlobalActor(SourceLoc loc, TypeResolutionOptions options,
                                       CustomAttr *&attr, TypeAttrSet &attrs) {
-  auto foundGlobalActor = checkGlobalActorAttributes(
-      loc, getDeclContext(), attrs.getCustomAttrs());
+  auto foundGlobalActor =
+      checkGlobalActorAttributes(loc, attrs.getCustomAttrs());
   if (!foundGlobalActor)
     return Type();
 
@@ -3461,7 +3765,7 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
 
   // These are the total type transforms.
   Type ty;
-  if (auto attr = attrs.claim(TAR_TypeTransformer)) {
+  if (auto attr = claim<TAR_TypeTransformer>(attrs)) {
     if (auto opaqueAttr = dyn_cast<OpaqueReturnTypeOfTypeAttr>(attr)) {
       ty = resolveOpaqueReturnType(repr, opaqueAttr->getMangledName(),
                                    opaqueAttr->getIndex(),
@@ -3475,8 +3779,8 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
 
   // The SIL metatype attributes are basically total type transforms, too.
   // TODO: this should really be restricted to lowered types
-  } else if (auto attr = isSILSourceFile()
-                            ? attrs.claim(TAR_SILMetatype) : nullptr) {
+  } else if (auto attr =
+                 isSILSourceFile() ? claim<TAR_SILMetatype>(attrs) : nullptr) {
     ty = resolveSILMetatype(repr, options, attr);
 
   // Okay, propagate attributes down to specific resolvers.
@@ -3496,6 +3800,10 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
   } else if (auto packRepr = dyn_cast<PackTypeRepr>(repr)) {
     ty = resolvePackType(packRepr, options, &attrs);
 
+  // `sending`
+  } else if (auto *sendingRepr = dyn_cast<SendingTypeRepr>(repr)) {
+    ty = resolveSendingTypeRepr(sendingRepr, options, &attrs);
+
   // Otherwise, just resolve normally.
   } else {
     ty = resolveType(repr, options);
@@ -3504,6 +3812,53 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
   // TODO: It would be better to write all of these attribute checks
   // using claimAllWhere so that the work doen is proportional to the
   // number of attributes that were actually written.
+
+  // Scopes are applied to the types written in the signatures of functions.
+  // Whether \p attr is written where they are, diagnosing it if not.
+  auto shouldApplyScopeAttr = [&](TypeAttribute *attr, StringRef spelling) {
+    if (!getASTContext().LangOpts.hasFeature(Feature::ScopeRestrictions)) {
+      if (!attr->isInvalid()) {
+        diagnose(attr->getAttrLoc(), diag::requires_experimental_feature,
+                 spelling, false, Feature::ScopeRestrictions.getName());
+        attr->setInvalid();
+      }
+      return false;
+    }
+    // Earlier stages, like requirement inference, don't depend on scopes.
+    if (!inStage(TypeResolutionStage::Interface))
+      return false;
+    if (attr->isInvalid()) {
+      // Already diagnosed.
+      ty = ErrorType::get(getASTContext());
+      return false;
+    }
+    if (!options.isScopePosition()) {
+      diagnose(attr->getAttrLoc(), diag::scoped_unsupported_position,
+               attr->getAttrName());
+      attr->setInvalid();
+      ty = ErrorType::get(getASTContext());
+      return false;
+    }
+    return true;
+  };
+  if (auto *scoped = claim<ScopedTypeAttr>(attrs);
+      scoped && shouldApplyScopeAttr(scoped, "@_scoped")) {
+    ty = applyScopedAttr(*options.getScopeBinder(), scoped, ty);
+    if (ty->hasError())
+      scoped->setInvalid();
+  }
+  // `@_accessScope` sets the access scope of a `Param`, but that can't be
+  // stored in `Type`. We'll claim now and resolve this in
+  // `resolveAccessBinding` and `ParamAccessScopesRequest`. Diagnose if result
+  // has an access scope though.
+  if (auto *access = claim<AccessScopeTypeAttr>(attrs);
+      access && shouldApplyScopeAttr(access, "@_accessScope") &&
+      options.is(TypeResolverContext::FunctionResult)) {
+    diagnose(access->getAttrLoc(), diag::attr_only_on_parameters,
+             "@_accessScope");
+    access->setInvalid();
+    ty = ErrorType::get(getASTContext());
+  }
 
   // Handle a type attribute that can only be used in inheritance clauses.
   // Returns true if we need to exit early, false otherwise.
@@ -3551,6 +3906,47 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
                       retroactiveAttr)
           .fixItRemove(retroactiveAttr->getSourceRange());
       ty = ErrorType::get(getASTContext());
+    }
+  }
+
+  // Check validity of @reparented
+  if (auto attr = claim<ReparentedTypeAttr>(attrs)) {
+    if (ty->hasError())
+      return ty;
+
+    // The protocol declaring it's been reparented can't be @objc
+    if (auto *proto = getDeclContext()->getSelfProtocolDecl()) {
+      if (proto->getAttrs().hasAttribute<ObjCAttr>()) {
+        diagnoseInvalid(repr, attr->getAtLoc(),
+                        diag::typeattr_invalid_for_objc_protocol, attr, proto);
+      }
+    }
+
+    // Only a protocol's extension can declare it's been @reparented.
+    if (!options.is(TypeResolverContext::Inherited) ||
+        !getDeclContext()->getSelfProtocolDecl() ||
+        !isa<ExtensionDecl>(getDeclContext())) {
+      diagnoseInvalid(repr, attr->getAtLoc(),
+                      diag::typeattr_not_protocol_inheritance_clause, attr)
+          .fixItRemove(attr->getSourceRange());
+      ty = ErrorType::get(getASTContext());
+    } else {
+      // The new parent must be just a protocol.
+      if (auto protoTy = ty->getAs<ProtocolType>()) {
+        // That protocol must be declared as @reparentable
+        auto *parent = protoTy->getDecl();
+        if (!parent->getAttrs().hasAttribute<ReparentableAttr>()) {
+          diagnoseInvalid(
+              repr, attr->getAtLoc(),
+              diag::typeattr_reparented_requires_reparentable_protocol, attr,
+              parent);
+          ty = ErrorType::get(getASTContext());
+        }
+      } else {
+        diagnoseInvalid(repr, attr->getAtLoc(), diag::typeattr_not_existential,
+                        attr, ty);
+        ty = ErrorType::get(getASTContext());
+      }
     }
   }
 
@@ -3628,7 +4024,13 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
     }
   }
   
-  if (getASTContext().LangOpts.hasFeature(Feature::AddressableParameters)) {
+  // Like @_lifetime, @_addressable is allowed in safe interop wrappers without
+  // the feature: they need it to keep references into borrowed values valid.
+  auto *pendingAddressableAttr = getWithoutClaiming<AddressableTypeAttr>(attrs);
+  if (getASTContext().LangOpts.hasFeature(Feature::AddressableParameters) ||
+      (pendingAddressableAttr &&
+       getASTContext().SourceMgr.isImportMacroGeneratedLoc(
+           pendingAddressableAttr->getStartLoc()))) {
     if (auto addressableAttr = claim<AddressableTypeAttr>(attrs)) {
       if (options.is(TypeResolverContext::VariadicFunctionInput) &&
           !options.hasBase(TypeResolverContext::EnumElementDecl)) {
@@ -3668,10 +4070,8 @@ TypeResolver::resolveAttributedType(TypeRepr *repr, TypeResolutionOptions option
     }
   }
 
-  if (getASTContext().LangOpts.hasFeature(Feature::LayoutPrespecialization)) {
-    (void) claim<NoMetadataTypeAttr>(attrs);
-    // TODO: add proper validation
-  }
+  (void)claim<NoMetadataTypeAttr>(attrs);
+  // TODO: add proper validation
 
   // There are a bunch of attributes in SIL that are essentially new
   // type constructors.  Some of these are allowed even in AST positions;
@@ -3932,25 +4332,36 @@ TypeResolver::resolveASTFunctionTypeParams(TupleTypeRepr *inputRepr,
       variadic = true;
       ty = resolveType(varargTypeRepr, thisElementOptions);
       if (ty->hasError()) {
-        elements.emplace_back(ErrorType::get(getASTContext()));
+        elements.push_back(AnyFunctionType::Param::bodyAccess(
+            ErrorType::get(getASTContext())));
         continue;
       }
     } else {
       ty = resolveType(eltTypeRepr, elementOptions);
       if (ty->hasError()) {
-        elements.emplace_back(ErrorType::get(getASTContext()));
+        elements.push_back(AnyFunctionType::Param::bodyAccess(
+            ErrorType::get(getASTContext())));
         continue;
       }
     }
 
+    // An at-most-once function parameter is consuming by default, and we don't
+    // require that to be written explicitly. An explicit 'borrowing', 'inout',
+    // or 'consuming' specifier is still honored.
+    if (auto *fnTy = ty->getAs<AnyFunctionType>()) {
+      if (fnTy->isCallConsuming() && ownership == ParamSpecifier::Default)
+        ownership = ParamSpecifier::Consuming;
+    }
+
     // Validate the presence of ownership for a noncopyable parameter.
+    // FIXME: This won't diagnose if the type contains unbound generics.
     if (inStage(TypeResolutionStage::Interface)
-        && !ty->hasUnboundGenericType()) {
+        && !ty->hasUnboundGenericType() && !ty->hasTypeVariable()) {
       diagnoseMissingOwnership(ownership, eltTypeRepr, ty, resolution);
 
       // @_staticExclusiveOnly types cannot be passed as 'inout' in function
       // types.
-      if (auto SD = ty->getStructOrBoundGenericStruct()) {
+      if (auto SD = ty->getStructDecl()) {
         if (SD->getAttrs().hasAttribute<StaticExclusiveOnlyAttr>() &&
             ownership == ParamSpecifier::InOut) {
           diagnose(eltTypeRepr->getLoc(),
@@ -3982,30 +4393,28 @@ TypeResolver::resolveASTFunctionTypeParams(TupleTypeRepr *inputRepr,
         ty, variadic, autoclosure, /*isNonEphemeral*/ false, ownership,
         isolated, noDerivative, compileTimeLiteral, isSending, addressable,
         isConstVal);
-    elements.emplace_back(ty, argumentLabel, paramFlags, parameterName);
+    auto accessScope = ScopeRef::forCallBody();
+    if (auto *scopeBinder = options.getScopeBinder()) {
+      ty = checkScopeSaturated(scopeBinder->getFunction(), eltTypeRepr, ty);
+      if (!ty->hasError()) {
+        accessScope =
+          resolveAccessBinding(*scopeBinder, eltTypeRepr, paramFlags);
+      }
+    }
+    elements.emplace_back(ty, argumentLabel, paramFlags, parameterName,
+                          accessScope);
   }
 
   return elements;
 }
 
+/// Implement the special @_opaqueReturnTypeOf attribute syntax in
+/// module interface files.
 NeverNullType
 TypeResolver::resolveOpaqueReturnType(TypeRepr *repr, StringRef mangledName,
                                       unsigned ordinal,
                                       TypeResolutionOptions options) {
-  // The type representation should be an unqualified identifier. We don't
-  // really use the identifier for anything, but we do resolve any generic
-  // arguments to instantiate the possibly-generic opaque type.
-  SmallVector<Type, 4> TypeArgsBuf;
-  if (auto *unqualIdentRepr = dyn_cast<UnqualifiedIdentTypeRepr>(repr)) {
-    for (auto argRepr : unqualIdentRepr->getGenericArgs()) {
-      auto argTy = resolveType(argRepr, options);
-      // If we cannot resolve the generic parameter, propagate the error out.
-      if (argTy->hasError()) {
-        return ErrorType::get(getASTContext());
-      }
-      TypeArgsBuf.push_back(argTy);
-    }
-  }
+  auto loc = repr->getLoc();
 
   // Use type reconstruction to summon the opaque type decl.
   Demangler demangle;
@@ -4020,20 +4429,142 @@ TypeResolver::resolveOpaqueReturnType(TypeRepr *repr, StringRef mangledName,
   auto opaqueNode =
     builder.getNodeFactory().createNode(Node::Kind::OpaqueReturnTypeOf);
   opaqueNode->addChild(definingDeclNode, builder.getNodeFactory());
-  
-  auto TypeArgs = ArrayRef<Type>(TypeArgsBuf);
-  auto ty = builder.resolveOpaqueType(opaqueNode, TypeArgs, ordinal);
-  if (!ty || ty->hasError()) {
+  auto *opaqueDecl = builder.resolveOpaqueTypeDecl(opaqueNode);
+  if (!opaqueDecl) {
     diagnose(repr->getLoc(), diag::no_opaque_return_type_of);
     return ErrorType::get(getASTContext());
   }
-  return ty;
+
+  auto *ownerDecl = opaqueDecl->getNamingDecl();
+  auto genericSig = ownerDecl->getInnermostDeclContext()
+    ->getGenericSignatureOfContext();
+
+  SubstitutionMap subs;
+  if (genericSig) {
+    SmallVector<Type, 2> args;
+
+    // The type representation should either be a single identifier, or a
+    // series of member references. We don't use the identifiers for
+    // anything, but we do resolve the generic arguments at each level
+    // to instantiate the possibly-generic opaque type.
+    if (isa<UnqualifiedIdentTypeRepr>(repr) &&
+        !genericSig->hasParameterPack()) {
+      // When there are no parameter packs and we just have a single
+      // unqualified identifier, we fall back to the legacy behavior,
+      // which collects the generic arguments for all levels of nesting
+      // in a flat list.
+      //
+      // This matches the old behavior of the ASTPrinter.
+      auto *unqualIdentRepr = cast<UnqualifiedIdentTypeRepr>(repr);
+
+      auto argOptions = options.withoutContext().withContext(
+          TypeResolverContext::ScalarGenericArgument);
+
+      for (auto argRepr : unqualIdentRepr->getGenericArgs()) {
+        auto argTy = resolveType(argRepr, argOptions);
+        // If we cannot resolve the generic parameter, propagate the error out.
+        if (argTy->hasError()) {
+          return ErrorType::get(getASTContext());
+        }
+        args.push_back(argTy);
+      }
+
+      if (args.size() != genericSig.getGenericParams().size()) {
+        diagnose(repr->getLoc(), diag::no_opaque_return_type_of);
+        return ErrorType::get(getASTContext());
+      }
+    } else {
+      // Correct handling of nested types. We interpret a qualified
+      // TypeRepr with a generic argument list at each level, like
+      // __<OuterArgs, ...>.__<InnerArgs, ...>.
+      SmallVector<SmallVector<Type, 2>, 2> nestedArgs;
+
+      auto *dc = ownerDecl->getInnermostDeclContext();
+      while (!dc->isModuleScopeContext()) {
+        if (dc->isInnermostContextGeneric()) {
+          if (repr == nullptr || !isa<DeclRefTypeRepr>(repr)) {
+            diagnose(repr->getLoc(), diag::no_opaque_return_type_of);
+            return ErrorType::get(getASTContext());
+          }
+
+          auto *identRepr = cast<DeclRefTypeRepr>(repr);
+          nestedArgs.emplace_back();
+
+          auto *decl = dyn_cast<ValueDecl>(dc->getAsDecl());
+          if (decl == nullptr)
+            decl = dc->getSelfNominalTypeDecl();
+          ASSERT(decl);
+
+          resolveGenericArguments(decl, decl->getAsGenericContext(), identRepr,
+                                  options, nestedArgs.back());
+          repr = identRepr->getBase();
+        }
+
+        dc = dc->getParent();
+      }
+
+      for (auto &subArgs : llvm::reverse(nestedArgs)) {
+        args.append(subArgs.begin(), subArgs.end());
+      }
+    }
+
+    // Values may only be passed for value parameters, and vice versa.
+    bool hadError = false;
+    for (auto [paramTy, argTy] :
+         llvm::zip(genericSig.getGenericParams(), args)) {
+      if (diagnoseValueGenericArgument(getASTContext(), paramTy, argTy,
+                                       loc)) {
+        hadError = true;
+      }
+    }
+
+    if (hadError)
+      return ErrorType::get(getASTContext());
+
+    subs = SubstitutionMap::get(genericSig, args,
+                                LookUpConformanceInModule());
+  }
+
+  if (ordinal >= opaqueDecl->getOpaqueGenericParams().size()) {
+    diagnose(repr->getLoc(), diag::no_opaque_return_type_of);
+    return ErrorType::get(getASTContext());
+  }
+
+  Type interfaceType = opaqueDecl->getOpaqueGenericParams()[ordinal];
+  return OpaqueTypeArchetypeType::get(opaqueDecl, interfaceType, subs);
+}
+
+/// Claim the `@_scopeParams` in \p attrs, returning the scope parameters it
+/// declares, or none if it's diagnosed.
+ArrayRef<Located<ScopeName>>
+TypeResolver::claimScopeParams(TypeAttrSet *attrs,
+                               TypeResolutionOptions options) {
+  auto *attr = claim<ScopeParamsTypeAttr>(attrs);
+  if (!attr)
+    return {};
+  if (!getASTContext().LangOpts.hasFeature(Feature::ScopeRestrictions)) {
+    diagnose(attr->getAttrLoc(), diag::requires_experimental_feature,
+             "@_scopeParams", false, Feature::ScopeRestrictions.getName());
+    attr->setInvalid();
+    return {};
+  }
+  if (!inStage(TypeResolutionStage::Interface) || attr->isInvalid())
+    return {};
+  if (!options.isScopePosition()) {
+    diagnose(attr->getAttrLoc(), diag::scoped_unsupported_position,
+             attr->getAttrName());
+    attr->setInvalid();
+    return {};
+  }
+  return attr->getParamList()->getParams();
 }
 
 NeverNullType TypeResolver::resolveASTFunctionType(
     FunctionTypeRepr *repr, TypeResolutionOptions parentOptions,
     TypeAttrSet *attrs) {
   auto &ctx = getASTContext();
+
+  auto declaredScopes = claimScopeParams(attrs, parentOptions);
 
   auto isolatedAttr = claim<IsolatedTypeAttr>(attrs);
 
@@ -4100,6 +4631,7 @@ NeverNullType TypeResolver::resolveASTFunctionType(
   }
 
   bool sendable = claim<SendableTypeAttr>(attrs);
+  bool coroutine = claim<YieldOnceTypeAttr>(attrs);
 
   auto isolation = FunctionTypeIsolation::forNonIsolated();
 
@@ -4107,9 +4639,9 @@ NeverNullType TypeResolver::resolveASTFunctionType(
   unsigned numIsolatedParams = countIsolatedParamsUpTo(repr, 2);
   if (!repr->isWarnedAbout() && numIsolatedParams > 1) {
     diagnose(repr->getLoc(), diag::isolated_parameter_duplicate_type)
-        .warnUntilSwiftVersion(6);
+        .warnUntilLanguageMode(LanguageMode::v6);
 
-    if (ctx.LangOpts.isSwiftVersionAtLeast(6))
+    if (ctx.isLanguageModeAtLeast(LanguageMode::v6))
       return ErrorType::get(ctx);
     else
       repr->setWarned();
@@ -4122,7 +4654,7 @@ NeverNullType TypeResolver::resolveASTFunctionType(
     if (globalActor && !globalActor->hasError() && !globalActorAttr->isInvalid()) {
       if (numIsolatedParams != 0) {
         diagnose(repr->getLoc(), diag::isolated_parameter_global_actor_type)
-            .warnUntilSwiftVersion(6);
+            .warnUntilLanguageMode(LanguageMode::v6);
         globalActorAttr->setInvalid();
       } else if (isolatedAttr) {
         diagnose(repr->getLoc(), diag::isolated_attr_global_actor_type,
@@ -4146,12 +4678,27 @@ NeverNullType TypeResolver::resolveASTFunctionType(
                           diag::isolated_attr_bad_convention,
                           isolatedAttr->getIsolationKindName(),
                           conventionAttr->getConventionName());
+        } else if (!ctx.getLoadedModule(ctx.Id_Concurrency) &&
+                   !ctx.SILOpts.ParseStdlib) {
+          // If the Actor protocol isn't available, we have to reject this.
+          diagnoseInvalid(repr, isolatedAttr->getAtLoc(),
+                          diag::no_concurrency_module,
+                          "@isolated(any)");
         } else {
           isolation = FunctionTypeIsolation::forErased();
         }
         break;
       }
     }
+  }
+
+  // If we don't have the concurrency library, reject the use of 'async'.
+  if (repr->isAsync() &&
+      !ctx.getLoadedModule(ctx.Id_Concurrency) &&
+      !ctx.SILOpts.ParseStdlib) {
+    diagnoseInvalid(repr, repr->getAsyncLoc(),
+                    diag::no_concurrency_module,
+                    "async");
   }
 
   // Diagnose a couple of things that we can parse in SIL mode but we don't
@@ -4178,6 +4725,14 @@ NeverNullType TypeResolver::resolveASTFunctionType(
 
   TypeResolutionOptions options = std::nullopt;
   options |= parentOptions.withoutContext().getFlags();
+  // A function type written on a parameter or result of a binder's function
+  // type gets its own binder.
+  std::optional<ScopeBinder> scopeBinder;
+  if (inStage(TypeResolutionStage::Interface) &&
+      parentOptions.isScopePosition()) {
+    scopeBinder.emplace(*parentOptions.getScopeBinder(), repr, declaredScopes);
+    options.setScopeBinder(&*scopeBinder);
+  }
   auto params =
       resolveASTFunctionTypeParams(repr->getArgsTypeRepr(), options, diffKind);
   // Ensure that parameter attributes are compatible with the convention
@@ -4245,7 +4800,7 @@ NeverNullType TypeResolver::resolveASTFunctionType(
           attr->getAttrName());
       break;
 
-    case FunctionTypeIsolation::Kind::NonIsolatedCaller:
+    case FunctionTypeIsolation::Kind::NonIsolatedNonsending:
       llvm_unreachable(
           "cannot happen because multiple execution behavior attributes "
           "aren't allowed.");
@@ -4254,7 +4809,7 @@ NeverNullType TypeResolver::resolveASTFunctionType(
 
   if (auto concurrentAttr = claim<ConcurrentTypeAttr>(attrs)) {
     if (auto *nonisolatedNonsendingAttr =
-            getWithoutClaiming<CallerIsolatedTypeRepr>(attrs)) {
+            getWithoutClaiming<NonisolatedNonsendingTypeRepr>(attrs)) {
       diagnoseInvalid(
           nonisolatedNonsendingAttr, nonisolatedNonsendingAttr->getStartLoc(),
           diag::cannot_use_nonisolated_nonsending_together_with_concurrent,
@@ -4265,9 +4820,16 @@ NeverNullType TypeResolver::resolveASTFunctionType(
 
     if (!repr->isInvalid())
       isolation = FunctionTypeIsolation::forNonIsolated();
-  } else if (!getWithoutClaiming<CallerIsolatedTypeRepr>(attrs)) {
-    if (ctx.LangOpts.getFeatureState(Feature::NonisolatedNonsendingByDefault)
-            .isEnabledForMigration()) {
+  } else if (!getWithoutClaiming<NonisolatedNonsendingTypeRepr>(attrs)) {
+    // Infer async function type as `nonisolated(nonsending)` if there is
+    // no `@concurrent` or `nonisolated(nonsending)` attribute and isolation
+    // is nonisolated.
+    if (ctx.LangOpts.hasFeature(Feature::NonisolatedNonsendingByDefault) &&
+        repr->isAsync() && isolation.isNonIsolated()) {
+      isolation = FunctionTypeIsolation::forNonisolatedNonsending();
+    } else if (ctx.LangOpts
+                   .getFeatureState(Feature::NonisolatedNonsendingByDefault)
+                   .isEnabledForMigration()) {
       // Diagnose only in the interface stage, which is run once.
       if (inStage(TypeResolutionStage::Interface)) {
         warnAboutNewNonisolatedAsyncExecutionBehavior(ctx, repr, isolation);
@@ -4281,9 +4843,45 @@ NeverNullType TypeResolver::resolveASTFunctionType(
                     diag::lifetime_dependence_function_type);
   }
 
+  if (auto *yieldRepr = dyn_cast<YieldTypeRepr>(repr->getResultTypeRepr())) {
+    diagnoseInvalid(yieldRepr, yieldRepr->getYieldLoc(),
+                    ctx.LangOpts.hasFeature(Feature::SingleYieldFunctions)
+                        ? diag::single_yield_function_type_unsupported
+                        : diag::single_yield_requires_feature);
+    return ErrorType::get(ctx);
+  }
+
+  SmallVector<AnyFunctionType::Yield, 1> yields;
+  if (coroutine) {
+    auto yieldsOptions = options.withoutContext();
+    yieldsOptions.setContext(TypeResolverContext::FunctionResult);
+    yieldsOptions |= TypeResolutionFlags::Coroutine;
+    // TODO: Support scopes in yields.
+    yieldsOptions.setScopeBinder(nullptr);
+    assert(repr->getYieldsTypeRepr());
+
+    auto yieldTypes = cast<TupleTypeRepr>(repr->getYieldsTypeRepr());
+    for (auto elt : yieldTypes->getElements()) {
+      auto yieldTy = resolveType(elt.Type, yieldsOptions);
+      if (yieldTy->hasError())
+        return ErrorType::get(ctx);
+      if (auto inOutType = yieldTy->getAs<InOutType>()) {
+        yields.emplace_back(inOutType->getObjectType(), ParamSpecifier::InOut);
+      } else {
+        yields.emplace_back(yieldTy, ParamSpecifier::Default);
+      }
+    }
+  }
+
   auto resultOptions = options.withoutContext();
   resultOptions.setContext(TypeResolverContext::FunctionResult);
+  // TODO: Do we still need this here?
+  if (coroutine)
+    resultOptions |= TypeResolutionFlags::Coroutine;
   auto outputTy = resolveType(repr->getResultTypeRepr(), resultOptions);
+  if (scopeBinder)
+    outputTy = checkScopeSaturated(scopeBinder->getFunction(),
+                                   repr->getResultTypeRepr(), outputTy);
   if (outputTy->hasError()) {
     return ErrorType::get(ctx);
   }
@@ -4312,8 +4910,8 @@ NeverNullType TypeResolver::resolveASTFunctionType(
     if (thrownTy->hasError()) {
       thrownTy = Type();
     } else if (inStage(TypeResolutionStage::Interface) &&
-               !options.contains(TypeResolutionFlags::SilenceErrors)) {
-      auto thrownTyInContext = GenericEnvironment::mapTypeIntoContext(
+               !options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
+      auto thrownTyInContext = GenericEnvironment::mapTypeIntoEnvironment(
         resolution.getGenericSignature().getGenericEnvironment(), thrownTy);
       if (!checkConformance(thrownTyInContext, ctx.getErrorDecl())) {
         diagnoseInvalid(
@@ -4321,6 +4919,8 @@ NeverNullType TypeResolver::resolveASTFunctionType(
             thrownTy);
       }
     }
+  } else if (repr->getThrowsLoc().isValid()) {
+    diagnoseUntypedThrows(getDeclContext(), repr->getThrowsLoc());
   }
 
   bool hasSendingResult =
@@ -4329,38 +4929,109 @@ NeverNullType TypeResolver::resolveASTFunctionType(
   // TODO: maybe make this the place that claims @escaping.
   bool noescape = isDefaultNoEscapeContext(parentOptions);
 
+  std::optional<ExecutionSemantics> executionSemantics;
+  if (auto *semanticsAttr = claimExecutionSemanticsAttr(attrs)) {
+    auto semantics = getExecutionSemantics(semanticsAttr);
+    if (ctx.LangOpts.hasFeature(Feature::OnceFunctions)) {
+      if (representation != FunctionTypeRepresentation::Swift) {
+        diagnoseInvalid(repr, conventionAttr->getAtLoc(),
+                        diag::invalid_execution_semantics_and_attr_attributes,
+                        conventionAttr,
+                        getExecutionSemanticsAttrSpelling(semantics));
+        representation = FunctionType::Representation::Swift;
+        parsedClangFunctionType = nullptr;
+      }
+
+      if (!repr->isInvalid())
+        executionSemantics = semantics;
+    } else {
+      diagnoseInvalid(repr, semanticsAttr->getAttrLoc(),
+                      diag::requires_experimental_feature,
+                      getExecutionSemanticsAttrSpelling(semantics), false,
+                      Feature::OnceFunctions.getName());
+    }
+  }
+
   FunctionType::ExtInfoBuilder extInfoBuilder(
       FunctionTypeRepresentation::Swift, noescape, repr->isThrowing(), thrownTy,
       diffKind, /*clangFunctionType*/ nullptr, isolation,
-      /*LifetimeDependenceInfo*/ std::nullopt, hasSendingResult);
+      /*LifetimeDependenceInfo*/ {}, hasSendingResult, executionSemantics);
 
   const clang::Type *clangFnType = parsedClangFunctionType;
   if (shouldStoreClangType(representation) && !clangFnType)
     clangFnType =
         getASTContext().getClangFunctionType(params, outputTy, representation);
 
+  // A function type's own parameters can't be named, so it only binds the scope
+  // parameters it declares.
+  ScopeSignature scopeSignature(scopeBinder ? scopeBinder->getDeclared().size()
+                                             : 0);
   auto extInfo = extInfoBuilder.withRepresentation(representation)
                      .withSendable(sendable)
                      .withAsync(repr->isAsync())
                      .withClangFunctionType(clangFnType)
+                     .withCoroutine(coroutine)
+                     .withScopeSignature(scopeSignature)
                      .build();
 
   // SIL uses polymorphic function types to resolve overloaded member functions.
+  AnyFunctionType *aft;
   if (auto genericSig = repr->getGenericSignature()) {
-    return GenericFunctionType::get(genericSig, params, outputTy, extInfo);
+    aft = GenericFunctionType::get(genericSig, params, yields, outputTy, extInfo);
+  } else {
+
+    auto fnTy = FunctionType::get(params, yields, outputTy, extInfo);
+    if (scopeBinder)
+      checkDeclaredScopeParams(*scopeBinder, fnTy);
+    if (fnTy->hasError())
+      return fnTy;
+
+    if (TypeChecker::diagnoseInvalidFunctionType(fnTy, repr->getLoc(), repr,
+                                                 getDeclContext(),
+                                                 resolution.getStage()))
+      return ErrorType::get(fnTy);
+
+    aft = fnTy;
   }
 
-  auto fnTy = FunctionType::get(params, outputTy, extInfo);
-  
-  if (fnTy->hasError())
-    return fnTy;
+  auto const lifetimeAttributes = claim<LifetimeTypeAttr>(attrs);
 
-  if (TypeChecker::diagnoseInvalidFunctionType(fnTy, repr->getLoc(), repr,
-                                               getDeclContext(),
-                                               resolution.getStage()))
-    return ErrorType::get(fnTy);
+  if (scopeRestrictionsEnabled(getDeclContext())) {
+    for (auto *attr : lifetimeAttributes) {
+      if (!attr->isInvalid()) {
+        diagnose(attr->getAttrLoc(), diag::scoped_lifetime_attr_unsupported,
+                 attr->getAttrName());
+        attr->setInvalid();
+      }
+    }
+    return aft;
+  }
 
-  return fnTy;
+  // Lifetime dependence inference has to map parameter and result types into
+  // the generic environment of the DeclContext, so it must request the generic
+  // signature of the type. In order to prevent cycles in request evaluation, we
+  // defer lifetime dependence checking until the Interface type resolution
+  // stage. Since the analysis depends on the type's generic environment, it can
+  // only run after a type has already been produced.
+  if (!ctx.LangOpts.hasFeature(Feature::Lifetimes) &&
+      !lifetimeAttributes.empty()) {
+    diagnose(lifetimeAttributes[0]->getAttrLoc(),
+             diag::requires_experimental_feature, "@_lifetime", false,
+             Feature::Lifetimes.getName());
+    return ErrorType::get(getASTContext());
+  }
+
+  if (inStage(TypeResolutionStage::Interface)) {
+    if (auto const resolvedLifetimeDependence =
+            LifetimeDependenceInfo::getFromAST(
+                repr, aft, lifetimeAttributes, getDeclContext(),
+                resolution.getGenericSignature().getGenericEnvironment())) {
+      aft = aft->withExtInfo(aft->getExtInfo().withLifetimeDependencies(
+          *resolvedLifetimeDependence));
+    }
+  }
+
+  return aft;
 }
 
 NeverNullType TypeResolver::resolveSILBoxType(SILBoxTypeRepr *repr,
@@ -4380,11 +5051,10 @@ NeverNullType TypeResolver::resolveSILBoxType(SILBoxTypeRepr *repr,
     auto *genericParams = repr->getGenericParams();
 
     if (genericParams) {
-      fieldResolution =
-          TypeResolution::forInterface(getDeclContext(), genericSig, options,
-                                       resolution.getUnboundTypeOpener(),
-                                       resolution.getPlaceholderHandler(),
-                                       resolution.getPackElementOpener());
+      fieldResolution = TypeResolution::forInterface(
+          getDeclContext(), genericSig, options,
+          resolution.getUnboundTypeOpener(), resolution.getPlaceholderHandler(),
+          resolution.getPackElementOpener(), resolution.getRequirementOpener());
     }
 
     SILInnerGenericContextRAII scope(silContext, genericParams);
@@ -4436,8 +5106,10 @@ NeverNullType TypeResolver::resolveSILFunctionType(FunctionTypeRepr *repr,
 
   bool hasError = false;
 
+  (void)claimScopeParams(attrs, options);
+
   auto coroutineKind = SILCoroutineKind::None;
-  if (auto coroAttr = attrs ? attrs->claim(TAR_SILCoroutine) : nullptr) {
+  if (auto coroAttr = attrs ? claim<TAR_SILCoroutine>(*attrs) : nullptr) {
     assert(isa<YieldOnceTypeAttr>(coroAttr) ||
            isa<YieldOnce2TypeAttr>(coroAttr) ||
            isa<YieldManyTypeAttr>(coroAttr));
@@ -4454,10 +5126,12 @@ NeverNullType TypeResolver::resolveSILFunctionType(FunctionTypeRepr *repr,
     default:
       llvm_unreachable("bad TypeAttrKind for TAR_SILCoroutine");
     }
+    options |= TypeResolutionFlags::Coroutine;
   }
 
   ParameterConvention callee = ParameterConvention::Direct_Unowned;
-  if (auto calleeAttr = attrs ? attrs->claim(TAR_SILCalleeConvention) : nullptr) {
+  if (auto calleeAttr =
+          attrs ? claim<TAR_SILCalleeConvention>(*attrs) : nullptr) {
     assert(isa<CalleeOwnedTypeAttr>(calleeAttr) ||
            isa<CalleeGuaranteedTypeAttr>(calleeAttr));
     callee = (isa<CalleeOwnedTypeAttr>(calleeAttr)
@@ -4472,26 +5146,26 @@ NeverNullType TypeResolver::resolveSILFunctionType(FunctionTypeRepr *repr,
   auto conventionAttr = claim<ConventionTypeAttr>(attrs);
   if (conventionAttr) {
     auto parsedRep =
-      llvm::StringSwitch<std::optional<SILFunctionType::Representation>>(
+        llvm::StringSwitch<std::optional<SILFunctionType::Representation>>(
             conventionAttr->getConventionName())
-        .Case("thick", SILFunctionType::Representation::Thick)
-        .Case("block", SILFunctionType::Representation::Block)
-        .Case("thin", SILFunctionType::Representation::Thin)
-        .Case("c", SILFunctionType::Representation::CFunctionPointer)
-        .Case("method", SILFunctionType::Representation::Method)
-        .Case("objc_method",
-              SILFunctionType::Representation::ObjCMethod)
-        .Case("witness_method",
-              SILFunctionType::Representation::WitnessMethod)
-        .Case("keypath_accessor_getter",
-              SILFunctionType::Representation::KeyPathAccessorGetter)
-        .Case("keypath_accessor_setter",
-              SILFunctionType::Representation::KeyPathAccessorSetter)
-        .Case("keypath_accessor_equals",
-              SILFunctionType::Representation::KeyPathAccessorEquals)
-        .Case("keypath_accessor_hash",
-              SILFunctionType::Representation::KeyPathAccessorHash)
-        .Default(std::nullopt);
+            .Case("thick", SILFunctionType::Representation::Thick)
+            .Case("block", SILFunctionType::Representation::Block)
+            .Case("thin", SILFunctionType::Representation::Thin)
+            .Case("c", SILFunctionType::Representation::CFunctionPointer)
+            .Case("method", SILFunctionType::Representation::Method)
+            .Case("com_method", SILFunctionType::Representation::COMMethod)
+            .Case("objc_method", SILFunctionType::Representation::ObjCMethod)
+            .Case("witness_method",
+                  SILFunctionType::Representation::WitnessMethod)
+            .Case("keypath_accessor_getter",
+                  SILFunctionType::Representation::KeyPathAccessorGetter)
+            .Case("keypath_accessor_setter",
+                  SILFunctionType::Representation::KeyPathAccessorSetter)
+            .Case("keypath_accessor_equals",
+                  SILFunctionType::Representation::KeyPathAccessorEquals)
+            .Case("keypath_accessor_hash",
+                  SILFunctionType::Representation::KeyPathAccessorHash)
+            .Default(std::nullopt);
     if (!parsedRep) {
       conventionAttr->setInvalid();
       diagnoseInvalid(repr, conventionAttr->getAtLoc(),
@@ -4534,7 +5208,9 @@ NeverNullType TypeResolver::resolveSILFunctionType(FunctionTypeRepr *repr,
   bool unimplementable = claim<UnimplementableTypeAttr>(attrs);
   auto isolation = SILFunctionTypeIsolation::forUnknown();
 
-  if (auto isolatedAttr = claim<IsolatedTypeAttr>(attrs)) {
+  if (claim<CallerIsolatedTypeAttr>(attrs)) {
+    isolation = SILFunctionTypeIsolation::forNonisolatedNonsending();
+  } else if (auto isolatedAttr = claim<IsolatedTypeAttr>(attrs)) {
     switch (isolatedAttr->getIsolationKind()) {
     case IsolatedTypeAttr::IsolationKind::Dynamic:
       if (representation != SILFunctionType::Representation::Thick) {
@@ -4550,10 +5226,27 @@ NeverNullType TypeResolver::resolveSILFunctionType(FunctionTypeRepr *repr,
     }
   }
 
+  // Function values with execution semantics own their context, so they must
+  // be thick.
+  std::optional<ExecutionSemantics> executionSemantics;
+  if (auto *semanticsAttr = claimExecutionSemanticsAttr(attrs)) {
+    auto semantics = getExecutionSemantics(semanticsAttr);
+    if (representation != SILFunctionType::Representation::Thick) {
+      assert(conventionAttr);
+      diagnoseInvalid(repr, conventionAttr->getAtLoc(),
+                      diag::invalid_execution_semantics_and_attr_attributes,
+                      conventionAttr,
+                      getExecutionSemanticsAttrSpelling(semantics));
+      hasError = true;
+    } else {
+      executionSemantics = semantics;
+    }
+  }
+
   auto extInfoBuilder = SILFunctionType::ExtInfoBuilder(
       representation, pseudogeneric, noescape, sendable, async, unimplementable,
-      isolation, diffKind, clangFnType,
-      /*LifetimeDependenceInfo*/ std::nullopt);
+      executionSemantics, isolation, diffKind, clangFnType,
+      /*LifetimeDependenceInfo*/ {});
 
   // Resolve parameter and result types using the function's generic
   // environment.
@@ -4589,9 +5282,8 @@ NeverNullType TypeResolver::resolveSILFunctionType(FunctionTypeRepr *repr,
     if (componentTypeSig) {
       functionResolution = TypeResolution::forInterface(
           getDeclContext(), componentTypeSig, options,
-          resolution.getUnboundTypeOpener(),
-          resolution.getPlaceholderHandler(),
-          resolution.getPackElementOpener());
+          resolution.getUnboundTypeOpener(), resolution.getPlaceholderHandler(),
+          resolution.getPackElementOpener(), resolution.getRequirementOpener());
     }
 
     SILInnerGenericContextRAII innerGenericContext(silContext,
@@ -4647,11 +5339,10 @@ NeverNullType TypeResolver::resolveSILFunctionType(FunctionTypeRepr *repr,
   SubstitutionMap patternSubs;
   if (!repr->getPatternSubstitutions().empty()) {
     if (genericSig) {
-      auto resolveSILParameters =
-          TypeResolution::forInterface(getDeclContext(), genericSig, options,
-                                       resolution.getUnboundTypeOpener(),
-                                       resolution.getPlaceholderHandler(),
-                                       resolution.getPackElementOpener());
+      auto resolveSILParameters = TypeResolution::forInterface(
+          getDeclContext(), genericSig, options,
+          resolution.getUnboundTypeOpener(), resolution.getPlaceholderHandler(),
+          resolution.getPackElementOpener(), resolution.getRequirementOpener());
       patternSubs = resolveSubstitutions(repr->getPatternGenericSignature(),
                                          repr->getPatternSubstitutions(),
                                          TypeResolver{resolveSILParameters,
@@ -4697,7 +5388,7 @@ NeverNullType TypeResolver::resolveSILFunctionType(FunctionTypeRepr *repr,
 
     // Only once we've done all the necessary substitutions, map the type
     // into the function's environment.
-    selfType = GenericEnvironment::mapTypeIntoContext(
+    selfType = GenericEnvironment::mapTypeIntoEnvironment(
         genericSig.getGenericEnvironment(), selfType);
 
     // The Self type can be nested in a few layers of metatypes (etc.).
@@ -4876,7 +5567,7 @@ bool TypeResolver::resolveSingleSILResult(
       return false;
     }
 
-    if (auto conventionAttr = attrs.claim(TAR_SILValueConvention)) {
+    if (auto conventionAttr = claim<TAR_SILValueConvention>(attrs)) {
       switch (conventionAttr->getKind()) {
 #define ERROR(ATTR, CONVENTION)                                                \
   case TypeAttrKind::ATTR:                                                     \
@@ -4893,6 +5584,9 @@ bool TypeResolver::resolveSingleSILResult(
         ERROR(ErrorUnowned, Unowned)
         NORMAL(Out, Indirect)
         NORMAL(Owned, Owned)
+        NORMAL(Guaranteed, Guaranteed)
+        NORMAL(GuaranteedAddress, GuaranteedAddress)
+        NORMAL(Inout, Inout)
         NORMAL(UnownedInnerPointer, UnownedInnerPointer)
         NORMAL(Autoreleased, Autoreleased)
         NORMAL(PackOut, Pack)
@@ -4994,8 +5688,13 @@ TypeResolver::resolveDeclRefTypeReprRec(DeclRefTypeRepr *repr,
 
   if (auto *unqualIdentTR = dyn_cast<UnqualifiedIdentTypeRepr>(repr)) {
     // The base component uses unqualified lookup.
-    result = resolveUnqualifiedIdentTypeRepr(resolution.withOptions(options),
-                                             silContext, unqualIdentTR);
+    auto newOpts = options;
+    if (unqualIdentTR->getNameRef().hasModuleSelector())
+      newOpts |= TypeResolutionFlags::HasModuleSelector;
+    else
+      newOpts -= TypeResolutionFlags::HasModuleSelector;
+
+    result = resolveUnqualifiedIdentTypeRepr(unqualIdentTR, newOpts);
 
     if (result && result->isParameterPack() &&
         // Workaround to allow 'shape' type checking of SIL.
@@ -5032,11 +5731,40 @@ TypeResolver::resolveDeclRefTypeReprRec(DeclRefTypeRepr *repr,
       return ErrorType::get(ctx);
     }
 
-    result = resolveQualifiedIdentTypeRepr(resolution.withOptions(options),
-                                           silContext, baseTy, qualIdentTR);
+    auto newOpts = options;
+    if (qualIdentTR->getNameRef().hasModuleSelector())
+      newOpts |= TypeResolutionFlags::HasModuleSelector;
+    else
+      newOpts -= TypeResolutionFlags::HasModuleSelector;
+
+    result = resolveQualifiedIdentTypeRepr(baseTy, qualIdentTR, newOpts);
   }
 
   return result->hasError() ? ErrorType::get(ctx) : result;
+}
+
+/// Returns true if a reference to Deinitable in the given position is part of
+/// a `~Deinitable` that the NondeinitableTypes feature allows: in the
+/// inheritance clause of a struct or an enum, or on a generic parameter or an
+/// associated type.
+static bool canSuppressDeinitable(TypeResolutionOptions options,
+                                  DeclContext *dc) {
+  if (!dc->getASTContext().LangOpts.hasFeature(Feature::NondeinitableTypes))
+    return false;
+
+  if (!options.is(TypeResolverContext::Inverted))
+    return false;
+
+  switch (options.getBaseContext()) {
+  case TypeResolverContext::Inherited:
+    return isa<StructDecl>(dc) || isa<EnumDecl>(dc);
+  case TypeResolverContext::GenericParameterInherited:
+  case TypeResolverContext::AssociatedTypeInherited:
+  case TypeResolverContext::GenericRequirement:
+    return true;
+  default:
+    return false;
+  }
 }
 
 NeverNullType
@@ -5044,20 +5772,34 @@ TypeResolver::resolveDeclRefTypeRepr(DeclRefTypeRepr *repr,
                                      TypeResolutionOptions options) {
   Type result = resolveDeclRefTypeReprRec(repr, options);
 
+  // The compiler reserves Deinitable for its own use.
+  if (auto *protoTy = result->getAs<ProtocolType>()) {
+    if (protoTy->getDecl()->isSpecificProtocol(KnownProtocolKind::Deinitable) &&
+        !getDeclContext()->getParentModule()->isStdlibModule() &&
+        !canSuppressDeinitable(options, getDeclContext())) {
+      if (!options.contains(TypeResolutionFlags::SilenceDiagnostics))
+        diagnose(repr->getNameLoc(), diag::deinitable_reserved);
+      repr->setInvalid();
+      return ErrorType::get(getASTContext());
+    }
+  }
+
   // Diagnose an error if generic arguments are missing.
   if (result->is<UnboundGenericType>() && !repr->hasGenericArgList() &&
       !resolution.getUnboundTypeOpener() &&
       !options.is(TypeResolverContext::TypeAliasDecl) &&
       !options.is(TypeResolverContext::ExtensionBinding)) {
 
-    if (!options.contains(TypeResolutionFlags::SilenceErrors)) {
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
       // Tailored diagnostic for custom attributes.
       if (options.is(TypeResolverContext::CustomAttr)) {
-        auto &ctx = resolution.getASTContext();
-        ctx.Diags.diagnose(repr->getNameLoc(), diag::unknown_attr_name,
-                           repr->getNameRef().getBaseIdentifier().str());
+        SmallString<64> scratch;
+        llvm::raw_svector_ostream scratchOS(scratch);
+        repr->getNameRef().printPretty(scratchOS);
 
-        return ErrorType::get(ctx);
+        diagnose(repr->getNameLoc(), diag::unknown_attr_name, scratch);
+
+        return ErrorType::get(resolution.getASTContext());
       }
 
       diagnoseUnboundGenericType(result, repr->getNameLoc().getBaseNameLoc());
@@ -5071,7 +5813,7 @@ TypeResolver::resolveDeclRefTypeRepr(DeclRefTypeRepr *repr,
     if (options.contains(TypeResolutionFlags::AllowModule))
       return moduleTy;
     // Otherwise, emit an error.
-    if (!options.contains(TypeResolutionFlags::SilenceErrors)) {
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
       auto moduleName = moduleTy->getModule()->getName();
       diagnose(repr->getNameLoc(), diag::cannot_find_type_in_scope,
                DeclNameRef(moduleName));
@@ -5110,6 +5852,9 @@ TypeResolver::resolveDeclRefTypeRepr(DeclRefTypeRepr *repr,
 
   if (result->isConstraintType() &&
       options.isConstraintImplicitExistential()) {
+    result = validateCOMExistential(result, repr, options);
+    if (result->hasError())
+      return result;
     return ExistentialType::get(result);
   }
 
@@ -5158,7 +5903,7 @@ TypeResolver::resolveDeclRefTypeRepr(DeclRefTypeRepr *repr,
         options.isAnyExpr() ||
         options.is(TypeResolverContext::RawLayoutAttr) ||
         options.contains(TypeResolutionFlags::SILMode))) {
-    if (!options.contains(TypeResolutionFlags::SilenceErrors)) {
+    if (!options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
       diagnose(repr->getNameLoc(), diag::value_generic_unexpected, result);
     }
     return ErrorType::get(getASTContext());
@@ -5171,18 +5916,25 @@ NeverNullType
 TypeResolver::resolveOwnershipTypeRepr(OwnershipTypeRepr *repr,
                                        TypeResolutionOptions options) {
   auto ownershipRepr = dyn_cast<OwnershipTypeRepr>(repr);
-  // ownership is only valid for (non-Subscript and non-EnumCaseDecl)
-  // function parameters.
-  if (!options.is(TypeResolverContext::FunctionInput) ||
-      options.hasBase(TypeResolverContext::SubscriptDecl) ||
-      options.hasBase(TypeResolverContext::EnumElementDecl)) {
 
+  // Ownership is valid on function, initializer, yields, and subscript
+  // parameters, but not on enum case payloads.
+  bool isCoroutineInOutYield =
+    (options.hasBase(TypeResolverContext::FunctionResult) || // decls
+     options.is(TypeResolverContext::FunctionResult)) && // function types
+    options.contains(TypeResolutionFlags::Coroutine) &&
+    (ownershipRepr &&
+     ownershipRepr->getSpecifier() == ParamSpecifier::InOut);
+  
+  if (!(options.is(TypeResolverContext::FunctionInput) &&
+        !options.hasBase(TypeResolverContext::EnumElementDecl)) &&
+      !isCoroutineInOutYield) {
     decltype(diag::attr_only_on_parameters) diagID;
-    if (options.hasBase(TypeResolverContext::SubscriptDecl) ||
-        options.hasBase(TypeResolverContext::EnumElementDecl)) {
-      diagID = diag::attr_only_valid_on_func_or_init_params;
-    } else if (options.is(TypeResolverContext::VariadicFunctionInput)) {
+    if (options.is(TypeResolverContext::VariadicFunctionInput)) {
       diagID = diag::attr_not_on_variadic_parameters;
+    } else if (options.hasBase(TypeResolverContext::SubscriptDecl) ||
+               options.hasBase(TypeResolverContext::EnumElementDecl)) {
+      diagID = diag::attr_only_valid_on_func_or_init_params;
     } else {
       diagID = diag::attr_only_on_parameters;
     }
@@ -5205,6 +5957,9 @@ TypeResolver::resolveOwnershipTypeRepr(OwnershipTypeRepr *repr,
   if (result->hasError())
     return result;
 
+  if (isCoroutineInOutYield)
+    return InOutType::get(result);
+
   // Check for illegal combinations of ownership specifiers and types.
   switch (ownershipRepr->getSpecifier()) {
   case ParamSpecifier::Default:
@@ -5217,6 +5972,11 @@ TypeResolver::resolveOwnershipTypeRepr(OwnershipTypeRepr *repr,
   case ParamSpecifier::Consuming:
     if (auto *fnTy = result->getAs<FunctionType>()) {
       if (fnTy->isNoEscape()) {
+        // A noncopyable function can be consumed regardless of whether it
+        // is @escaping or not.
+        if (fnTy->isNoncopyable())
+          break;
+
         diagnoseInvalid(ownershipRepr, ownershipRepr->getLoc(),
                         diag::ownership_specifier_nonescaping_closure,
                         ownershipRepr->getSpecifierSpelling());
@@ -5251,14 +6011,14 @@ TypeResolver::resolveIsolatedTypeRepr(IsolatedTypeRepr *repr,
     unwrappedType = wrappedOptionalType;
   }
 
-  if (auto dynamicSelfType = dyn_cast<DynamicSelfType>(unwrappedType)) {
+  if (auto *dynamicSelfType = unwrappedType->getAs<DynamicSelfType>()) {
     unwrappedType = dynamicSelfType->getSelfType();
   }
 
   if (inStage(TypeResolutionStage::Interface) &&
       !options.is(TypeResolverContext::Inherited)) {
     if (auto *env = resolution.getGenericSignature().getGenericEnvironment())
-      unwrappedType = env->mapTypeIntoContext(unwrappedType);
+      unwrappedType = env->mapTypeIntoEnvironment(unwrappedType);
 
     if (!unwrappedType->isAnyActorType() && !unwrappedType->hasError()) {
       diagnoseInvalid(
@@ -5273,7 +6033,8 @@ TypeResolver::resolveIsolatedTypeRepr(IsolatedTypeRepr *repr,
 
 NeverNullType
 TypeResolver::resolveSendingTypeRepr(SendingTypeRepr *repr,
-                                     TypeResolutionOptions options) {
+                                     TypeResolutionOptions options,
+                                     TypeAttrSet  *attrs) {
   if (options.is(TypeResolverContext::TupleElement)) {
     diagnoseInvalid(repr, repr->getSpecifierLoc(),
                     diag::sending_cannot_be_applied_to_tuple_elt);
@@ -5289,12 +6050,21 @@ TypeResolver::resolveSendingTypeRepr(SendingTypeRepr *repr,
     return ErrorType::get(getASTContext());
   }
 
+  // Handles situations like `nonisolated(nonsending) sending @escaping ...`
+  if (attrs) {
+    auto *baseRepr = repr->getBase();
+    if (auto *attrRepr = dyn_cast<AttributedTypeRepr>(baseRepr)) {
+      baseRepr = attrs->accumulate(attrRepr);
+    }
+    return resolveAttributedType(baseRepr, options, *attrs);
+  }
+
   // Return the type.
   return resolveType(repr->getBase(), options);
 }
 
 NeverNullType
-TypeResolver::resolveCallerIsolatedTypeRepr(CallerIsolatedTypeRepr *repr,
+TypeResolver::resolveNonisolatedNonsendingTypeRepr(NonisolatedNonsendingTypeRepr *repr,
                                             TypeResolutionOptions options) {
   Type type;
   {
@@ -5348,7 +6118,7 @@ TypeResolver::resolveCallerIsolatedTypeRepr(CallerIsolatedTypeRepr *repr,
                     repr);
     break;
 
-  case FunctionTypeIsolation::Kind::NonIsolatedCaller:
+  case FunctionTypeIsolation::Kind::NonIsolatedNonsending:
     llvm_unreachable(
         "cannot happen because multiple nonisolated(nonsending) attributes "
         "aren't allowed.");
@@ -5357,7 +6127,7 @@ TypeResolver::resolveCallerIsolatedTypeRepr(CallerIsolatedTypeRepr *repr,
   if (repr->isInvalid())
     return ErrorType::get(getASTContext());
 
-  return fnType->withIsolation(FunctionTypeIsolation::forNonIsolatedCaller());
+  return fnType->withIsolation(FunctionTypeIsolation::forNonisolatedNonsending());
 }
 
 NeverNullType
@@ -5378,15 +6148,15 @@ TypeResolver::resolveInlineArrayType(InlineArrayTypeRepr *repr,
                                      TypeResolutionOptions options) {
   ASTContext &ctx = getASTContext();
   auto argOptions = options.withoutContext().withContext(
-      TypeResolverContext::ValueGenericArgument);
+      TypeResolverContext::ScalarGenericArgument);
 
-  // It's possible the user accidentally wrote '[Int of 4]', correct that here.
   auto *countRepr = repr->getCount();
   auto *eltRepr = repr->getElement();
-  if (!isa<IntegerTypeRepr>(countRepr) && isa<IntegerTypeRepr>(eltRepr)) {
+  // It's possible the user accidentally wrote '[Int of 4]', correct that here.
+  if (!isa<GenericArgumentExprTypeRepr>(countRepr) &&
+      isa<GenericArgumentExprTypeRepr>(eltRepr)) {
     std::swap(countRepr, eltRepr);
-    ctx.Diags
-        .diagnose(countRepr->getStartLoc(), diag::inline_array_type_backwards)
+    diagnose(countRepr->getStartLoc(), diag::inline_array_type_backwards)
         .fixItExchange(countRepr->getSourceRange(), eltRepr->getSourceRange());
   }
 
@@ -5404,8 +6174,7 @@ TypeResolver::resolveInlineArrayType(InlineArrayTypeRepr *repr,
     // type canonicalization.
     auto *inlineArrayDecl = ctx.getInlineArrayDecl();
     if (!inlineArrayDecl) {
-      ctx.Diags.diagnose(repr->getBrackets().Start, diag::sugar_type_not_found,
-                         2);
+      diagnose(repr->getBrackets().Start, diag::sugar_type_not_found, 2);
       return ErrorType::get(ctx);
     }
 
@@ -5437,8 +6206,7 @@ NeverNullType TypeResolver::resolveArrayType(ArrayTypeRepr *repr,
     // sugared Type node ArraySliceType instead!
     auto *arrayDecl = ctx.getArrayDecl();
     if (!arrayDecl) {
-      ctx.Diags.diagnose(repr->getBrackets().Start,
-                         diag::sugar_type_not_found, 0);
+      diagnose(repr->getBrackets().Start, diag::sugar_type_not_found, 0);
       return ErrorType::get(ctx);
     }
 
@@ -5474,20 +6242,103 @@ TypeResolver::resolveLifetimeDependentTypeRepr(LifetimeDependentTypeRepr *repr,
   return resolveType(repr->getBase(), options);
 }
 
-NeverNullType
-TypeResolver::resolveIntegerTypeRepr(IntegerTypeRepr *repr,
-                                     TypeResolutionOptions options) {
-  if (!options.is(TypeResolverContext::ValueGenericArgument) &&
+NeverNullType TypeResolver::resolveYieldTypeRepr(YieldTypeRepr *repr,
+                                                 TypeResolutionOptions options) {
+  diagnoseInvalid(repr, repr->getYieldLoc(), diag::yield_type_invalid_position);
+  return ErrorType::get(getASTContext());
+}
+
+static SourceLoc findClosureExpr(Expr *expr) {
+  class ClosureFinder : public ASTWalker {
+  public:
+    SourceLoc foundLoc = SourceLoc();
+    ClosureFinder()  {}
+    PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
+      if (isa<AbstractClosureExpr>(E)) {
+        foundLoc = E->getLoc();
+        return Action::Stop();
+      }
+      return Action::Continue(E);
+    }
+  };
+  ClosureFinder closureFinder;
+  expr->walk(closureFinder);
+  return closureFinder.foundLoc;
+}
+
+NeverNullType TypeResolver::resolveGenericArgumentExprTypeRepr(
+    GenericArgumentExprTypeRepr *repr, DeclContext *dc,
+    TypeResolutionOptions options) {
+  if (!options.is(TypeResolverContext::ScalarGenericArgument) &&
+      !options.is(TypeResolverContext::VariadicGenericArgument) &&
       !options.is(TypeResolverContext::SameTypeRequirement) &&
       !options.is(TypeResolverContext::RawLayoutAttr) &&
       !options.contains(TypeResolutionFlags::SILMode)) {
-    diagnoseInvalid(repr, repr->getLoc(),
-                    diag::integer_type_not_accepted);
+    diagnoseInvalid(repr, repr->getLoc(), diag::integer_type_not_accepted);
     return ErrorType::get(getASTContext());
   }
 
-  return IntegerType::get(repr->getValue(), (bool)repr->getMinusLoc(),
-                          getASTContext());
+  auto originalValueExpr = repr->getOriginalArgExpr();
+  auto failedToResolveValue = [&](Diag<> diagID,
+                                  SourceLoc specificLoc = SourceLoc()) {
+    auto diagnosticLoc = specificLoc ? specificLoc : repr->getLoc();
+    repr->setArgExpr(new (getASTContext()) ErrorExpr(
+        originalValueExpr->getSourceRange(), ErrorType::get(getASTContext()),
+        originalValueExpr));
+    diagnoseInvalid(repr, diagnosticLoc, diagID);
+    return ErrorType::get(getASTContext());
+  };
+
+  auto resolveIntegerLiteralExpr = [&](IntegerLiteralExpr *expr) {
+    repr->setArgExpr(expr);
+    return IntegerType::get(expr->getDigitsText(), expr->isNegative(),
+                            getASTContext());
+  };
+
+  // We expect there to only be an 'IntegerLiteralExpr' when the LiteralExpressions
+  // feature is not enabled.
+  if (!getASTContext().LangOpts.hasFeature(Feature::LiteralExpressions)) {
+    if (auto litExpr = dyn_cast<IntegerLiteralExpr>(originalValueExpr))
+      return resolveIntegerLiteralExpr(litExpr);
+    else
+      return failedToResolveValue(diag::nonliteral_integer_generic_value);
+  }
+
+  // We have already attempted to resolve this TypeRepr
+  if (repr->failedToResolve())
+    return ErrorType::get(getASTContext());
+  else if (auto *typeExpr = repr->getAsResolvedTypeExpr())
+    return resolveType(typeExpr->getTypeRepr(), options);
+  else if (auto *intLitExpr = repr->getAsResolvedIntegerLiteralExpr())
+    return resolveIntegerLiteralExpr(intLitExpr);
+
+  // For now, crudely diagnose and reject
+  // any closures from appearing in these expressions.
+  if (auto closureLoc = findClosureExpr(originalValueExpr))
+    return failedToResolveValue(
+        diag::integer_generic_expr_closure_not_supported, closureLoc);
+
+  // Attempt to see if we can resolve the TypeExpr to a type
+  if (auto *simplifiedTyExpr =
+          TypeChecker::simplifyGenericArgumentTypeExpr(dc, originalValueExpr)) {
+    repr->setArgExpr(simplifiedTyExpr);
+    return resolveType(simplifiedTyExpr->getTypeRepr(), options);
+  }
+
+  // Attempt to type-check and constant-fold
+  // the value expression to an integer value (`IntegerLiteralExpr`)
+  if (originalValueExpr->getType().isNull() &&
+      !TypeChecker::typeCheckExpression(
+          originalValueExpr, dc,
+          /*contextualInfo=*/
+          {getASTContext().getIntType(), CTP_IntGenericParam}))
+    return failedToResolveValue(diag::nonliteral_integer_expr_generic_value);
+
+  if (auto foldedExpr = dyn_cast<IntegerLiteralExpr>(
+          foldLiteralExpression(originalValueExpr, &getASTContext())))
+    return resolveIntegerLiteralExpr(foldedExpr);
+  else
+    return failedToResolveValue(diag::nonliteral_integer_expr_generic_value);
 }
 
 NeverNullType
@@ -5508,16 +6359,15 @@ TypeResolver::resolveDictionaryType(DictionaryTypeRepr *repr,
 
   auto *const dictDecl = getASTContext().getDictionaryDecl();
   if (!dictDecl) {
-    getASTContext().Diags.diagnose(repr->getBrackets().Start,
-                                   diag::sugar_type_not_found, 3);
+    diagnose(repr->getBrackets().Start, diag::sugar_type_not_found, 3);
     return ErrorType::get(getASTContext());
   }
 
-  if (!resolution.applyUnboundGenericArguments(
-          dictDecl, nullptr, repr->getStartLoc(), {keyTy, valueTy})) {
-    assert(getASTContext().Diags.hadAnyError());
+  auto substTy = resolution.applyUnboundGenericArguments(
+          dictDecl, nullptr, repr->getStartLoc(), {keyTy, valueTy});
+  if (substTy->hasError())
     return ErrorType::get(getASTContext());
-  }
+
   return DictionaryType::get(keyTy, valueTy);
 }
 
@@ -5601,16 +6451,15 @@ NeverNullType TypeResolver::resolveImplicitlyUnwrappedOptionalType(
   case TypeResolverContext::AssociatedTypeInherited:
   case TypeResolverContext::CustomAttr:
   case TypeResolverContext::Inverted:
-  case TypeResolverContext::ValueGenericArgument:
   case TypeResolverContext::RawLayoutAttr:
     doDiag = true;
     break;
   }
 
-  if (doDiag && !options.contains(TypeResolutionFlags::SilenceErrors)) {
+  if (doDiag && !options.contains(TypeResolutionFlags::SilenceDiagnostics)) {
     // In language modes up to Swift 5, we allow `T!` in invalid position for
     // compatibility and downgrade the error to a warning.
-    const unsigned swiftLangModeForError = 5;
+    const auto languageModeForError = LanguageMode::v5;
 
     // If we are about to error, mark this node as invalid.
     // This is the only way to indicate that something went wrong without
@@ -5624,17 +6473,17 @@ NeverNullType TypeResolver::resolveImplicitlyUnwrappedOptionalType(
     // Compiler should diagnose both `Int!` and `String!` as invalid,
     // but returning `ErrorType` from here would stop type resolution
     // after `Int!`.
-    if (ctx.isSwiftVersionAtLeast(swiftLangModeForError)) {
+    if (ctx.isLanguageModeAtLeast(languageModeForError)) {
       repr->setInvalid();
     }
 
     Diag<> diagID = diag::iuo_deprecated_here;
-    if (ctx.isSwiftVersionAtLeast(swiftLangModeForError)) {
+    if (ctx.isLanguageModeAtLeast(languageModeForError)) {
       diagID = diag::iuo_invalid_here;
     }
 
     diagnose(repr->getExclamationLoc(), diagID)
-        .warnUntilSwiftVersion(swiftLangModeForError);
+        .warnUntilLanguageMode(languageModeForError);
 
     // Suggest a regular optional, but not when `T!` is the right-hand side of
     // a cast expression.
@@ -5687,16 +6536,28 @@ NeverNullType TypeResolver::resolveVarargType(VarargTypeRepr *repr,
       .highlight(repr->getSourceRange());
   }
 
-  // do not allow move-only types as the element of a vararg
-  if (inStage(TypeResolutionStage::Interface)) {
-    auto contextTy = GenericEnvironment::mapTypeIntoContext(
-        resolution.getGenericSignature().getGenericEnvironment(), element);
-    if (!contextTy->hasError() && contextTy->isNoncopyable()) {
-      diagnoseInvalid(repr, repr->getLoc(), diag::noncopyable_generics_variadic,
-                      element);
-      return ErrorType::get(getASTContext());
-    }
+  auto *const arrayDecl = getASTContext().getArrayDecl();
+  if (!arrayDecl) {
+    diagnose(repr->getStartLoc(), diag::sugar_type_not_found, 0);
+    return ErrorType::get(getASTContext());
   }
+
+  bool diagnosedRequirementFailure = false;
+  auto substTy = resolution.applyUnboundGenericArguments(
+          arrayDecl, nullptr, repr->getStartLoc(), {element},
+          &diagnosedRequirementFailure);
+  if (diagnosedRequirementFailure) {
+    ASSERT(getASTContext().Diags.hadAnyError());
+
+    // If we end up here, we have an element type that cannot be stored in
+    // an Array. Add an additional note to state exactly why this type must
+    // conform to Copyable or Escapable.
+    diagnose(repr->getLoc(), diag::noncopyable_or_nonescaping_variadic);
+    return ErrorType::get(getASTContext());
+  }
+
+  if (substTy->hasError())
+    return ErrorType::get(getASTContext());
 
   return element;
 }
@@ -5746,6 +6607,8 @@ NeverNullType TypeResolver::resolvePackExpansionType(PackExpansionTypeRepr *repr
 
   auto elementOptions = options;
   elementOptions |= TypeResolutionFlags::AllowPackReferences;
+  // TODO: Support scopes in pack expansions.
+  elementOptions.setScopeBinder(nullptr);
 
   auto elementResolution =
       resolution.withoutPackElementOpener().withOptions(elementOptions);
@@ -5783,12 +6646,16 @@ NeverNullType TypeResolver::resolvePackExpansionType(PackExpansionTypeRepr *repr
   }
 
   if (resolution.getStage() == TypeResolutionStage::Interface) {
+    bool hadError = false;
     for (auto type : rootParameterPacks) {
       if (!genericSig->haveSameShape(type, shapeType)) {
-        ctx.Diags.diagnose(repr->getLoc(), diag::expansion_not_same_shape,
-                           result, shapeType, type);
+        diagnose(repr->getLoc(), diag::expansion_not_same_shape, result,
+                 shapeType, type);
+        hadError = true;
       }
     }
+    if (hadError)
+      return ErrorType::get(ctx);
   }
 
   return result;
@@ -5806,13 +6673,12 @@ NeverNullType TypeResolver::resolvePackElement(PackElementTypeRepr *repr,
     return ErrorType::get(ctx);
 
   if (!packReference->isRootParameterPack()) {
-    auto diag =
-        ctx.Diags.diagnose(repr->getLoc(), diag::each_non_pack, packReference);
+    auto diag = diagnose(repr->getLoc(), diag::each_non_pack, packReference);
     bool addEachFixitApplied = false;
     if (auto *packIdent =
             dyn_cast<UnqualifiedIdentTypeRepr>(repr->getPackType())) {
       if (auto *packIdentBinding = packIdent->getBoundDecl()) {
-        if (packIdentBinding->getLoc().isValid()) {
+        if (packIdentBinding->getLoc(/*SerializedOK=*/false).isValid()) {
           diag.fixItInsert(packIdentBinding->getLoc(), "each ");
           addEachFixitApplied = true;
         }
@@ -5824,21 +6690,20 @@ NeverNullType TypeResolver::resolvePackElement(PackElementTypeRepr *repr,
           Lexer::getLocForEndOfToken(ctx.SourceMgr, eachLoc);
       diag.fixItRemoveChars(eachLoc, eachLocEnd);
     }
-    return packReference;
+    return ErrorType::get(ctx);
   }
 
   if (!options.contains(TypeResolutionFlags::AllowPackReferences) &&
       !options.contains(TypeResolutionFlags::SILMode)) {
-    ctx.Diags.diagnose(repr->getLoc(),
-                       diag::pack_reference_outside_expansion,
-                       packReference);
+    diagnose(repr->getLoc(), diag::pack_reference_outside_expansion,
+             packReference);
     return ErrorType::get(ctx);
   }
 
   // Open the pack reference to an element archetype if requested.
   if (auto openPackElement = resolution.getPackElementOpener()) {
     auto *env = resolution.getGenericSignature().getGenericEnvironment();
-    return openPackElement(env->mapTypeIntoContext(packReference), repr);
+    return openPackElement(env->mapTypeIntoEnvironment(packReference), repr);
   }
 
   return packReference;
@@ -5856,35 +6721,19 @@ NeverNullType TypeResolver::resolveTupleType(TupleTypeRepr *repr,
 
   auto elementOptions = options;
   if (!repr->isParenType()) {
+    elementOptions = elementOptions.withBaseContext(options.getContext());
     elementOptions = elementOptions.withoutContext(true);
     elementOptions = elementOptions.withContext(TypeResolverContext::TupleElement);
   }
 
   bool hadError = false;
   bool foundDupLabel = false;
-  std::optional<unsigned> moveOnlyElementIndex = std::nullopt;
   for (unsigned i = 0, end = repr->getNumElements(); i != end; ++i) {
     auto *tyR = repr->getElementType(i);
 
     auto ty = resolveType(tyR, elementOptions);
     if (ty->hasError()) {
       hadError = true;
-    }
-    // Tuples with move-only elements aren't yet supported.
-    // Track the presence of a noncopyable field for diagnostic purposes only.
-    // We don't need to re-diagnose if a tuple contains another tuple, though,
-    // since we should've diagnosed the inner tuple already.
-    if (!ctx.LangOpts.hasFeature(Feature::MoveOnlyTuples) &&
-        !options.contains(TypeResolutionFlags::SILMode) &&
-        inStage(TypeResolutionStage::Interface) &&
-        !moveOnlyElementIndex.has_value() &&
-        !ty->hasUnboundGenericType() &&
-        !ty->hasTypeVariable() &&
-        !isa<TupleTypeRepr>(tyR)) {
-      auto contextTy = GenericEnvironment::mapTypeIntoContext(
-          resolution.getGenericSignature().getGenericEnvironment(), ty);
-      if (contextTy->isNoncopyable())
-        moveOnlyElementIndex = i;
     }
 
     auto eltName = repr->getElementName(i);
@@ -5934,15 +6783,79 @@ NeverNullType TypeResolver::resolveTupleType(TupleTypeRepr *repr,
         !elements[0].getType()->is<PackExpansionType>())
       return elements[0].getType();
   }
-  
-  if (moveOnlyElementIndex.has_value()) {
-    auto noncopyableTy = elements[*moveOnlyElementIndex].getType();
-    auto loc = repr->getElementType(*moveOnlyElementIndex)->getLoc();
-    assert(!noncopyableTy->is<TupleType>() && "will use poor wording");
-    diagnose(loc, diag::tuple_move_only_not_supported, noncopyableTy);
+
+  // Diagnose the first element that a tuple can't contain. A nested tuple
+  // was already diagnosed when it was resolved.
+  // FIXME: This won't diagnose if the type contains unbound generics
+  if (!options.contains(TypeResolutionFlags::SILMode) &&
+      inStage(TypeResolutionStage::Interface)) {
+    auto *genericEnv = resolution.getGenericSignature().getGenericEnvironment();
+    for (unsigned i : indices(elements)) {
+      auto *tyR = repr->getElementType(i);
+      auto ty = elements[i].getType();
+      if (ty->hasUnboundGenericType() || ty->hasTypeVariable() ||
+          isa<TupleTypeRepr>(tyR))
+        continue;
+
+      auto contextTy =
+          GenericEnvironment::mapTypeIntoEnvironment(genericEnv, ty);
+      if (contextTy->hasError())
+        continue;
+
+      if (diagnoseUnsupportedTupleElement(contextTy, tyR->getLoc(), ctx))
+        break;
+    }
   }
 
   return TupleType::get(elements, ctx);
+}
+
+NeverNullType
+TypeResolver::validateCOMExistential(Type constraintType, TypeRepr *repr,
+                                     TypeResolutionOptions options) {
+  auto &ctx = getASTContext();
+  if (!ctx.LangOpts.EnableCOMInterop ||
+      options.contains(TypeResolutionFlags::SilenceDiagnostics))
+    return constraintType;
+
+  if (auto existential = constraintType->getAs<ExistentialType>())
+    constraintType = existential->getConstraintType();
+  if (!constraintType->isConstraintType())
+    return constraintType;
+
+  auto layout = constraintType->getExistentialLayout();
+  auto resolution = layout.resolveCOMInterface();
+  if (resolution.identityProtocol) {
+    diagnose(repr->getLoc(), diag::com_identity_existential,
+             resolution.identityProtocol->getName().str());
+    repr->setInvalid();
+    return ErrorType::get(ctx);
+  }
+
+  auto *interface = resolution.interface;
+  if (!interface)
+    return constraintType;
+
+  if (resolution.firstIncomparableInterface) {
+    diagnose(repr->getLoc(), diag::com_existential_multiple_interfaces,
+             interface->getName(),
+             resolution.firstIncomparableInterface->getName());
+  } else if (resolution.firstNonMarkerProtocol) {
+    diagnose(repr->getLoc(), diag::com_existential_non_marker_protocol,
+             interface->getName(),
+             resolution.firstNonMarkerProtocol->getName());
+  } else if (layout.hasExplicitAnyObject) {
+    diagnose(repr->getLoc(), diag::com_existential_anyobject,
+             interface->getName());
+  } else if (layout.explicitSuperclass) {
+    diagnose(repr->getLoc(), diag::com_existential_superclass,
+             interface->getName(), layout.explicitSuperclass);
+  } else {
+    return constraintType;
+  }
+
+  repr->setInvalid();
+  return ErrorType::get(ctx);
 }
 
 NeverNullType
@@ -6054,18 +6967,25 @@ TypeResolver::resolveCompositionType(CompositionTypeRepr *repr,
       auto kp = getKnownProtocolKind(ip);
 
       if (layout.requiresClass()) {
-        bool hasExplicitAnyObject = layout.hasExplicitAnyObject;
+        auto superclass = layout.explicitSuperclass;
         diagnose(repr->getStartLoc(),
                  diag::inverse_with_class_constraint,
-                 hasExplicitAnyObject,
+                 !superclass,
                  getProtocolName(kp),
-                 layout.getSuperclass());
+                 superclass);
         IsInvalid = true;
         break;
       }
 
       auto *proto = getASTContext().getProtocol(kp);
       for (auto *otherProto : layout.getProtocols()) {
+        // If Copyable implies Deinitable, then applyInverses() explains that
+        // `~Deinitable` also requires `~Copyable`.
+        if (ip == InvertibleProtocolKind::Deinitable &&
+            otherProto->isSpecificProtocol(KnownProtocolKind::Copyable) &&
+            InverseRequirement::copyableImpliesDeinitable(getASTContext()))
+          continue;
+
         if (proto == otherProto ||
             otherProto->inheritsFrom(proto)) {
           diagnose(repr->getLoc(),
@@ -6084,6 +7004,9 @@ TypeResolver::resolveCompositionType(CompositionTypeRepr *repr,
   }
 
   if (options.isConstraintImplicitExistential()) {
+    composition = validateCOMExistential(composition, repr, options);
+    if (composition->hasError())
+      return composition;
     return ExistentialType::get(composition);
   }
 
@@ -6103,6 +7026,9 @@ TypeResolver::resolveExistentialType(ExistentialTypeRepr *repr,
     return ErrorType::get(getASTContext());
 
   if (constraintType->isConstraintType()) {
+    constraintType = validateCOMExistential(constraintType, repr, options);
+    if (constraintType->hasError())
+      return constraintType;
     return ExistentialType::get(constraintType);
   }
 
@@ -6318,7 +7244,7 @@ Type TypeChecker::substMemberTypeWithBase(TypeDecl *member,
 
   auto *aliasDecl = dyn_cast<TypeAliasDecl>(member);
   if (aliasDecl) {
-    if (aliasDecl->isGeneric()) {
+    if (aliasDecl->hasGenericParamList()) {
       return UnboundGenericType::get(
           aliasDecl, baseTy,
           aliasDecl->getASTContext());
@@ -6361,9 +7287,8 @@ Type TypeChecker::substMemberTypeWithBase(TypeDecl *member,
 
   // If we're referring to a typealias within a generic context, build
   // a sugared alias type.
-  if (aliasDecl && (!sugaredBaseTy || !sugaredBaseTy->isAnyExistentialType())) {
+  if (aliasDecl && TypeAliasType::isValidParent(sugaredBaseTy))
     resultType = TypeAliasType::get(aliasDecl, sugaredBaseTy, {}, resultType);
-  }
 
   // However, if overload resolution finds a value generic decl from name
   // lookup, replace the returned member type to be the underlying value type
@@ -6463,10 +7388,10 @@ private:
   /// a type representation with the given parent requires paretheses.
   static bool anySyntaxNeedsParens(TypeRepr *parent) {
     switch (parent->getKind()) {
-    case TypeReprKind::Optional:
-    case TypeReprKind::ImplicitlyUnwrappedOptional:
     case TypeReprKind::Protocol:
       return true;
+    case TypeReprKind::Optional:
+    case TypeReprKind::ImplicitlyUnwrappedOptional:
     case TypeReprKind::Metatype:
     case TypeReprKind::Attributed:
     case TypeReprKind::Error:
@@ -6474,7 +7399,6 @@ private:
     case TypeReprKind::Ownership:
     case TypeReprKind::Composition:
     case TypeReprKind::OpaqueReturn:
-    case TypeReprKind::NamedOpaqueReturn:
     case TypeReprKind::Existential:
     case TypeReprKind::UnqualifiedIdent:
     case TypeReprKind::QualifiedIdent:
@@ -6496,10 +7420,12 @@ private:
     case TypeReprKind::PackExpansion:
     case TypeReprKind::PackElement:
     case TypeReprKind::LifetimeDependent:
-    case TypeReprKind::Integer:
-    case TypeReprKind::CallerIsolated:
+    case TypeReprKind::Yield:
+    case TypeReprKind::GenericArgumentExpr:
+    case TypeReprKind::NonisolatedNonsending:
       return false;
     }
+    llvm_unreachable("covered switch");
   }
 
   void emitInsertAnyFixit(InFlightDiagnostic &diag, DeclRefTypeRepr *T) const {
@@ -6575,7 +7501,9 @@ private:
 
       // Look through parens, inverses, `.Type` metatypes, and compositions.
       if ((*it)->isParenType() || isa<InverseTypeRepr>(*it) ||
-          isa<CompositionTypeRepr>(*it) || isa<MetatypeTypeRepr>(*it)) {
+          isa<CompositionTypeRepr>(*it) || isa<MetatypeTypeRepr>(*it) ||
+          isa<OptionalTypeRepr>(*it) ||
+          isa<ImplicitlyUnwrappedOptionalTypeRepr>(*it)) {
         continue;
       }
 
@@ -6701,7 +7629,7 @@ private:
     if (Ctx.LangOpts.getFeatureState(feature).isEnabledForMigration()) {
       diag->limitBehavior(DiagnosticBehavior::Warning);
     } else {
-      diag->warnUntilSwiftVersion(feature.getLanguageVersion().value());
+      diag->warnUntilLanguageMode(feature.getLanguageMode().value());
     }
 
     emitInsertAnyFixit(*diag, T);
@@ -6821,12 +7749,7 @@ Type CustomAttrTypeRequest::evaluate(Evaluator &eval, CustomAttr *attr,
   OpenUnboundGenericTypeFn unboundTyOpener = nullptr;
   // Property delegates allow their type to be an unbound generic.
   if (typeKind == CustomAttrTypeKind::PropertyWrapper) {
-    unboundTyOpener = [](auto unboundTy) {
-      // FIXME: Don't let unbound generic types
-      // escape type resolution. For now, just
-      // return the unbound generic type.
-      return unboundTy;
-    };
+    unboundTyOpener = TypeResolution::defaultUnboundTypeOpener;
   }
 
   const auto type = TypeResolution::resolveContextualType(
@@ -6864,12 +7787,12 @@ Type ExplicitCaughtTypeRequest::evaluate(
   ASTContext &ctx = *ctxPtr;
 
   // try!/try? always catch 'any Error'.
-  if (catchNode.is<AnyTryExpr *>()) {
+  if (isa<AnyTryExpr *>(catchNode)) {
     return ctx.getErrorExistentialType();
   }
 
   // Functions
-  if (auto func = catchNode.dyn_cast<AbstractFunctionDecl *>()) {
+  if (auto func = dyn_cast<AbstractFunctionDecl *>(catchNode)) {
     TypeRepr *thrownTypeRepr = func->getThrownTypeRepr();
 
     // If there is no explicit thrown type, check whether it throws at all.
@@ -6889,24 +7812,25 @@ Type ExplicitCaughtTypeRequest::evaluate(
 
     return TypeResolution::forInterface(func, options,
                                         /*unboundTyOpener*/ nullptr,
-                                        PlaceholderType::get,
+                                        /*placeholderOpener*/ nullptr,
                                         /*packElementOpener*/ nullptr)
         .resolveType(thrownTypeRepr);
   }
 
   // Closures
-  if (auto closure = catchNode.dyn_cast<ClosureExpr *>()) {
+  if (auto closure = dyn_cast<ClosureExpr *>(catchNode)) {
     // Explicit thrown error type.
     if (auto thrownTypeRepr = closure->getExplicitThrownTypeRepr()) {
       return TypeResolution::resolveContextualType(
                thrownTypeRepr, closure,
                TypeResolutionOptions(TypeResolverContext::None),
-               /*unboundTyOpener*/ nullptr, PlaceholderType::get,
+               /*unboundTyOpener*/ nullptr, /*placeholderOpener*/ nullptr,
                /*packElementOpener*/ nullptr);
     }
 
     // Explicit 'throws' implies that this throws 'any Error'.
     if (closure->getThrowsLoc().isValid()) {
+      diagnoseUntypedThrows(closure, closure->getThrowsLoc());
       return ctx.getErrorExistentialType();
     }
 
@@ -6915,7 +7839,7 @@ Type ExplicitCaughtTypeRequest::evaluate(
   }
 
   // do..catch statements.
-  if (auto doCatch = catchNode.dyn_cast<DoCatchStmt *>()) {
+  if (auto doCatch = dyn_cast<DoCatchStmt *>(catchNode)) {
     // A do..catch block with no explicit 'throws' annotation will infer
     // the thrown error type.
     if (doCatch->getThrowsLoc().isInvalid()) {
@@ -6926,13 +7850,15 @@ Type ExplicitCaughtTypeRequest::evaluate(
 
     // If there is no explicitly-specified thrown error type, it's 'any Error'.
     if (!typeRepr) {
+      diagnoseUntypedThrows(doCatch->getDeclContext(),
+                                      doCatch->getThrowsLoc());
       return ctx.getErrorExistentialType();
     }
 
     return TypeResolution::resolveContextualType(
         typeRepr, doCatch->getDeclContext(),
         TypeResolutionOptions(TypeResolverContext::None),
-        /*unboundTyOpener*/ nullptr, PlaceholderType::get,
+        /*unboundTyOpener*/ nullptr, /*placeholderOpener*/ nullptr,
         /*packElementOpener*/ nullptr);
   }
 

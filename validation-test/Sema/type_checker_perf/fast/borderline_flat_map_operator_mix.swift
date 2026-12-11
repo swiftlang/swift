@@ -1,4 +1,6 @@
-// RUN: %target-typecheck-verify-swift -solver-expression-time-threshold=10
+// RUN: %target-typecheck-verify-swift -solver-scope-threshold=200 -language-mode 4 -solver-enable-promote-supertypes
+// RUN: %target-typecheck-verify-swift -solver-scope-threshold=200 -language-mode 5 -solver-enable-promote-supertypes
+// RUN: %target-typecheck-verify-swift -solver-scope-threshold=1000 -language-mode 5 -solver-disable-promote-supertypes
 
 // REQUIRES: no_asan
 

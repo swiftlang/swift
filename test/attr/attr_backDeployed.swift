@@ -1,6 +1,8 @@
-// RUN: %target-typecheck-verify-swift -parse-as-library \
-// RUN:   -define-availability "_myProject 2.0:macOS 12.0"
+// RUN: %target-typecheck-verify-swift -parse-as-library -enable-experimental-feature BackDeployFrozenValueTypes \
+// RUN:   -define-availability "_myProject 2.0:macOS 12.0" \
+// RUN:   -define-availability "_emptyMacro:*"
 
+// REQUIRES: swift_feature_BackDeployFrozenValueTypes
 // REQUIRES: OS=macosx
 
 // MARK: - Valid declarations
@@ -30,6 +32,18 @@ public struct TopLevelStruct {
 
   @backDeployed(before: macOS 12.0)
   public var readWriteProperty: Int {
+    get { 42 }
+    set(newValue) {}
+  }
+
+  @backDeployed(before: macOS 12.0)
+  public private(set) var readWritePropertyPrivateSet: Int {
+    get { 42 }
+    set(newValue) {}
+  }
+
+  @backDeployed(before: macOS 12.0)
+  public internal(set) var readWritePropertyInternalSet: Int {
     get { 42 }
     set(newValue) {}
   }
@@ -205,6 +219,19 @@ extension TopLevelProtocol {
   public func backDeployedExtensionMethod() {}
 }
 
+@backDeployed(before: macOS 16.0, iOS 19.0, tvOS 19.0, watchOS 12.0, visionOS 3.0)
+public func backDeployedBeforeVersionsMappingTo26() -> Int { 26 }
+
+@backDeployed(before: macOS 17.0, iOS 20.0, tvOS 20.0, watchOS 13.0, visionOS 4.0)
+// expected-warning@-1 {{'17.0' is not a valid version number for macOS}}
+// expected-warning@-2 {{'20.0' is not a valid version number for iOS}}
+// expected-warning@-3 {{'20.0' is not a valid version number for tvOS}}
+// expected-warning@-4 {{'13.0' is not a valid version number for watchOS}}
+// expected-warning@-5 {{'4.0' is not a valid version number for visionOS}}
+public func backDeployedBeforeVersionsMappingTo27() -> Int { 27 }
+
+@backDeployed(before: macOS 26.0, iOS 26.0, tvOS 26.0, watchOS 26.0, visionOS 26.0)
+public func backDeployedBefore26() -> Int { 26 }
 
 // MARK: - Unsupported declaration kinds
 
@@ -221,7 +248,6 @@ public final class CannotBackDeployClassDeinit {
   deinit {}
 }
 
-// Ok, final decls in a non-final, derived class
 public class CannotBackDeployOverride: TopLevelClass {
   @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' cannot be combined with 'override'}}
   final public override func hook() {}
@@ -233,7 +259,7 @@ public actor CannotBackDeployActorDesignatedInit {
   public init(x: Int) {}
 }
 
-@backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' attribute cannot be applied to this declaration}}
+@backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' requires that struct 'CannotBackDeployStruct' be '@frozen'}}
 public struct CannotBackDeployStruct {
   @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' must not be used on stored properties}}
   public var cannotBackDeployStoredProperty: Int = 83
@@ -242,10 +268,20 @@ public struct CannotBackDeployStruct {
   public lazy var cannotBackDeployLazyStoredProperty: Int = 15
 }
 
-@backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' attribute cannot be applied to this declaration}}
+@backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' requires that enum 'CannotBackDeployEnum' be '@frozen'}}
 public enum CannotBackDeployEnum {
   @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' attribute cannot be applied to this declaration}}
   case cannotBackDeployEnumCase
+}
+
+@backDeployed(before: macOS 12.0) // OK
+@frozen public struct BackDeployedFrozenStruct {
+  public var storedProperty: Int
+}
+
+@backDeployed(before: macOS 12.0) // OK
+@frozen public enum BackDeployedFrozenEnum {
+  case a
 }
 
 @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' must not be used on stored properties}}
@@ -278,6 +314,40 @@ public var cannotBackDeployVarWithOpaqueResultType: some TopLevelProtocol {
 @backDeployed(before: macOS 12.0) // expected-warning {{'@backDeployed' cannot be applied to global function 'cannotBackDeployFuncWithOpaqueResultType()' because it has a 'some' return type}}
 public func cannotBackDeployFuncWithOpaqueResultType() -> some TopLevelProtocol {
   return ConformsToTopLevelProtocol()
+}
+
+public struct CannotBackDeployNonPublicAccessors {
+  private var privateVar: Int {
+    @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' may not be used on private declarations}}
+    get { 0 }
+
+    @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' may not be used on private declarations}}
+    set { }
+  }
+
+  internal var internalVar: Int {
+    @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' may not be used on internal declarations}}
+    get { 0 }
+
+    @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' may not be used on internal declarations}}
+    set { }
+  }
+
+  public private(set) var publicVarPrivateSet: Int {
+    @backDeployed(before: macOS 12.0)
+    get { 0 }
+
+    @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' may not be used on private declarations}}
+    set { }
+  }
+
+  public internal(set) var publicVarInternalSet: Int {
+    @backDeployed(before: macOS 12.0)
+    get { 0 }
+
+    @backDeployed(before: macOS 12.0) // expected-error {{'@backDeployed' may not be used on internal declarations}}
+    set { }
+  }
 }
 
 // MARK: - Function body diagnostics
@@ -363,17 +433,17 @@ public func transparentFunc() {}
 
 // MARK: - Attribute parsing
 
-@backDeployed(before: macos 12.0, iOS 15.0) // expected-warning {{unknown platform 'macos' for attribute '@backDeployed'; did you mean 'macOS'?}} {{23-28=macOS}}
+@backDeployed(before: macos 12.0, iOS 15.0) // expected-warning {{unknown platform 'macos' for '@backDeployed' attribute; did you mean 'macOS'?}} {{23-28=macOS}}
 public func incorrectPlatformCaseFunc() {}
 
-@backDeployed(before: mscos 12.0, iOS 15.0) // expected-warning {{unknown platform 'mscos' for attribute '@backDeployed'; did you mean 'macOS'?}} {{23-28=macOS}}
+@backDeployed(before: mscos 12.0, iOS 15.0) // expected-warning {{unknown platform 'mscos' for '@backDeployed' attribute; did you mean 'macOS'?}} {{23-28=macOS}}
 public func incorrectPlatformSimilarFunc() {}
 
-@backDeployed(before: macOS 12.0, unknownOS 1.0) // expected-warning {{unknown platform 'unknownOS' for attribute '@backDeployed'}}
+@backDeployed(before: macOS 12.0, unknownOS 1.0) // expected-warning {{unknown platform 'unknownOS' for '@backDeployed' attribute}}
 public func unknownOSFunc1() {}
 
 @backDeployed(before: macOS 12.0)
-@backDeployed(before: unknownOS 1.0) // expected-warning {{unknown platform 'unknownOS' for attribute '@backDeployed'}}
+@backDeployed(before: unknownOS 1.0) // expected-warning {{unknown platform 'unknownOS' for '@backDeployed' attribute}}
 public func unknownOSFunc2() {}
 
 @backDeployed(before: @) // expected-error {{expected platform in '@backDeployed' attribute}}
@@ -394,7 +464,7 @@ public func missingVersionFunc3() {}
 @backDeployed(before: macOS 0) // expected-warning {{expected version number in '@backDeployed' attribute; this is an error in the Swift 6 language mode}}
 public func missingVersionFunc4() {}
 
-@backDeployed(before: macOS 12.0, iOS 15.0,) // expected-error {{unexpected ',' separator}}
+@backDeployed(before: macOS 12.0, iOS 15.0,) // expected-error {{unexpected ',' separator}} {{43-44=}}
 public func unexpectedSeparatorFunc() {}
 
 @backDeployed(before: macOS 12.0.1) // expected-warning {{'@backDeployed' only uses major and minor version number}}
@@ -416,15 +486,18 @@ public func macroVersioned() {}
 public func missingMacroVersion() {}
 
 // Fall back to the default diagnostic when the macro is unknown.
-@backDeployed(before: _unknownMacro) // expected-warning {{unknown platform '_unknownMacro' for attribute '@backDeployed'}}
+@backDeployed(before: _unknownMacro) // expected-warning {{unknown platform '_unknownMacro' for '@backDeployed' attribute}}
 // expected-error@-1 {{expected version number in '@backDeployed' attribute}}
 public func unknownMacroMissingVersion() {}
 
-@backDeployed(before: _unknownMacro 1.0) // expected-warning {{unknown platform '_unknownMacro' for attribute '@backDeployed'}}
+@backDeployed(before: _unknownMacro 1.0) // expected-warning {{unknown platform '_unknownMacro' for '@backDeployed' attribute}}
 public func unknownMacroVersioned() {}
 
-@backDeployed(before: _unknownMacro 1.0, _myProject 2.0) // expected-warning {{unknown platform '_unknownMacro' for attribute '@backDeployed'}}
+@backDeployed(before: _unknownMacro 1.0, _myProject 2.0) // expected-warning {{unknown platform '_unknownMacro' for '@backDeployed' attribute}}
 public func knownAndUnknownMacroVersioned() {}
+
+@backDeployed(before: _emptyMacro)
+public func emptyMacro() {}
 
 @backDeployed() // expected-error {{expected 'before:' in '@backDeployed' attribute}}
 // expected-error@-1 {{expected at least one platform version in '@backDeployed' attribute}}

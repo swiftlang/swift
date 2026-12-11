@@ -14,34 +14,54 @@
 
 #include "swift/SILOptimizer/PassManager/PassManager.h"
 #include "../../IRGen/IRGenModule.h"
-#include "swift/AST/ASTMangler.h"
 #include "swift/AST/SILOptimizerRequests.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/Defer.h"
+#include "swift/Basic/MD5Stream.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/Demangling/Demangler.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SILOptimizer/Analysis/BasicCalleeAnalysis.h"
+#include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Analysis/FunctionOrder.h"
 #include "swift/SILOptimizer/PassManager/PrettyStackTrace.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
+#include "swift/SILOptimizer/Utils/ClosureGroupSchedule.h"
 #include "swift/SILOptimizer/Utils/OptimizerStatsUtils.h"
+#include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
+#include "swift/SILOptimizer/Utils/SILSSAUpdater.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/GraphWriter.h"
 #include "llvm/Support/ManagedStatic.h"
-#include "llvm/Support/Casting.h"
+#include "llvm/Support/SaveAndRestore.h"
+#include "llvm/Support/raw_ostream.h"
+#include <atomic>
 #include <fstream>
+#include <limits>
+
+#ifndef SWIFT_ENABLE_SWIFT_IN_SWIFT
+#error "Building the compiler without Swift sources is not supported anymore"
+#endif
 
 using namespace swift;
 
 llvm::cl::opt<bool> SILPrintAll(
     "sil-print-all", llvm::cl::init(false),
     llvm::cl::desc("Print SIL after each pass"));
+
+static llvm::cl::opt<bool> SILPrintClosureGroups(
+    "sil-print-closure-groups", llvm::cl::init(false),
+    llvm::cl::desc("Print the group of each closure group transform "
+                   "invocation"));
 
 llvm::cl::opt<bool> SILPrintPassName(
     "sil-print-pass-name", llvm::cl::init(false),
@@ -50,6 +70,33 @@ llvm::cl::opt<bool> SILPrintPassName(
 llvm::cl::opt<bool> SILPrintPassTime(
     "sil-print-pass-time", llvm::cl::init(false),
     llvm::cl::desc("Print the execution time of each SIL pass"));
+
+llvm::cl::opt<std::string> SILPrintPassMD5(
+    "sil-print-pass-md5", llvm::cl::init(""),
+    llvm::cl::value_desc("filename"),
+    llvm::cl::desc("Write the MD5 of the SIL after each pass to the given file "
+                   "(\"-\" for stdout). Empty disables the output."));
+
+/// Returns the stream that `-sil-print-pass-md5` output is written to.
+///
+/// The file is opened lazily on first use (truncating) and reused for the rest
+/// of the compilation, so all pass pipelines write to the same file. A file
+/// name of "-" writes to stdout. Writing to the file directly (rather than to
+/// stdout) keeps this diagnostic output out of the compiler's stdout/stderr,
+/// which lets tools like utils/check-incremental collect it without having to
+/// redirect (and without hiding "real" compiler diagnostics).
+static llvm::raw_ostream &getSILPrintPassMD5Stream() {
+  static std::unique_ptr<llvm::raw_fd_ostream> stream = [] {
+    std::error_code EC;
+    auto s = std::make_unique<llvm::raw_fd_ostream>(SILPrintPassMD5, EC,
+                                                    llvm::sys::fs::OF_Text);
+    if (EC)
+      llvm::report_fatal_error(llvm::Twine("-sil-print-pass-md5: cannot open '") +
+                               SILPrintPassMD5 + "': " + EC.message());
+    return s;
+  }();
+  return *stream;
+}
 
 llvm::cl::opt<unsigned> SILMinPassTime(
     "sil-min-pass-time", llvm::cl::init(0),
@@ -90,6 +137,13 @@ llvm::cl::opt<std::string> SILBreakOnPass(
     "sil-break-on-pass", llvm::cl::init(""),
     llvm::cl::desc("Break before running a particular function pass"));
 
+/// In contrast to `-sil-break-on-pass`, this option reliably crashes the
+/// compiler (a debug trap can be continued, e.g. on x86 after an `int3`).
+/// This is used for testing the compiler's crash handling.
+llvm::cl::opt<std::string> SILCrashOnPass(
+    "sil-crash-on-pass", llvm::cl::init(""), llvm::cl::Hidden,
+    llvm::cl::desc("Crash before running a particular pass (for testing)"));
+
 llvm::cl::opt<std::string>
     SILBreakBeforePassCount("sil-break-before-pass-count", llvm::cl::init(""),
                             llvm::cl::desc("Break before running pass number"));
@@ -106,7 +160,9 @@ llvm::cl::opt<std::string>
 llvm::cl::list<std::string>
     SILPrintBefore("sil-print-before", llvm::cl::CommaSeparated,
                    llvm::cl::desc("Print out the sil before passes which "
-                                  "contain a string from this list."));
+                                  "contain a string from this list. A number "
+                                  "in the list selects the pass with this "
+                                  "pass number."));
 
 llvm::cl::list<std::string>
     SILPrintAfter("sil-print-after", llvm::cl::CommaSeparated,
@@ -198,6 +254,22 @@ static llvm::cl::opt<bool> SILPrintEverySubpass(
     llvm::cl::desc("Print the function before every subpass run of passes that "
                    "have multiple subpasses"));
 
+/// Attribute SILModuleStats to the subpass which produced them, instead of
+/// the pass. Passes which do not use subpasses are unaffected.
+static llvm::cl::opt<bool> SILStatsSubpass(
+    "sil-stats-subpass", llvm::cl::init(false),
+    llvm::cl::desc("Attribute stats to subpasses of the passes producing them"));
+
+static llvm::cl::opt<std::string> SILViewDom(
+    "sil-view-dom", llvm::cl::init(""),
+    llvm::cl::desc("View the dominator tree of a function at a given pass "
+                   "count"));
+
+static llvm::cl::opt<std::string> SILViewDomOnly(
+    "sil-view-dom-only", llvm::cl::init(""),
+    llvm::cl::desc("View the dominator tree of a function (basic block names "
+                   "only) at a given pass count"));
+
 static bool isInPrintFunctionList(SILFunction *F) {
   for (const std::string &printFnName : SILPrintFunction) {
     if (printFnName == F->getName())
@@ -256,6 +328,23 @@ static bool functionSelectionEmpty() {
   return SILPrintFunction.empty() && SILPrintFunctions.empty();
 }
 
+/// True if \p T's tag or ID contains one of \p Passes.
+static bool passMatches(SILTransform *T,
+                        const llvm::cl::list<std::string> &Passes) {
+  return llvm::any_of(Passes, [&](const std::string &Str) {
+    return T->getTag().contains(Str) || T->getID().contains(Str);
+  });
+}
+
+/// True if one of \p Passes is a number which is equal to \p passNumber.
+static bool passNumberMatches(unsigned passNumber,
+                              const llvm::cl::list<std::string> &Passes) {
+  return llvm::any_of(Passes, [&](const std::string &Str) {
+    unsigned n;
+    return !StringRef(Str).getAsInteger(10, n) && n == passNumber;
+  });
+}
+
 bool SILPassManager::doPrintBefore(SILTransform *T, SILFunction *F) {
   if (NumPassesRun == maxNumPassesToRun - 1 && SILPrintLast &&
       maxNumSubpassesToRun == UINT_MAX && !isMandatory)
@@ -264,18 +353,16 @@ bool SILPassManager::doPrintBefore(SILTransform *T, SILFunction *F) {
   if (F && !isFunctionSelectedForPrinting(F))
     return false;
 
-  auto MatchFun = [&](const std::string &Str) -> bool {
-    return T->getTag().contains(Str) || T->getID().contains(Str);
-  };
-
-  if (SILPrintBefore.end() !=
-      std::find_if(SILPrintBefore.begin(), SILPrintBefore.end(), MatchFun))
+  if (passMatches(T, SILPrintBefore))
+    return true;
+  // Note that pass numbers are not unique across pass pipelines. The SIL
+  // might be printed for passes in multiple pipelines.
+  if (passNumberMatches(NumPassesRun, SILPrintBefore))
     return true;
   if (!SILPrintBefore.empty())
     return false;
 
-  if (SILPrintAround.end() !=
-      std::find_if(SILPrintAround.begin(), SILPrintAround.end(), MatchFun))
+  if (passMatches(T, SILPrintAround))
     return true;
   if (!SILPrintAround.empty())
     return false;
@@ -290,18 +377,12 @@ bool SILPassManager::doPrintAfter(SILTransform *T, SILFunction *F, bool PassChan
   if (F && !isFunctionSelectedForPrinting(F))
     return false;
 
-  auto MatchFun = [&](const std::string &Str) -> bool {
-    return T->getTag().contains(Str) || T->getID().contains(Str);
-  };
-
-  if (SILPrintAfter.end() !=
-      std::find_if(SILPrintAfter.begin(), SILPrintAfter.end(), MatchFun))
+  if (passMatches(T, SILPrintAfter))
     return true;
   if (!SILPrintAfter.empty())
     return false;
 
-  if (SILPrintAround.end() !=
-      std::find_if(SILPrintAround.begin(), SILPrintAround.end(), MatchFun))
+  if (passMatches(T, SILPrintAround))
     return true;
   if (!SILPrintAround.empty())
     return false;
@@ -398,7 +479,7 @@ SILPassManager::SILPassManager(SILModule *M, bool isMandatory,
       swiftPassInvocation(this),
       isMandatory(isMandatory), deserializationNotificationHandler(nullptr) {
 #define SIL_ANALYSIS(NAME) \
-  Analyses.push_back(create##NAME##Analysis(Mod));
+  Analyses[(size_t)SILAnalysis::Kind::NAME] = create##NAME##Analysis(Mod);
 #include "swift/SILOptimizer/Analysis/Analysis.def"
 
   if (!SILNumOptPassesToRun.empty()) {
@@ -463,10 +544,90 @@ void SILPassManager::parseBreakBeforePassCount(StringRef countsStr) {
   }
 }
 
+/// The pass number of the currently running pass, or -1.
+static std::atomic<int> runningPassNumber(-1);
+
+/// True if the currently running pass (`runningPassNumber`) is a module pass.
+static std::atomic<bool> runningPassIsModulePass(false);
+
+int SILPassManager::getRunningPassNumber() {
+  return runningPassNumber.load(std::memory_order_relaxed);
+}
+
+bool SILPassManager::isRunningModulePass() {
+  return runningPassIsModulePass.load(std::memory_order_relaxed);
+}
+
+namespace {
+
+/// Records the number of the running pass in `runningPassNumber` for the
+/// lifetime of this object.
+///
+/// If pass pipelines are nested, only the outermost pass is recorded.
+class RunningPassRecorder {
+  bool recorded = false;
+
+public:
+  RunningPassRecorder(unsigned passNumber, bool isModulePass) {
+    if (passNumber > (unsigned)std::numeric_limits<int>::max())
+      return;
+    // Nested pipelines run on the same thread, so a load-then-store is
+    // sufficient (no compare-exchange needed). Relaxed atomics compile to
+    // plain loads/stores and avoid data races in case multiple compiler
+    // instances run in the same process.
+    if (runningPassNumber.load(std::memory_order_relaxed) != -1)
+      return;
+    runningPassIsModulePass.store(isModulePass, std::memory_order_relaxed);
+    runningPassNumber.store((int)passNumber, std::memory_order_relaxed);
+    recorded = true;
+  }
+
+  ~RunningPassRecorder() {
+    if (recorded) {
+      runningPassIsModulePass.store(false, std::memory_order_relaxed);
+      runningPassNumber.store(-1, std::memory_order_relaxed);
+    }
+  }
+
+  RunningPassRecorder(const RunningPassRecorder &) =
+      delete;
+  RunningPassRecorder &
+  operator=(const RunningPassRecorder &) = delete;
+};
+
+} // end anonymous namespace
+
 bool SILPassManager::continueTransforming() {
   if (isMandatory)
     return true;
   return NumPassesRun < maxNumPassesToRun;
+}
+
+/// The name of the kind of value or instruction a subpass is transforming, used
+/// to identify the subpass in the optimizer statistics.
+static StringRef
+getTransformeeName(std::optional<SILPassManager::Transformee> transformee) {
+  if (!transformee)
+    return "<none>";
+  SILValue value = dyn_cast<SILValue>(*transformee);
+  if (!value)
+    return getSILInstructionName(
+        cast<SILInstruction *>(*transformee)->getKind());
+  if (SILInstruction *inst = value->getDefiningInstruction())
+    return getSILInstructionName(inst->getKind());
+  // The value is not defined by an instruction: name its kind instead.
+  switch (value->getKind()) {
+  case ValueKind::SILFunctionArgument:
+    return "function_argument";
+  case ValueKind::SILPhiArgument:
+    return "phi_argument";
+  case ValueKind::SILUndef:
+    return "undef";
+  case ValueKind::PlaceholderValue:
+    return "placeholder";
+  default:
+    return "<value>";
+  }
 }
 
 bool SILPassManager::continueWithNextSubpassRun(
@@ -485,7 +646,14 @@ bool SILPassManager::continueWithNextSubpassRun(
 
   unsigned subPass = numSubpassesRun++;
 
-  if (isFunctionSelectedForPrinting(function) && SILPrintEverySubpass) {
+  if (SILStatsSubpass) {
+    StringRef subpassLabel = getTransformeeName(forTransformee);
+    updateSILModuleStatsBeforeSubpass(function, subpassLabel, trans, *this,
+                                      NumPassesRun, subPass);
+  }
+
+  if (SILPrintEverySubpass && isFunctionSelectedForPrinting(function) &&
+      doPrintBefore(trans, function)) {
     dumpPassInfo("*** SIL function before ", trans, function);
     llvm::dbgs() << "  *** sub-pass " << subPass << " for ";
     if (forTransformee) {
@@ -533,11 +701,17 @@ bool SILPassManager::analysesUnlocked() {
   return true;
 }
 
+/// Crashes the compiler if \p T is selected by `-sil-crash-on-pass`.
+static void crashIfRequested(SILTransform *T) {
+  if (!SILCrashOnPass.empty() &&
+      (T->getID() == SILCrashOnPass || T->getTag() == SILCrashOnPass))
+    LLVM_BUILTIN_TRAP;
+}
+
 // Test the function and pass names we're given against the debug
 // options that force us to break prior to a given pass and/or on a
 // given function.
-bool SILPassManager::breakBeforeRunning(StringRef fnName,
-                                        SILFunctionTransform *SFT) {
+bool SILPassManager::breakBeforeRunning(StringRef fnName, SILTransform *SFT) {
   if (SILBreakOnFun.empty() && SILBreakOnPass.empty() &&
       SILBreakBeforePassCount.empty())
     return false;
@@ -557,26 +731,27 @@ bool SILPassManager::breakBeforeRunning(StringRef fnName,
 }
 
 void SILPassManager::dumpPassInfo(const char *Title, SILTransform *Tr,
-                                  SILFunction *F, int passIdx) {
-  llvm::dbgs() << "  " << Title << " #" << NumPassesRun
+                                  SILFunction *F, int passIdx, bool skipNewline,
+                                  llvm::raw_ostream &os) {
+  os << "  " << Title << " #" << NumPassesRun
                << ", stage " << StageName << ", pass";
   if (passIdx >= 0)
-    llvm::dbgs() << ' ' << passIdx;
-  llvm::dbgs() << ": " << Tr->getID() << " (" << Tr->getTag() << ")";
+    os << ' ' << passIdx;
+  os << ": " << Tr->getID() << " (" << Tr->getTag() << ")";
   if (F)
-    llvm::dbgs() << ", Function: " << F->getName();
-  llvm::dbgs() << '\n';
+    os << ", Function: " << F->getName();
+  if (!skipNewline)
+    os << '\n';
 }
 
 void SILPassManager::dumpPassInfo(const char *Title, unsigned TransIdx,
-                                  SILFunction *F) {
-  dumpPassInfo(Title, Transformations[TransIdx], F, (int)TransIdx);
+                                  SILFunction *F, bool skipNewline,
+                                  llvm::raw_ostream &os) {
+  dumpPassInfo(Title, Transformations[TransIdx], F, (int)TransIdx, skipNewline, os);
 }
 
 bool SILPassManager::isMandatoryFunctionPass(SILFunctionTransform *sft) {
   return isMandatory ||
-         sft->getPassKind() ==
-             PassKind::NonTransparentFunctionOwnershipModelEliminator ||
          sft->getPassKind() == PassKind::OwnershipModelEliminator;
 }
 
@@ -625,6 +800,97 @@ bool SILPassManager::disablePassesForFunction(SILFunction *function) {
                    function->getName()) != SILDisablePassOnlyFun.end();
 }
 
+/// True if -sil-verify-before-pass or -sil-verify-around-pass names \p T.
+static bool verifyBefore(SILTransform *T) {
+  return passMatches(T, SILVerifyBeforePass) ||
+         passMatches(T, SILVerifyAroundPass);
+}
+
+/// True if -sil-verify-after-pass or -sil-verify-around-pass names \p T.
+static bool verifyAfter(SILTransform *T) {
+  return passMatches(T, SILVerifyAfterPass) ||
+         passMatches(T, SILVerifyAroundPass);
+}
+
+/// True if -sil-force-verify-all or -sil-force-verify-around-pass applies to
+/// \p T.
+static bool forceVerify(SILTransform *T) {
+  return SILForceVerifyAll || passMatches(T, SILForceVerifyAroundPass);
+}
+
+void SILPassManager::verifyFunction(SILFunction *F, bool allAnalyses) {
+  runVerification(F);
+  if (allAnalyses)
+    verifyAnalyses();
+  else
+    verifyAnalyses(F);
+}
+
+void SILPassManager::printPassTime(SILTransform *T,
+                                   std::chrono::nanoseconds duration,
+                                   SILFunction *F) {
+  if (!SILPrintPassTime)
+    return;
+  double milliSecs = (double)duration.count() / 1000000.;
+  if (milliSecs <= (double)SILMinPassTime)
+    return;
+  llvm::dbgs() << llvm::format("%9.3f", milliSecs) << " ms: " << T->getTag()
+               << " #" << NumPassesRun;
+  if (F)
+    llvm::dbgs() << " @" << F->getName();
+  llvm::dbgs() << "\n";
+}
+
+void SILPassManager::printPassMD5(
+    unsigned TransIdx, SILFunction *F,
+    llvm::function_ref<void(llvm::raw_ostream &)> print) {
+  if (SILPrintPassMD5.empty() || !CurrentPassHasInvalidated)
+    return;
+  MD5Stream md5Stream;
+  print(md5Stream);
+  llvm::MD5::MD5Result result;
+  md5Stream.final(result);
+
+  llvm::raw_ostream &os = getSILPrintPassMD5Stream();
+  dumpPassInfo("MD5", TransIdx, F, /*skipNewline=*/true, os);
+  os << " = " << result.digest() << "\n";
+}
+
+void SILPassManager::beforePassOnFunction(unsigned TransIdx, SILFunction *F) {
+  SILTransform *T = Transformations[TransIdx];
+  if (doPrintBefore(T, F)) {
+    dumpPassInfo("*** SIL function before ", TransIdx);
+    F->dump(getOptions().EmitVerboseSIL);
+  }
+  if (breakBeforeRunning(F->getName(), T))
+    LLVM_BUILTIN_DEBUGTRAP;
+  crashIfRequested(T);
+  if (forceVerify(T))
+    forcePrecomputeAnalyses(F);
+}
+
+void SILPassManager::afterPassOnFunction(unsigned TransIdx, SILFunction *F) {
+  SILTransform *T = Transformations[TransIdx];
+  if (forceVerify(T))
+    verifyAnalyses(F);
+  if (doPrintAfter(T, F, CurrentPassHasInvalidated)) {
+    dumpPassInfo("*** SIL function after ", TransIdx);
+    F->dump(getOptions().EmitVerboseSIL);
+  }
+}
+
+void SILPassManager::verifyAfterPass(SILTransform *T,
+                                     ArrayRef<SILFunction *> Functions) {
+  bool changed = CurrentPassHasInvalidated || SILVerifyWithoutInvalidation;
+  if (getOptions().VerifyAll && changed) {
+    for (SILFunction *F : Functions)
+      verifyFunction(F, /*allAnalyses=*/false);
+  } else if (verifyAfter(T)) {
+    for (SILFunction *F : Functions)
+      verifyFunction(F, /*allAnalyses=*/true);
+  }
+}
+
 void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
 
   assert(analysesUnlocked() && "Expected all analyses to be unlocked!");
@@ -639,6 +905,7 @@ void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
   SFT->injectFunction(F);
 
   PrettyStackTraceSILFunctionTransform X(SFT, NumPassesRun);
+  RunningPassRecorder runningPass(NumPassesRun, /*isModulePass=*/ false);
   DebugPrintEnabler DebugPrint(NumPassesRun);
 
   // If nothing changed since the last run of this pass, we can skip this
@@ -664,37 +931,14 @@ void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
   currentPassDependsOnCalleeBodies = false;
   numSubpassesRun = 0;
 
-  auto MatchFun = [&](const std::string &Str) -> bool {
-    return SFT->getTag().contains(Str) || SFT->getID().contains(Str);
-  };
-  if ((SILVerifyBeforePass.end() != std::find_if(SILVerifyBeforePass.begin(),
-                                                 SILVerifyBeforePass.end(),
-                                                 MatchFun)) ||
-      (SILVerifyAroundPass.end() != std::find_if(SILVerifyAroundPass.begin(),
-                                                 SILVerifyAroundPass.end(),
-                                                 MatchFun))) {
-    F->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache());
-    verifyAnalyses();
-    runSwiftFunctionVerification(F);
-  }
+  if (verifyBefore(SFT))
+    verifyFunction(F, /*allAnalyses=*/true);
 
   if (SILPrintPassName)
     dumpPassInfo("Run", TransIdx, F);
 
-  if (doPrintBefore(SFT, F)) {
-    dumpPassInfo("*** SIL function before ", TransIdx);
-    F->dump(getOptions().EmitVerboseSIL);
-  }
+  beforePassOnFunction(TransIdx, F);
 
-  if (breakBeforeRunning(F->getName(), SFT))
-    LLVM_BUILTIN_DEBUGTRAP;
-  if (SILForceVerifyAll ||
-      SILForceVerifyAroundPass.end() !=
-          std::find_if(SILForceVerifyAroundPass.begin(),
-                       SILForceVerifyAroundPass.end(), MatchFun)) {
-    forcePrecomputeAnalyses(F);
-  }
-  
   llvm::sys::TimePoint<> startTime = std::chrono::system_clock::now();
   std::chrono::nanoseconds duration(0);
 
@@ -739,31 +983,16 @@ void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
 
   duration += (std::chrono::system_clock::now() - startTime);
   totalPassRuntime += duration;
-  if (SILPrintPassTime) {
-    double milliSecs = (double)duration.count() / 1000000.;
-    if (milliSecs > (double)SILMinPassTime) {
-      llvm::dbgs() << llvm::format("%9.3f", milliSecs) << " ms: " << SFT->getTag()
-                   << " #" << NumPassesRun << " @" << F->getName() << "\n";
-    }
-  }
+  printPassTime(SFT, duration, F);
+  printPassMD5(TransIdx, F, [&](llvm::raw_ostream &os) { F->print(os); });
 
   if (numRepeats > 1)
     F->deleteSnapshot(SnapshotID);
 
   assert(analysesUnlocked() && "Expected all analyses to be unlocked!");
 
-  if (SILForceVerifyAll ||
-      SILForceVerifyAroundPass.end() !=
-          std::find_if(SILForceVerifyAroundPass.begin(),
-                       SILForceVerifyAroundPass.end(), MatchFun)) {
-    verifyAnalyses(F);
-  }
-
   // If this pass invalidated anything, print and verify.
-  if (doPrintAfter(SFT, F, CurrentPassHasInvalidated)) {
-    dumpPassInfo("*** SIL function after ", TransIdx);
-    F->dump(getOptions().EmitVerboseSIL);
-  }
+  afterPassOnFunction(TransIdx, F);
 
   updateSILModuleStatsAfterTransform(F->getModule(), SFT, *this, NumPassesRun,
                                      duration.count());
@@ -772,26 +1001,24 @@ void SILPassManager::runPassOnFunction(unsigned TransIdx, SILFunction *F) {
   if (!CurrentPassHasInvalidated && !currentPassDependsOnCalleeBodies)
     completedPasses.set((size_t)SFT->getPassKind());
 
-  if (getOptions().VerifyAll &&
-      (CurrentPassHasInvalidated || SILVerifyWithoutInvalidation)) {
-    F->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache());
-    verifyAnalyses(F);
-    runSwiftFunctionVerification(F);
-  } else if (getOptions().VerifyOwnershipAll &&
-             (CurrentPassHasInvalidated || SILVerifyWithoutInvalidation)) {
-    F->verifyOwnership();
-  } else {
-    if ((SILVerifyAfterPass.end() != std::find_if(SILVerifyAfterPass.begin(),
-                                                  SILVerifyAfterPass.end(),
-                                                  MatchFun)) ||
-        (SILVerifyAroundPass.end() != std::find_if(SILVerifyAroundPass.begin(),
-                                                   SILVerifyAroundPass.end(),
-                                                   MatchFun))) {
-      F->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache());
-      verifyAnalyses();
-      runSwiftFunctionVerification(F);
+  verifyAfterPass(SFT, F);
+
+  // View the dominator tree at the specified pass count.
+  auto viewDomAtPassCount = [&](StringRef option, bool shortNames) {
+    unsigned passCount;
+    if (option.getAsInteger(10, passCount))
+      return;
+    if (NumPassesRun == passCount) {
+      if (shortNames)
+        F->viewDomTreeOnly();
+      else
+        F->viewDomTree();
     }
-  }
+  };
+  if (!SILViewDom.empty())
+    viewDomAtPassCount(SILViewDom, /*shortNames=*/false);
+  else if (!SILViewDomOnly.empty())
+    viewDomAtPassCount(SILViewDomOnly, /*shortNames=*/true);
 
   ++NumPassesRun;
 }
@@ -859,6 +1086,32 @@ runFunctionPasses(unsigned FromTransIdx, unsigned ToTransIdx) {
   }
 }
 
+std::chrono::nanoseconds
+SILPassManager::runTransformBody(SILTransform *T,
+                                 llvm::function_ref<void()> run) {
+  swiftPassInvocation.startMultiFunctionPassRun(T);
+
+  llvm::sys::TimePoint<> StartTime = std::chrono::system_clock::now();
+  assert(analysesUnlocked() && "Expected all analyses to be unlocked!");
+  run();
+  assert(analysesUnlocked() && "Expected all analyses to be unlocked!");
+
+  if (!CurrentPassHasInvalidated &&
+      Mod->hasInstructionsScheduledForDeletion()) {
+    // Last chance for invalidating analysis if the pass forgot to call
+    // invalidateAnalysis.
+    invalidateAllAnalysis();
+  }
+
+  Mod->flushDeletedInsts();
+  swiftPassInvocation.finishedMultiFunctionPassRun();
+
+  std::chrono::nanoseconds duration =
+      std::chrono::system_clock::now() - StartTime;
+  totalPassRuntime += duration;
+  return duration;
+}
+
 void SILPassManager::runModulePass(unsigned TransIdx) {
   auto *SMT = cast<SILModuleTransform>(Transformations[TransIdx]);
   if (isDisabled(SMT))
@@ -870,6 +1123,7 @@ void SILPassManager::runModulePass(unsigned TransIdx) {
   SMT->injectModule(Mod);
 
   PrettyStackTraceSILModuleTransform X(SMT, NumPassesRun);
+  RunningPassRecorder runningPass(NumPassesRun, /*isModulePass=*/ true);
   DebugPrintEnabler DebugPrint(NumPassesRun);
 
   updateSILModuleStatsBeforeTransform(*Mod, SMT, *this, NumPassesRun);
@@ -885,45 +1139,17 @@ void SILPassManager::runModulePass(unsigned TransIdx) {
     printModule(Mod, Options.EmitVerboseSIL);
   }
 
-  auto MatchFun = [&](const std::string &Str) -> bool {
-    return SMT->getTag().contains(Str) || SMT->getID().contains(Str);
-  };
-  if ((SILVerifyBeforePass.end() != std::find_if(SILVerifyBeforePass.begin(),
-                                                 SILVerifyBeforePass.end(),
-                                                 MatchFun)) ||
-      (SILVerifyAroundPass.end() != std::find_if(SILVerifyAroundPass.begin(),
-                                                 SILVerifyAroundPass.end(),
-                                                 MatchFun))) {
-    Mod->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache());
-    verifyAnalyses();
-    runSwiftModuleVerification();
-  }
+  if (verifyBefore(SMT))
+    verifyModule();
 
-  swiftPassInvocation.startModulePassRun(SMT);
+  crashIfRequested(SMT);
 
-  llvm::sys::TimePoint<> StartTime = std::chrono::system_clock::now();
-  assert(analysesUnlocked() && "Expected all analyses to be unlocked!");
-  SMT->run();
-  assert(analysesUnlocked() && "Expected all analyses to be unlocked!");
-  
-  if (!CurrentPassHasInvalidated && Mod->hasInstructionsScheduledForDeletion()) {
-    // Last chance for invalidating analysis if the pass forgot to call invalidateAnalysis.
-    invalidateAllAnalysis();
-  }
-  
-  Mod->flushDeletedInsts();
-  swiftPassInvocation.finishedModulePassRun();
+  std::chrono::nanoseconds duration =
+      runTransformBody(SMT, [&] { SMT->run(); });
 
-  std::chrono::nanoseconds duration = std::chrono::system_clock::now() - StartTime;
-  totalPassRuntime += duration;
-
-  if (SILPrintPassTime) {
-    double milliSecs = (double)duration.count() / 1000000.;
-    if (milliSecs > (double)SILMinPassTime) {
-      llvm::dbgs() << llvm::format("%9.3f", milliSecs) << " ms: " << SMT->getTag()
-                   << " #" << NumPassesRun << "\n";
-    }
-  }
+  printPassTime(SMT, duration, /*F=*/nullptr);
+  printPassMD5(TransIdx, /*F=*/nullptr,
+               [&](llvm::raw_ostream &os) { Mod->print(os); });
 
   // If this pass invalidated anything, print and verify.
   if (doPrintAfter(SMT, nullptr, CurrentPassHasInvalidated)) {
@@ -933,23 +1159,15 @@ void SILPassManager::runModulePass(unsigned TransIdx) {
 
   updateSILModuleStatsAfterTransform(*Mod, SMT, *this, NumPassesRun, duration.count());
 
-  if (Options.VerifyAll &&
-      (CurrentPassHasInvalidated || !SILVerifyWithoutInvalidation)) {
-    Mod->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache());
-    verifyAnalyses();
-    runSwiftModuleVerification();
-  } else {
-    if ((SILVerifyAfterPass.end() != std::find_if(SILVerifyAfterPass.begin(),
-                                                  SILVerifyAfterPass.end(),
-                                                  MatchFun)) ||
-        (SILVerifyAroundPass.end() != std::find_if(SILVerifyAroundPass.begin(),
-                                                   SILVerifyAroundPass.end(),
-                                                   MatchFun))) {
-      Mod->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache());
-      verifyAnalyses();
-      runSwiftModuleVerification();
-    }
-  }
+  if ((Options.VerifyAll &&
+       (CurrentPassHasInvalidated || SILVerifyWithoutInvalidation)) ||
+      verifyAfter(SMT))
+    verifyModule();
+}
+
+void SILPassManager::verifyModule() {
+  runModuleVerification();
+  verifyAnalyses();
 }
 
 void SILPassManager::verifyAnalyses() const {
@@ -968,6 +1186,23 @@ void SILPassManager::verifyAnalyses(SILFunction *F) const {
   for (auto *A : Analyses) {
     A->verify(F);
   }
+}
+
+void SILPassManager::runVerification(SILFunction *f) {
+  // Within a pass, the cached dominance info may be out of date, because the
+  // pass can change the CFG before it invalidates the analysis.
+  DominanceInfo *dominanceInfo = nullptr;
+  if (!swiftPassInvocation.getTransform())
+    dominanceInfo = getAnalysis<DominanceAnalysis>()->get(f);
+
+  f->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache(),
+            dominanceInfo);
+  runMandatoryVerification(f);
+}
+
+void SILPassManager::runModuleVerification() {
+  Mod->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache());
+  runMandatoryModuleVerification();
 }
 
 void SILPassManager::executePassPipelinePlan(const SILPassPipelinePlan &Plan) {
@@ -993,16 +1228,30 @@ void SILPassManager::execute() {
     printModule(Mod, Options.EmitVerboseSIL);
   }
 
+  if (!SILPrintPassMD5.empty()) {
+    MD5Stream md5Stream;
+    Mod->print(md5Stream);
+    llvm::MD5::MD5Result result;
+    md5Stream.final(result);
+    llvm::SmallVector<char, 32> hexStr;
+    llvm::MD5::stringifyResult(result, hexStr);
+
+    getSILPrintPassMD5Stream()
+        << "Initial " << StageName << " MD5 = " << StringRef(hexStr.begin(), 32) << "\n";
+  }
+
   // Run the transforms by alternating between function transforms and
   // module transforms. We'll queue up all the function transforms
   // that we see in a row and then run the entire group of transforms
-  // on each function in turn. Then we move on to running the next set
-  // of consecutive module transforms.
+  // on each function in turn. Consecutive closure group transforms that follow
+  // run as one block, group by group (runClosureGroupPasses). Then we move on
+  // to running the next set of consecutive module transforms.
   unsigned Idx = 0, NumTransforms = Transformations.size();
 
   while (Idx < NumTransforms && continueTransforming()) {
     SILTransform *Tr = Transformations[Idx];
-    assert((isa<SILFunctionTransform>(Tr) || isa<SILModuleTransform>(Tr)) &&
+    assert((isa<SILFunctionTransform>(Tr) || isa<SILModuleTransform>(Tr) ||
+            isa<SILClosureGroupTransform>(Tr)) &&
            "Unexpected pass kind!");
     (void)Tr;
 
@@ -1012,8 +1261,16 @@ void SILPassManager::execute() {
 
     runFunctionPasses(FirstFuncTrans, Idx);
 
-    while (Idx < NumTransforms && isa<SILModuleTransform>(Transformations[Idx])
-           && continueTransforming()) {
+    unsigned FirstGroupTrans = Idx;
+    while (Idx < NumTransforms &&
+           isa<SILClosureGroupTransform>(Transformations[Idx]))
+      ++Idx;
+
+    runClosureGroupPasses(FirstGroupTrans, Idx);
+
+    while (Idx < NumTransforms &&
+           isa<SILModuleTransform>(Transformations[Idx]) &&
+           continueTransforming()) {
       runModulePass(Idx);
 
       ++Idx;
@@ -1094,11 +1351,237 @@ SILPassManager::~SILPassManager() {
   }
 }
 
+/// The state of one closure group block, driven by runClosureGroupPasses:
+/// - The constructor records each function's group from the schedule.
+/// - startGroup makes a group current.
+/// - runClosureGroupPass runs each transform on currentDefinitions(), which
+///   passMembers holds while the transform runs, for getCurrentClosureGroup.
+struct SILPassManager::ClosureGroupBlock {
+  explicit ClosureGroupBlock(
+      llvm::ArrayRef<ClosureGroupSchedule::Group> groups) {
+    unsigned numFunctions = 0;
+    for (const ClosureGroupSchedule::Group &group : groups)
+      numFunctions += group.size();
+    groupOf.reserve(numFunctions);
+    for (unsigned index = 0, e = groups.size(); index != e; ++index)
+      for (SILFunction *F : groups[index])
+        groupOf[F] = index;
+  }
+
+  /// Makes \p group, the schedule's group \p index, current.
+  void startGroup(unsigned index, llvm::ArrayRef<SILFunction *> group) {
+    current = index;
+    numScheduled = group.size();
+    members.clear();
+    members.insert(group.begin(), group.end());
+  }
+
+  /// The current group's definitions: the schedule's members still in it,
+  /// then the functions that joined, in joining order.
+  llvm::SmallVector<SILFunction *, 8> currentDefinitions() const {
+    llvm::SmallVector<SILFunction *, 8> definitions;
+    for (SILFunction *F : members)
+      if (isMember(F) && F->isDefinition())
+        definitions.push_back(F);
+    return definitions;
+  }
+
+  bool isMember(SILFunction *F) const {
+    auto it = groupOf.find(F);
+    return it != groupOf.end() && it->second == current;
+  }
+
+  bool hasGroup(SILFunction *F) const { return groupOf.count(F); }
+
+  void join(SILFunction *F) {
+    if (groupOf.try_emplace(F, current).second)
+      members.insert(F);
+  }
+
+  /// Removes a deleted \p F from its group, so a zombie that
+  /// SILFunction::create resurrects joins a group as new.
+  void leave(SILFunction *F) { groupOf.erase(F); }
+
+  void finishGroup() {
+    for (SILFunction *F : members.getArrayRef().drop_front(numScheduled))
+      if (!F->isDefinition())
+        groupOf.erase(F);
+  }
+
+  /// Set while a closure group transform runs: what getGroup() returns.
+  std::optional<llvm::ArrayRef<SILFunction *>> passMembers;
+
+private:
+  /// The schedule index of the current group.
+  unsigned current = 0;
+
+  /// The number of the current group's members that the schedule gave it.
+  unsigned numScheduled = 0;
+
+  /// The group, as a schedule index, of each live function that belongs to
+  /// one: the group the schedule gave it, or the group that was current when
+  /// it joined.
+  llvm::DenseMap<SILFunction *, unsigned> groupOf;
+
+  /// The current group's members: the schedule's, then each function that
+  /// joined, in joining order. Deleted functions stay; isMember filters them.
+  /// A set, so a function that SILFunction::create resurrects under the same
+  /// pointer appears once.
+  llvm::SmallSetVector<SILFunction *, 16> members;
+};
+
 void SILPassManager::notifyOfNewFunction(SILFunction *F, SILTransform *T) {
   if (doPrintAfter(T, F, /*PassChangedSIL*/ true)) {
     dumpPassInfo("*** New SIL function in ", T, F);
     F->dump(getOptions().EmitVerboseSIL);
   }
+  if (!closureGroupBlock)
+    return;
+
+  // SILOptFunctionBuilder reports each function it creates or looks up.
+  // A function without a group joins the group the block is running, even a
+  // declaration: a created function has no body when it is reported, and the
+  // transform may define a declaration it looks up.
+  // If it is still body-less at the group's end, it is removed. A looked-up
+  // definition keeps its group.
+  closureGroupBlock->join(F);
+}
+
+//===----------------------------------------------------------------------===//
+//                          Closure group scheduling
+//===----------------------------------------------------------------------===//
+
+bool SILPassManager::isRunningClosureGroupTransform() const {
+  return closureGroupBlock && closureGroupBlock->passMembers;
+}
+
+ArrayRef<SILFunction *> SILPassManager::getCurrentClosureGroup() const {
+  ASSERT(isRunningClosureGroupTransform() &&
+         "no closure group transform is running");
+  return *closureGroupBlock->passMembers;
+}
+
+bool SILPassManager::isInCurrentClosureGroup(SILFunction *F) const {
+  return !isRunningClosureGroupTransform() || closureGroupBlock->isMember(F);
+}
+
+void SILPassManager::noteClosureGroupFunctionDeleted(SILFunction *F) {
+  ASSERT(isInCurrentClosureGroup(F) &&
+         "closure group transform deleted a function outside its group");
+  closureGroupBlock->leave(F);
+}
+
+void SILPassManager::runClosureGroupPasses(unsigned FromTransIdx,
+                                           unsigned ToTransIdx) {
+  if (ToTransIdx <= FromTransIdx || !continueTransforming())
+    return;
+
+  assert(!closureGroupBlock && "closure group blocks don't nest");
+  ClosureGroupSchedule schedule(*Mod, getAnalysis<BasicCalleeAnalysis>());
+  ArrayRef<ClosureGroupSchedule::Group> groups = schedule.getGroups();
+  ClosureGroupBlock block(groups);
+  llvm::SaveAndRestore runningBlock(closureGroupBlock, &block);
+  if (SILPrintPassName)
+    llvm::dbgs() << "Start closure group block at stage: " << StageName << " ("
+                 << groups.size() << " groups)\n";
+
+  // Whether \p verifyOption (verifyBefore or verifyAfter) names a group pass
+  // in the block.
+  auto anyGroupPassMatches = [&](bool (*verifyOption)(SILTransform *)) {
+    return llvm::any_of(llvm::ArrayRef(Transformations)
+                            .slice(FromTransIdx, ToTransIdx - FromTransIdx),
+                        verifyOption);
+  };
+
+  // A group pass verifies only its members, so verify the module once before
+  // the block for verify-before options, as a module pass would.
+  if (anyGroupPassMatches(verifyBefore))
+    verifyModule();
+
+  for (unsigned index = 0, e = groups.size(); index != e; ++index) {
+    block.startGroup(index, groups[index]);
+    for (unsigned i = FromTransIdx; i < ToTransIdx && continueTransforming();
+         ++i)
+      runClosureGroupPass(i);
+    block.finishGroup();
+  }
+
+  // Per-member verification never checks module-level state, so verify the
+  // module after the block, as runModulePass does after a module pass.
+  if ((getOptions().VerifyAll || anyGroupPassMatches(verifyAfter)) &&
+      continueTransforming())
+    verifyModule();
+
+  // A definition that appeared during the block without notifyOfNewFunction
+  // belongs to no group and missed the block's passes. A body deserialized as
+  // canonical SIL needs no mandatory passes.
+  if (continueTransforming()) {
+    for (SILFunction &F : *Mod)
+      ASSERT((!F.isDefinition() || F.wasDeserializedCanonical() ||
+              block.hasGroup(&F)) &&
+             "a definition appeared during a closure group block outside any "
+             "group");
+  }
+}
+
+void SILPassManager::runClosureGroupPass(unsigned TransIdx) {
+  auto *T = cast<SILClosureGroupTransform>(Transformations[TransIdx]);
+  SWIFT_DEFER { ++NumPassesRun; };
+  if (isDisabled(T))
+    return;
+
+  auto Members = closureGroupBlock->currentDefinitions();
+  SILFunction *firstMember = Members.empty() ? nullptr : Members.front();
+
+  T->injectPassManager(this);
+
+  PrettyStackTraceSILClosureGroupTransform X(T, NumPassesRun, firstMember);
+  RunningPassRecorder runningPass(NumPassesRun, /*isModulePass=*/ false);
+  DebugPrintEnabler DebugPrint(NumPassesRun);
+  updateSILModuleStatsBeforeTransform(*Mod, T, *this, NumPassesRun);
+
+  CurrentPassHasInvalidated = false;
+  numSubpassesRun = 0;
+
+  if (SILPrintPassName)
+    dumpPassInfo("Run closure group pass", TransIdx, firstMember);
+
+  // The per-function options of runPassOnFunction apply to each member.
+  for (SILFunction *F : Members)
+    beforePassOnFunction(TransIdx, F);
+
+  if (verifyBefore(T))
+    for (SILFunction *F : Members)
+      verifyFunction(F, /*allAnalyses=*/true);
+
+  if (SILPrintClosureGroups) {
+    llvm::dbgs() << "Closure group for " << T->getTag() << ":";
+    for (SILFunction *F : Members)
+      llvm::dbgs() << " " << F->getName();
+    llvm::dbgs() << "\n";
+  }
+
+  closureGroupBlock->passMembers = Members;
+  std::chrono::nanoseconds duration = runTransformBody(T, [&] { T->run(); });
+  closureGroupBlock->passMembers.reset();
+
+  // Surviving members, then functions the pass created.
+  auto after = closureGroupBlock->currentDefinitions();
+  SILFunction *firstAfter = after.empty() ? nullptr : after.front();
+
+  printPassTime(T, duration, firstAfter);
+  printPassMD5(TransIdx, firstAfter, [&](llvm::raw_ostream &os) {
+    for (SILFunction *F : after)
+      F->print(os);
+  });
+
+  for (SILFunction *F : after)
+    afterPassOnFunction(TransIdx, F);
+
+  updateSILModuleStatsAfterTransform(*Mod, T, *this, NumPassesRun,
+                                     duration.count());
+
+  verifyAfterPass(T, after);
 }
 
 void SILPassManager::addFunctionToWorklist(SILFunction *F,
@@ -1130,7 +1613,8 @@ void SILPassManager::addFunctionToWorklist(SILFunction *F,
     // this function to the pass manager to ensure that we perform this
     // verification.
     if (getOptions().VerifyAll) {
-      F->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache());
+      F->verify(getAnalysis<BasicCalleeAnalysis>()->getCalleeCache(),
+                getAnalysis<DominanceAnalysis>()->get(F));
     }
 
     NewLevel = DerivationLevels[DerivedFrom] + 1;
@@ -1427,197 +1911,145 @@ void SILPassManager::viewCallGraph() {
 //                           SwiftPassInvocation
 //===----------------------------------------------------------------------===//
 
-FixedSizeSlab *SwiftPassInvocation::allocSlab(FixedSizeSlab *afterSlab) {
-  FixedSizeSlab *slab = passManager->getModule()->allocSlab();
-  if (afterSlab) {
-    allocatedSlabs.insert(std::next(afterSlab->getIterator()), *slab);
-  } else {
-    allocatedSlabs.push_back(*slab);
-  }
-  return slab;
-}
-
-FixedSizeSlab *SwiftPassInvocation::freeSlab(FixedSizeSlab *slab) {
-  FixedSizeSlab *prev = nullptr;
-  assert(!allocatedSlabs.empty());
-  if (&allocatedSlabs.front() != slab)
-    prev = &*std::prev(slab->getIterator());
-
-  allocatedSlabs.remove(*slab);
-  passManager->getModule()->freeSlab(slab);
-  return prev;
-}
-
-BasicBlockSet *SwiftPassInvocation::allocBlockSet() {
-  ASSERT(numBlockSetsAllocated < BlockSetCapacity &&
-         "too many BasicBlockSets allocated");
-
-  auto *storage = (BasicBlockSet *)blockSetStorage + numBlockSetsAllocated;
-  BasicBlockSet *set = new (storage) BasicBlockSet(function);
-  aliveBlockSets[numBlockSetsAllocated] = true;
-  ++numBlockSetsAllocated;
-  return set;
-}
-
-void SwiftPassInvocation::freeBlockSet(BasicBlockSet *set) {
-  int idx = set - (BasicBlockSet *)blockSetStorage;
-  assert(idx >= 0 && idx < numBlockSetsAllocated);
-  assert(aliveBlockSets[idx] && "double free of BasicBlockSet");
-  aliveBlockSets[idx] = false;
-
-  while (numBlockSetsAllocated > 0 && !aliveBlockSets[numBlockSetsAllocated - 1]) {
-    auto *set = (BasicBlockSet *)blockSetStorage + numBlockSetsAllocated - 1;
-    set->~BasicBlockSet();
-    --numBlockSetsAllocated;
-  }
-}
-
-NodeSet *SwiftPassInvocation::allocNodeSet() {
-  ASSERT(numNodeSetsAllocated < NodeSetCapacity &&
-         "too many NodeSets allocated");
-
-  auto *storage = (NodeSet *)nodeSetStorage + numNodeSetsAllocated;
-  NodeSet *set = new (storage) NodeSet(function);
-  aliveNodeSets[numNodeSetsAllocated] = true;
-  ++numNodeSetsAllocated;
-  return set;
-}
-
-void SwiftPassInvocation::freeNodeSet(NodeSet *set) {
-  int idx = set - (NodeSet *)nodeSetStorage;
-  assert(idx >= 0 && idx < numNodeSetsAllocated);
-  assert(aliveNodeSets[idx] && "double free of NodeSet");
-  aliveNodeSets[idx] = false;
-
-  while (numNodeSetsAllocated > 0 && !aliveNodeSets[numNodeSetsAllocated - 1]) {
-    auto *set = (NodeSet *)nodeSetStorage + numNodeSetsAllocated - 1;
-    set->~NodeSet();
-    --numNodeSetsAllocated;
-  }
-}
-
-OperandSet *SwiftPassInvocation::allocOperandSet() {
-  ASSERT(numOperandSetsAllocated < OperandSetCapacity &&
-         "too many OperandSets allocated");
-
-  auto *storage = (OperandSet *)operandSetStorage + numOperandSetsAllocated;
-  OperandSet *set = new (storage) OperandSet(function);
-  aliveOperandSets[numOperandSetsAllocated] = true;
-  ++numOperandSetsAllocated;
-  return set;
-}
-
-void SwiftPassInvocation::freeOperandSet(OperandSet *set) {
-  int idx = set - (OperandSet *)operandSetStorage;
-  assert(idx >= 0 && idx < numOperandSetsAllocated);
-  assert(aliveOperandSets[idx] && "double free of OperandSet");
-  aliveOperandSets[idx] = false;
-
-  while (numOperandSetsAllocated > 0 && !aliveOperandSets[numOperandSetsAllocated - 1]) {
-    auto *set = (OperandSet *)operandSetStorage + numOperandSetsAllocated - 1;
-    set->~OperandSet();
-    --numOperandSetsAllocated;
-  }
-}
-
-void SwiftPassInvocation::startModulePassRun(SILModuleTransform *transform) {
-  assert(!this->function && !this->transform && "a pass is already running");
-  this->function = nullptr;
+void SwiftPassInvocation::startMultiFunctionPassRun(SILTransform *transform) {
+  ASSERT(!this->function && !this->transform && "a pass is already running");
   this->transform = transform;
+}
+
+void SwiftPassInvocation::finishedMultiFunctionPassRun() {
+  ASSERT(!function && transform && "not running a multi-function pass");
+  if (changeNotifications != 0) {
+    ASSERT((changeNotifications &
+            ~SILContext::NotificationKind::FunctionTables) == 0 &&
+           "a multi-function pass must not change the SIL of a function");
+    passManager->invalidateFunctionTables();
+    changeNotifications = SILContext::NotificationKind::Nothing;
+  }
+  transform = nullptr;
+  verifyEverythingIsCleared();
 }
 
 void SwiftPassInvocation::startFunctionPassRun(SILFunctionTransform *transform) {
-  assert(!this->transform && "a pass is already running");
+  ASSERT(!this->function && !this->transform && "a pass is already running");
+  ASSERT(!silCombiner && "didn't clear silCombiner backlink");
   this->transform = transform;
-  beginTransformFunction(transform->getFunction());
-}
-
-void SwiftPassInvocation::startInstructionPassRun(SILInstruction *inst) {
-  assert(inst->getFunction() == function &&
-         "running instruction pass on wrong function");
-}
-
-void SwiftPassInvocation::finishedModulePassRun() {
-  endPass();
-  assert(!function && transform && "not running a pass");
-  assert(changeNotifications == SILAnalysis::InvalidationKind::Nothing
-         && !functionTablesChanged
-         && "unhandled change notifications at end of module pass");
-  transform = nullptr;
+  this->function = transform->getFunction();
+  ASSERT(!this->function->needBreakInfiniteLoops() && "didn't break infinite loops in previous module pass");
+  ASSERT(!this->function->needCompleteLifetimes() && "didn't complete lifetimes in previous module pass");
 }
 
 void SwiftPassInvocation::finishedFunctionPassRun() {
-  endPass();
-  endTransformFunction();
-  assert(allocatedSlabs.empty() && "StackList is leaking slabs");
+  ASSERT(function && transform && "not running a function pass");
+  ASSERT((changeNotifications & SILContext::NotificationKind::FunctionTables) == 0
+         && "a function pass must not change function tables");
+  ASSERT(!function->needBreakInfiniteLoops() && "didn't break infinite loops");
+  ASSERT(!function->needCompleteLifetimes() && "didn't complete lifetimes");
+
+  updateAnalysis();
+
+  function = nullptr;
   transform = nullptr;
+  silCombiner = nullptr;
+  verifyEverythingIsCleared();
+}
+
+void SwiftPassInvocation::updateAnalysis() {
+  if (changeNotifications != SILContext::NotificationKind::Nothing) {
+    passManager->invalidateAnalysis(function, (SILAnalysis::InvalidationKind)changeNotifications);
+  }
+  changeNotifications = SILContext::NotificationKind::Nothing;
+}
+
+void SwiftPassInvocation::startInstructionPassRun(SILInstruction *inst) {
+  ASSERT(inst->getFunction() == function && "running instruction pass on wrong function");
 }
 
 void SwiftPassInvocation::finishedInstructionPassRun() {
-  endPass();
+  verifyEverythingIsCleared();
+}
+
+void SwiftPassInvocation::verifyEverythingIsCleared() {
+  ASSERT(!needFixStackNesting && "Stack nesting not fixed");
+  SILContext::verifyEverythingIsCleared();
+}
+
+SILFunction *SwiftPassInvocation::beginVerifyFunction(SILFunction *function) {
+  SILFunction *prevFunction = this->function;
+  if (transform && this->function) {
+    ASSERT(this->function == function);
+  } else {
+    ASSERT(!this->function);
+    this->function = function;
+  }
+  return prevFunction;
+}
+
+void SwiftPassInvocation::endVerifyFunction(SILFunction *prevFunction) {
+  ASSERT(function);
+  if (!transform) {
+    verifyEverythingIsCleared();
+  }
+  function = prevFunction;
 }
 
 irgen::IRGenModule *SwiftPassInvocation::getIRGenModule() {
   return passManager->getIRGenModule();
 }
 
-void SwiftPassInvocation::endPass() {
-  assert(allocatedSlabs.empty() && "StackList is leaking slabs");
-  assert(numBlockSetsAllocated == 0 && "Not all BasicBlockSets deallocated");
-  assert(numNodeSetsAllocated == 0 && "Not all NodeSets deallocated");
-  assert(numOperandSetsAllocated == 0 && "Not all OperandSets deallocated");
-  assert(numClonersAllocated == 0 && "Not all cloners deallocated");
-  assert(!needFixStackNesting && "Stack nesting not fixed");
-  if (ssaUpdater) {
-    delete ssaUpdater;
-    ssaUpdater = nullptr;
-  }
-}
-
-void SwiftPassInvocation::beginTransformFunction(SILFunction *function) {
-  assert(!this->function && transform && "not running a pass");
-  assert(changeNotifications == SILAnalysis::InvalidationKind::Nothing
-         && !functionTablesChanged
-         && "change notifications not cleared");
-  this->function = function;
-}
-
-void SwiftPassInvocation::endTransformFunction() {
-  assert(function && transform && "not running a pass");
-  if (changeNotifications != SILAnalysis::InvalidationKind::Nothing) {
-    passManager->invalidateAnalysis(function, changeNotifications);
-    changeNotifications = SILAnalysis::InvalidationKind::Nothing;
-  }
-  if (functionTablesChanged) {
-    passManager->invalidateFunctionTables();
-    functionTablesChanged = false;
-  }
-  function = nullptr;
-  assert(numBlockSetsAllocated == 0 && "Not all BasicBlockSets deallocated");
-  assert(numNodeSetsAllocated == 0 && "Not all NodeSets deallocated");
-  assert(numOperandSetsAllocated == 0 && "Not all OperandSets deallocated");
-}
-
-void SwiftPassInvocation::beginVerifyFunction(SILFunction *function) {
-  if (transform) {
-    assert(this->function == function);
-  } else {
-    assert(!this->function);
-    this->function = function;
-  }
-}
-
-void SwiftPassInvocation::endVerifyFunction() {
-  assert(function);
-  if (!transform) {
-    assert(changeNotifications == SILAnalysis::InvalidationKind::Nothing &&
-           !functionTablesChanged &&
-           "verifyication must not change the SIL of a function");
-    assert(numBlockSetsAllocated == 0 && "Not all BasicBlockSets deallocated");
-    assert(numNodeSetsAllocated == 0 && "Not all NodeSets deallocated");
-    assert(numOperandSetsAllocated == 0 && "Not all OperandSets deallocated");
-    function = nullptr;
-  }
-}
-
 SwiftPassInvocation::~SwiftPassInvocation() {}
+
+SILFunction *SwiftPassInvocation::
+createEmptyFunction(StringRef name,
+                    ArrayRef<SILParameterInfo> params,
+                    bool hasSelfParam,
+                    SILFunction *fromFn) {
+  CanSILFunctionType fTy = fromFn->getLoweredFunctionType();
+  assert(fromFn->getGenericSignature().isNull() && "generic functions are not supported");
+
+  auto extInfo = fTy->getExtInfo();
+  if (fTy->hasSelfParam() && !hasSelfParam)
+    extInfo = extInfo.withRepresentation(SILFunctionTypeRepresentation::Thin);
+
+  CanSILFunctionType newTy = SILFunctionType::get(
+      /*GenericSignature=*/nullptr, extInfo, fTy->getCoroutineKind(),
+      fTy->getCalleeConvention(), params, fTy->getYields(),
+      fTy->getResults(), fTy->getOptionalErrorResult(),
+      SubstitutionMap(), SubstitutionMap(),
+      getModule()->getASTContext());
+
+  SILOptFunctionBuilder functionBuilder(*getTransform());
+
+  SILFunction *newF = functionBuilder.createFunction(
+      fromFn->getLinkage(), name, newTy, fromFn->getActorIsolation(), nullptr,
+      fromFn->getLocation(), fromFn->isBare(), fromFn->isTransparent(),
+      fromFn->getSerializedKind(), IsNotDynamic, IsNotDistributed,
+      IsNotRuntimeAccessible, fromFn->getEntryCount(), fromFn->isThunk(),
+      fromFn->getClassSubclassScope(), fromFn->getInlineStrategy(),
+      fromFn->getEffectsKind(), nullptr, fromFn->getDebugScope());
+
+  newF->inheritDerivedFrom(fromFn);
+  newF->setIsClosure(fromFn->isClosure());
+
+  return newF;
+}
+
+void SwiftPassInvocation::moveFunctionBody(SILFunction *sourceFn, SILFunction *destFn) {
+  destFn->moveAllBlocksFromOtherFunction(sourceFn);
+  getPassManager()->invalidateAnalysis(sourceFn, SILAnalysis::InvalidationKind::Everything);
+  getPassManager()->invalidateAnalysis(destFn, SILAnalysis::InvalidationKind::Everything);
+}
+
+SILFunction *SwiftPassInvocation::lookupStdlibFunction(StringRef name) {
+  SmallVector<ValueDecl *, 1> results;
+  getModule()->getASTContext().lookupInSwiftModule(name, results);
+  if (results.size() != 1)
+    return nullptr;
+
+  auto *decl = dyn_cast<FuncDecl>(results.front());
+  if (!decl)
+    return nullptr;
+
+  SILDeclRef declRef(decl, SILDeclRef::Kind::Func);
+  SILOptFunctionBuilder funcBuilder(*getTransform());
+  return funcBuilder.getOrCreateFunction(SILLocation(decl), declRef, NotForDefinition);
+}

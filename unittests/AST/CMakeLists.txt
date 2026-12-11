@@ -11,8 +11,10 @@ add_swift_unittest(SwiftASTTests
   DiagnosticFormattingTests.cpp
   DiagnosticInfoTests.cpp
   SourceLocTests.cpp
+  SILFunctionTypeTests.cpp
   TestContext.cpp
   TypeMatchTests.cpp
+  TypeTests.cpp
   VersionRangeTests.cpp
   ImportTests.cpp
 )
@@ -20,6 +22,8 @@ add_swift_unittest(SwiftASTTests
 target_link_libraries(SwiftASTTests
    PRIVATE
    swiftAST
+   swiftClangImporter
+   swiftSIL
    # FIXME: Circular dependencies.
    swiftParse
    swiftSema

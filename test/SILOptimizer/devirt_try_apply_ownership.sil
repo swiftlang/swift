@@ -418,11 +418,6 @@ bb0(%0 : $@thick CP2.Type):
 }
 
 
-// Check that -specdevirt can devirtualize it
-// CHECK-SPECDEVIRT-LABEL: sil [noinline] [ossa] @_TF16devirt_try_apply19testTryApplyDevirt1FCS_4BaseGSqVs5Int32_
-// CHECK-SPECDEVIRT: checked_cast_br [exact]
-// CHECK-SPECDEVIRT: }
-
 sil [noinline] [ossa] @_TF16devirt_try_apply19testTryApplyDevirt1FCS_4BaseGSqVs5Int32_ : $@convention(thin) (@owned Base) -> Optional<Int32> {
 bb0(%0 : @owned $Base):
   %1 = alloc_stack $Optional<Int32>
@@ -456,11 +451,6 @@ bb4(%20 : @owned $Error):
 sil [transparent] [serialized] [ossa] @_TFSqCurfMGSqq__FT10nilLiteralT__GSqq__ : $@convention(thin) <T> (@thin Optional<T>.Type) -> @out Optional<T>
 
 
-// Check that -specdevirt can devirtualize it
-// CHECK-SPECDEVIRT-LABEL: sil [noinline] [ossa] @_TF16devirt_try_apply19testTryApplyDevirt2FCS_4BaseGSqS0__
-// CHECK-SPECDEVIRT: checked_cast_br [exact]
-// CHECK-SPECDEVIRT: }
-
 sil [noinline] [ossa] @_TF16devirt_try_apply19testTryApplyDevirt2FCS_4BaseGSqS0__ : $@convention(thin) (@owned Base) -> @owned Optional<Base> {
 bb0(%0 : @owned $Base):
   %1 = alloc_stack $Optional<Base>
@@ -492,11 +482,6 @@ bb4(%24 : @owned $Error):
   br bb3
 }
 
-
-// Check that -specdevirt can devirtualize it
-// CHECK-SPECDEVIRT-LABEL: sil [noinline] [ossa] @_TF16devirt_try_apply19testTryApplyDevirt3FCS_4BaseGSqS0__
-// CHECK-SPECDEVIRT: checked_cast_br [exact]
-// CHECK-SPECDEVIRT: }
 
 sil [noinline] [ossa] @_TF16devirt_try_apply19testTryApplyDevirt3FCS_4BaseGSqS0__ : $@convention(thin) (@owned Base) -> @owned Optional<Base> {
 bb0(%0 : @owned $Base):
@@ -567,11 +552,6 @@ bb0:
 }
 
 
-// Check that -specdevirt can devirtualize it
-// CHECK-SPECDEVIRT-LABEL: sil [ossa] @_TF16devirt_try_apply5test4FT_Vs5Int32
-// CHECK-SPECDEVIRT: checked_cast_br [exact]
-// CHECK-SPECDEVIRT: }
-
 // CHECK-DEVIRT-LABEL: sil [ossa] @_TF16devirt_try_apply5test4FT_Vs5Int32
 // CHECK-DEVIRT-NOT: checked_cast_br [exact]
 // CHECK-DEVIRT-NOT: class_method
@@ -627,9 +607,9 @@ bb0:
   %7 = integer_literal $Builtin.Int32, 0
   %8 = struct $Int32 (%7 : $Builtin.Int32)
   store %8 to [trivial] %0 : $*Int32
-  %10 = open_existential_addr immutable_access %1 : $*P to $*@opened("3F4928FC-364E-11E5-9488-B8E856428C60", P) Self
-  %11 = witness_method $@opened("3F4928FC-364E-11E5-9488-B8E856428C60", P) Self, #P.foo, %10 : $*@opened("3F4928FC-364E-11E5-9488-B8E856428C60", P) Self : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> (Int32, @error any Error)
-  try_apply %11<@opened("3F4928FC-364E-11E5-9488-B8E856428C60", P) Self>(%10) : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> (Int32, @error any Error), normal bb1, error bb4
+  %10 = open_existential_addr immutable_access %1 : $*P to $*@opened(1, P) Self
+  %11 = witness_method $@opened(1, P) Self, #P.foo, %10 : $*@opened(1, P) Self : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> (Int32, @error any Error)
+  try_apply %11<@opened(1, P) Self>(%10) : $@convention(witness_method: P) <τ_0_0 where τ_0_0 : P> (@in_guaranteed τ_0_0) -> (Int32, @error any Error), normal bb1, error bb4
 
 bb1(%13 : $Int32):
   store %13 to [trivial] %0 : $*Int32
@@ -652,10 +632,6 @@ bb4(%23 : @owned $Error):
 
 
 // Check that devirtualization happens even at -inline, without an explicit invocation of the -devirtualize.
-
-// CHECK-SPECDEVIRT-LABEL: sil [ossa] @_TF16devirt_try_apply5test6FT_GSqVs5Int32_
-// CHECK-SPECDEVIRT: checked_cast_br [exact]
-// CHECK-SPECDEVIRT: }
 
 // CHECK-DEVIRT-LABEL: sil [ossa] @_TF16devirt_try_apply5test6FT_GSqVs5Int32_
 // CHECK-DEVIRT-NOT: class_method
@@ -691,11 +667,6 @@ bb3:
 bb4(%20 : @owned $Error):
   br bb3
 }
-
-// Check that -specdevirt can devirtualize it
-// CHECK-SPECDEVIRT-LABEL: sil [ossa] @_TF16devirt_try_apply5test7FT_Vs5Int32
-// CHECK-SPECDEVIRT: checked_cast_br [exact]
-// CHECK-SPECDEVIRT: }
 
 // CHECK-DEVIRT-LABEL: sil [ossa] @_TF16devirt_try_apply5test7FT_Vs5Int32
 // CHECK-DEVIRT-NOT: checked_cast_br [exact]

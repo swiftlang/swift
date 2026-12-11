@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2024 - 2025 Apple Inc. and the Swift project authors
+// Copyright (c) 2024 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -22,6 +22,7 @@ import Swift
 /// owning the contiguous memory, ensuring temporal safety and avoiding
 /// use-after-free errors. Operations on `RawSpan` are bounds-checked,
 /// ensuring spatial safety and avoiding buffer overflow errors.
+@backDeployed(before: SwiftStdlib 6.2)
 @available(SwiftCompatibilitySpan 5.0, *)
 @_originallyDefinedIn(module: "Swift;CompatibilitySpan", SwiftCompatibilitySpan 6.2)
 @frozen
@@ -30,15 +31,15 @@ public struct RawSpan: ~Escapable, Copyable, BitwiseCopyable {
 
   /// The starting address of this `RawSpan`.
   ///
-  /// `_pointer` can be `nil` if and only if `_count` equals 0.
-  /// Otherwise, `_pointer` must point to memory that will remain
-  /// valid and not mutated as long as this `Span` exists.
-  /// The memory at `_pointer` must consist of `_count` initialized bytes.
+  /// If `_count` is zero, `_pointer` may point to valid memory or it may be `nil`,
+  /// but no accesses may be performed through it. Otherwise, `_pointer` must point
+  /// to initialized memory containing `_count` bytes, which must remain valid and
+  /// not be mutated during the lifetime of this `RawSpan`.
   @usableFromInline
   internal let _pointer: UnsafeRawPointer?
 
   @unsafe
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal func _start() -> UnsafeRawPointer {
     unsafe _pointer._unsafelyUnwrappedUnchecked
   }
@@ -51,10 +52,11 @@ public struct RawSpan: ~Escapable, Copyable, BitwiseCopyable {
   @usableFromInline
   internal let _count: Int
 
-  @_alwaysEmitIntoClient
+  /// Create an empty span.
+  @export(implementation)
   @inline(__always)
-  @lifetime(immortal)
-  internal init() {
+  @_lifetime(immortal)
+  public init() {
     unsafe _pointer = nil
     _count = 0
   }
@@ -62,20 +64,20 @@ public struct RawSpan: ~Escapable, Copyable, BitwiseCopyable {
   /// Unsafely create a `RawSpan` over initialized memory.
   ///
   /// `pointer` must point to a region of `byteCount` initialized bytes,
-  /// or may be `nil` if `count` is 0.
+  /// or may be `nil` if `byteCount` is 0.
   ///
   /// The region of `byteCount` bytes of memory starting at `pointer`
   /// must remain valid, initialized and immutable
-  /// throughout the lifetime of the newly-created `Span`.
+  /// throughout the lifetime of the newly-created `RawSpan`.
   /// Failure to maintain this invariant results in undefined behaviour.
   ///
   /// - Parameters:
   ///   - pointer: a pointer to the first initialized byte.
   ///   - byteCount: the number of initialized bytes in the span.
   @unsafe
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
-  @lifetime(borrow pointer)
+  @_lifetime(borrow pointer)
   internal init(
     _unchecked pointer: UnsafeRawPointer?,
     byteCount: Int
@@ -102,8 +104,8 @@ extension RawSpan {
   /// - Parameters:
   ///   - buffer: an `UnsafeRawBufferPointer` to initialized memory.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow buffer)
+  @export(implementation)
+  @_lifetime(borrow buffer)
   public init(
     _unsafeBytes buffer: UnsafeRawBufferPointer
   ) {
@@ -121,10 +123,10 @@ extension RawSpan {
   /// Failure to maintain this invariant results in undefined behaviour.
   ///
   /// - Parameters:
-  ///   - buffer: an `UnsafeRawBufferPointer` to initialized memory.
+  ///   - buffer: a `Slice<UnsafeRawBufferPointer>` to initialized memory.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow buffer)
+  @export(implementation)
+  @_lifetime(borrow buffer)
   public init(
     _unsafeBytes buffer: borrowing Slice<UnsafeRawBufferPointer>
   ) {
@@ -142,10 +144,10 @@ extension RawSpan {
   /// Failure to maintain this invariant results in undefined behaviour.
   ///
   /// - Parameters:
-  ///   - buffer: an `UnsafeRawBufferPointer` to initialized memory.
+  ///   - buffer: an `UnsafeMutableRawBufferPointer` to initialized memory.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow buffer)
+  @export(implementation)
+  @_lifetime(borrow buffer)
   public init(
     _unsafeBytes buffer: UnsafeMutableRawBufferPointer
   ) {
@@ -163,10 +165,10 @@ extension RawSpan {
   /// Failure to maintain this invariant results in undefined behaviour.
   ///
   /// - Parameters:
-  ///   - buffer: an `UnsafeRawBufferPointer` to initialized memory.
+  ///   - buffer: a `Slice<UnsafeMutableRawBufferPointer>` to initialized memory.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow buffer)
+  @export(implementation)
+  @_lifetime(borrow buffer)
   public init(
     _unsafeBytes buffer: borrowing Slice<UnsafeMutableRawBufferPointer>
   ) {
@@ -190,8 +192,8 @@ extension RawSpan {
   ///   - pointer: a pointer to the first initialized byte.
   ///   - byteCount: the number of initialized bytes in the span.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow pointer)
+  @export(implementation)
+  @_lifetime(borrow pointer)
   public init(
     _unsafeStart pointer: UnsafeRawPointer,
     byteCount: Int
@@ -207,10 +209,10 @@ extension RawSpan {
   /// Failure to maintain this invariant results in undefined behaviour.
   ///
   /// - Parameters:
-  ///   - buffer: an `UnsafeRawBufferPointer` to initialized memory.
+  ///   - buffer: an `UnsafeBufferPointer<T>` to initialized memory.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow buffer)
+  @export(implementation)
+  @_lifetime(borrow buffer)
   public init<T: BitwiseCopyable>(
     _unsafeElements buffer: UnsafeBufferPointer<T>
   ) {
@@ -228,10 +230,10 @@ extension RawSpan {
   /// Failure to maintain this invariant results in undefined behaviour.
   ///
   /// - Parameters:
-  ///   - buffer: an `UnsafeRawBufferPointer` to initialized memory.
+  ///   - buffer: a `Slice<UnsafeBufferPointer<T>>` to initialized memory.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow buffer)
+  @export(implementation)
+  @_lifetime(borrow buffer)
   public init<T: BitwiseCopyable>(
     _unsafeElements buffer: borrowing Slice<UnsafeBufferPointer<T>>
   ) {
@@ -249,10 +251,10 @@ extension RawSpan {
   /// Failure to maintain this invariant results in undefined behaviour.
   ///
   /// - Parameters:
-  ///   - buffer: an `UnsafeRawBufferPointer` to initialized memory.
+  ///   - buffer: an `UnsafeMutableBufferPointer<T>` to initialized memory.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow buffer)
+  @export(implementation)
+  @_lifetime(borrow buffer)
   public init<T: BitwiseCopyable>(
     _unsafeElements buffer: UnsafeMutableBufferPointer<T>
   ) {
@@ -270,10 +272,10 @@ extension RawSpan {
   /// Failure to maintain this invariant results in undefined behaviour.
   ///
   /// - Parameters:
-  ///   - buffer: an `UnsafeRawBufferPointer` to initialized memory.
+  ///   - buffer: a `Slice<UnsafeMutableBufferPointer<T>>` to initialized memory.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow buffer)
+  @export(implementation)
+  @_lifetime(borrow buffer)
   public init<T: BitwiseCopyable>(
     _unsafeElements buffer: borrowing Slice<UnsafeMutableBufferPointer<T>>
   ) {
@@ -297,8 +299,8 @@ extension RawSpan {
   ///   - pointer: a pointer to the first initialized byte.
   ///   - count: the number of initialized elements in the span.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(borrow pointer)
+  @export(implementation)
+  @_lifetime(borrow pointer)
   public init<T: BitwiseCopyable>(
     _unsafeStart pointer: UnsafePointer<T>,
     count: Int
@@ -309,23 +311,71 @@ extension RawSpan {
     )
   }
 
-  /// Create a `RawSpan` over the memory represented by a `Span<T>`
+  /// Unsafely view a typed span as a raw span.
+  ///
+  /// Creates a `RawSpan` over the memory represented by a `Span<Element>`
   ///
   /// - Parameters:
-  ///   - span: An existing `Span<T>`, which will define both this
-  ///           `RawSpan`'s lifetime and the memory it represents.
-  @_alwaysEmitIntoClient
-  @lifetime(copy span)
-  public init<Element: BitwiseCopyable>(
-    _elements span: Span<Element>
-  ) {
-    let pointer = unsafe span._pointer
+  ///   - span: An existing `Span<Element>`, from which this `RawSpan` will
+  ///     inherit its lifetime.
+  @available(*, deprecated, renamed: "init(unsafeElements:)")
+  @export(implementation)
+  @unsafe
+  @_lifetime(copy span)
+  public init<Element>(_elements span: Span<Element>) {
+    unsafe self = Self.init(unsafeElements: span)
+  }
+
+  /// Unsafely view a typed span as a raw span.
+  ///
+  /// Creates a `RawSpan` over the memory represented by a `Span<Element>`
+  ///
+  /// - Parameters:
+  ///   - span: An existing `Span<Element>`, from which this
+  ///     `RawSpan` will inherit its lifetime.
+  @export(implementation)
+  @unsafe
+  @_lifetime(copy span)
+  public init<Element>(unsafeElements span: Span<Element>) {
     let rawSpan = unsafe RawSpan(
-      _unchecked: pointer,
+      _unchecked: unsafe span._pointer,
       byteCount: span.count == 1 ? MemoryLayout<Element>.size
                  : span.count &* MemoryLayout<Element>.stride
     )
     self = unsafe _overrideLifetime(rawSpan, copying: span)
+  }
+
+  /// View a typed span as a raw span.
+  ///
+  /// Creates a `RawSpan` over the memory represented by a `Span<Element>`.
+  ///
+  /// - Parameters:
+  ///   - span: An existing `Span<Element>`, from which this `RawSpan` will
+  ///     inherit its lifetime.
+  @export(implementation)
+  @_lifetime(copy span)
+  public init<Element: ConvertibleToBytes>(elements span: Span<Element>) {
+    unsafe self = Self.init(unsafeElements: span)
+  }
+
+  /// Create a span over the bytes of a single value.
+  ///
+  /// The span has a `byteCount` of `MemoryLayout<Element>.size`,
+  /// and borrows `value`.
+  ///
+  /// - Parameters:
+  ///   - value: a value to be borrowed by the span
+  @export(implementation)
+  @_lifetime(borrow value)
+  public init<Element: ConvertibleToBytes>(
+    bytesOf value: borrowing @_addressable Element
+  ) {
+    let buffer = unsafe UnsafeRawBufferPointer(
+      start: .init(Builtin.unprotectedAddressOfBorrow(value)),
+      count: MemoryLayout<Element>.size
+    )
+    let span = unsafe RawSpan(_unsafeBytes: buffer)
+    self = unsafe _overrideLifetime(span, borrowing: value)
   }
 }
 
@@ -336,25 +386,86 @@ extension RawSpan {
   /// The number of bytes in the span.
   ///
   /// To check whether the span is empty, use its `isEmpty` property
-  /// instead of comparing `count` to zero.
+  /// instead of comparing `byteCount` to zero.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
-  public var byteCount: Int { _count }
+  @export(implementation)
+  @_semantics("fixed_storage.get_count")
+  public var byteCount: Int { _assumeNonNegative(_count) }
 
   /// A Boolean value indicating whether the span is empty.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  @_transparent
   public var isEmpty: Bool { byteCount == 0 }
 
   /// The indices that are valid for subscripting the span, in ascending
   /// order.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public var byteOffsets: Range<Int> {
     unsafe Range(_uncheckedBounds: (0, byteCount))
+  }
+}
+
+@available(SwiftCompatibilitySpan 5.0, *)
+@_originallyDefinedIn(module: "Swift;CompatibilitySpan", SwiftCompatibilitySpan 6.2)
+extension RawSpan {
+  // SILOptimizer looks for fixed_storage.check_index semantics
+  // for bounds checking optimizations.
+  @_semantics("fixed_storage.check_index")
+  @export(implementation) @inline(__always)
+  internal func _checkIndex(_ position: Int) {
+    _precondition(byteOffsets.contains(position), "Index out of bounds")
+  }
+
+  // SILOptimizer looks for fixed_storage.check_range semantics
+  // for bounds checking optimizations.
+  @_semantics("fixed_storage.check_range")
+  @export(implementation) @inline(__always)
+  internal func _checkRange(lowerBound: Int, upperBound: Int) {
+    _precondition(
+      UInt(bitPattern: lowerBound) <= _assumeNonNegative(_count) &&
+      UInt(bitPattern: upperBound) <= _assumeNonNegative(_count),
+      "Byte offset range out of bounds"
+    )
+  }
+
+  // SILOptimizer looks for fixed_storage.check_range_offset semantics
+  // for bounds checking optimizations.
+  @_semantics("fixed_storage.check_range_offset")
+  @export(implementation) @inline(__always)
+  internal func _checkRange(offset: Int, length: Int) {
+    _precondition(
+      UInt(bitPattern: offset) <= _assumeNonNegative(_count) &&
+      UInt(bitPattern: offset &+ length) <= _assumeNonNegative(_count),
+      "Byte offset range out of bounds"
+    )
+  }
+
+  /// Accesses the byte at the specified offset in the span.
+  ///
+  /// - Parameter byteOffset: The offset of the byte to access. `byteOffset`
+  ///     must be greater than or equal to zero, and less than `byteCount`.
+  @export(implementation) @inline(__always)
+  public subscript(_ byteOffset: Int) -> UInt8 {
+    _checkIndex(byteOffset)
+    return unsafe self[unchecked: byteOffset]
+  }
+
+  /// Accesses the byte at the specified offset in the span.
+  ///
+  /// This subscript does not validate `byteOffset`. Using this subscript
+  /// with an invalid `byteOffset` results in undefined behaviour.
+  ///
+  /// - Parameter byteOffset: The offset of the byte to access. `byteOffset`
+  ///     must be greater than or equal to zero, and less than `byteCount`.
+  @export(implementation) @inline(__always)
+  @unsafe
+  public subscript(unchecked byteOffset: Int) -> UInt8 {
+    unsafe unsafeLoad(fromUncheckedByteOffset: byteOffset, as: UInt8.self)
   }
 }
 
@@ -366,108 +477,136 @@ extension RawSpan {
   /// Constructs a new span over the bytes within the supplied range of
   /// positions within this span.
   ///
-  /// The returned span's first byte is always at offset 0; unlike buffer
-  /// slices, extracted spans do not share their indices with the
-  /// span from which they are extracted.
+  /// The returned span's first byte is always at offset 0. Extracted spans
+  /// do not share their indices with the span from which they are extracted.
   ///
   /// - Parameter bounds: A valid range of positions. Every position in
-  ///     this range must be within the bounds of this `RawSpan`.
-  ///
-  /// - Returns: A span over the bytes within `bounds`
+  ///   this range must be within the bounds of this `RawSpan`.
+  /// - Returns: A `RawSpan` over the bytes within `bounds`.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
+  @export(implementation)
+  @_lifetime(copy self)
+  public func extracting(_ bounds: Range<Int>) -> Self {
+    _checkRange(lowerBound: bounds.lowerBound, upperBound: bounds.upperBound)
+    return unsafe extracting(unchecked: bounds)
+  }
+
+  @available(*, deprecated, renamed: "extracting(_:)")
+  @export(implementation)
+  @_lifetime(copy self)
   public func _extracting(_ bounds: Range<Int>) -> Self {
-    _precondition(
-      UInt(bitPattern: bounds.lowerBound) <= UInt(bitPattern: _count) &&
-      UInt(bitPattern: bounds.upperBound) <= UInt(bitPattern: _count),
-      "Byte offset range out of bounds"
-    )
-    return unsafe _extracting(unchecked: bounds)
+    extracting(bounds)
   }
 
   /// Constructs a new span over the bytes within the supplied range of
   /// positions within this span.
   ///
-  /// The returned span's first byte is always at offset 0; unlike buffer
-  /// slices, extracted spans do not share their indices with the
-  /// span from which they are extracted.
+  /// The returned span's first byte is always at offset 0. Extracted spans
+  /// do not share their indices with the span from which they are extracted.
   ///
   /// This function does not validate `bounds`; this is an unsafe operation.
   ///
   /// - Parameter bounds: A valid range of positions. Every position in
-  ///     this range must be within the bounds of this `RawSpan`.
-  ///
-  /// - Returns: A span over the bytes within `bounds`
+  ///   this range must be within the bounds of this `RawSpan`.
+  /// - Returns: A `RawSpan` over the bytes within `bounds`.
   ///
   /// - Complexity: O(1)
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
-  public func _extracting(unchecked bounds: Range<Int>) -> Self {
+  @export(implementation)
+  @_lifetime(copy self)
+  public func extracting(unchecked bounds: Range<Int>) -> Self {
     let newStart = unsafe _pointer?.advanced(by: bounds.lowerBound)
-    let newSpan = unsafe RawSpan(_unchecked: newStart, byteCount: bounds.count)
+    // bounds.count uses checked subtraction, but we use unchecked arithmetic
+    // here because this function assumes 0 <= lowerBound < upperBound. This
+    // is enforced by the precondition in extracting(_:).
+    let newCount = bounds.upperBound &- bounds.lowerBound
+    let newSpan = unsafe RawSpan(_unchecked: newStart, byteCount: newCount)
     return unsafe _overrideLifetime(newSpan, copying: self)
   }
 
-  /// Constructs a new span over the bytes within the supplied range of
-  /// positions within this span.
-  ///
-  /// The returned span's first byte is always at offset 0; unlike buffer
-  /// slices, extracted spans do not share their indices with the
-  /// span from which they are extracted.
-  ///
-  /// - Parameter bounds: A valid range of positions. Every position in
-  ///     this range must be within the bounds of this `RawSpan`.
-  ///
-  /// - Returns: A span over the bytes within `bounds`
-  ///
-  /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
-  public func _extracting(_ bounds: some RangeExpression<Int>) -> Self {
-    _extracting(bounds.relative(to: byteOffsets))
+  @unsafe
+  @available(*, deprecated, renamed: "extracting(unchecked:)")
+  @export(implementation)
+  @_lifetime(copy self)
+  public func _extracting(unchecked bounds: Range<Int>) -> Self {
+    unsafe extracting(unchecked: bounds)
   }
 
   /// Constructs a new span over the bytes within the supplied range of
   /// positions within this span.
   ///
-  /// The returned span's first byte is always at offset 0; unlike buffer
-  /// slices, extracted spans do not share their indices with the
-  /// span from which they are extracted.
+  /// The returned span's first byte is always at offset 0. Extracted spans
+  /// do not share their indices with the span from which they are extracted.
+  ///
+  /// - Parameter bounds: A valid range of positions. Every position in
+  ///   this range must be within the bounds of this `RawSpan`.
+  /// - Returns: A `RawSpan` over the bytes within `bounds`.
+  ///
+  /// - Complexity: O(1)
+  @export(implementation)
+  @_lifetime(copy self)
+  public func extracting(_ bounds: some RangeExpression<Int>) -> Self {
+    extracting(bounds.relative(to: byteOffsets))
+  }
+
+  @available(*, deprecated, renamed: "extracting(_:)")
+  @export(implementation)
+  @_lifetime(copy self)
+  public func _extracting(_ bounds: some RangeExpression<Int>) -> Self {
+    extracting(bounds)
+  }
+
+  /// Constructs a new span over the bytes within the supplied range of
+  /// positions within this span.
+  ///
+  /// The returned span's first byte is always at offset 0. Extracted spans
+  /// do not share their indices with the span from which they are extracted.
   ///
   /// This function does not validate `bounds`; this is an unsafe operation.
   ///
   /// - Parameter bounds: A valid range of positions. Every position in
-  ///     this range must be within the bounds of this `RawSpan`.
-  ///
-  /// - Returns: A span over the bytes within `bounds`
+  ///   this range must be within the bounds of this `RawSpan`.
+  /// - Returns: A `RawSpan` over the bytes within `bounds`.
   ///
   /// - Complexity: O(1)
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
-  public func _extracting(
+  @export(implementation)
+  @_lifetime(copy self)
+  public func extracting(
     unchecked bounds: ClosedRange<Int>
   ) -> Self {
     let range = unsafe Range(
       _uncheckedBounds: (bounds.lowerBound, bounds.upperBound + 1)
     )
-    return unsafe _extracting(unchecked: range)
+    return unsafe extracting(unchecked: range)
+  }
+
+  @unsafe
+  @available(*, deprecated, renamed: "extracting(unchecked:)")
+  @export(implementation)
+  @_lifetime(copy self)
+  public func _extracting(unchecked bounds: ClosedRange<Int>) -> Self {
+    unsafe extracting(unchecked: bounds)
   }
 
   /// Constructs a new span over all the bytes of this span.
   ///
-  /// The returned span's first byte is always at offset 0; unlike buffer
-  /// slices, extracted spans do not share their indices with the
-  /// span from which they are extracted.
+  /// The returned span's first byte is always at offset 0. Extracted spans
+  /// do not share their indices with the span from which they are extracted.
   ///
-  /// - Returns: A span over all the bytes of this span.
+  /// - Returns: A `RawSpan` over all the bytes of this span.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
+  @export(implementation)
+  @_lifetime(copy self)
+  public func extracting(_: UnboundedRange) -> Self {
+    self
+  }
+
+  @available(*, deprecated, renamed: "extracting(_:)")
+  @export(implementation)
+  @_lifetime(copy self)
   public func _extracting(_: UnboundedRange) -> Self {
     self
   }
@@ -484,8 +623,6 @@ extension RawSpan {
   /// during the execution of `withUnsafeBytes(_:)`.
   /// Do not store or return the pointer for later use.
   ///
-  /// Note: For an empty `RawSpan`, the closure always receives a `nil` pointer.
-  ///
   /// - Parameter body: A closure with an `UnsafeRawBufferPointer`
   ///   parameter that points to the viewed contiguous storage.
   ///   If `body` has a return value, that value is also
@@ -493,14 +630,13 @@ extension RawSpan {
   ///   The closure's parameter is valid only for the duration of
   ///   its execution.
   /// - Returns: The return value of the `body` closure parameter.
-  @_alwaysEmitIntoClient
+  @export(implementation)
+  @_transparent
+  @safe
   public func withUnsafeBytes<E: Error, Result: ~Copyable>(
     _ body: (_ buffer: UnsafeRawBufferPointer) throws(E) -> Result
   ) throws(E) -> Result {
-    guard let _pointer = unsafe _pointer, byteCount > 0 else {
-      return try unsafe body(.init(start: nil, count: 0))
-    }
-    return try unsafe body(.init(start: _pointer, count: byteCount))
+    try unsafe body(.init(start: _pointer, count: byteCount))
   }
 }
 
@@ -508,7 +644,7 @@ extension RawSpan {
 @_originallyDefinedIn(module: "Swift;CompatibilitySpan", SwiftCompatibilitySpan 6.2)
 extension RawSpan {
 
-  /// View the bytes of this span as type `T`
+  /// View the bytes of this span as type `T`.
   ///
   /// This is the equivalent of `unsafeBitCast(_:to:)`. The
   /// underlying bytes must be initialized as type `T`, be
@@ -523,16 +659,12 @@ extension RawSpan {
   ///   - type: The type as which to view the bytes of this span.
   /// - Returns: A typed span viewing these bytes as instances of `T`.
   @unsafe
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
+  @export(implementation)
+  @_lifetime(copy self)
   consuming public func _unsafeView<T: BitwiseCopyable>(
     as type: T.Type
   ) -> Span<T> {
-    let rawBuffer = unsafe UnsafeRawBufferPointer(start: _pointer, count: _count)
-    let newSpan = unsafe Span<T>(_unsafeBytes: rawBuffer)
-    // As a trivial value, 'rawBuffer' does not formally depend on the
-    // lifetime of 'self'. Make the dependence explicit.
-    return unsafe _overrideLifetime(newSpan, copying: self)
+    unsafe Span<T>(_unsafeBytes: self)
   }
 }
 
@@ -559,15 +691,11 @@ extension RawSpan {
   ///     `offset`. The returned instance is memory-managed and unassociated
   ///     with the value in the memory referenced by this pointer.
   @unsafe
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func unsafeLoad<T>(
     fromByteOffset offset: Int = 0, as type: T.Type
   ) -> T {
-    _precondition(
-      UInt(bitPattern: offset) <= UInt(bitPattern: _count) &&
-      MemoryLayout<T>.size <= (_count &- offset),
-      "Byte offset range out of bounds"
-    )
+    _checkRange(offset: offset, length: MemoryLayout<T>.size)
     return unsafe unsafeLoad(fromUncheckedByteOffset: offset, as: T.self)
   }
 
@@ -590,7 +718,7 @@ extension RawSpan {
   ///     `offset`. The returned instance is memory-managed and unassociated
   ///     with the value in the memory referenced by this pointer.
   @unsafe
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func unsafeLoad<T>(
     fromUncheckedByteOffset offset: Int, as type: T.Type
   ) -> T {
@@ -614,15 +742,11 @@ extension RawSpan {
   ///     `offset`. The returned instance isn't associated
   ///     with the value in the range of memory referenced by this pointer.
   @unsafe
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func unsafeLoadUnaligned<T: BitwiseCopyable>(
     fromByteOffset offset: Int = 0, as type: T.Type
   ) -> T {
-    _precondition(
-      UInt(bitPattern: offset) <= UInt(bitPattern: _count) &&
-      MemoryLayout<T>.size <= (_count &- offset),
-      "Byte offset range out of bounds"
-    )
+    _checkRange(offset: offset, length: MemoryLayout<T>.size)
     return unsafe unsafeLoadUnaligned(
       fromUncheckedByteOffset: offset, as: T.self
     )
@@ -646,33 +770,100 @@ extension RawSpan {
   ///     `offset`. The returned instance isn't associated
   ///     with the value in the range of memory referenced by this pointer.
   @unsafe
-  @_alwaysEmitIntoClient
+  @export(implementation)
   public func unsafeLoadUnaligned<T: BitwiseCopyable>(
     fromUncheckedByteOffset offset: Int, as type: T.Type
   ) -> T {
     unsafe _start().loadUnaligned(fromByteOffset: offset, as: T.self)
+  }
+
+  /// Returns a value constructed from the raw memory at the specified offset.
+  ///
+  /// The range of bytes required to construct a value of type `T` starting at
+  /// `offset` must be completely within the span.
+  /// `offset` is not required to be aligned for `T`.
+  ///
+  /// - Parameters:
+  ///   - offset: The offset from the beginning of this span, in bytes.
+  ///     `offset` must be nonnegative.
+  ///   - type: The type of the instance to create.
+  /// - Returns: A new value of type `T`, read from `offset`.
+  @export(implementation)
+  public func load<T: ConvertibleFromBytes>(
+    fromByteOffset offset: Int,
+    as type: T.Type
+  ) -> T {
+    unsafe unsafeLoadUnaligned(fromByteOffset: offset, as: T.self)
+  }
+
+  /// Returns a value constructed from the raw memory at the specified offset.
+  ///
+  /// The range of bytes required to construct a value of type `T` starting at
+  /// `offset` must be completely within the span.
+  /// `offset` is not required to be aligned for `T`.
+  ///
+  /// - Parameters:
+  ///   - offset: The offset from the beginning of this span, in bytes.
+  ///     `offset` must be nonnegative.
+  ///   - type: The type of the instance to create.
+  ///   - byteOrder: The order in which the bytes will be decoded.
+  /// - Returns: A new value of type `T`, read from `offset`.
+  @export(implementation)
+  public func load<T: ConvertibleFromBytes & FixedWidthInteger>(
+    fromByteOffset offset: Int,
+    as type: T.Type,
+    _ byteOrder: ByteOrder
+  ) -> T {
+    let rawValue = load(fromByteOffset: offset, as: T.self)
+    return switch byteOrder {
+    case .bigEndian: rawValue.bigEndian
+    case .littleEndian: rawValue.littleEndian
+    }
   }
 }
 
 @available(SwiftCompatibilitySpan 5.0, *)
 @_originallyDefinedIn(module: "Swift;CompatibilitySpan", SwiftCompatibilitySpan 6.2)
 extension RawSpan {
-  /// Returns a Boolean value indicating whether two `RawSpan` instances
-  /// refer to the same region in memory.
-  @_alwaysEmitIntoClient
+  /// Returns a Boolean value indicating whether two instances refer to the same
+  /// memory region.
+  ///
+  /// Two spans are identical if they reference the same starting address
+  /// and have the same number of bytes.
+  ///
+  /// - Parameter other: A span to compare with this one.
+  /// - Returns: Whether `self` and `other` reference the same region
+  ///     in memory.
+  ///
+  /// - Complexity: O(1)
+  @export(implementation)
   public func isIdentical(to other: Self) -> Bool {
     unsafe (self._pointer == other._pointer) && (self._count == other._count)
   }
 
-  /// Returns the offsets where the memory of `other` is located within
-  /// the memory represented by `self`
+  /// Returns a Boolean value indicating whether two instances refer to the same
+  /// memory region.
   ///
-  /// Note: `other` must be a subrange of `self`
+  /// Two spans are identical if they reference the same starting address
+  /// and have the same number of bytes.
+  ///
+  /// - Parameter other: A span to compare with this one.
+  /// - Returns: Whether `self` and `other` reference the same region
+  ///     in memory.
+  ///
+  /// - Complexity: O(1)
+  @export(implementation)
+  public func isTriviallyIdentical(to other: Self) -> Bool {
+    unsafe (self._pointer == other._pointer) && (self._count == other._count)
+  }
+
+  /// Returns the byte offsets within this span where the memory represented
+  /// by other is located, or nil if other is not located within this span.
   ///
   /// - Parameters:
-  ///   - other: a subrange of `self`
-  /// - Returns: A range of offsets within `self`
-  @_alwaysEmitIntoClient
+  ///   - other: a span that may be a subrange of `self`
+  /// - Returns: A range of byte offsets within `self`, or `nil`.
+  @export(implementation)
   public func byteOffsets(of other: borrowing Self) -> Range<Int>? {
     if other._count > _count { return nil }
     guard let spanStart = unsafe other._pointer, _count > 0 else {
@@ -692,46 +883,45 @@ extension RawSpan {
 extension RawSpan {
 
   /// Returns a span containing the initial bytes of this span,
-  /// up to the specified maximum byte count.
+  /// up to the specified maximum length.
   ///
   /// If the maximum length exceeds the length of this span,
   /// the result contains all the bytes.
-  ///
-  /// The returned span's first byte is always at offset 0; unlike buffer
-  /// slices, extracted spans do not share their indices with the
-  /// span from which they are extracted.
   ///
   /// - Parameter maxLength: The maximum number of bytes to return.
   ///   `maxLength` must be greater than or equal to zero.
   /// - Returns: A span with at most `maxLength` bytes.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
-  public func _extracting(first maxLength: Int) -> Self {
+  @export(implementation)
+  @_lifetime(copy self)
+  public func extracting(first maxLength: Int) -> Self {
     _precondition(maxLength >= 0, "Can't have a prefix of negative length")
     let newCount = min(maxLength, byteCount)
     let newSpan = unsafe Self(_unchecked: _pointer, byteCount: newCount)
     return unsafe _overrideLifetime(newSpan, copying: self)
   }
 
-  /// Returns a span over all but the given number of trailing bytes.
+  @available(*, deprecated, renamed: "extracting(first:)")
+  @export(implementation)
+  @_lifetime(copy self)
+  public func _extracting(first maxLength: Int) -> Self {
+    extracting(first: maxLength)
+  }
+
+  /// Returns a span over all but the specified number of trailing bytes.
   ///
-  /// If the number of elements to drop exceeds the number of elements in
+  /// If the number of bytes to drop exceeds the number of bytes in
   /// the span, the result is an empty span.
-  ///
-  /// The returned span's first byte is always at offset 0; unlike buffer
-  /// slices, extracted spans do not share their indices with the
-  /// span from which they are extracted.
   ///
   /// - Parameter k: The number of bytes to drop off the end of
   ///   the span. `k` must be greater than or equal to zero.
-  /// - Returns: A span leaving off the specified number of bytes at the end.
+  /// - Returns: A span leaving off the specified number of trailing bytes.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
-  public func _extracting(droppingLast k: Int) -> Self {
+  @export(implementation)
+  @_lifetime(copy self)
+  public func extracting(droppingLast k: Int) -> Self {
     _precondition(k >= 0, "Can't drop a negative number of bytes")
     let droppedCount = min(k, byteCount)
     let count = byteCount &- droppedCount
@@ -739,24 +929,30 @@ extension RawSpan {
     return unsafe _overrideLifetime(newSpan, copying: self)
   }
 
-  /// Returns a span containing the trailing bytes of the span,
-  /// up to the given maximum length.
+  @available(*, deprecated, renamed: "extracting(droppingLast:)")
+  @export(implementation)
+  @_lifetime(copy self)
+  public func _extracting(droppingLast k: Int) -> Self {
+    extracting(droppingLast: k)
+  }
+
+  /// Returns a span containing the trailing bytes of this span,
+  /// up to the specified maximum length.
   ///
   /// If the maximum length exceeds the length of this span,
   /// the result contains all the bytes.
   ///
-  /// The returned span's first byte is always at offset 0; unlike buffer
-  /// slices, extracted spans do not share their indices with the
-  /// span from which they are extracted.
+  /// The returned span's first byte is always at offset 0. Extracted spans
+  /// do not share their indices with the span from which they are extracted.
   ///
   /// - Parameter maxLength: The maximum number of bytes to return.
   ///   `maxLength` must be greater than or equal to zero.
   /// - Returns: A span with at most `maxLength` bytes.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
-  public func _extracting(last maxLength: Int) -> Self {
+  @export(implementation)
+  @_lifetime(copy self)
+  public func extracting(last maxLength: Int) -> Self {
     _precondition(maxLength >= 0, "Can't have a suffix of negative length")
     let newCount = min(maxLength, byteCount)
     let newStart = unsafe _pointer?.advanced(by: byteCount &- newCount)
@@ -766,23 +962,29 @@ extension RawSpan {
     return unsafe _overrideLifetime(newSpan, copying: self)
   }
 
-  /// Returns a span over all but the given number of initial bytes.
+  @available(*, deprecated, renamed: "extracting(last:)")
+  @export(implementation)
+  @_lifetime(copy self)
+  public func _extracting(last maxLength: Int) -> Self {
+    extracting(last: maxLength)
+  }
+
+  /// Returns a span over all but the specified number of initial bytes.
   ///
-  /// If the number of elements to drop exceeds the number of bytes in
+  /// If the number of bytes to drop exceeds the number of bytes in
   /// the span, the result is an empty span.
   ///
-  /// The returned span's first byte is always at offset 0; unlike buffer
-  /// slices, extracted spans do not share their indices with the
-  /// span from which they are extracted.
+  /// The returned span's first byte is always at offset 0. Extracted spans
+  /// do not share their indices with the span from which they are extracted.
   ///
   /// - Parameter k: The number of bytes to drop from the beginning of
   ///   the span. `k` must be greater than or equal to zero.
   /// - Returns: A span starting after the specified number of bytes.
   ///
   /// - Complexity: O(1)
-  @_alwaysEmitIntoClient
-  @lifetime(copy self)
-  public func _extracting(droppingFirst k: Int) -> Self {
+  @export(implementation)
+  @_lifetime(copy self)
+  public func extracting(droppingFirst k: Int) -> Self {
     _precondition(k >= 0, "Can't drop a negative number of bytes")
     let droppedCount = min(k, byteCount)
     let newStart = unsafe _pointer?.advanced(by: droppedCount)
@@ -792,4 +994,95 @@ extension RawSpan {
     // lifetime of 'self'. Make the dependence explicit.
     return unsafe _overrideLifetime(newSpan, copying: self)
   }
+
+  @available(*, deprecated, renamed: "extracting(droppingFirst:)")
+  @export(implementation)
+  @_lifetime(copy self)
+  public func _extracting(droppingFirst k: Int) -> Self {
+    extracting(droppingFirst: k)
+  }
 }
+
+// MARK: usage hints
+//
+// `RawSpan` is not a `Collection`. We add the following unavailable members
+// to redirect users who reach for the `Collection` slicing API towards the
+// corresponding `extracting(...)` function.
+@available(SwiftCompatibilitySpan 5.0, *)
+@_originallyDefinedIn(module: "Swift;CompatibilitySpan", SwiftCompatibilitySpan 6.2)
+extension RawSpan {
+
+  @export(implementation)
+  @available(*, unavailable, renamed: "extracting(_:)")
+  public subscript(bounds: Range<Int>) -> Self {
+    Builtin.unreachable()
+  }
+
+  @export(implementation)
+  @available(*, unavailable, renamed: "extracting(_:)")
+  public subscript(bounds: some RangeExpression<Int>) -> Self {
+    Builtin.unreachable()
+  }
+
+  @export(implementation)
+  @available(*, unavailable, renamed: "extracting(_:)")
+  public subscript(bounds: UnboundedRange) -> Self {
+    Builtin.unreachable()
+  }
+
+  @export(implementation)
+  @available(*, unavailable, renamed: "extracting(first:)")
+  public func prefix(_ maxLength: Int) -> Self {
+    Builtin.unreachable()
+  }
+
+  @export(implementation)
+  @available(*, unavailable, renamed: "extracting(last:)")
+  public func suffix(_ maxLength: Int) -> Self {
+    Builtin.unreachable()
+  }
+
+  @export(implementation)
+  @available(*, unavailable, renamed: "extracting(droppingFirst:)")
+  public func dropFirst(_ k: Int = 1) -> Self {
+    Builtin.unreachable()
+  }
+
+  @export(implementation)
+  @available(*, unavailable, renamed: "extracting(droppingLast:)")
+  public func dropLast(_ k: Int = 1) -> Self {
+    Builtin.unreachable()
+  }
+}
+
+extension RawSpan {
+  @available(*, deprecated)
+  @available(swift, obsoleted: 1)
+  @usableFromInline
+  var _span: Span<UInt8> {
+    @_lifetime(copy self)
+    get {
+      Span(viewing: self)
+    }
+  }
+}
+
+#if !SPAN_COMPATIBILITY_STUB
+@available(SwiftStdlib 6.4, *)
+extension RawSpan: Iterable {
+  @available(SwiftStdlib 6.4, *)
+  public typealias Failure = Never
+
+  @export(implementation)
+  public var underestimatedCount: Int {
+    self.byteCount
+  }
+
+  @available(SwiftStdlib 6.4, *)
+  @export(implementation)
+  @_lifetime(borrow self)
+  public func makeBorrowingIterator() -> Span<UInt8>.BorrowingIterator {
+    .init(Span(viewing: self))
+  }
+}
+#endif

@@ -25,6 +25,11 @@ ERROR(no_llvm_target,none,
 ERROR(error_codegen_init_fail,none,
       "cannot initialize code generation passes for target", ())
 
+ERROR(error_generating_object_file,none,
+      "could not emit object file '%0': the LLVM backend reported an error; "
+      SWIFT_BUG_REPORT_MESSAGE,
+      (StringRef))
+
 ERROR(irgen_unimplemented,none,
       "unimplemented IR generation feature %0", (StringRef))
 ERROR(irgen_failure,none, "IR generation failure: %0", (StringRef))
@@ -40,6 +45,11 @@ ERROR(too_few_output_filenames,none,
       "too few output file names specified", ())
 ERROR(no_input_files_for_mt,none,
       "no swift input files for multi-threaded compilation", ())
+
+ERROR(ir_profile_read_failed, none,
+      "error reading profile '%0': %1", (StringRef, StringRef))
+ERROR(ir_profile_invalid, none,
+      "invalid ir profile '%0'", (StringRef))
 
 ERROR(alignment_dynamic_type_layout_unsupported,none,
       "'@_alignment' is not supported on types with dynamic layout", ())
@@ -62,6 +72,21 @@ ERROR(temporary_allocation_alignment_not_power_of_2,none,
 ERROR(explosion_size_oveflow,none,
       "explosion size too large", ())
 
+ERROR(fixed_type_too_large,none,
+      "type %0 is too large to be represented; the size in bytes of a "
+      "fixed-layout type must be less than 4 GiB",
+      (Type))
+
+ERROR(fixed_type_too_large_unnamed,none,
+      "type is too large to be represented; the size in bytes of a "
+      "fixed-layout type must be less than 4 GiB",
+      ())
+
+ERROR(spare_bits_type_too_large,none,
+      "type %select{|%1 }0is too large to be represented; the size in bytes "
+      "of a fixed-layout value must be less than 512 MiB",
+      (bool, Type))
+
 NOTE(layout_strings_blocked,none,
      "Layout string value witnesses have been disabled for module '%0' "
      "through block list entry", (StringRef))
@@ -79,6 +104,45 @@ ERROR(attr_objc_implementation_resilient_property_deployment_target, none,
 
 ERROR(unable_to_load_pass_plugin,none,
       "unable to load plugin '%0': '%1'", (StringRef, StringRef))
+
+ERROR(failed_emit_copy, none,
+      "failed to copy %0; did you mean to import %0 as ~Copyable?",
+      (const clang::NamedDecl *))
+
+ERROR(failed_emit_cxx_constructor, none,
+      "failed to define constructor of %0", (const clang::NamedDecl *))
+
+NOTE(use_requires_expression, none,
+     "use 'requires' (since C++20) to specify the constraints under which the "
+     "copy "
+     "constructor is available",
+     ())
+
+NOTE(annotate_copyable_if, none,
+     "annotate a type with SWIFT_COPYABLE_IF(<T>) in C++ to specify "
+     "that the type is Copyable if <T> is Copyable",
+     ())
+
+NOTE(annotate_non_copyable, none,
+     "annotate a type with SWIFT_NONCOPYABLE in C++ to import it as "
+     "~Copyable",
+     ())
+
+NOTE(maybe_missing_annotation, none,
+     "one of the types that %0 depends on may need a 'requires' clause (since "
+     "C++20) in the copy constructor, a SWIFT_COPYABLE_IF annotation or a "
+     "SWIFT_NONCOPYABLE annotation'",
+     (const clang::NamedDecl *))
+
+NOTE(maybe_missing_parameter, none,
+     "the %select{'requires' clause on the copy constructor "
+     "of|SWIFT_COPYABLE_IF annotation on}0 %1 may be missing a "
+     "%select{constraint|parameter}0",
+     (bool, const clang::NamedDecl *))
+
+ERROR(ir_function_redefinition_external,none,
+      "multiple definitions of symbol '%0'",
+      (StringRef))
 
 #define UNDEFINE_DIAGNOSTIC_MACROS
 #include "DefineDiagnosticMacros.h"

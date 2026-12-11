@@ -22,8 +22,6 @@
 #include "swift/AST/Effects.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/Expr.h"
-#include "swift/AST/ForeignAsyncConvention.h"
-#include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/Initializer.h"
@@ -42,10 +40,8 @@
 #include "swift/Basic/SourceManager.h"
 #include "swift/Subsystems.h"
 #include "llvm/ADT/SmallBitVector.h"
-#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
-#include <functional>
 #include <type_traits>
 using namespace swift;
 
@@ -248,8 +244,8 @@ class Verifier : public ASTWalker {
 
   Verifier(PointerUnion<ModuleDecl *, SourceFile *> M, DeclContext *DC)
       : M(M),
-        Ctx(M.is<ModuleDecl *>() ? M.get<ModuleDecl *>()->getASTContext()
-                                 : M.get<SourceFile *>()->getASTContext()),
+        Ctx(isa<ModuleDecl *>(M) ? cast<ModuleDecl *>(M)->getASTContext()
+                                 : cast<SourceFile *>(M)->getASTContext()),
         Out(llvm::errs()), HadError(Ctx.hadError()) {
     pushScope(DC);
   }
@@ -266,10 +262,10 @@ class Verifier : public ASTWalker {
   }
 
   ModuleDecl *getModuleContext() const {
-    if (auto sourceFile = M.dyn_cast<SourceFile *>())
+    if (auto sourceFile = dyn_cast<SourceFile *>(M))
       return sourceFile->getParentModule();
 
-    return M.get<ModuleDecl *>();
+    return cast<ModuleDecl *>(M);
   }
 
 public:
@@ -295,12 +291,12 @@ public:
 #define EXPR(ID, PARENT) \
       case ExprKind::ID: \
         DISPATCH(ID);
-#define UNCHECKED_EXPR(ID, PARENT) \
-      case ExprKind::ID: \
-        assert((HadError || !M.is<SourceFile*>() || \
-                M.get<SourceFile*>()->ASTStage < SourceFile::TypeChecked) && \
-               #ID "in wrong phase");\
-        DISPATCH(ID);
+#define UNCHECKED_EXPR(ID, PARENT)                                             \
+  case ExprKind::ID:                                                           \
+    assert((HadError || !isa<SourceFile *>(M) ||                               \
+            cast<SourceFile *>(M)->ASTStage < SourceFile::TypeChecked) &&      \
+           #ID "in wrong phase");                                              \
+    DISPATCH(ID);
 #include "swift/AST/ExprNodes.def"
 #undef DISPATCH
       }
@@ -313,12 +309,12 @@ public:
 #define EXPR(ID, PARENT) \
       case ExprKind::ID: \
         DISPATCH(ID);
-#define UNCHECKED_EXPR(ID, PARENT) \
-      case ExprKind::ID: \
-        assert((HadError || !M.is<SourceFile*>() || \
-                M.get<SourceFile*>()->ASTStage < SourceFile::TypeChecked) && \
-               #ID "in wrong phase");\
-        DISPATCH(ID);
+#define UNCHECKED_EXPR(ID, PARENT)                                             \
+    case ExprKind::ID:                                                         \
+      assert((HadError || !isa<SourceFile *>(M) ||                             \
+              cast<SourceFile *>(M)->ASTStage < SourceFile::TypeChecked) &&    \
+             #ID "in wrong phase");                                            \
+      DISPATCH(ID);
 #include "swift/AST/ExprNodes.def"
 #undef DISPATCH
       }
@@ -442,7 +438,7 @@ public:
     /// Helper template for dispatching post-visitation.
     template <class T> PostWalkResult<T> dispatchVisitPost(T node) {
       // Verify source ranges if the AST node was parsed from source.
-      auto *SF = M.dyn_cast<SourceFile *>();
+      auto *SF = dyn_cast<SourceFile *>(M);
       if (SF) {
         // If we are inside an implicit BraceStmt, don't verify source
         // locations.  LLDB creates implicit BraceStmts which contain a mix of
@@ -688,7 +684,7 @@ public:
           // Mapping the archetype out and back in should produce the
           // same archetype.
           auto interfaceType = archetype->getInterfaceType();
-          auto contextType = archetypeEnv->mapTypeIntoContext(interfaceType);
+          auto contextType = archetypeEnv->mapTypeIntoEnvironment(interfaceType);
 
           if (!contextType->isEqual(archetype)) {
             Out << "Archetype " << archetype->getString() << " does not appear"
@@ -723,13 +719,13 @@ public:
       Scopes.push_back(scope);
     }
     void popScope(DeclContext *scope) {
-      assert(Scopes.back().get<DeclContext*>() == scope);
+      assert(cast<DeclContext *>(Scopes.back()) == scope);
       assert(Generics.back() == scope);
       Scopes.pop_back();
       Generics.pop_back();
     }
     void popScope(BraceStmt *scope) {
-      assert(Scopes.back().get<BraceStmt*>() == scope);
+      assert(cast<BraceStmt *>(Scopes.back()) == scope);
       Scopes.pop_back();
     }
 
@@ -792,8 +788,7 @@ public:
       if (!shouldVerify(cast<Stmt>(S)))
         return false;
 
-      if (auto *expansion =
-              dyn_cast<PackExpansionExpr>(S->getParsedSequence())) {
+      if (auto *expansion = dyn_cast<PackExpansionExpr>(S->getSequence())) {
         if (!shouldVerify(expansion)) {
           return false;
         }
@@ -802,29 +797,35 @@ public:
         ForEachPatternSequences.insert(expansion);
       }
 
-      if (!S->getElementExpr())
-        return true;
-
-      assert(!OpaqueValues.count(S->getElementExpr()));
-      OpaqueValues[S->getElementExpr()] = 0;
+      if (S->getCachedDesugaredStmt()) {
+        ASSERT(S->getOpaqueSequenceExpr());
+        ASSERT(!OpaqueValues.count(S->getOpaqueSequenceExpr()));
+        OpaqueValues[S->getOpaqueSequenceExpr()] = 0;
+        if (S->getWhere()) {
+          ASSERT(S->getOpaqueWhereExpr());
+          ASSERT(!OpaqueValues.count(S->getOpaqueWhereExpr()));
+          OpaqueValues[S->getOpaqueWhereExpr()] = 0;
+        }
+      }
       return true;
     }
 
     void cleanup(ForEachStmt *S) {
-      if (auto *expansion =
-              dyn_cast<PackExpansionExpr>(S->getParsedSequence())) {
+      if (auto *expansion = dyn_cast<PackExpansionExpr>(S->getSequence())) {
         assert(ForEachPatternSequences.count(expansion) != 0);
         ForEachPatternSequences.erase(expansion);
 
         // Clean up for real.
         cleanup(expansion);
       }
-
-      if (!S->getElementExpr())
-        return;
-
-      assert(OpaqueValues.count(S->getElementExpr()));
-      OpaqueValues.erase(S->getElementExpr());
+      if (S->getCachedDesugaredStmt()) {
+        ASSERT(OpaqueValues.count(S->getOpaqueSequenceExpr()));
+        OpaqueValues.erase(S->getOpaqueSequenceExpr());
+        if (S->getWhere()) {
+          ASSERT(OpaqueValues.count(S->getOpaqueWhereExpr()));
+          OpaqueValues.erase(S->getOpaqueWhereExpr());
+        }
+      }
     }
 
     bool shouldVerify(InterpolatedStringLiteralExpr *expr) {
@@ -1061,7 +1062,7 @@ public:
 
     DeclContext *getInnermostDC() const {
       for (auto scope : llvm::reverse(Scopes)) {
-        if (auto dc = scope.dyn_cast<DeclContext *>())
+        if (auto dc = dyn_cast<DeclContext *>(scope))
           return dc;
       }
 
@@ -1097,9 +1098,15 @@ public:
     void verifyChecked(ReturnStmt *S) {
       auto func = Functions.back();
       Type resultType;
+      bool hasInOutResult = false;
+
       if (auto *FD = dyn_cast<FuncDecl>(func)) {
         resultType = FD->getResultInterfaceType();
-        resultType = FD->mapTypeIntoContext(resultType);
+        resultType = FD->mapTypeIntoEnvironment(resultType);
+        hasInOutResult = FD->getInterfaceType()
+                             ->castTo<AnyFunctionType>()
+                             ->getExtInfo()
+                             .hasInOutResult();
       } else if (auto closure = dyn_cast<AbstractClosureExpr>(func)) {
         resultType = closure->getResultType();
       } else if (isa<ConstructorDecl>(func)) {
@@ -1112,6 +1119,9 @@ public:
         auto result = S->getResult();
         auto returnType = result->getType();
         // Make sure that the return has the same type as the function.
+        if (hasInOutResult) {
+          resultType = InOutType::get(resultType);
+        }
         checkSameType(resultType, returnType, "return type");
       } else {
         // Make sure that the function has a Void result type.
@@ -1345,7 +1355,7 @@ public:
     void verifyChecked(AbstractClosureExpr *E) {
       PrettyStackTraceExpr debugStack(Ctx, "verifying closure", E);
 
-      assert(Scopes.back().get<DeclContext*>() == E);
+      assert(cast<DeclContext *>(Scopes.back()) == E);
       assert(E->getParent()->isLocalContext() &&
              "closure expression was not in local context!");
 
@@ -1368,7 +1378,7 @@ public:
       // then the closure should be parented by an Initializer.  Otherwise,
       // it should be parented by the innermost function.
       auto enclosingScope = Scopes[Scopes.size() - 2];
-      auto enclosingDC = enclosingScope.dyn_cast<DeclContext*>();
+      auto enclosingDC = dyn_cast<DeclContext *>(enclosingScope);
       if (enclosingDC && !isa<AbstractClosureExpr>(enclosingDC)){
         auto parentDC = E->getParent();
         if (!isa<Initializer>(parentDC)) {
@@ -1416,7 +1426,7 @@ public:
         abort();
       }
 
-      checkTrivialSubtype(srcTy, destTy, "MetatypeConversionExpr");
+      checkTrivialSubtype(E, srcTy, destTy, "MetatypeConversionExpr");
       verifyCheckedBase(E);
     }
     
@@ -1502,7 +1512,7 @@ public:
         abort();
       }
 
-      if (!E->getType()->getClassOrBoundGenericClass()) {
+      if (!E->getType()->getClassDecl()) {
         Out << "ProtocolMetatypeToObject does not produce class:\n";
         E->dump(Out);
         Out << "\n";
@@ -1632,8 +1642,8 @@ public:
         abort();
       }
 
-      if (!destTy->getClassOrBoundGenericClass() ||
-          !(srcTy->getClassOrBoundGenericClass() ||
+      if (!destTy->getClassDecl() ||
+          !(srcTy->getClassDecl() ||
             srcTy->is<DynamicSelfType>())) {
         Out << "DerivedToBaseExpr does not involve class types:\n";
         E->dump(Out);
@@ -1641,7 +1651,7 @@ public:
         abort();
       }
 
-      checkTrivialSubtype(srcTy, destTy, "DerivedToBaseExpr");
+      checkTrivialSubtype(E, srcTy, destTy, "DerivedToBaseExpr");
       verifyCheckedBase(E);
     }
 
@@ -1766,7 +1776,7 @@ public:
           }
         }
         
-        auto superclass = erasedLayout.getSuperclass();
+        auto superclass = erasedLayout.explicitSuperclass;
         if (superclass
             && !superclass->isExactSuperclassOf(concreteTy)) {
           Out << "ErasureExpr from class to existential with a superclass "
@@ -1897,6 +1907,18 @@ public:
           continue;
         }
 
+        // If the argument is a concrete variadic expansion, let's check its
+        // every element.
+        if (auto *variadicExpansion = dyn_cast<VarargExpansionExpr>(subExpr)) {
+          if (auto *implicitArray =
+                  dyn_cast<ArrayExpr>(variadicExpansion->getSubExpr())) {
+            for (auto *element : implicitArray->getElements()) {
+              maybeRecordValidPointerConversionForArg(element);
+            }
+            return;
+          }
+        }
+
         break;
       }
 
@@ -1943,12 +1965,17 @@ public:
         Out << "\n";
         abort();
       }
+      // A call to a single-yield function has the yielded type.
+      Type CallResultTy = FT->getResult();
+      if (FT->isCoroutine()) {
+        CallResultTy = FT->getSingleYield().getType();
+      }
       Type ResultExprTy = E->getType();
-      if (!ResultExprTy->isEqual(FT->getResult())) {
+      if (!ResultExprTy->isEqual(CallResultTy)) {
         Out << "result of ApplyExpr does not match result type of callee:";
         E->getType().print(Out);
         Out << " vs. ";
-        FT->getResult()->print(Out);
+        CallResultTy->print(Out);
         Out << "\n";
         abort();
       }
@@ -2053,7 +2080,7 @@ public:
       PrettyStackTraceExpr debugStack(Ctx, "verifying SubscriptExpr", E);
 
       if (!E->hasDecl()) {
-        Out << "Subscript expression is missing subscript declaration";
+        Out << "Subscript expression is missing subscript declaration\n";
         abort();
       }
 
@@ -2106,8 +2133,9 @@ public:
 
     void verifyChecked(OptionalEvaluationExpr *E) {
       if (E->getType()->hasLValueType()) {
-        Out << "Optional evaluation should not produce an lvalue";
+        Out << "Optional evaluation should not produce an lvalue\n";
         E->dump(Out);
+        Out << "\n";
         abort();
       }
       checkSameType(E->getType(), E->getSubExpr()->getType(),
@@ -2173,7 +2201,7 @@ public:
     void verifyChecked(OptionalTryExpr *E) {
       PrettyStackTraceExpr debugStack(Ctx, "verifying OptionalTryExpr", E);
 
-      if (Ctx.LangOpts.isSwiftVersionAtLeast(5)) {
+      if (Ctx.isLanguageModeAtLeast(LanguageMode::v5)) {
         checkSameType(E->getType(), E->getSubExpr()->getType(),
                       "OptionalTryExpr and sub-expression");
       }
@@ -2235,8 +2263,16 @@ public:
       auto instance = metatype->getInstanceType();
       if (auto existential = metatype->getAs<ExistentialMetatypeType>())
         instance = existential->getExistentialInstanceType();
-      checkSameType(E->getBase()->getType(), instance,
-                    "base type of .Type expression");
+
+      Type baseType = E->getBase()->getType();
+      if (baseType->isCOMExistentialType()) {
+        if (!instance->isAny()) {
+          Out << "DynamicTypeExpr for a COM existential must have Any.Type\n";
+          abort();
+        }
+      } else {
+        checkSameType(baseType, instance, "base type of .Type expression");
+      }
       verifyCheckedBase(E);
     }
 
@@ -2246,12 +2282,12 @@ public:
 
       auto valueType = E->getType()->getOptionalObjectType();
       if (!valueType) {
-        Out << "InjectIntoOptionalExpr is not of Optional type";
+        Out << "InjectIntoOptionalExpr is not of Optional type\n";
         abort();
       }
 
       if (!E->getSubExpr()->getType()->isEqual(valueType)) {
-        Out << "InjectIntoOptionalExpr operand is not of the value type";
+        Out << "InjectIntoOptionalExpr operand is not of the value type\n";
         abort();
       }
       verifyCheckedBase(E);
@@ -2316,7 +2352,7 @@ public:
       
       // Expression type should match subexpression.
       if (!E->getType()->isEqual(E->getSubExpr()->getType())) {
-        Out << "MakeTemporarilyEscapableExpr type does not match subexpression";
+        Out << "MakeTemporarilyEscapableExpr type does not match subexpression\n";
         abort();
       }
 
@@ -2393,7 +2429,7 @@ public:
           abort();
         }
         return;
-      } else if (auto bgt = keyPathTy->getAs<BoundGenericType>()) {
+      } else if (auto bgt = keyPathTy->getAs<NominalType>()) {
         if (keyPathTy->isPartialKeyPath()) {
           // PartialKeyPath<T> application is rvalue T -> rvalue Any
           if (!baseTy->isEqual(bgt->getGenericArgs()[0])) {
@@ -2485,6 +2521,24 @@ public:
       }
 
       verifyCheckedBase(E);
+    }
+
+    void verifyChecked(BorrowExpr *E) {
+      PrettyStackTraceExpr debugStack(Ctx, "verifying BorrowExpr", E);
+
+      auto toType = E->getType();
+      auto fromType = E->getSubExpr()->getType();
+
+      // FIXME: doesStorageProduceLValue should not return false for a 'let',
+      //   so that you can borrow from it.
+      if (!fromType->hasLValueType())
+        error("borrow source must be an l-value", E);
+
+      // Result type can be either l-value or r-value.
+      // Ensure underlying type matches.
+      if (fromType->getRValueType()->getCanonicalType() !=
+          toType->getRValueType()->getCanonicalType())
+        error("borrow should not be performing a cast", E);
     }
 
     void verifyChecked(ABISafeConversionExpr *E) {
@@ -2783,7 +2837,7 @@ public:
         // guarantee that all case label items bind corresponding patterns and
         // the case body var decls of a case stmt are created from the var decls
         // of the first case label items.
-        if (!caseStmt->hasBoundDecls()) {
+        if (!caseStmt->hasCaseBodyVariables()) {
           Out << "parent CaseStmt of VarDecl does not have any case body "
                  "decls?!\n";
           abort();
@@ -2867,6 +2921,76 @@ public:
       // massive deserialization at a point where the compiler cannot handle it.
       if (normal->isLazilyLoaded()) return;
 
+      if (normal->isReparented()) {
+        ProtocolDecl *base = conformance->getProtocol();
+        DeclContext *conformingDC = conformance->getDeclContext();
+
+        ProtocolDecl *derived = dyn_cast<ProtocolDecl>(decl);
+
+        auto malformedHeader = [&]() {
+          Out << "Reparented conformance 'some " << derived->getName().str()
+              << "' : " << base->getName().str() << " is malformed.\n";
+        };
+
+        if (!derived) {
+          derived = conformingDC->getExtendedProtocolDecl();
+          // Extensions have the same set of conformances as the protocol,
+          // so there's no need to verify the conformance for its extensions.
+          // We'll just ensure it's an extension of the expected protocol.
+          auto *ext = cast<ExtensionDecl>(decl);
+          if (ext->getExtendedProtocolDecl() != derived) {
+            malformedHeader();
+            Out << "An extension of a different protocol at: \n";
+            ext->printContext(Out);
+            Out << "was associated with this conformance!\n";
+            abort();
+          }
+          return; // All good!
+        }
+
+        if (!isa<ExtensionDecl>(conformingDC)) {
+          malformedHeader();
+          Out << "Conformance context must be an extension, not this:\n";
+          conformingDC->printContext(Out);
+          abort();
+        }
+
+        auto *ext = cast<ExtensionDecl>(conformingDC);
+
+        if (!ext->isInSameDefiningModule(
+                /*RespectOriginallyDefinedIn*/ false)) {
+          malformedHeader();
+          Out << "Extension must be in same module as extended nominal:\n";
+          Out << "Extension:\n";
+          ext->printContext(Out);
+          Out << "Nominal:\n";
+          ext->getExtendedNominal()->printContext(Out);
+          abort();
+        }
+
+        if (ext->getExtendedProtocolDecl() != derived) {
+          malformedHeader();
+          Out << "Extension must be of the derived protocol:\n";
+          Out << "Extension:\n";
+          ext->printContext(Out);
+          Out << "Derived protocol:\n";
+          derived->printContext(Out);
+          abort();
+        }
+
+        // Ensure the derived and base protocols are in the same module,
+        // as the fragile witness table emission is needed.
+        if (derived->getModuleContext() != conformance->getProtocol()->getModuleContext()) {
+          malformedHeader();
+          Out << "Base and derived protocols are in different modules.\n";
+          Out << "Base context:\n";
+          base->printContext(Out);
+          Out << "Derived context:\n";
+          derived->printContext(Out);
+          abort();
+        }
+      }
+
       // Translate the owning declaration into a DeclContext.
       auto *nominal = dyn_cast<NominalTypeDecl>(decl);
       DeclContext *conformingDC;
@@ -2879,7 +3003,7 @@ public:
       }
 
       auto proto = conformance->getProtocol();
-      if (normal->getDeclContext() != conformingDC) {
+      if (normal->getDeclContext() != conformingDC && !normal->isReparented()) {
         Out << "AST verification error: conformance of "
             << nominal->getName().str() << " to protocol "
             << proto->getName().str() << " is in the wrong context.\n"
@@ -2987,7 +3111,7 @@ public:
       // Make sure that the protocol conformances are complete.
       // Only do so within the source file of the nominal type,
       // because anywhere else this can trigger new type-check requests.
-      if (auto sf = M.dyn_cast<SourceFile *>()) {
+      if (auto sf = dyn_cast<SourceFile *>(M)) {
         if (nominal->getParentSourceFile() == sf) {
           for (auto conformance : nominal->getLocalConformances()) {
             verifyConformance(nominal, conformance);
@@ -3089,7 +3213,7 @@ public:
       PrettyStackTraceDecl debugStack("verifying EnumElementDecl", UED);
 
       if (!isa<EnumDecl>(UED->getDeclContext())) {
-        Out << "EnumElementDecl has wrong DeclContext";
+        Out << "EnumElementDecl has wrong DeclContext\n";
         abort();
       }
 
@@ -3099,7 +3223,7 @@ public:
     void verifyParsed(EnumCaseDecl *D) {
       PrettyStackTraceDecl debugStack("verifying EnumCaseDecl", D);
       if (!D->getAttrs().isEmpty()) {
-        Out << "EnumCaseDecl should not have attributes";
+        Out << "EnumCaseDecl should not have attributes\n";
         abort();
       }
 
@@ -3150,7 +3274,7 @@ public:
       PrettyStackTraceDecl debugStack("verifying ProtocolDecl", PD);
 
       if (PD->isObjC() && !PD->requiresClass()) {
-        Out << "@objc protocols should be class protocols as well";
+        Out << "@objc protocols should be class protocols as well\n";
         abort();
       }
       verifyCheckedBase(PD);
@@ -3218,8 +3342,8 @@ public:
     void verifyParsed(DestructorDecl *DD) {
       PrettyStackTraceDecl debugStack("verifying DestructorDecl", DD);
 
-      if (DD->isGeneric()) {
-        Out << "DestructorDecl cannot be generic";
+      if (DD->hasGenericParamList()) {
+        Out << "DestructorDecl cannot be generic\n";
         abort();
       }
       verifyParsedBase(DD);
@@ -3232,9 +3356,15 @@ public:
         return;
 
       // If this function is generic or is within a generic context, it should
-      // have an interface type.
-      if (AFD->isGenericContext() !=
-          AFD->getInterfaceType()->is<GenericFunctionType>()) {
+      // have an interface type.  Metatype extension members are an exception:
+      // they live in a protocol extension but have no generic signature.
+      bool isInMetatypeExt = false;
+      if (auto *ext = dyn_cast<ExtensionDecl>(AFD->getDeclContext()))
+        isInMetatypeExt = ext->isMetatypeExtension();
+
+      if (!isInMetatypeExt &&
+          AFD->isGenericContext() !=
+              AFD->getInterfaceType()->is<GenericFunctionType>()) {
         Out << "Functions in generic context must have an interface type\n";
         AFD->dump(Out);
         abort();
@@ -3242,8 +3372,9 @@ public:
 
       // If the function has a generic interface type, it should also have a
       // generic signature.
-      if (AFD->isGenericContext() !=
-          (!AFD->getGenericSignature().isNull())) {
+      if (!isInMetatypeExt &&
+          AFD->isGenericContext() !=
+              (!AFD->getGenericSignature().isNull())) {
         Out << "Functions in generic context must have a generic signature\n";
         AFD->dump(Out);
         abort();
@@ -3322,6 +3453,21 @@ public:
         abort();
       }
 
+      // Yield list is nullable: it is non-null only for coroutines (functions and
+      // coroutine accessors) and then cannot be empty.
+      if (AFD->isCoroutine()) {
+        auto *Yields = AFD->getYields();
+        if (!Yields || !Yields->size()) {
+          Out << "empty yield list for a coroutine\n";
+          AFD->dump(Out);
+          abort();
+        }
+      } else if (AFD->getYields()) {
+        Out << "non-null yield list for non-coroutine\n";
+        AFD->dump(Out);
+        abort();
+      }
+      
       if (AFD->getForeignErrorConvention()
           && !AFD->isObjC() && !AFD->getAttrs().hasAttribute<CDeclAttr>()) {
         Out << "foreign error convention on non-@objc, non-@_cdecl function\n";
@@ -3420,7 +3566,7 @@ public:
             // _modify/modify, observer, or mutable addressor.
             !(FD->isSetter() &&
               (storageDecl->getWriteImpl() == WriteImplKind::Modify ||
-               storageDecl->getWriteImpl() == WriteImplKind::Modify2 ||
+               storageDecl->getWriteImpl() == WriteImplKind::YieldingMutate ||
                storageDecl->getWriteImpl() ==
                    WriteImplKind::StoredWithObservers ||
                storageDecl->getWriteImpl() == WriteImplKind::MutableAddress) &&
@@ -3428,7 +3574,7 @@ public:
             // We allow a non dynamic getter if there is a dynamic read.
             !(FD->isGetter() &&
               (storageDecl->getReadImpl() == ReadImplKind::Read ||
-               storageDecl->getReadImpl() == ReadImplKind::Read2 ||
+               storageDecl->getReadImpl() == ReadImplKind::YieldingBorrow ||
                storageDecl->getReadImpl() == ReadImplKind::Address) &&
               storageDecl->shouldUseNativeDynamicDispatch())) {
           Out << "Property and accessor do not match for 'dynamic'\n";
@@ -3590,12 +3736,14 @@ public:
       abort();
     }
 
-    void checkTrivialSubtype(Type srcTy, Type destTy, const char *what) {
+    void checkTrivialSubtype(Expr *E, Type srcTy, Type destTy,
+                             const char *what) {
       if (srcTy->isEqual(destTy)) return;
 
       if (auto srcMetatype = srcTy->getAs<AnyMetatypeType>()) {
         if (auto destMetatype = destTy->getAs<AnyMetatypeType>()) {
-          return checkTrivialSubtype(srcMetatype->getInstanceType(),
+          return checkTrivialSubtype(E,
+                                     srcMetatype->getInstanceType(),
                                      destMetatype->getInstanceType(),
                                      what);
         }
@@ -3603,7 +3751,7 @@ public:
       }
 
       // If the destination is a class, walk the supertypes of the source.
-      if (destTy->getClassOrBoundGenericClass()) {
+      if (destTy->getClassDecl()) {
         if (!destTy->isBindableToSuperclassOf(srcTy)) {
           srcTy.print(Out);
           Out << " is not a superclass of ";
@@ -3625,6 +3773,7 @@ public:
       Out << " to ";
       destTy.print(Out);
       Out << "\n";
+      E->dump(Out);
       abort();
     }
 
@@ -3643,11 +3792,6 @@ public:
       (void) Ctx.SourceMgr.findBufferContainingLoc(SR.Start);
       (void) Ctx.SourceMgr.findBufferContainingLoc(SR.End);
       return true;
-    }
-    
-    template<typename T>
-    void checkSourceRangesBase(T ASTNode) {
-      checkSourceRanges(cast<typename ASTNodeBase<T>::BaseTy>(ASTNode));
     }
     
     void checkSourceRanges(Expr *E) {

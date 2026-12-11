@@ -17,12 +17,13 @@
 #include "swift/SIL/SILInstruction.h"
 #include "swift/Basic/AssertImplements.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Unicode.h"
-#include "swift/Basic/type_traits.h"
+#include "swift/SIL/AddressWalker.h"
 #include "swift/SIL/ApplySite.h"
+#include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/InstWrappers.h"
 #include "swift/SIL/InstructionUtils.h"
+#include "swift/SIL/MemAccessUtils.h"
 #include "swift/SIL/NodeDatastructures.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/PrunedLiveness.h"
@@ -31,9 +32,9 @@
 #include "swift/SIL/SILDebugScope.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILVisitor.h"
+#include "swift/SIL/StackAllocation.h"
 #include "swift/SIL/Test.h"
 #include "llvm/ADT/APInt.h"
-#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/ErrorHandling.h"
 using namespace swift;
 using namespace Lowering;
@@ -50,6 +51,21 @@ void SILInstruction::setDebugScope(const SILDebugScope *DS) {
          "scope belongs to different function");
 
   debugScope = DS;
+}
+
+bool SILInstruction::canSetDebugLocation() const {
+  // A variable-carrying instruction cannot change its scope, since that would
+  // change the scope of the variable. AllocBoxInst always uses the
+  // instruction's scope for the variable's scope, and AllocStackInst and
+  // DebugValueInst only store a separate scope if they don't match when the
+  // instruction is created.
+  // To change the instruction scope without losing the variable, use a
+  // SILCloner to recreate the instruction, or move the variable into a
+  // debug_value instruction.
+  if (auto dvci = DebugVarCarryingInst(const_cast<SILInstruction *>(this)))
+    return !dvci.getVarInfo();
+
+  return true;
 }
 
 //===----------------------------------------------------------------------===//
@@ -111,11 +127,9 @@ transferNodesFromList(llvm::ilist_traits<SILInstruction> &L2,
 /// block and deletes it.
 ///
 void SILInstruction::eraseFromParent() {
-#ifndef NDEBUG
   for (auto result : getResults()) {
-    assert(result->use_empty() && "Uses of SILInstruction remain at deletion.");
+    ASSERT(result->use_empty() && "Uses of SILInstruction remain at deletion.");
   }
-#endif
   getParent()->erase(this);
 }
 
@@ -127,6 +141,20 @@ void SILInstruction::moveFront(SILBasicBlock *Block) {
 /// the basic block that Later lives in, right before Later.
 void SILInstruction::moveBefore(SILInstruction *Later) {
   SILBasicBlock::moveInstruction(this, Later);
+}
+
+bool SILInstruction::strictlyDominatesInBlock(const SILInstruction *other) const {
+  ASSERT(getParent() == other->getParent() &&
+         "Instructions must be in the same block");
+  uint32_t myIdx = getRawIndexInList();
+  uint32_t otherIdx = other->getRawIndexInList();
+
+  if (myIdx == 0 || otherIdx == 0) {
+    getParent()->recomputeInstructionIndices();
+    myIdx = getRawIndexInList();
+    otherIdx = other->getRawIndexInList();
+  }
+  return myIdx < otherIdx;
 }
 
 namespace swift::test {
@@ -181,6 +209,10 @@ void SILInstruction::dropNonOperandReferences() {
     KPI->dropReferencedPattern();
     return;
   }
+
+  // If we have a DebugValueInst with a debug reconstruction block, free it.
+  if (auto *DVI = dyn_cast<DebugValueInst>(this))
+    DVI->setDebugReconstructionBlock(nullptr);
 }
 
 namespace {
@@ -211,6 +243,45 @@ public:
 
 SILInstructionResultArray SILInstruction::getResultsImpl() const {
   return AllResultsAccessor().visit(const_cast<SILInstruction *>(this));
+}
+
+void SILInstruction::assignNewIndexInList() {
+  // Start with index 0 ("uncomputed"). We will assign a real value only if
+  // we can derive one from the neighbors without a full block recomputation.
+  clearIndexInList();
+
+  SILInstruction *prev = getPreviousInstruction();
+  uint64_t prevIdx = 0;
+  if (prev) {
+    prevIdx = prev->getRawIndexInList();
+    if (prevIdx == 0)
+      return; // Predecessor has no index — we cannot derive one either.
+  }
+
+  SILInstruction *next = getNextInstruction();
+  if (next) {
+    uint64_t nextIdx = next->getRawIndexInList();
+    if (nextIdx == 0)
+      return; // Successor has no index — gap size is unknown.
+
+    ASSERT(nextIdx > prevIdx);
+    uint64_t gap = nextIdx - prevIdx;
+    if (gap >= 2 * SILBasicBlock::instructionIndexStride) {
+      // Enough room to place this instruction at the standard stride distance
+      // from the predecessor, leaving space for future insertions on either side.
+      asSILNode()->setIndexInList(prevIdx + SILBasicBlock::instructionIndexStride);
+    } else if (gap >= 2) {
+      // Gap is tight but non-zero: increment by one so both neighbors remain
+      // correctly ordered. Future insertions here will likely need a recompute.
+      asSILNode()->setIndexInList(prevIdx + 1);
+    }
+    // gap == 1: neighbors are adjacent, no integer can fit between them.
+    // Leave the index as 0; strictlyDominatesInBlock will trigger a full recompute.
+  } else {
+    // This is the last instruction in the block: append at stride distance
+    // after the predecessor (no upper bound to worry about).
+    asSILNode()->setIndexInList(prevIdx + SILBasicBlock::instructionIndexStride);
+  }
 }
 
 // Initialize the static members of SILInstruction.
@@ -309,6 +380,87 @@ bool BorrowedFromInst::isReborrow() const {
   return false;
 }
 
+SubstitutionMap
+OpenPackElementInst::tryGetElementArchetypeSubstitutionMap() const {
+
+  auto env = getOpenedGenericEnvironment();
+
+  // Collect concrete element types for each pack element binding.
+  llvm::SmallDenseMap<CanType, CanType, 4> elementReplacements;
+
+  if (auto *scalarIndex = dyn_cast<ScalarPackIndexInst>(getIndexOperand())) {
+    // If the structural pack index is statically known, we can resolve element
+    // archetypes to concrete types. A structural index always refers to a
+    // scalar pack component; we map each archetype to that component in its
+    // corresponding opened pack.
+    auto index = scalarIndex->getComponentIndex();
+    env->forEachPackElementBinding([&](ElementArchetypeType *elementArchetype,
+                                       PackType *pack) {
+      ASSERT(
+          pack->getNumElements() > index &&
+          !pack->getElementType(index)->is<PackExpansionType>() &&
+          "the opened pack types all have a scalar component at the supplied "
+          "structural index");
+      auto element = pack->getElementType(index);
+      auto interfaceTy =
+          elementArchetype->getInterfaceType()->getCanonicalType();
+      elementReplacements[interfaceTy] = element->getCanonicalType();
+    });
+  } else {
+    // If a structural pack index cannot be determined, we can still eliminate
+    // element archetypes if the opened packs are homogeneous and contain no
+    // expansions, since the same scalar type is stored at every index.
+    bool homogeneousScalar = true;
+    env->forEachPackElementBinding(
+        [&](ElementArchetypeType *elementArchetype, PackType *pack) {
+          if (!homogeneousScalar)
+            return;
+
+          // Treat zero-length packs as non-homogeneous. No code that uses their
+          // elements can run, so there is no reason to substitute them.
+          if (pack->getNumElements() == 0 ||
+              pack->getElementType(0)->is<PackExpansionType>()) {
+            homogeneousScalar = false;
+            return;
+          }
+
+          // Check if the rest of the elements are equal to the first. We know
+          // the first element is scalar, so this catches pack expansions as
+          // well as mismatched scalar types.
+          auto firstElement = pack->getElementType(0)->getCanonicalType();
+          for (unsigned i = 1; i < pack->getNumElements(); i++) {
+            if (firstElement != pack->getElementType(i)->getCanonicalType()) {
+              homogeneousScalar = false;
+              return;
+            }
+          }
+          // The pack is homogeneous and contains only scalar elements.
+          elementReplacements[elementArchetype->getInterfaceType()
+                                  ->getCanonicalType()] = firstElement;
+        });
+    if (!homogeneousScalar)
+      return SubstitutionMap();
+  }
+
+  // Build a SubstitutionMap for the full opened element signature that
+  // maps outer params via the environment's outer substitutions and element
+  // params to concrete types.
+  auto genericSig = env->getGenericSignature();
+  auto outerSubs = env->getOuterSubstitutions();
+  auto subsMap = SubstitutionMap::get(
+      genericSig,
+      [&](SubstitutableType *type) -> swift::Type {
+        auto *gp = cast<GenericTypeParamType>(type);
+        auto canGP = gp->getCanonicalType();
+        auto it = elementReplacements.find(canGP);
+        if (it != elementReplacements.end())
+          return it->second;
+        return swift::Type(type).subst(outerSubs);
+      },
+      LookUpConformanceInModule());
+  return subsMap;
+}
+
 namespace {
 class InstructionDestroyer
     : public SILInstructionVisitor<InstructionDestroyer> {
@@ -384,6 +536,15 @@ namespace {
     }
 
     bool visitDeallocRefInst(const DeallocRefInst *RHS) {
+      auto *LHSInst = cast<DeallocRefInst>(LHS);
+      auto LHSTypes = LHSInst->getTailAllocatedTypes();
+      auto RHSTypes = RHS->getTailAllocatedTypes();
+      unsigned NumTypes = LHSTypes.size();
+      assert(NumTypes == RHSTypes.size());
+      for (unsigned Idx = 0; Idx < NumTypes; ++Idx) {
+        if (LHSTypes[Idx] != RHSTypes[Idx])
+          return false;
+      }
       return true;
     }
 
@@ -413,13 +574,11 @@ namespace {
     }
     
     bool visitDestroyValueInst(const DestroyValueInst *RHS) {
-      auto *left = cast<DestroyValueInst>(LHS);
-      return left->poisonRefs() == RHS->poisonRefs();
+      return true;
     }
 
     bool visitDebugValue(const DebugValueInst *RHS) {
-      auto *left = cast<DebugValueInst>(LHS);
-      return left->poisonRefs() == RHS->poisonRefs();
+      return true;
     }
 
     bool visitBeginCOWMutationInst(const BeginCOWMutationInst *RHS) {
@@ -752,7 +911,7 @@ namespace {
     }
 
     bool visitRawPointerToRefInst(RawPointerToRefInst *RHS) {
-      return true;
+      return cast<RawPointerToRefInst>(LHS)->isImmortal() == RHS->isImmortal();
     }
 
 #define LOADABLE_REF_STORAGE_HELPER(Name)                                      \
@@ -848,6 +1007,13 @@ namespace {
              X->getType()    == RHS->getType();
     }
 
+    bool visitCOMMethodInst(COMMethodInst *RHS) {
+      auto *X = cast<COMMethodInst>(LHS);
+      return X->getMember() == RHS->getMember() &&
+             X->getOperand() == RHS->getOperand() &&
+             X->getType() == RHS->getType();
+    }
+
     bool visitObjCSuperMethodInst(ObjCSuperMethodInst *RHS) {
       auto *X = cast<ObjCSuperMethodInst>(LHS);
       return X->getMember()  == RHS->getMember() &&
@@ -875,6 +1041,10 @@ namespace {
     }
 
     bool visitOpenExistentialRefInst(const OpenExistentialRefInst *RHS) {
+      return true;
+    }
+
+    bool visitOpenCOMExistentialInst(const OpenCOMExistentialInst *RHS) {
       return true;
     }
 
@@ -910,7 +1080,8 @@ namespace {
     }
 
     bool visitTypeValueInst(const TypeValueInst *RHS) {
-      return true;
+      auto *X = cast<TypeValueInst>(LHS);
+      return X->getParamType() == RHS->getParamType();
     }
   private:
     const SILInstruction *LHS;
@@ -1005,6 +1176,10 @@ unsigned Operand::getOperandNumber() const {
 }
 
 MemoryBehavior SILInstruction::getMemoryBehavior() const {
+  if (auto *metatype = dyn_cast<ExistentialMetatypeInst>(this)) {
+    if (metatype->getOperand()->getType().getASTType().isCOMExistentialType())
+      return MemoryBehavior::MayHaveSideEffects;
+  }
 
   if (auto *BI = dyn_cast<BuiltinInst>(this)) {
     // Handle Swift builtin functions.
@@ -1026,18 +1201,24 @@ MemoryBehavior SILInstruction::getMemoryBehavior() const {
     // Handle LLVM intrinsic functions.
     const IntrinsicInfo &IInfo = BI->getIntrinsicInfo();
     if (IInfo.ID != llvm::Intrinsic::not_intrinsic) {
-      auto IAttrs = IInfo.getOrCreateAttributes(getModule().getASTContext());
+      auto &IAttrs = IInfo.getOrCreateFnAttributes(getModule().getASTContext());
       auto MemEffects = IAttrs.getMemoryEffects();
+      if (!IAttrs.hasAttribute(llvm::Attribute::NoUnwind))
+        return MemoryBehavior::MayHaveSideEffects;
+      // Read-none? Note that this must be checked first, because
+      // `onlyReadsMemory` is also true for read-none.
+      if (MemEffects.doesNotAccessMemory())
+        return MemoryBehavior::None;
       // Read-only.
-      if (MemEffects.onlyReadsMemory() &&
-          IAttrs.hasFnAttr(llvm::Attribute::NoUnwind))
+      if (MemEffects.onlyReadsMemory())
         return MemoryBehavior::MayRead;
-      // Read-none?
-      return MemEffects.doesNotAccessMemory() &&
-                     IAttrs.hasFnAttr(llvm::Attribute::NoUnwind)
-                 ? MemoryBehavior::None
-                 : MemoryBehavior::MayHaveSideEffects;
+      return MemoryBehavior::MayHaveSideEffects;
     }
+  }
+
+  if (auto *cast = dyn_cast<UnconditionalCheckedCastInst>(this)) {
+    if (!cast->preservesOwnership())
+      return MemoryBehavior::MayHaveSideEffects;
   }
 
   // Handle full apply sites that have a resolvable callee function with an
@@ -1061,10 +1242,10 @@ MemoryBehavior SILInstruction::getMemoryBehavior() const {
     SILModule &M = ga->getFunction()->getModule();
     auto expansion = TypeExpansionContext::maximal(M.getAssociatedContext(),
                                                    M.isWholeModule());
-    const TypeLowering &tl =
-      M.Types.getTypeLowering(ga->getType().getObjectType(), expansion);
-    return tl.isFixedABI() ? MemoryBehavior::None :
-                             MemoryBehavior::MayHaveSideEffects;
+    SILTypeProperties props =
+      M.Types.getTypeProperties(ga->getType().getObjectType(), expansion);
+    return props.isFixedABI() ? MemoryBehavior::None
+                              : MemoryBehavior::MayHaveSideEffects;
   }
 
   if (auto *li = dyn_cast<LoadInst>(this)) {
@@ -1103,10 +1284,6 @@ MemoryBehavior SILInstruction::getMemoryBehavior() const {
     return MemoryBehavior::None;
   }
   
-  // TODO: An UncheckedTakeEnumDataAddr instruction has no memory behavior if
-  // it is nondestructive. Setting this currently causes LICM to miscompile
-  // because access paths do not account for enum projections.
-
   switch (getKind()) {
 #define FULL_INST(CLASS, TEXTUALNAME, PARENT, MEMBEHAVIOR, RELEASINGBEHAVIOR)  \
   case SILInstructionKind::CLASS:                                              \
@@ -1135,6 +1312,10 @@ bool SILInstruction::mayHaveSideEffects() const {
 }
 
 bool SILInstruction::mayRelease() const {
+  if (auto *metatype = dyn_cast<ExistentialMetatypeInst>(this)) {
+    if (metatype->getOperand()->getType().getASTType().isCOMExistentialType())
+      return true;
+  }
   // Overrule a "DoesNotRelease" of dynamic casts. If a dynamic cast is not
   // RC identity preserving it can release it's source (in some cases - we are
   // conservative here).
@@ -1291,15 +1472,34 @@ namespace {
   };
 } // end anonymous namespace
 
+bool AwaitAsyncContinuationInst::isSplitContinuation() const {
+  auto *builtin = dyn_cast<BuiltinInst>(getOperand());
+  return builtin && builtin->getBuiltinKind() ==
+                        BuiltinValueKind::GetSplitContinuationAddr;
+}
+
 bool SILInstruction::isAllocatingStack() const {
-  if (isa<AllocStackInst>(this) ||
-      isa<AllocPackInst>(this) ||
-      isa<AllocPackMetadataInst>(this))
-    return true;
+  return getStackAllocation().has_value();
+}
+
+std::optional<StackAllocation>
+SILInstruction::getStackAllocation() const {
+#define SIMPLE_CASE(KIND)                                               \
+  if (auto I = dyn_cast<KIND##Inst>(this)) {                            \
+    return StackAllocation::getUnchecked(I, StackAllocationKind::KIND); \
+  }
+  SIMPLE_CASE(AllocStack)
+  SIMPLE_CASE(AllocPack)
+  SIMPLE_CASE(AllocPackMetadata)
+#undef SIMPLE_CASE
 
   if (auto *ARI = dyn_cast<AllocRefInstBase>(this)) {
     if (ARI->canAllocOnStack())
-      return true;
+      return StackAllocation::getUnchecked(ARI,
+               isa<AllocRefInst>(ARI)
+                 ? StackAllocationKind::AllocRef
+                 : StackAllocationKind::AllocRefDynamic);
+    return std::nullopt;
   }
 
   // In OSSA, PartialApply is modeled as a value which borrows its operands
@@ -1308,49 +1508,161 @@ bool SILInstruction::isAllocatingStack() const {
   // After OSSA, we make the memory allocation and dependencies explicit again,
   // with a `dealloc_stack` ending the closure's lifetime.
   if (auto *PA = dyn_cast<PartialApplyInst>(this)) {
-    return PA->isOnStack()
-      && !PA->getFunction()->hasOwnership();
+    if (PA->isOnStack() && !PA->getFunction()->hasOwnership())
+      return StackAllocation::getUnchecked(PA,
+                                           StackAllocationKind::PartialApply);
+    return std::nullopt;
   }
 
   if (auto *BAI = dyn_cast<BeginApplyInst>(this)) {
-    return BAI->isCalleeAllocated();
+    if (BAI->isCalleeAllocated())
+      return StackAllocation::getUnchecked(BAI->getCalleeAllocationResult(),
+               StackAllocationKind::CalleeAllocatedBeginApply);
+    return std::nullopt;
   }
 
   if (auto *BI = dyn_cast<BuiltinInst>(this)) {
-    if (BI->getBuiltinKind() == BuiltinValueKind::StackAlloc ||
-        BI->getBuiltinKind() == BuiltinValueKind::UnprotectedStackAlloc) {
-      return true;
+    // FIXME: BuiltinValueKind::StartAsyncLetWithLocalBuffer
+    if (auto BK = BI->getBuiltinKind()) {
+      switch (*BK) {
+#define BUILTIN_CASE(ID, KIND)                                           \
+      case BuiltinValueKind::ID:                                         \
+        return StackAllocation::getUnchecked(BI,                         \
+                                    StackAllocationKind::Builtin##KIND);
+      BUILTIN_CASE(StackAlloc, StackAlloc)
+      BUILTIN_CASE(UnprotectedStackAlloc, UnprotectedStackAlloc)
+      BUILTIN_CASE(StartAsyncLetWithLocalBuffer, StartAsyncLet)
+      BUILTIN_CASE(AddTaskLocalValue, AddTaskLocalValue)
+      BUILTIN_CASE(TaskAddPriorityEscalationHandler,
+                   TaskAddPriorityEscalationHandler)
+      BUILTIN_CASE(TaskAddCancellationHandler, TaskAddCancellationHandler)
+      BUILTIN_CASE(TaskAddCancellationHandlerWithReason, TaskAddCancellationHandler)
+      BUILTIN_CASE(TaskPushDeadline, TaskPushDeadline)
+      BUILTIN_CASE(TaskCancellationScopePush, TaskCancellationScopePush)
+#undef BUILTIN_CASE
+
+      default:
+        return std::nullopt;
+      }
     }
+    return std::nullopt;
   }
 
-  return false;
+  return std::nullopt;
 }
 
-SILValue SILInstruction::getStackAllocation() const {
-  if (!isAllocatingStack()) {
-    return {};
+StackAllocationIsNested_t SILInstruction::isStackAllocationNested() const {
+  if (auto ASI = dyn_cast<AllocStackInst>(this)) {
+    return ASI->isStackAllocationNested();
+  } else if (auto PAI = dyn_cast<PartialApplyInst>(this)) {
+    return PAI->isStackAllocationNested();
+  } else if (auto ARI = dyn_cast<AllocRefInstBase>(this)) {
+    return ARI->isStackAllocationNested();
+  } else if (auto API = dyn_cast<AllocPackMetadataInst>(this)) {
+    return API->isStackAllocationNested();
+  } else {
+    // TODO: implement for all remaining allocations
+    return StackAllocationIsNested;
   }
+}
 
-  if (auto *bai = dyn_cast<BeginApplyInst>(this)) {
-    return bai->getCalleeAllocationResult();
+void SILInstruction::setStackAllocationIsNested(
+    StackAllocationIsNested_t nested) {
+  if (auto ASI = dyn_cast<AllocStackInst>(this)) {
+    ASI->setStackAllocationIsNested(nested);
+  } else if (auto PAI = dyn_cast<PartialApplyInst>(this)) {
+    PAI->setStackAllocationIsNested(nested);
+  } else if (auto ARI = dyn_cast<AllocRefInstBase>(this)) {
+    ARI->setStackAllocationIsNested(nested);
+  } else if (auto API = dyn_cast<AllocPackMetadataInst>(this)) {
+    API->setStackAllocationIsNested(nested);
+  } else if (!nested) {
+    verificationFailure("setStackAllocationIsNested unimplemented for instruction",
+                        this, [](SILPrintContext &ctx) {});
   }
-  return cast<SingleValueInstruction>(this);
 }
 
 bool SILInstruction::isDeallocatingStack() const {
-  if (isa<DeallocStackInst>(this) ||
-      isa<DeallocStackRefInst>(this) ||
-      isa<DeallocPackInst>(this) ||
-      isa<DeallocPackMetadataInst>(this))
-    return true;
+  return getStackDeallocation().has_value();
+}
 
-  if (auto *BI = dyn_cast<BuiltinInst>(this)) {
-    if (BI->getBuiltinKind() == BuiltinValueKind::StackDealloc) {
-      return true;
-    }
+std::optional<StackDeallocation>
+SILInstruction::getStackDeallocation() const {
+  if (auto DSI = dyn_cast<DeallocStackInst>(this)) {
+    auto alloc = StackDeallocation::getAllocationOperand(DSI);
+    if (isa<AllocStackInst>(alloc))
+      return StackDeallocation::getUnchecked(alloc, DSI,
+                                             StackAllocationKind::AllocStack);
+    if (isa<PartialApplyInst>(alloc))
+      return StackDeallocation::getUnchecked(alloc, DSI,
+                                           StackAllocationKind::PartialApply);
+    assert(isa<BeginApplyInst>(alloc->getDefiningInstruction()));
+    return StackDeallocation::getUnchecked(alloc, DSI,
+                              StackAllocationKind::CalleeAllocatedBeginApply);
   }
 
-  return false;
+  if (auto DSRI = dyn_cast<DeallocStackRefInst>(this)) {
+    auto alloc = StackDeallocation::getAllocationOperand(DSRI);
+    if (isa<AllocRefInst>(alloc))
+      return StackDeallocation::getUnchecked(alloc, DSRI,
+                                             StackAllocationKind::AllocRef);
+    assert(isa<AllocRefDynamicInst>(alloc));
+    return StackDeallocation::getUnchecked(alloc, DSRI,
+                                      StackAllocationKind::AllocRefDynamic);
+  }
+
+  if (auto DPI = dyn_cast<DeallocPackInst>(this)) {
+    auto alloc = StackDeallocation::getAllocationOperand(DPI);
+    return StackDeallocation::getUnchecked(alloc, DPI,
+                                           StackAllocationKind::AllocPack);
+  }
+
+  if (auto DPMI = dyn_cast<DeallocPackMetadataInst>(this)) {
+    auto alloc = StackDeallocation::getAllocationOperand(DPMI);
+    return StackDeallocation::getUnchecked(alloc, DPMI,
+                                      StackAllocationKind::AllocPackMetadata);
+  }
+
+  if (auto *BI = dyn_cast<BuiltinInst>(this)) {
+    if (auto BK = BI->getBuiltinKind()) {
+      switch (*BK) {
+      case BuiltinValueKind::StackDealloc: {
+        auto alloc =
+          cast<BuiltinInst>(StackDeallocation::getAllocationOperand(BI));
+        auto allocKind = alloc->getBuiltinKind();
+        assert(allocKind);
+        assert(*allocKind == BuiltinValueKind::StackAlloc ||
+               *allocKind == BuiltinValueKind::UnprotectedStackAlloc);
+        return StackDeallocation::getUnchecked(alloc, BI,
+                 *allocKind == BuiltinValueKind::StackAlloc
+                   ? StackAllocationKind::BuiltinStackAlloc
+                   : StackAllocationKind::BuiltinUnprotectedStackAlloc);
+      }
+
+#define BUILTIN_CASE(FINISH_BUILTIN_ID, ID)                              \
+      case BuiltinValueKind::FINISH_BUILTIN_ID: {                        \
+        auto alloc = StackDeallocation::getAllocationOperand(BI);        \
+        return StackDeallocation::getUnchecked(alloc, BI,                \
+                                               StackAllocationKind::ID); \
+      }
+      BUILTIN_CASE(FinishAsyncLet, BuiltinStartAsyncLet)
+      BUILTIN_CASE(RemoveTaskLocalValue, BuiltinAddTaskLocalValue)
+      BUILTIN_CASE(TaskRemovePriorityEscalationHandler,
+                   BuiltinTaskAddPriorityEscalationHandler)
+      BUILTIN_CASE(TaskRemoveCancellationHandler,
+                   BuiltinTaskAddCancellationHandler)
+      BUILTIN_CASE(TaskPopDeadline, BuiltinTaskPushDeadline)
+      BUILTIN_CASE(TaskCancellationScopePop, BuiltinTaskCancellationScopePush)
+#undef BUILTIN_CASE
+
+      default:
+        return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  }
+
+  return std::nullopt;
 }
 
 static bool typeOrLayoutInvolvesPack(SILType ty, SILFunction const &F) {
@@ -1379,7 +1691,6 @@ bool SILInstruction::mayRequirePackMetadata(SILFunction const &F) const {
     return false;
   }
   case SILInstructionKind::ClassMethodInst:
-  case SILInstructionKind::DebugValueInst: 
   case SILInstructionKind::DestroyAddrInst:
   case SILInstructionKind::DestroyValueInst:
   // Unary instructions.
@@ -1461,6 +1772,7 @@ bool SILInstruction::isTriviallyDuplicatable() const {
   }
 
   if (isa<OpenExistentialAddrInst>(this) || isa<OpenExistentialRefInst>(this) ||
+      isa<OpenCOMExistentialInst>(this) ||
       isa<OpenExistentialMetatypeInst>(this) ||
       isa<OpenExistentialValueInst>(this) ||
       isa<OpenExistentialBoxInst>(this) ||
@@ -1525,13 +1837,9 @@ bool SILInstruction::isTriviallyDuplicatable() const {
 }
 
 bool SILInstruction::mayTrap() const {
-  if (auto *BI = dyn_cast<BuiltinInst>(this)) {
-    if (auto Kind = BI->getBuiltinKind()) {
-      if (Kind.value() == BuiltinValueKind::WillThrow) {
-        // We don't want willThrow instructions to be removed.
-        return true;
-      }
-    }
+  if (isBuiltinInst(this, BuiltinValueKind::WillThrow)) {
+    // We don't want willThrow instructions to be removed.
+    return true;
   }
   switch(getKind()) {
   case SILInstructionKind::CondFailInst:
@@ -1666,6 +1974,10 @@ SILInstructionResultArray::SILInstructionResultArray(
   auto TRangeEnd = TypedRange.end();
   assert(MVResults.size() == unsigned(std::distance(TRangeBegin, TRangeEnd)));
   for (unsigned i : indices(MVResults)) {
+    // Avoid quadratic complexity for multi-value instructions with many results.
+    if (i >= 8)
+      break;
+
     assert(SILValue(&MVResults[i]) == (*this)[i]);
     assert(SILValue(&MVResults[i])->getType() == (*this)[i]->getType());
     assert(SILValue(&MVResults[i]) == (*VRangeIter));
@@ -1757,6 +2069,7 @@ void SILInstruction::forEachDefinedLocalEnvironment(
   }
   SINGLE_VALUE_SINGLE_OPEN(OpenExistentialAddrInst)
   SINGLE_VALUE_SINGLE_OPEN(OpenExistentialRefInst)
+  SINGLE_VALUE_SINGLE_OPEN(OpenCOMExistentialInst)
   SINGLE_VALUE_SINGLE_OPEN(OpenExistentialBoxInst)
   SINGLE_VALUE_SINGLE_OPEN(OpenExistentialBoxValueInst)
   SINGLE_VALUE_SINGLE_OPEN(OpenExistentialMetatypeInst)
@@ -1835,6 +2148,10 @@ MultipleValueInstruction *MultipleValueInstructionResult::getParentImpl() const 
 
 /// Returns true if evaluation of this node may cause suspension of an
 /// async task.
+///
+/// If you change this function, you probably also need to change
+/// `isSuspensionPoint` in OptimizeHopToExecutor.cpp, which intentionally
+/// excludes several of these cases.
 bool SILInstruction::maySuspend() const {
   // await_async_continuation always suspends the current task.
   if (isa<AwaitAsyncContinuationInst>(this))
@@ -1848,40 +2165,28 @@ bool SILInstruction::maySuspend() const {
   if (auto applySite = FullApplySite::isa(const_cast<SILInstruction*>(this))) {
     return applySite.getOrigCalleeType()->isAsync();
   }
+
+  if (auto bi = dyn_cast<BuiltinInst>(this)) {
+    if (auto bk = bi->getBuiltinKind()) {
+      if (*bk == BuiltinValueKind::FinishAsyncLet)
+        return true;
+    }
+  }
   
   return false;
 }
 
-static SILValue lookThroughOwnershipAndForwardingInsts(SILValue value) {
-  auto current = value;
-  while (true) {
-    if (auto *inst = current->getDefiningInstruction()) {
-      switch (inst->getKind()) {
-      case SILInstructionKind::MoveValueInst:
-      case SILInstructionKind::CopyValueInst:
-      case SILInstructionKind::BeginBorrowInst:
-        current = inst->getOperand(0);
-        continue;
-      default:
-        break;
-      }
-      auto forward = ForwardingOperation(inst);
-      Operand *op = nullptr;
-      if (forward && (op = forward.getSingleForwardingOperand())) {
-        current = op->get();
-        continue;
-      }
-    } else if (auto *result = SILArgument::isTerminatorResult(current)) {
-      auto *op = result->forwardedTerminatorResultOperand();
-      if (!op) {
-        break;
-      }
-      current = op->get();
-      continue;
-    }
-    break;
+/// Returns true if \p result, which is forwarded from \p use, holds the same
+/// closure as the operand rather than, for example, a closure that captures
+/// it along with other values.
+static bool forwardsSameClosure(Operand *use, SILValue result) {
+  if (auto *inst = result->getDefiningInstruction()) {
+    auto forward = ForwardingOperation(inst);
+    return forward && forward.getSingleForwardingOperand() == use;
   }
-  return current;
+  if (auto *arg = SILArgument::isTerminatorResult(result))
+    return arg->forwardedTerminatorResultOperand() == use;
+  return false;
 }
 
 bool
@@ -1898,15 +2203,25 @@ PartialApplyInst::visitOnStackLifetimeEnds(
   SSAPrunedLiveness liveness(function, &discoveredBlocks);
   liveness.initializeDef(this);
 
-  StackList<SILValue> values(function);
-  values.push_back(this);
+  // Every value that this closure is forwarded into, including closures that
+  // capture it. Of those, the values that hold this closure itself.
+  ValueWorklist values(function);
+  values.push(this);
+  ValueSet sameClosureValues(function);
+  sameClosureValues.insert(this);
 
-  while (!values.empty()) {
-    auto value = values.pop_back_val();
+  auto pushDerivedValue = [&](SILValue from, SILValue derived,
+                              bool isSameClosure) {
+    if (isSameClosure && sameClosureValues.contains(from))
+      sameClosureValues.insert(derived);
+    values.pushIfNotVisited(derived);
+  };
+
+  while (auto value = values.pop()) {
     for (auto *use : value->getUses()) {
       if (!use->isConsuming()) {
         if (auto *cvi = dyn_cast<CopyValueInst>(use->getUser())) {
-          values.push_back(cvi);
+          pushDerivedValue(value, cvi, /*isSameClosure=*/true);
         }
         continue;
       }
@@ -1915,19 +2230,36 @@ PartialApplyInst::visitOnStackLifetimeEnds(
         liveness.updateForUse(use->getUser(), /*lifetimeEnding=*/true);
         continue;
       }
+
+      // The context of a closure whose call consumes it is consumed directly
+      // by the `apply`/`try_apply` its passed to. This closure may also be
+      // captured by such a closure, which then ends its lifetime.
+      if ((isCallConsuming() || value->getType().isCallConsuming()) &&
+          isa<ApplyInst, TryApplyInst>(use->getUser())) {
+        liveness.updateForUse(use->getUser(), /*lifetimeEnding=*/true);
+        continue;
+      }
+
+      if (auto *move = dyn_cast<MoveValueInst>(use->getUser())) {
+        pushDerivedValue(value, move, /*isSameClosure=*/true);
+        continue;
+      }
+
       auto forward = ForwardingOperand(use);
       if (!forward) {
-        // There shouldn't be any non-forwarding consumptions of a nonescaping
-        // partial_apply that don't forward it along, aside from destroy_value.
+        // There shouldn't be any other consumptions of a nonescaping
+        // partial_apply that don't forward it along, aside from the ones
+        // handled above: destroy_value, an apply of a closure whose call
+        // consumes it, and move_value.
         //
         // On-stack partial_apply cannot be cloned, so it should never be used
-        // by a BranchInst.
+        // by a BranchInst. Its lifetime can only be followed through its SSA
+        // uses, so it should never be stored to memory.
         //
         // This is a fatal error because it performs SIL verification that is
         // not separately checked in the verifier. It is the only check that
         // verifies the structural requirements of on-stack partial_apply uses.
-        if (lookThroughOwnershipAndForwardingInsts(use->get()) !=
-            SILValue(this)) {
+        if (!sameClosureValues.contains(value)) {
           // Consumes of values which aren't "essentially" the
           //   partial_apply [on_stack]
           // are okay.  For example, a not-on_stack partial_apply that captures
@@ -1940,11 +2272,16 @@ PartialApplyInst::visitOnStackLifetimeEnds(
         if (isa<BranchInst>(user)) {
           llvm::report_fatal_error("partial_apply [on_stack] cannot be cloned");
         }
-        llvm::report_fatal_error("partial_apply [on_stack] must be directly "
-                                 "forwarded to a destroy_value");
+        if (isa<StoreInst>(user)) {
+          llvm::report_fatal_error(
+              "partial_apply [on_stack] cannot be stored to memory");
+        }
+        llvm::report_fatal_error("partial_apply [on_stack] has a consuming use "
+                                 "that can't be followed to the end of its "
+                                 "lifetime");
       }
-      forward.visitForwardedValues([&values](auto value) {
-        values.push_back(value);
+      forward.visitForwardedValues([&](SILValue forwarded) {
+        pushDerivedValue(value, forwarded, forwardsSameClosure(use, forwarded));
         return true;
       });
     }
@@ -1953,11 +2290,25 @@ PartialApplyInst::visitOnStackLifetimeEnds(
   liveness.computeBoundary(boundary);
 
   for (auto *inst : boundary.lastUsers) {
-    // Only destroy_values were added to liveness, so only destroy_values can be
-    // the last users.
-    auto *dvi = cast<DestroyValueInst>(inst);
-    auto keepGoing = func(&dvi->getOperandRef());
-    if (!keepGoing) {
+    Operand *consumingOperand = nullptr;
+    // A closure ends its lifetime at a `destroy_value` or at an apply of a
+    // closure whose call consumes it.
+    if (auto *dvi = dyn_cast<DestroyValueInst>(inst)) {
+      consumingOperand = &dvi->getOperandRef();
+    } else {
+      // at-most-once is consumed by an apply, look up the operand
+      // where it appears. The apply may consume a value that this closure
+      // was forwarded into, such as a reabstraction thunk that captures it.
+      for (auto &operand : inst->getAllOperands()) {
+        if (operand.isConsuming() && values.isVisited(operand.get())) {
+          consumingOperand = &operand;
+          break;
+        }
+      }
+    }
+
+    ASSERT(consumingOperand && "found no consuming operand?!");
+    if (!func(consumingOperand)) {
       return false;
     }
   }
@@ -2094,13 +2445,25 @@ DestroyValueInst::getNonescapingClosureAllocation() const {
 }
 
 bool
-UncheckedTakeEnumDataAddrInst::isDestructive(EnumDecl *forEnum, SILModule &M) {
-  // We only potentially use spare bit optimization when an enum is always
-  // loadable.
+UncheckedEnumDataAddrInstBase::isDestructive(EnumDecl *forEnum, SILFunction *F){
+  auto &M = F->getModule();
   auto sig = forEnum->getGenericSignature().getCanonicalSignature();
-  if (SILType::isAddressOnly(forEnum->getDeclaredInterfaceType()->getReducedType(sig),
-                             M.Types, sig,
-                             TypeExpansionContext::minimal())) {
+
+  // If the enum appears resilient in this context, then we don't control its
+  // layout, and have to assume it may use spare bit packing now or in the future.
+  if (forEnum->isResilient(M.getSwiftModule(),
+                           F->getTypeExpansionContext().getResilienceExpansion())) {
+    return true;
+  }
+  
+  // We only potentially use spare bit optimization when an enum is always
+  // loadable in its original defined context. (We may still use spare bits
+  // for a resilient type's layout, even though it will be treated as address-
+  // only outside of the defining module.)
+  if (SILType::isAddressOnly(
+                      forEnum->getDeclaredInterfaceType()->getReducedType(sig),
+                      M.Types, sig,
+                      TypeExpansionContext::maximalResilienceExpansionOnly())) {
     return false;
   }
   
@@ -2122,6 +2485,20 @@ UncheckedTakeEnumDataAddrInst::isDestructive(EnumDecl *forEnum, SILModule &M) {
   return false;
 }
 
+SILValue UncheckedEnumDataAddrInstBase::getEnum() const {
+  switch (getKind()) {
+#define ENUM_DATA_ADDR_SUBCLASS(c) \
+  case SILInstructionKind::c: \
+    return cast<c>(this)->getEnum();
+  ENUM_DATA_ADDR_SUBCLASS(UncheckedTakeEnumDataAddrInst)
+  ENUM_DATA_ADDR_SUBCLASS(UncheckedBorrowEnumDataAddrInst)
+  ENUM_DATA_ADDR_SUBCLASS(UncheckedInPlaceEnumDataAddrInst)
+
+  default:
+    llvm_unreachable("not an UncheckedEnumDataAddrInstBase");
+  }
+}
+
 SILInstructionContext SILInstructionContext::forFunctionInModule(SILFunction *F,
                                                                  SILModule &M) {
   if (F) {
@@ -2141,6 +2518,31 @@ SILModule &SILInstructionContext::getModule() {
   }
   return storage.get<SILFunction *>()->getModule();
 }
+
+template <class Impl, class Base>
+SILDeclRef ApplyInstBase<Impl, Base, false>::getCalleeDeclRef() const {
+  SILValue origin = getCalleeOrigin();
+  if (!origin)
+    return {};
+
+  if (auto *fri = dyn_cast<FunctionRefInst>(origin))
+    return fri->getReferencedFunction()->getDeclRef();
+
+  if (auto *m = dyn_cast<MethodInst>(origin))
+    return m->getMember();
+
+  return {};
+}
+
+template SILDeclRef
+ApplyInstBase<ApplyInst, SingleValueInstruction, false>::getCalleeDeclRef()
+    const;
+template SILDeclRef ApplyInstBase<PartialApplyInst, SingleValueInstruction,
+                                  false>::getCalleeDeclRef() const;
+template SILDeclRef ApplyInstBase<BeginApplyInst, MultipleValueInstruction,
+                                  false>::getCalleeDeclRef() const;
+template SILDeclRef
+ApplyInstBase<TryApplyInst, TryApplyInstBase, false>::getCalleeDeclRef() const;
 
 #ifndef NDEBUG
 
@@ -2168,3 +2570,12 @@ SILModule &SILInstructionContext::getModule() {
 #include "swift/SIL/SILNodes.def"
 
 #endif
+
+namespace swift::test {
+static FunctionTest InstructionsIdentical(
+    "instructions-identical", [](auto &function, auto &arguments, auto &test) {
+      auto *lhs = arguments.takeInstruction();
+      auto *rhs = arguments.takeInstruction();
+      llvm::outs() << (lhs->isIdenticalTo(rhs) ? "true" : "false") << '\n';
+    });
+} // namespace swift::test

@@ -29,7 +29,6 @@
 #include "swift/APIDigester/ModuleAnalyzerNodes.h"
 #include "swift/APIDigester/ModuleDiagsConsumer.h"
 #include "swift/AST/DiagnosticsModuleDiffer.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/Platform.h"
 #include "swift/Frontend/PrintingDiagnosticConsumer.h"
@@ -37,11 +36,7 @@
 #include "swift/IDE/APIDigesterData.h"
 #include "swift/Option/Options.h"
 #include "swift/Parse/ParseVersion.h"
-#include "llvm/ADT/IntrusiveRefCntPtr.h"
-#include "llvm/ADT/STLExtras.h"
-#include "llvm/Support/VirtualOutputBackends.h"
 #include "llvm/Support/raw_ostream.h"
-#include <functional>
 
 using namespace swift;
 using namespace ide;
@@ -675,7 +670,17 @@ public:
         !D->getIntroducingVersion().hasOSAvailability() &&
         !D->hasDeclAttribute(DeclAttrKind::AlwaysEmitIntoClient) &&
         !D->hasDeclAttribute(DeclAttrKind::Marker)) {
-      D->emitDiag(D->getLoc(), diag::new_decl_without_intro);
+      // Check if this SPI group should ignore new API warnings
+      bool shouldIgnoreNewAPI = false;
+      for(auto spi: D->getSPIGroups()) {
+        if (Ctx.getOpts().SPIGroupNamesToIgnoreNewAPI.contains(spi)) {
+          shouldIgnoreNewAPI = true;
+          break;
+        }
+      }
+      if (!shouldIgnoreNewAPI) {
+        D->emitDiag(D->getLoc(), diag::new_decl_without_intro);
+      }
     }
   }
   void foundMatch(NodePtr Left, NodePtr Right, NodeMatchReason Reason) override {
@@ -775,11 +780,14 @@ public:
       }
       // Diagnose a protocol conformance has been removed.
       if (auto *Conf = dyn_cast<SDKNodeConformance>(Left)) {
-        auto *TD = Conf->getNominalTypeDecl();
-        TD->emitDiag(SourceLoc(),
-                     diag::conformance_removed,
-                     Conf->getName(),
-                     TD->isProtocol());
+        // Removing conformance to a marker protocol does not affect ABI
+        if (!(Ctx.checkingABI() && Conf->isMarkerProtocol())) {
+          auto *TD = Conf->getNominalTypeDecl();
+          TD->emitDiag(SourceLoc(),
+                       diag::conformance_removed,
+                       Conf->getName(),
+                       TD->isProtocol());
+        }
       }
       if (auto *Acc = dyn_cast<SDKNodeDeclAccessor>(Left)) {
         diagnoseRemovedDecl(Acc);
@@ -2189,6 +2197,8 @@ static StringRef getBaselineFilename(llvm::Triple Triple) {
     return "windows.json";
   else if (Triple.isXROS())
     return "xros.json";
+  else if (Triple.isAppleFirmware())
+    return "firmware.json";
   else {
     llvm::errs() << "Unsupported triple target\n";
     exit(1);
@@ -2236,6 +2246,19 @@ static std::string getJsonOutputFilePath(llvm::Triple Triple, bool ABI,
   exit(1);
 }
 
+/// Collect the values of \p Opt and \p SystemOpt in command-line order, the
+/// way the frontend builds its search paths, so the first match wins
+/// regardless of whether it is a system path.
+static std::vector<SearchPathOptions::SearchPath>
+getOrderedSearchPaths(const llvm::opt::InputArgList &Args,
+                      llvm::opt::OptSpecifier Opt,
+                      llvm::opt::OptSpecifier SystemOpt) {
+  std::vector<SearchPathOptions::SearchPath> Paths;
+  for (const auto *A : Args.filtered(Opt, SystemOpt))
+    Paths.push_back({A->getValue(), A->getOption().matches(SystemOpt)});
+  return Paths;
+}
+
 class SwiftAPIDigesterInvocation {
 private:
   std::string MainExecutablePath;
@@ -2262,18 +2285,21 @@ private:
   std::string BaselineSDK;
   std::string Triple;
   std::string SwiftVersion;
-  std::vector<std::string> SystemFrameworkPaths;
-  std::vector<std::string> BaselineFrameworkPaths;
-  std::vector<std::string> FrameworkPaths;
-  std::vector<std::string> SystemModuleImportPaths;
-  std::vector<std::string> BaselineModuleImportPaths;
-  std::vector<std::string> ModuleImportPaths;
+  // -Fsystem/-Isystem apply to both the current and the baseline inputs.
+  std::vector<SearchPathOptions::SearchPath> FrameworkPaths;
+  std::vector<SearchPathOptions::SearchPath> BaselineFrameworkPaths;
+  std::vector<SearchPathOptions::SearchPath> ModuleImportPaths;
+  std::vector<SearchPathOptions::SearchPath> BaselineModuleImportPaths;
+  bool HasBaselineSearchPaths;
   std::string ModuleList;
   std::vector<std::string> ModuleNames;
   std::vector<std::string> PreferInterfaceForModules;
   std::string ResourceDir;
   std::string ModuleCachePath;
   bool DisableFailOnError;
+  std::vector<std::string> ClangImporterArgs;
+  bool EnableCXXInterop = false;
+  std::optional<version::Version> FormalCxxInteropMode;
 
 public:
   SwiftAPIDigesterInvocation(const std::string &ExecPath)
@@ -2363,20 +2389,36 @@ public:
     SDK = ParsedArgs.getLastArgValue(OPT_sdk).str();
     BaselineSDK = ParsedArgs.getLastArgValue(OPT_bsdk).str();
     Triple = ParsedArgs.getLastArgValue(OPT_target).str();
-    SwiftVersion = ParsedArgs.getLastArgValue(OPT_swift_version).str();
-    SystemFrameworkPaths = ParsedArgs.getAllArgValues(OPT_Fsystem);
-    llvm::append_range(SystemFrameworkPaths, ParsedArgs.getAllArgValues(OPT_iframework));
-    BaselineFrameworkPaths = ParsedArgs.getAllArgValues(OPT_BF);
-    FrameworkPaths = ParsedArgs.getAllArgValues(OPT_F);
-    SystemModuleImportPaths = ParsedArgs.getAllArgValues(OPT_Isystem);
-    BaselineModuleImportPaths = ParsedArgs.getAllArgValues(OPT_BI);
-    ModuleImportPaths = ParsedArgs.getAllArgValues(OPT_I);
+    SwiftVersion = ParsedArgs.getLastArgValue(OPT_language_mode).str();
+    FrameworkPaths = getOrderedSearchPaths(ParsedArgs, OPT_F, OPT_Fsystem);
+    BaselineFrameworkPaths =
+        getOrderedSearchPaths(ParsedArgs, OPT_BF, OPT_Fsystem);
+    ModuleImportPaths = getOrderedSearchPaths(ParsedArgs, OPT_I, OPT_Isystem);
+    BaselineModuleImportPaths =
+        getOrderedSearchPaths(ParsedArgs, OPT_BI, OPT_Isystem);
+    HasBaselineSearchPaths = ParsedArgs.hasArg(OPT_BF, OPT_BI);
     ModuleList = ParsedArgs.getLastArgValue(OPT_module_list_file).str();
     ModuleNames = ParsedArgs.getAllArgValues(OPT_module);
     PreferInterfaceForModules =
         ParsedArgs.getAllArgValues(OPT_use_interface_for_module);
     ResourceDir = ParsedArgs.getLastArgValue(OPT_resource_dir).str();
     ModuleCachePath = ParsedArgs.getLastArgValue(OPT_module_cache_path).str();
+    ClangImporterArgs = ParsedArgs.getAllArgValues(OPT_Xcc);
+
+    // Parse C++ interoperability options the same way the frontend does.
+    {
+      SourceManager SM;
+      PrintingDiagnosticConsumer PDC;
+      DiagnosticEngine Diags(SM);
+      Diags.addConsumer(PDC);
+      LangOptions CxxInteropOpts;
+      CxxInteropOpts.setCxxInteropFromArgs(ParsedArgs, Diags,
+                                           InitInvoke.getFrontendOptions());
+      if (Diags.hadAnyError())
+        return 1;
+      EnableCXXInterop = CxxInteropOpts.EnableCXXInterop;
+      FormalCxxInteropMode = CxxInteropOpts.FormalCxxInteropMode;
+    }
     DebugMapping = ParsedArgs.hasArg(OPT_debug_mapping);
     DisableFailOnError = ParsedArgs.hasArg(OPT_disable_fail_on_error);
 
@@ -2404,8 +2446,11 @@ public:
       CheckerOpts.ToolArgs.push_back(Arg);
     for(auto spi: ParsedArgs.getAllArgValues(OPT_ignore_spi_groups))
       CheckerOpts.SPIGroupNamesToIgnore.insert(spi);
+    for(auto spi: ParsedArgs.getAllArgValues(OPT_ignore_spi_groups_new_api))
+      CheckerOpts.SPIGroupNamesToIgnoreNewAPI.insert(spi);
     if (!SDK.empty()) {
-      auto Ver = getSDKBuildVersion(SDK);
+      auto Ver =
+          getSDKBuildVersion(SDK, *llvm::vfs::createPhysicalFileSystem());
       if (!Ver.empty()) {
         CheckerOpts.ToolArgs.push_back("-sdk-version");
         CheckerOpts.ToolArgs.push_back(Ver);
@@ -2425,8 +2470,7 @@ public:
   }
 
   bool hasBaselineInput() {
-    return !BaselineModuleImportPaths.empty() ||
-           !BaselineFrameworkPaths.empty() || !BaselineSDK.empty();
+    return HasBaselineSearchPaths || !BaselineSDK.empty();
   }
 
   enum class ComparisonInputMode : uint8_t {
@@ -2456,7 +2500,14 @@ public:
     // Ensure the tool works on linux properly
     InitInvoke.getLangOptions().EnableObjCInterop =
         InitInvoke.getLangOptions().Target.isOSDarwin();
+    InitInvoke.getLangOptions().EnableCXXInterop = EnableCXXInterop;
+    InitInvoke.getLangOptions().FormalCxxInteropMode = FormalCxxInteropMode;
     InitInvoke.getClangImporterOptions().ModuleCachePath = ModuleCachePath;
+
+    // Pass -Xcc arguments to the Clang importer
+    for (const auto &arg : ClangImporterArgs) {
+      InitInvoke.getClangImporterOptions().ExtraArgs.push_back(arg);
+    }
 
     if (!SwiftVersion.empty()) {
       using version::Version;
@@ -2477,31 +2528,10 @@ public:
     if (!ResourceDir.empty()) {
       InitInvoke.setRuntimeResourcePath(ResourceDir);
     }
-    std::vector<SearchPathOptions::SearchPath> FramePaths;
-    for (const auto &path : SystemFrameworkPaths) {
-      FramePaths.push_back({path, /*isSystem=*/true});
-    }
-    std::vector<SearchPathOptions::SearchPath> ImportPaths;
-    for (const auto &path : SystemModuleImportPaths) {
-      ImportPaths.push_back({path, /*isSystem=*/true});
-    }
-    if (IsBaseline) {
-      for (const auto &path : BaselineFrameworkPaths) {
-        FramePaths.push_back({path, /*isSystem=*/false});
-      }
-      for (const auto &path : BaselineModuleImportPaths) {
-        ImportPaths.push_back({path, /*isSystem=*/false});
-      }
-    } else {
-      for (const auto &path : FrameworkPaths) {
-        FramePaths.push_back({path, /*isSystem=*/false});
-      }
-      for (const auto &path : ModuleImportPaths) {
-        ImportPaths.push_back({path, /*isSystem=*/false});
-      }
-    }
-    InitInvoke.setFrameworkSearchPaths(FramePaths);
-    InitInvoke.setImportSearchPaths(ImportPaths);
+    InitInvoke.setFrameworkSearchPaths(IsBaseline ? BaselineFrameworkPaths
+                                                  : FrameworkPaths);
+    InitInvoke.setImportSearchPaths(IsBaseline ? BaselineModuleImportPaths
+                                               : ModuleImportPaths);
     if (!ModuleList.empty()) {
       if (readFileLineByLine(ModuleList, Modules))
         exit(1);
@@ -2512,6 +2542,7 @@ public:
     for (auto M : PreferInterfaceForModules) {
       InitInvoke.getFrontendOptions().PreferInterfaceForModules.push_back(M);
     }
+    InitInvoke.computeCXXStdlibOptions();
     if (Modules.empty()) {
       llvm::errs() << "Need to specify -include-all or -module <name>\n";
       exit(1);
@@ -2665,6 +2696,7 @@ public:
       printHelp();
       return 1;
     }
+    llvm_unreachable("covered switch");
   }
 };
 

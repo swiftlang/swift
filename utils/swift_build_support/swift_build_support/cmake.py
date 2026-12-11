@@ -144,19 +144,27 @@ class CMake(object):
             define("CMAKE_C_COMPILER_LAUNCHER:PATH", toolchain.sccache)
             define("CMAKE_CXX_COMPILER_LAUNCHER:PATH", toolchain.sccache)
 
+        if args.enable_caching:
+            cc_dir = os.path.dirname(toolchain.cc)
+            clang_cache_path = os.path.join(cc_dir, 'clang-cache')
+            define("CMAKE_C_COMPILER_LAUNCHER:PATH", clang_cache_path)
+            define("CMAKE_CXX_COMPILER_LAUNCHER:PATH", clang_cache_path)
+
         if args.cmake_c_launcher:
             define("CMAKE_C_COMPILER_LAUNCHER:PATH", args.cmake_c_launcher)
         if args.cmake_cxx_launcher:
             define("CMAKE_CXX_COMPILER_LAUNCHER:PATH", args.cmake_cxx_launcher)
 
         if self.prefer_native_toolchain and product:
+            clang_tools_path = product.native_clang_tools_path(args.host_target)
+            define("CMAKE_C_COMPILER:PATH", os.path.join(clang_tools_path,
+                                                         'bin', 'clang'))
+            define("CMAKE_CXX_COMPILER:PATH", os.path.join(clang_tools_path,
+                                                           'bin', 'clang++'))
+
             toolchain_path = product.native_toolchain_path(args.host_target)
             cmake_swiftc_path = os.getenv('CMAKE_Swift_COMPILER',
                                           os.path.join(toolchain_path, 'bin', 'swiftc'))
-            define("CMAKE_C_COMPILER:PATH", os.path.join(toolchain_path,
-                                                         'bin', 'clang'))
-            define("CMAKE_CXX_COMPILER:PATH", os.path.join(toolchain_path,
-                                                           'bin', 'clang++'))
             define("CMAKE_Swift_COMPILER:PATH", cmake_swiftc_path)
         else:
             cmake_swiftc_path = os.getenv('CMAKE_Swift_COMPILER', toolchain.swiftc)
@@ -166,6 +174,7 @@ class CMake(object):
         define("CMAKE_LIBTOOL:PATH", toolchain.libtool)
         define("CMAKE_AR:PATH", toolchain.ar)
         define("CMAKE_RANLIB:PATH", toolchain.ranlib)
+        define("CMAKE_Swift_COMPILATION_MODE", "$<IF:$<CONFIG:Debug>,incremental,wholemodule>")
 
         if args.clang_user_visible_version:
             major, minor, patch = \
@@ -214,6 +223,7 @@ class CMake(object):
                                 echo=True, optional=True)
         (c_major, c_minor, c_patch) = (0, 0, 0)
         if version is not None:
+            print(version)
             x = re.findall(r'cmake version (\d+)\.(\d+)\.(\d+)',
                            version.rstrip())
             if len(x) == 1:

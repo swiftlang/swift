@@ -37,10 +37,12 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CAS/ActionCache.h"
 #include "llvm/CAS/BuiltinUnifiedCASDatabases.h"
+#include "llvm/CAS/CASFSBuilder.h"
 #include "llvm/CAS/CASReference.h"
 #include "llvm/CAS/ObjectStore.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/Support/Allocator.h"
-#include "llvm/Support/Endian.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/PrefixMapper.h"
@@ -57,6 +59,8 @@ class SwiftScanCAS {
 public:
   llvm::cas::ObjectStore &getCAS() const { return *CAS; }
   llvm::cas::ActionCache &getCache() const { return *Cache; }
+  std::shared_ptr<llvm::cas::ObjectStore> getSharedCAS() const { return CAS; }
+  std::shared_ptr<llvm::cas::ActionCache> getSharedCache() const { return Cache; }
 
   // Construct SwiftScanCAS.
   static llvm::Expected<SwiftScanCAS *>
@@ -134,6 +138,15 @@ DEFINE_SIMPLE_CONVERSION_FUNCTIONS(SwiftScanReplayInstance,
                                    swiftscan_cache_replay_instance_t)
 DEFINE_SIMPLE_CONVERSION_FUNCTIONS(SwiftCachedReplayResult,
                                    swiftscan_cache_replay_result_t)
+
+template <typename ResT>
+static ResT failure(llvm::Error &&E, swiftscan_string_ref_t *error,
+                    ResT Result = ResT()) {
+  if (error)
+    *error =
+        swift::c_string_utils::create_clone(toString(std::move(E)).c_str());
+  return Result;
+}
 
 //=== CAS Functions ----------------------------------------------------------//
 
@@ -246,6 +259,75 @@ bool swiftscan_cas_prune_ondisk_data(swiftscan_cas_t cas,
   return false;
 }
 
+namespace {
+struct SwiftScanCASFSBuilder {
+  SwiftScanCASFSBuilder(SwiftScanCAS *ScanCAS)
+      : ScanCAS(ScanCAS), Builder(ScanCAS->getCAS()) {}
+
+  SwiftScanCAS *ScanCAS;
+  llvm::cas::CASFSBuilder Builder;
+};
+} // namespace
+DEFINE_SIMPLE_CONVERSION_FUNCTIONS(SwiftScanCASFSBuilder,
+                                   swiftscan_cas_fs_builder_t)
+
+swiftscan_cas_fs_builder_t
+swiftscan_cas_fs_builder_create(swiftscan_cas_t cas) {
+  return wrap(new SwiftScanCASFSBuilder(unwrap(cas)));
+}
+
+void swiftscan_cas_fs_builder_dispose(swiftscan_cas_fs_builder_t builder) {
+  delete unwrap(builder);
+}
+
+bool swiftscan_cas_fs_builder_ingest_path(swiftscan_cas_fs_builder_t builder,
+                                          const char *path, bool recursive,
+                                          swiftscan_string_ref_t *error) {
+  auto Builder = unwrap(builder);
+  if (llvm::Error E = Builder->Builder.ingestFileSystemPath(path, recursive))
+    return failure(std::move(E), error, true);
+
+  return false;
+}
+
+bool swiftscan_cas_fs_builder_merge_root(swiftscan_cas_fs_builder_t builder,
+                                         const char *root_id, const char *path,
+                                         swiftscan_string_ref_t *error) {
+  auto failure = [error](llvm::Error &&E) -> bool {
+    return ::failure(std::move(E), error, true);
+  };
+
+  auto Builder = unwrap(builder);
+  auto &CAS = Builder->ScanCAS->getCAS();
+  auto ID = CAS.parseID(root_id);
+  if (!ID)
+    return failure(ID.takeError());
+  if (std::optional<llvm::cas::ObjectRef> Ref = CAS.getReference(*ID)) {
+    llvm::StringRef Path;
+    if (path)
+      Path = path;
+    Builder->Builder.mergeCASFSRoot(*Ref, Path);
+  } else
+    return failure(
+        llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                "unknown node with id: " + ID->toString()));
+  return false;
+}
+
+swiftscan_string_ref_t
+swiftscan_cas_fs_builder_finish(swiftscan_cas_fs_builder_t builder,
+                                swiftscan_string_ref_t *error) {
+  auto Builder = unwrap(builder);
+  auto Result = Builder->Builder.finish();
+  if (!Result)
+    return failure(Result.takeError(), error,
+                   swift::c_string_utils::create_null());
+
+  *error = swift::c_string_utils::create_null();
+  return swift::c_string_utils::create_clone(
+      Result->getID().toString().c_str());
+}
+
 /// Expand the invocation if there is responseFile into Args that are passed in
 /// the parameter. Return swift-frontend arguments in an ArrayRef, which has the
 /// first "-frontend" option dropped if needed.
@@ -268,7 +350,8 @@ expandSwiftInvocation(int argc, const char **argv, llvm::StringSaver &Saver,
 static llvm::Expected<std::string>
 computeCacheKey(llvm::cas::ObjectStore &CAS, llvm::ArrayRef<const char *> Args,
                 llvm::StringRef InputPath) {
-  auto BaseKey = swift::createCompileJobBaseCacheKey(CAS, Args);
+  auto BaseKey = swift::createCompileJobBaseCacheKey(
+      CAS, Args, llvm::vfs::createPhysicalFileSystem());
   if (!BaseKey)
     return BaseKey.takeError();
 
@@ -309,19 +392,35 @@ computeCacheKey(llvm::cas::ObjectStore &CAS, llvm::ArrayRef<const char *> Args,
                                  "requested input not found from invocation");
 }
 
+static llvm::Expected<std::vector<std::string>>
+computeCacheKeysFromIndices(llvm::cas::ObjectStore &CAS,
+                            llvm::ArrayRef<const char *> Args,
+                            llvm::ArrayRef<unsigned> InputIndices) {
+  auto BaseKey = swift::createCompileJobBaseCacheKey(
+      CAS, Args, llvm::vfs::createPhysicalFileSystem());
+  if (!BaseKey)
+    return BaseKey.takeError();
+
+  std::vector<std::string> Keys;
+  Keys.reserve(InputIndices.size());
+  for (unsigned InputIndex : InputIndices) {
+    auto Key =
+        swift::createCompileJobCacheKeyForOutput(CAS, *BaseKey, InputIndex);
+    if (!Key)
+      return Key.takeError();
+    Keys.push_back(CAS.getID(*Key).toString());
+  }
+  return Keys;
+}
+
 static llvm::Expected<std::string>
 computeCacheKeyFromIndex(llvm::cas::ObjectStore &CAS,
                          llvm::ArrayRef<const char *> Args,
                          unsigned InputIndex) {
-  auto BaseKey = swift::createCompileJobBaseCacheKey(CAS, Args);
-  if (!BaseKey)
-    return BaseKey.takeError();
-
-  auto Key =
-      swift::createCompileJobCacheKeyForOutput(CAS, *BaseKey, InputIndex);
-  if (!Key)
-    return Key.takeError();
-  return CAS.getID(*Key).toString();
+  auto Keys = computeCacheKeysFromIndices(CAS, Args, InputIndex);
+  if (!Keys)
+    return Keys.takeError();
+  return std::move(Keys->front());
 }
 
 swiftscan_string_ref_t
@@ -363,6 +462,27 @@ swiftscan_cache_compute_key_from_input_index(swiftscan_cas_t cas, int argc,
   return swift::c_string_utils::create_clone(ID->c_str());
 }
 
+swiftscan_string_set_t *swiftscan_cache_compute_keys_from_input_indices(
+    swiftscan_cas_t cas, int argc, const char **argv,
+    const unsigned *input_indices, size_t num_inputs,
+    swiftscan_string_ref_t *error) {
+  llvm::SmallVector<const char *> ArgsStorage;
+  llvm::BumpPtrAllocator Alloc;
+  llvm::StringSaver Saver(Alloc);
+  auto Args = expandSwiftInvocation(argc, argv, Saver, ArgsStorage);
+
+  auto Keys = computeCacheKeysFromIndices(
+      unwrap(cas)->getCAS(), Args,
+      llvm::ArrayRef<unsigned>(input_indices, num_inputs));
+  if (!Keys) {
+    *error =
+        swift::c_string_utils::create_clone(toString(Keys.takeError()).c_str());
+    return nullptr;
+  }
+  *error = swift::c_string_utils::create_null();
+  return swift::c_string_utils::create_set(*Keys);
+}
+
 // Create a non-owning string ref that is used in call backs.
 static swiftscan_string_ref_t createNonOwningString(llvm::StringRef Str) {
   if (Str.empty())
@@ -390,34 +510,34 @@ createCachedCompilation(SwiftScanCAS &CAS, const llvm::cas::CASID &ID,
   if (!Proxy)
     return Proxy.takeError();
 
-  // Load input file name from the key CAS object. Input file name is the data
-  // blob in the root node.
-  auto KeyProxy = CAS.getCAS().getProxy(Key);
-  if (!KeyProxy)
-    return KeyProxy.takeError();
-  auto Input = KeyProxy->getData();
+  auto KeyRef = CAS.getCAS().getReference(Key);
+  if (!KeyRef)
+    return nullptr;
 
-  unsigned Index =
-      llvm::support::endian::read<uint32_t, llvm::endianness::little,
-                                  llvm::support::unaligned>(Input.data());
   {
     swift::cas::CompileJobResultSchema Schema(CAS.getCAS());
     if (Schema.isRootNode(*Proxy)) {
       auto Result = Schema.load(Proxy->getRef());
       if (!Result)
         return Result.takeError();
-      return new SwiftCachedCompilationHandle(KeyProxy->getRef(), *Ref,
-                                              std::move(*Result), Index, CAS);
+      auto Index = Result->getInputIndex();
+      if (!Index)
+        return Index.takeError();
+      return new SwiftCachedCompilationHandle(*KeyRef, *Ref, std::move(*Result),
+                                              *Index, CAS);
     }
   }
   {
-    clang::cas::CompileJobResultSchema Schema(CAS.getCAS());
-    if (Schema.isRootNode(*Proxy)) {
-      auto Result = Schema.load(Proxy->getRef());
+    auto Schema = clang::cas::CompileJobResultSchema::create(CAS.getCAS());
+    if (!Schema)
+      return Schema.takeError();
+
+    if (Schema->isRootNode(*Proxy)) {
+      auto Result = Schema->load(Proxy->getRef());
       if (!Result)
         return Result.takeError();
-      return new SwiftCachedCompilationHandle(KeyProxy->getRef(), *Ref,
-                                              std::move(*Result), Index, CAS);
+      return new SwiftCachedCompilationHandle(*KeyRef, *Ref, std::move(*Result),
+                                              0, CAS);
     }
   }
   return createUnsupportedSchemaError();
@@ -906,12 +1026,13 @@ static llvm::Error replayCompilation(SwiftScanReplayInstance &Instance,
   const auto &Input = AllInputs[Comp.InputIndex];
 
   // Setup DiagnosticsConsumers.
-  DiagnosticHelper DH = DiagnosticHelper::create(
-      Inst, Invocation, Instance.Args, Err, /*QuasiPID=*/true);
+  DiagnosticHelper DH = DiagnosticHelper::create(Inst, Invocation, Err);
+  DH.initDiagnosticConsumers();
 
   std::string InstanceSetupError;
   if (Inst.setupForReplay(Instance.Invocation, InstanceSetupError,
-                          Instance.Args))
+                          Instance.Args,
+                          Comp.DB.getSharedCAS(), Comp.DB.getSharedCache()))
     return createStringError(inconvertibleErrorCode(), InstanceSetupError);
 
   auto *CDP = Inst.getCachingDiagnosticsProcessor();
@@ -927,9 +1048,10 @@ static llvm::Error replayCompilation(SwiftScanReplayInstance &Instance,
       makeIntrusiveRefCnt<llvm::vfs::OnDiskOutputBackend>(), Out);
 
   if (!replayCachedCompilerOutputsForInput(
-          CAS, Comp.Output, Input, Comp.InputIndex, Inst.getDiags(), DH,
+          CAS, Comp.Output, Input, Comp.InputIndex, Inst.getDiags(),
           Backend, Instance.Invocation.getFrontendOptions(), *CDP, Remarks,
-          UseCASBackend)) {
+          UseCASBackend,
+          Instance.Invocation.getCASOptions().WriteOutputHashXAttr)) {
     Inst.getDiags().diagnose(SourceLoc(), diag::cache_replay_failed,
                              "failed to load all outputs");
   }
@@ -991,7 +1113,7 @@ SwiftScanCAS::createSwiftScanCAS(llvm::StringRef Path) {
 
 llvm::Expected<SwiftScanCAS *>
 SwiftScanCAS::createSwiftScanCAS(clang::CASOptions &CASOpts) {
-  auto DB = CASOpts.getOrCreateDatabases();
+  auto DB = CASOpts.CASConfiguration::createDatabases();
   if (!DB)
     return DB.takeError();
 

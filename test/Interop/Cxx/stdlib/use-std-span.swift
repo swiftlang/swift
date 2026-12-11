@@ -1,18 +1,13 @@
 // RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -enable-experimental-cxx-interop -Xcc -std=c++20)
 // RUN: %target-run-simple-swift(-I %S/Inputs -Xfrontend -enable-experimental-cxx-interop -Xcc -std=c++20 -Xcc -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG)
 
-// FIXME swift-ci linux tests do not support std::span
-// UNSUPPORTED: OS=linux-gnu
-
-// TODO: test failed in Windows PR testing: rdar://144384453
-// UNSUPPORTED: OS=windows-msvc
 
 // REQUIRES: executable_test
+// REQUIRES: std_span
+// XFAIL: swift_test_mode_optimize_none_with_opaque_values
 
 import StdlibUnittest
-#if !BRIDGING_HEADER
 import StdSpan
-#endif
 import CxxStdlib
 
 var StdSpanTestSuite = TestSuite("StdSpan")
@@ -711,6 +706,158 @@ StdSpanTestSuite.test("Convert between Swift and C++ span types")
       expectEqual(cxxSpan[2], 3)
     }
   }
+}
+
+StdSpanTestSuite.test("Init span from empty buffer") {
+  let ubp = UnsafeBufferPointer<Int32>(start: nil, count: 0)
+  let cs = ConstSpanOfInt(ubp)
+  expectEqual(cs.size(), 0)
+  expectTrue(cs.empty())
+
+  let umbp = UnsafeMutableBufferPointer<Int32>(start: nil, count: 0)
+  let cs2 = ConstSpanOfInt(umbp)
+  expectEqual(cs2.size(), 0)
+  expectTrue(cs2.empty())
+
+  let s = SpanOfInt(umbp)
+  expectEqual(s.size(), 0)
+  expectTrue(s.empty())
+
+  var arr: [Int32] = [1, 2, 3]
+  arr.withUnsafeMutableBufferPointer { umbp in
+    let emptySlice = UnsafeMutableBufferPointer(rebasing: umbp[1..<1])
+    expectNotNil(emptySlice.baseAddress)
+
+    let cs3 = ConstSpanOfInt(UnsafeBufferPointer(emptySlice))
+    expectEqual(cs3.size(), 0)
+    expectTrue(cs3.empty())
+    expectEqual(unsafe cs3.data(), UnsafePointer(emptySlice.baseAddress))
+
+    let cs4 = ConstSpanOfInt(emptySlice)
+    expectEqual(cs4.size(), 0)
+    expectTrue(cs4.empty())
+    expectEqual(unsafe cs4.data(), UnsafePointer(emptySlice.baseAddress))
+
+    let s2 = SpanOfInt(emptySlice)
+    expectEqual(s2.size(), 0)
+    expectTrue(s2.empty())
+    expectEqual(unsafe s2.data(), emptySlice.baseAddress)
+  }
+}
+
+StdSpanTestSuite.test("Convert empty Swift span with nil base address")
+.require(.stdlib_6_2).code {
+  guard #available(SwiftStdlib 6.2, *) else { return }
+
+  do {
+    let ubp = UnsafeBufferPointer<Int32>(start: nil, count: 0)
+    let s = Span(_unsafeElements: ubp)
+    let cxxSpan = ConstSpanOfInt(s)
+    expectEqual(cxxSpan.size(), 0)
+    expectTrue(cxxSpan.empty())
+  }
+  do {
+    let umbp = UnsafeMutableBufferPointer<Int32>(start: nil, count: 0)
+    let s = MutableSpan(_unsafeElements: umbp)
+    let cxxSpan = SpanOfInt(s)
+    expectEqual(cxxSpan.size(), 0)
+    expectTrue(cxxSpan.empty())
+  }
+  do {
+    var arr: [Int32] = [1, 2, 3]
+    arr.withUnsafeMutableBufferPointer { umbp in
+      let emptySlice = UnsafeMutableBufferPointer(rebasing: umbp[1..<1])
+      expectNotNil(emptySlice.baseAddress)
+
+      let s = Span(_unsafeElements: emptySlice)
+      let cxxSpan = ConstSpanOfInt(s)
+      expectEqual(cxxSpan.size(), 0)
+      expectTrue(cxxSpan.empty())
+      expectEqual(unsafe cxxSpan.data(), UnsafePointer(emptySlice.baseAddress))
+
+      let ms = MutableSpan(_unsafeElements: emptySlice)
+      let cxxMutSpan = SpanOfInt(ms)
+      expectEqual(cxxMutSpan.size(), 0)
+      expectTrue(cxxMutSpan.empty())
+      expectEqual(unsafe cxxMutSpan.data(), emptySlice.baseAddress)
+    }
+  }
+}
+
+StdSpanTestSuite.test("Span(_unsafeCxxSpan:) rejects an oversized count")
+.require(.stdlib_6_2).code {
+  guard #available(SwiftStdlib 6.2, *) else { return }
+
+  let s = initConstSpanWithOversizedCount()
+  expectEqual(s.size(), -1)
+
+  expectCrashLater()
+  _ = Span(_unsafeCxxSpan: s)
+}
+
+StdSpanTestSuite.test("MutableSpan(_unsafeCxxSpan:) rejects an oversized count")
+.require(.stdlib_6_2).code {
+  guard #available(SwiftStdlib 6.2, *) else { return }
+
+  let s = initSpanWithOversizedCount()
+  expectEqual(s.size(), -1)
+
+  expectCrashLater()
+  _ = MutableSpan(_unsafeCxxSpan: s)
+}
+
+StdSpanTestSuite.test("CxxSpan conforms to CxxIterable")
+.require(.stdlib_6_4).code {
+  guard #available(SwiftStdlib 6.4, *) else { return }
+
+  let s = initSpan()
+  let arr : [Int32] = [1, 2, 3]
+
+  var iterator = s.makeBorrowingIterator()
+  var counter = 0
+  while true {
+    var span = iterator.nextSpan()
+    if (span.count == 0) { break }
+    for i in 0..<span.count {
+      expectEqual(span[i], arr[counter])
+      counter += 1
+    }
+  }
+  expectEqual(counter, 3)
+}
+
+StdSpanTestSuite.test("CxxSpan of noncopyable conforms to CxxIterable")
+.require(.stdlib_6_4).code {
+  guard #available(SwiftStdlib 6.4, *) else { return }
+
+  let s = makeSpanOfNonCopyable()
+  let arr : [Int32] = [1, 2, 3]
+
+  var iterator = s.makeBorrowingIterator()
+  var counter = 0
+  while true {
+    var span = iterator.nextSpan()
+    if (span.count == 0) { break }
+    for i in 0..<span.count {
+      expectEqual(span[i].number, arr[counter])
+      counter += 1
+    }
+  }
+  expectEqual(counter, 3)
+}
+
+StdSpanTestSuite.test("Borrowing for loop")
+.require(.stdlib_6_4).code {
+  guard #available(SwiftStdlib 6.4, *) else { return }
+
+  let span = makeSpanOfNonCopyable()
+  let arr : [Int32] = [1, 2, 3]
+  var counter = 0
+  for el in span {
+    expectEqual(el.number, arr[counter])
+    counter += 1
+  }
+  expectEqual(counter, 3)
 }
 
 runAllTests()

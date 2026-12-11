@@ -1,22 +1,19 @@
 // REQUIRES: swift_swift_parser, executable_test
 
 // RUN: %empty-directory(%t)
-// RUN: %host-build-swift -swift-version 5 -emit-library -o %t/%target-library-name(MacroDefinition) -module-name=MacroDefinition %S/Inputs/syntax_macro_definitions.swift -g -no-toolchain-stdlib-rpath
+// RUN: %host-build-swift -emit-library -o %t/%target-library-name(MacroDefinition) -module-name=MacroDefinition %S/Inputs/syntax_macro_definitions.swift -g -no-toolchain-stdlib-rpath
 
 // Check for errors first
-// RUN: %target-swift-frontend -swift-version 5 -typecheck -load-plugin-library %t/%target-library-name(MacroDefinition) %s -I %t -disable-availability-checking
+// RUN: %target-swift-frontend -typecheck -load-plugin-library %t/%target-library-name(MacroDefinition) %s -I %t -disable-availability-checking
 
-// RUN: %target-swift-frontend -swift-version 5 -typecheck -load-plugin-library %t/%target-library-name(MacroDefinition) %s -I %t -disable-availability-checking -dump-macro-expansions > %t/expansions-dump.txt 2>&1
+// RUN: %target-swift-frontend -typecheck -load-plugin-library %t/%target-library-name(MacroDefinition) %s -I %t -disable-availability-checking -dump-macro-expansions > %t/expansions-dump.txt 2>&1
 // RUN: %FileCheck -check-prefix=CHECK-DUMP %s < %t/expansions-dump.txt
-// RUN: %target-typecheck-verify-swift -swift-version 5 -load-plugin-library %t/%target-library-name(MacroDefinition) -module-name MacroUser -DTEST_DIAGNOSTICS -swift-version 5 -I %t
-
-// RUN: not %target-swift-frontend -swift-version 5 -typecheck -load-plugin-library %t/%target-library-name(MacroDefinition) -module-name MacroUser -DTEST_DIAGNOSTICS -serialize-diagnostics-path %t/macro_expand.dia %s -emit-macro-expansion-files no-diagnostics
-// RUN: c-index-test -read-diagnostics %t/macro_expand.dia 2>&1 | %FileCheck -check-prefix CHECK-DIAGS %s
+// RUN: %target-typecheck-verify-swift -load-plugin-library %t/%target-library-name(MacroDefinition) -module-name MacroUser -DTEST_DIAGNOSTICS -I %t -verify-ignore-unrelated
 
 // Ensure that we can serialize this file as a module.
-// RUN: %target-swift-frontend -swift-version 5 -load-plugin-library %t/%target-library-name(MacroDefinition) %s -I %t -disable-availability-checking -emit-module -o %t/MyModule.swiftmodule -enable-testing
+// RUN: %target-swift-frontend -load-plugin-library %t/%target-library-name(MacroDefinition) %s -I %t -disable-availability-checking -emit-module -o %t/MyModule.swiftmodule -enable-testing
 
-// RUN: %target-build-swift -swift-version 5 -load-plugin-library %t/%target-library-name(MacroDefinition) %s -o %t/main -module-name MacroUser -swift-version 5 -emit-tbd -emit-tbd-path %t/MacroUser.tbd -I %t
+// RUN: %target-build-swift -load-plugin-library %t/%target-library-name(MacroDefinition) %s -o %t/main -module-name MacroUser -emit-tbd -emit-tbd-path %t/MacroUser.tbd -I %t
 // RUN: %target-codesign %t/main
 // RUN: %target-run %t/main | %FileCheck %s
 
@@ -137,8 +134,11 @@ macro UndocumentedNamesInExtension() = #externalMacro(module: "MacroDefinition",
 @UndocumentedNamesInExtension
 struct S<Element> {}
 // expected-note@-2 {{in expansion of macro 'UndocumentedNamesInExtension' on generic struct 'S' here}}
-
-// CHECK-DIAGS: error: declaration name 'requirement()' is not covered by macro 'UndocumentedNamesInExtension'
+/*
+expected-expansion@-3:21 {{
+  expected-error@2:15{{declaration name 'requirement()' is not covered by macro 'UndocumentedNamesInExtension'}}
+}}
+*/
 
 @attached(extension, names: named(requirement))
 macro UndocumentedConformanceInExtension() = #externalMacro(module: "MacroDefinition", type: "AlwaysAddConformance")
@@ -146,8 +146,11 @@ macro UndocumentedConformanceInExtension() = #externalMacro(module: "MacroDefini
 @UndocumentedConformanceInExtension
 struct InvalidConformance<Element> {}
 // expected-note@-2 {{in expansion of macro 'UndocumentedConformanceInExtension' on generic struct 'InvalidConformance' here}}
-
-// CHECK-DIAGS: error: conformance to 'P' is not covered by macro 'UndocumentedConformanceInExtension'
+/*
+expected-expansion@-3:38 {{
+  expected-error@1:1{{conformance to 'P' is not covered by macro 'UndocumentedConformanceInExtension'}}
+}}
+*/
 
 @attached(extension)
 macro UndocumentedCodable() = #externalMacro(module: "MacroDefinition", type: "AlwaysAddCodable")
@@ -155,8 +158,11 @@ macro UndocumentedCodable() = #externalMacro(module: "MacroDefinition", type: "A
 @UndocumentedCodable
 struct TestUndocumentedCodable {}
 // expected-note@-2 {{in expansion of macro 'UndocumentedCodable' on struct 'TestUndocumentedCodable' here}}
-
-// CHECK-DIAGS: error: conformance to 'Codable' (aka 'Decodable & Encodable') is not covered by macro 'UndocumentedCodable'
+/*
+expected-expansion@-3:34 {{
+  expected-error@1:1{{conformance to 'Codable' (aka 'Decodable & Encodable') is not covered by macro 'UndocumentedCodable'}}
+}}
+*/
 
 @attached(extension, conformances: Decodable)
 macro UndocumentedEncodable() = #externalMacro(module: "MacroDefinition", type: "AlwaysAddCodable")
@@ -164,8 +170,11 @@ macro UndocumentedEncodable() = #externalMacro(module: "MacroDefinition", type: 
 @UndocumentedEncodable
 struct TestUndocumentedEncodable {}
 // expected-note@-2 {{in expansion of macro 'UndocumentedEncodable' on struct 'TestUndocumentedEncodable' here}}
-
-// CHECK-DIAGS: error: conformance to 'Codable' (aka 'Decodable & Encodable') is not covered by macro 'UndocumentedEncodable'
+/*
+expected-expansion@-3:36 {{
+  expected-error@1:1{{conformance to 'Codable' (aka 'Decodable & Encodable') is not covered by macro 'UndocumentedEncodable'}}
+}}
+*/
 
 @attached(extension)
 macro BadExtension() = #externalMacro(module: "MacroDefinition", type: "BadExtensionMacro")
@@ -176,7 +185,40 @@ struct HasSomeNestedType {
   @BadExtension // expected-note {{in expansion of macro 'BadExtension' on struct 'SomeNestedType' here}}
   struct SomeNestedType {}
 }
-// CHECK-DIAGS: error: cannot find type 'SomeNestedType' in scope
+/*
+expected-expansion@-2:2 {{
+  expected-error@1:11{{cannot find type 'SomeNestedType' in scope}}
+}}
+*/
+
+@attached(extension, conformances: Equatable)
+macro EquatableConformance() = #externalMacro(module: "MacroDefinition", type: "EquatableMacro")
+
+struct NonEquatableValue {}
+
+// Make sure we reject for both struct and class.
+
+struct StructOuter {
+  @EquatableConformance // expected-note 2{{in expansion of macro}}
+  struct Inner {
+    var x = NonEquatableValue() // expected-note {{stored property type 'NonEquatableValue' does not conform to protocol 'Equatable'}}
+  }
+}
+// expected-expansion@-1:2 {{
+//   expected-error@1 {{type 'StructOuter.Inner' does not conform to protocol 'Equatable'}}
+//   expected-note@1 {{add stubs for conformance}}
+// }}
+
+class ClassOuter {
+  @EquatableConformance // expected-note 2{{in expansion of macro}}
+  struct Inner {
+    var x = NonEquatableValue() // expected-note {{stored property type 'NonEquatableValue' does not conform to protocol 'Equatable'}}
+  }
+}
+// expected-expansion@-1:2 {{
+//   expected-error@1 {{type 'ClassOuter.Inner' does not conform to protocol 'Equatable'}}
+//   expected-note@1 {{add stubs for conformance}}
+// }}
 
 #endif
 
@@ -262,6 +304,20 @@ func testStringFoo(s: String) {
   s.printFoo()
 }
 
+// https://github.com/swiftlang/swift/issues/88400
+// Since this protocol already inherits from P1 and P2,
+// 'AddAllConformances' doesn't add anything here.
+@AddAllConformances
+protocol InheritsAllConformances: P1, P2 {}
+
+#if TEST_DIAGNOSTICS
+// 'P2' is not inherited, so 'AddAllConformances' tries to add it.
+@AddAllConformances
+protocol InheritsSomeConformances: P1 {}
+// expected-note@-2{{in expansion of macro 'AddAllConformances' on protocol 'InheritsSomeConformances' here}}
+// expected-expansion@-2:41{{expected-error@1:1{{extension of protocol 'InheritsSomeConformances' cannot declare inheritance relationship}}}}
+#endif
+
 @attached(extension, conformances: Sendable)
 macro AddSendable() = #externalMacro(module: "MacroDefinition", type: "SendableMacro")
 
@@ -269,7 +325,7 @@ macro AddSendable() = #externalMacro(module: "MacroDefinition", type: "SendableM
 final class SendableClass {
 }
 
-// expected-warning@+2 {{non-final class 'InvalidSendableClass' cannot conform to 'Sendable'; use '@unchecked Sendable'}}
+// expected-warning@+2 {{non-final class 'InvalidSendableClass' cannot conform to the 'Sendable' protocol}}
 @AddSendable
 class InvalidSendableClass {
 }

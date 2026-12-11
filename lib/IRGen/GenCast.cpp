@@ -20,6 +20,7 @@
 #include "GenEnum.h"
 #include "GenExistential.h"
 #include "GenHeap.h"
+#include "GenMeta.h"
 #include "GenProto.h"
 #include "IRGenDebugInfo.h"
 #include "IRGenFunction.h"
@@ -29,9 +30,9 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Module.h"
 
+#include "swift/AST/AvailabilityRange.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/IRGenOptions.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILModule.h"
@@ -79,6 +80,76 @@ llvm::Value *irgen::emitCheckedCast(IRGenFunction &IGF,
   // TODO: attempt to specialize this based on the known types.
 
   DynamicCastFlags flags = getDynamicCastFlags(consumptionKind, mode, options);
+
+  // test_only cast (`is`)
+  //
+  // If the custom endpoint isn't available, we allocate a temporary buffer and
+  // do a full conditional cast into it in order to test.
+  if (consumptionKind == CastConsumptionKind::TestOnly) {
+    // Sanity: flags cannot require destroying the source
+    // and there's no such thing as an "uncoditional" test.
+    assert(!(flags & DynamicCastFlags::TakeOnSuccess) &&
+	   !(flags & DynamicCastFlags::DestroyOnFailure) &&
+	   !(flags & DynamicCastFlags::Unconditional) &&
+	   "a test_only cast must not transfer ownership");
+
+    auto opaqueSrc = IGF.Builder.CreateElementBitCast(src, IGF.IGM.OpaqueTy);
+    llvm::Value *srcMetadata = IGF.emitTypeMetadataRef(srcType);
+    llvm::Value *targetMetadata = IGF.emitTypeMetadataRef(targetType);
+    auto flagsVal = IGF.IGM.getSize(Size(unsigned(flags)));
+
+    // Prefer the dedicated entry point, which answers without having
+    // to construct a converted result.
+    auto featureAvailability = IGF.IGM.Context.getDynamicCastTestAvailability();
+    if (AvailabilityRange::forDeploymentTarget(IGF.IGM.Context)
+            .isContainedIn(featureAvailability)) {
+      llvm::Value *args[] = {opaqueSrc.getAddress(), srcMetadata,
+                             targetMetadata, flagsVal};
+      auto call = IGF.Builder.CreateCall(
+          IGF.IGM.getDynamicCastTestFunctionPointer(), args);
+      call->setDoesNotThrow();
+      return call;
+    }
+
+    // The `DynamicCastTest()` runtime was added in Swift 6.5.
+    // For older runtimes, we have to make do with the regular casting
+    // endpoint, which requires a temporary buffer to put the result into.
+    //
+    // The copy that entails is safe because Sema rejects casting out of a
+    // non-'Copyable' value at these deployment targets.  See
+    // checkNoncopyableCastingAvailability().
+    auto targetSILType =
+        IGF.IGM.getLoweredType(AbstractionPattern::getOpaque(), targetType);
+    auto &targetTI = IGF.getTypeInfo(targetSILType);
+    auto scratch = targetTI.allocateStack(IGF, targetSILType, "dynamic-cast-test");
+    auto opaqueScratch =
+        IGF.Builder.CreateElementBitCast(scratch.getAddress(), IGF.IGM.OpaqueTy);
+
+    llvm::Value *args[] = {opaqueScratch.getAddress(), opaqueSrc.getAddress(),
+                           srcMetadata, targetMetadata, flagsVal};
+    auto call =
+        IGF.Builder.CreateCall(IGF.IGM.getDynamicCastFunctionPointer(), args);
+    call->setDoesNotThrow();
+
+    // On success the scratch buffer contents need to be destroyed
+    if (!targetTI.isTriviallyDestroyable(ResilienceExpansion::Maximal)) {
+      auto *destroyBB = IGF.createBasicBlock("dynamic-cast-test.discard");
+      auto *contBB = IGF.createBasicBlock("dynamic-cast-test.cont");
+      IGF.Builder.CreateCondBr(call, destroyBB, contBB);
+
+      IGF.Builder.emitBlock(destroyBB);
+      {
+        ConditionalDominanceScope condition(IGF);
+        targetTI.destroy(IGF, scratch.getAddress(), targetSILType,
+                         /*isOutlined=*/false);
+        IGF.Builder.CreateBr(contBB);
+      }
+
+      IGF.Builder.emitBlock(contBB);
+    }
+    targetTI.deallocateStack(IGF, scratch, targetSILType);
+    return call;
+  }
 
   // Cast both addresses to opaque pointer type.
   dest = IGF.Builder.CreateElementBitCast(dest, IGF.IGM.OpaqueTy);
@@ -199,18 +270,19 @@ llvm::Value *irgen::emitClassDowncast(IRGenFunction &IGF, llvm::Value *from,
   if (auto archetypeTy = dyn_cast<ArchetypeType>(toType)) {
     nonSpecificClass = true;
     if (auto superclassTy = archetypeTy->getSuperclass())
-      destClass = superclassTy->getClassOrBoundGenericClass();
+      destClass = superclassTy->getClassDecl();
   } else if (auto selfTy = dyn_cast<DynamicSelfType>(toType)) {
     nonSpecificClass = true;
-    destClass = selfTy->getSelfType()->getClassOrBoundGenericClass();
+    destClass = selfTy->getSelfType()->getClassDecl();
   } else {
-    destClass = toType.getClassOrBoundGenericClass();
+    destClass = toType.getClassDecl();
     assert(destClass != nullptr);
   }
 
   // If the destination type is known to have a Swift-compatible
   // implementation, use the most specific entrypoint.
-  if (destClass && destClass->hasKnownSwiftImplementation()) {
+  if ((destClass && destClass->hasKnownSwiftImplementation()) ||
+      IGF.IGM.Context.LangOpts.hasFeature(Feature::Embedded)) {
     metadataRef = IGF.emitTypeMetadataRef(toType);
 
     switch (mode) {
@@ -540,6 +612,25 @@ llvm::Value *irgen::emitMetatypeToAnyObjectDowncast(IRGenFunction &IGF,
   llvm_unreachable("invalid metatype representation");
 }
 
+static std::optional<unsigned> getFastLookupIndex(IRGenModule &IGM,
+                                                  CanType srcInstanceType,
+                                                  ProtocolDecl *proto) {
+  ClassDecl *cDecl = srcInstanceType.getClassDecl();
+  if (!cDecl)
+    return std::nullopt;
+
+  SILVTable *vTable = IGM.getSILModule().lookUpVTable(cDecl);
+  if (!vTable)
+    return std::nullopt;
+
+  unsigned idx = 0;
+  for (auto c : vTable->getConformances()) {
+    if (c.getProtocol() == proto)
+      return idx;
+    idx += 1;
+  }
+  return std::nullopt;
+}
 
 /// Emit a checked cast to a protocol or protocol composition.
 void irgen::emitScalarExistentialDowncast(
@@ -779,6 +870,34 @@ void irgen::emitScalarExistentialDowncast(
                                                 srcType);
   }
 
+  // If the vtable has conformance entries (at negative offsets), we can do the cast
+  // by simply loading the witness table from those entries.
+  std::optional<unsigned> fastLookupIndex = std::nullopt;
+
+  if (layout.getProtocols().size() == 1 &&
+      // If we need to check anything else than the conformance, let the runtime
+      // function do it.
+      !checkSuperclassConstraint && !checkClassConstraint) {
+    fastLookupIndex  = getFastLookupIndex(IGF.IGM, srcInstanceType, layout.getProtocols()[0]);
+  }
+  if (fastLookupIndex.has_value()) {
+    llvm::Value *indices[] = {llvm::ConstantInt::getSigned(
+        IGF.IGM.Int32Ty, -(int)fastLookupIndex.value() -
+                             int(MetadataAdjustmentIndex::Class) - 1)};
+    auto addr = IGF.Builder.CreateGEP(IGF.IGM.WitnessTablePtrTy, metadataValue, indices);
+    auto wt = IGF.Builder.CreateLoad(Address(
+        addr, IGF.IGM.TypeMetadataPtrTy, IGF.IGM.getPointerAlignment()));
+
+    // If the class does _not_ conform to the protocol, the witness table pointer is null.
+    // However, in this case we need to set the resulting class reference to null.
+    auto nullPtr = llvm::ConstantPointerNull::get(cast<llvm::PointerType>(IGF.IGM.Int8PtrTy));
+    auto isNotNil = IGF.Builder.CreateICmpNE(wt, nullPtr);
+    auto retVal = IGF.Builder.CreateSelect(isNotNil, value, nullPtr);
+    ex.add(retVal);
+    ex.add(wt);
+    return;
+  }
+
   // Look up witness tables for the protocols that need them.
   auto fn = emitExistentialScalarCastFn(IGF.IGM,
                                         witnessTableProtos.size(),
@@ -1008,7 +1127,7 @@ void irgen::emitScalarCheckedCast(IRGenFunction &IGF,
                                        IGF.IGM.getPointerAlignment(),
                                        "castSrc");
         IGF.Builder.CreateStore(metatypeVal, src);
-        llvm::PointerType *destPtrType = IGF.IGM.getStoragePointerType(targetLoweredType);
+        llvm::PointerType *destPtrType = IGF.IGM.PtrTy;
         Address dest = IGF.createAlloca(destPtrType,
                                         IGF.IGM.getPointerAlignment(),
                                         "castDest");
@@ -1036,6 +1155,37 @@ void irgen::emitScalarCheckedCast(IRGenFunction &IGF,
 
   assert(!targetLoweredType.is<AnyMetatypeType>() &&
          "scalar cast of class reference to metatype is unimplemented");
+
+  // COM casts can change both the pointer and its reference-counting identity.
+  // QueryInterface obtains a destination interface, while ISwiftObject recovers
+  // a native object from a source interface. Use the runtime for both cases.
+  if (sourceFormalType.isCOMExistentialType() ||
+      targetFormalType.isCOMExistentialType()) {
+    auto &sourceTI = cast<LoadableTypeInfo>(IGF.getTypeInfo(sourceLoweredType));
+    auto source =
+        sourceTI.allocateStack(IGF, sourceLoweredType, "com.cast.source");
+    sourceTI.initialize(IGF, value, source.getAddress(), /*isOutlined=*/false);
+
+    auto &targetTI = cast<LoadableTypeInfo>(IGF.getTypeInfo(targetLoweredType));
+    auto target =
+        targetTI.allocateStack(IGF, targetLoweredType, "com.cast.target");
+
+    IGF.Builder.CreateStore(
+        llvm::Constant::getNullValue(targetTI.getStorageType()),
+        target.getAddress());
+
+    emitCheckedCast(IGF, source.getAddress(), sourceFormalType,
+                    target.getAddress(), targetFormalType,
+                    CastConsumptionKind::TakeOnSuccess, mode, options);
+
+    Explosion result;
+    targetTI.loadAsTake(IGF, target.getAddress(), result);
+    targetTI.deallocateStack(IGF, target, targetLoweredType);
+    sourceTI.deallocateStack(IGF, source, sourceLoweredType);
+    returnNilCheckedResult(IGF.Builder, result);
+
+    return;
+  }
 
   // If the source type is existential, project out the class pointer.
   //

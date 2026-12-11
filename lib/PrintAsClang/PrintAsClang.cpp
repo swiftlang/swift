@@ -17,9 +17,11 @@
 #include "SwiftToClangInteropContext.h"
 
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/AttrKind.h"
+#include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/PrettyStackTrace.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Basic/Feature.h"
 #include "swift/Basic/Version.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/Frontend/FrontendOptions.h"
@@ -28,6 +30,7 @@
 #include "clang/Basic/Module.h"
 #include "clang/Lex/HeaderSearch.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
@@ -55,7 +58,7 @@ static void emitObjCConditional(raw_ostream &out,
     out << "#else\n";
     nonObjCCase();
   }
-  out << "#endif\n";
+  out << "#endif // defined(__OBJC__)\n";
 }
 
 static void emitExternC(raw_ostream &out,
@@ -85,6 +88,11 @@ static void writePtrauthPrologue(raw_ostream &os, ASTContext &ctx) {
                 os << "# endif\n";
                 os << "# ifndef __ptrauth_swift_class_method_pointer\n";
                 os << "#  define __ptrauth_swift_class_method_pointer(x)\n";
+                os << "# endif\n";
+                os << "# ifndef "
+                      "__ptrauth_swift_protocol_witness_function_pointer\n";
+                os << "#  define "
+                      "__ptrauth_swift_protocol_witness_function_pointer(x)\n";
                 os << "# endif\n";
               });
           os << "#endif\n";
@@ -121,6 +129,7 @@ static void writePrologue(raw_ostream &out, ASTContext &ctx,
          "#if __has_include(<swift/objc-prologue.h>)\n"
          "# include <swift/objc-prologue.h>\n"
          "#endif\n"
+         "#include <stdarg.h>\n"
          "\n"
          "#pragma clang diagnostic ignored \"-Wauto-import\"\n";
   emitObjCConditional(out,
@@ -130,7 +139,6 @@ static void writePrologue(raw_ostream &out, ASTContext &ctx,
       [&] {
         out << "#include <cstdint>\n"
                "#include <cstddef>\n"
-               "#include <cstdbool>\n"
                "#include <cstring>\n";
         out << "#include <stdlib.h>\n";
         out << "#include <new>\n";
@@ -219,26 +227,24 @@ static void writePrologue(raw_ostream &out, ASTContext &ctx,
   static_assert(SWIFT_MAX_IMPORTED_SIMD_ELEMENTS == 4,
               "need to add SIMD typedefs here if max elements is increased");
 
-  if (ctx.LangOpts.hasFeature(Feature::CDecl)) {
-    // For C compilers which don’t support nullability attributes, ignore them;
-    // for ones which do, suppress warnings about them being an extension.
-    out << "#if !__has_feature(nullability)\n"
-           "# define _Nonnull\n"
-           "# define _Nullable\n"
-           "# define _Null_unspecified\n"
-           "#elif !defined(__OBJC__)\n"
-           "# pragma clang diagnostic ignored \"-Wnullability-extension\"\n"
-           "#endif\n"
-           "#if !__has_feature(nullability_nullable_result)\n"
-           "# define _Nullable_result _Nullable\n"
-           "#endif\n";
-  }
+  // For C compilers which don’t support nullability attributes, ignore them;
+  // for ones which do, suppress warnings about them being an extension.
+  out << "#if !__has_feature(nullability)\n"
+         "# define _Nonnull\n"
+         "# define _Nullable\n"
+         "# define _Null_unspecified\n"
+         "#elif !defined(__OBJC__)\n"
+         "# pragma clang diagnostic ignored \"-Wnullability-extension\"\n"
+         "#endif\n"
+         "#if !__has_feature(nullability_nullable_result)\n"
+         "# define _Nullable_result _Nullable\n"
+         "#endif\n";
 }
 
 static int compareImportModulesByName(const ImportModuleTy *left,
                                       const ImportModuleTy *right, bool isCxx) {
-  auto *leftSwiftModule = left->dyn_cast<ModuleDecl *>();
-  auto *rightSwiftModule = right->dyn_cast<ModuleDecl *>();
+  auto *leftSwiftModule = dyn_cast<ModuleDecl *>(*left);
+  auto *rightSwiftModule = dyn_cast<ModuleDecl *>(*right);
 
   if (leftSwiftModule && !rightSwiftModule)
     return -compareImportModulesByName(right, left, isCxx);
@@ -246,7 +252,7 @@ static int compareImportModulesByName(const ImportModuleTy *left,
   if (leftSwiftModule && rightSwiftModule)
     return leftSwiftModule->getName().compare(rightSwiftModule->getName());
 
-  auto *leftClangModule = left->get<const clang::Module *>();
+  auto *leftClangModule = cast<const clang::Module *>(*left);
   assert((isCxx || leftClangModule->isSubModule()) &&
          "top-level modules should use a normal swift::ModuleDecl");
   if (rightSwiftModule) {
@@ -260,7 +266,7 @@ static int compareImportModulesByName(const ImportModuleTy *left,
     return 1;
   }
 
-  auto *rightClangModule = right->get<const clang::Module *>();
+  auto *rightClangModule = cast<const clang::Module *>(*right);
   assert((isCxx || rightClangModule->isSubModule()) &&
          "top-level modules should use a normal swift::ModuleDecl");
 
@@ -282,10 +288,11 @@ static int compareImportModulesByName(const ImportModuleTy *left,
 
 // Makes the provided path absolute and removes any "." or ".." segments from
 // the path
-static llvm::SmallString<128> normalizePath(const llvm::StringRef path) {
+static llvm::SmallString<128> normalizePath(const llvm::StringRef path,
+                                            llvm::vfs::FileSystem &fs) {
   llvm::SmallString<128> result = path;
   llvm::sys::path::remove_dots(result, /* remove_dot_dot */ true);
-  llvm::sys::fs::make_absolute(result);
+  (void)fs.makeAbsolute(result);
   return result;
 }
 
@@ -308,7 +315,8 @@ static void collectClangModuleHeaderIncludes(
     if (!clangModule->Directory)
       return;
 
-    llvm::SmallString<128> textualInclude = normalizePath(headerPath);
+    llvm::SmallString<128> textualInclude =
+        normalizePath(headerPath, fileManager.getVirtualFileSystem());
     llvm::SmallString<128> containingSearchDirPath;
 
     for (auto &includeDir : includeDirs) {
@@ -320,9 +328,7 @@ static void collectClangModuleHeaderIncludes(
     }
 
     if (!containingSearchDirPath.empty()) {
-      llvm::SmallString<128> prefixToRemove =
-          llvm::formatv("{0}/", containingSearchDirPath);
-      llvm::sys::path::replace_path_prefix(textualInclude, prefixToRemove, "");
+      llvm::sys::path::replace_path_prefix(textualInclude, containingSearchDirPath, "");
     } else {
       // If we cannot find find the module map on the search path,
       // fallback to including the header using the provided path relative
@@ -359,7 +365,7 @@ static void collectClangModuleHeaderIncludes(
          dir != end && !errorCode; dir.increment(errorCode)) {
 
       if (llvm::StringSwitch<bool>(llvm::sys::path::extension(dir->path()))
-              .Cases(".h", ".H", ".hh", ".hpp", true)
+              .Cases({".h", ".H", ".hh", ".hpp"}, true)
               .Default(false)) {
 
         // Compute path to the header relative to the root of the module
@@ -434,11 +440,12 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
     if (bridgingHeader.empty())
       return import != &M && import->getName() == M.getName();
 
-    return import->isClangHeaderImportModule();
+    return import->isClangBridgingHeaderImportModule();
   };
 
   clang::FileSystemOptions fileSystemOptions;
-  clang::FileManager fileManager{fileSystemOptions};
+  clang::FileManager fileManager{fileSystemOptions,
+                                 M.getASTContext().SourceMgr.getFileSystem()};
 
   llvm::SmallSet<llvm::SmallString<128>, 10>
       requiredTextualIncludes; // Only included without modules.
@@ -454,7 +461,18 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
 
     for (auto searchDir = clangHeaderSearchInfo.search_dir_begin();
          searchDir != clangHeaderSearchInfo.search_dir_end(); ++searchDir) {
-      includeDirs.insert(normalizePath(searchDir->getName()));
+      // Header map lookup is not supported for now, so don't add the hmap
+      // paths to the search list.
+      if (searchDir->isHeaderMap())
+          continue;
+
+      // Ensure search directories end in / so that we don't prefix match
+      // against a folder that starts with the same substring.
+      auto path = normalizePath(searchDir->getName(), fileSystem);
+      if (!path.ends_with("/"))
+          path.append("/");
+
+      includeDirs.insert(path);
     }
 
     const clang::Module *foundationModule = clangHeaderSearchInfo.lookupModule(
@@ -485,7 +503,7 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
       useCxxImport ? "#pragma clang module import" : "@import";
   StringRef importDirectiveLineEnd = useCxxImport ? "\n" : ";\n";
   for (auto import : sortedImports) {
-    if (auto *swiftModule = import.dyn_cast<ModuleDecl *>()) {
+    if (auto *swiftModule = dyn_cast<ModuleDecl *>(import)) {
       if (useCxxImport) {
         // Do not import Swift modules into the C++ section of the generated
         // header unless explicitly exposed.
@@ -518,7 +536,7 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
         }
       }
     } else {
-      const auto *clangModule = import.get<const clang::Module *>();
+      const auto *clangModule = cast<const clang::Module *>(import);
       assert((useCxxImport || clangModule->isSubModule()) &&
              "top-level modules should use a normal swift::ModuleDecl");
       out << importDirective << ' ';
@@ -546,14 +564,60 @@ writeImports(raw_ostream &out, llvm::SmallPtrSetImpl<ImportModuleTy> &imports,
   }
 
   if (includeUnderlying) {
-    if (bridgingHeader.empty())
-      out << "#import <" << M.getName().str() << '/' << M.getName().str()
-          << ".h>\n\n";
-    else {
+    if (bridgingHeader.empty()) {
+      llvm::StringRef relativeToPath =
+          frontendOpts.GeneratedHeaderUnderlyingModuleIncludeBase;
+      if (relativeToPath.empty()) {
+        // Assume a framework-style umbrella header named after the module.
+        out << "#import <" << M.getName().str() << '/' << M.getName().str()
+            << ".h>\n\n";
+      } else {
+        const clang::Module *underlyingClangModule =
+            M.findUnderlyingClangModule();
+
+        llvm::SmallString<128> basePath =
+            normalizePath(relativeToPath, fileSystem);
+        if (!basePath.ends_with("/"))
+          basePath.append("/");
+        llvm::SmallSet<llvm::SmallString<128>, 10> baseSearchDir;
+        baseSearchDir.insert(basePath);
+
+        llvm::SmallSet<llvm::SmallString<128>, 10> quotedIncludes;
+        if (underlyingClangModule) {
+          llvm::SmallSet<const clang::Module *, 10> visitedUnderlyingModules;
+          collectClangModuleHeaderIncludes(
+              underlyingClangModule, fileManager, quotedIncludes,
+              visitedUnderlyingModules, baseSearchDir,
+              cwd ? StringRef(*cwd) : StringRef());
+        }
+
+        if (quotedIncludes.empty()) {
+          M.getASTContext().Diags.diagnose(
+              SourceLoc(),
+              diag::clang_header_underlying_module_headers_not_found,
+              M.getName().str());
+        } else {
+          SmallVector<llvm::SmallString<128>, 4> sortedIncludes{
+              quotedIncludes.begin(), quotedIncludes.end()};
+          llvm::sort(sortedIncludes, [](const llvm::SmallString<128> &lhs,
+                                        const llvm::SmallString<128> &rhs) {
+            return lhs.str() < rhs.str();
+          });
+          for (const auto &header : sortedIncludes) {
+            out << "#import \"" << llvm::sys::path::convert_to_slash(header)
+                << "\"\n";
+          }
+          out << "\n";
+        }
+      }
+    } else {
+      // Spell the path with forward slashes: clang rejects a quoted include
+      // containing backslashes under -Wnonportable-include-path-separator.
+      auto portableHeader = llvm::sys::path::convert_to_slash(bridgingHeader);
       out << "#if defined(__OBJC__)\n";
-      out << "#import \"" << bridgingHeader << "\"\n";
+      out << "#import \"" << portableHeader << "\"\n";
       out << "#else\n";
-      out << "#include \"" << bridgingHeader << "\"\n";
+      out << "#include \"" << portableHeader << "\"\n";
       out << "#endif\n\n";
     }
   }
@@ -567,6 +631,8 @@ static void writePostImportPrologue(raw_ostream &os, ModuleDecl &M) {
         "#endif\n"
         "#pragma clang diagnostic ignored \"-Wunknown-pragmas\"\n"
         "#pragma clang diagnostic ignored \"-Wnullability\"\n"
+        "#pragma clang diagnostic ignored "
+        "\"-Warc-bridge-casts-disallowed-in-nonarc\"\n"
         "#pragma clang diagnostic ignored "
         "\"-Wdollar-in-identifier-extension\"\n"
         "#pragma clang diagnostic ignored "
@@ -586,7 +652,7 @@ static void writePostImportPrologue(raw_ostream &os, ModuleDecl &M) {
         "#endif\n\n";
 }
 
-static void writeObjCEpilogue(raw_ostream &os) {
+static void writeBlockEpilogue(raw_ostream &os) {
   // Pop out of `external_source_symbol` attribute
   // before emitting the C++ section as the C++ section
   // might include other files in it.
@@ -615,26 +681,36 @@ bool swift::printAsClangHeader(raw_ostream &os, ModuleDecl *M,
   SwiftToClangInteropContext interopContext(*M, irGenOpts);
   writePrologue(os, M->getASTContext(), computeMacroGuard(M));
 
-  // C content (@cdecl)
+  // C content (@c)
   std::string moduleContentsScratch;
-  if (M->getASTContext().LangOpts.hasFeature(Feature::CDecl)) {
+  {
     SmallPtrSet<ImportModuleTy, 8> imports;
     llvm::raw_string_ostream cModuleContents{moduleContentsScratch};
-    printModuleContentsAsC(cModuleContents, imports, *M, interopContext);
+    bool requiresObjCRuntimeHeader = printModuleContentsAsC(
+        cModuleContents, imports, *M, interopContext,
+        frontendOpts.ClangHeaderMinAccess);
 
     llvm::StringMap<StringRef> exposedModuleHeaderNames;
     writeImports(os, imports, *M, bridgingHeader, frontendOpts,
                  clangHeaderSearchInfo, exposedModuleHeaderNames,
                  /*useCxxImport=*/false, /*useNonModularIncludes*/true);
 
+    // A @c declaration may use AnyClass, printed as the ObjC type 'Class'.
+    // Include <objc/objc.h> so it stays usable from plain C.
+    if (requiresObjCRuntimeHeader)
+      os << "#include <objc/objc.h>\n";
+
+    writePostImportPrologue(os, *M);
     emitExternC(os, [&] { os << "\n" << cModuleContents.str(); });
+    writeBlockEpilogue(os);
     moduleContentsScratch.clear();
   }
 
   // Objective-C content
   SmallPtrSet<ImportModuleTy, 8> imports;
   llvm::raw_string_ostream objcModuleContents{moduleContentsScratch};
-  printModuleContentsAsObjC(objcModuleContents, imports, *M, interopContext);
+  printModuleContentsAsObjC(objcModuleContents, imports, *M, interopContext,
+                            frontendOpts.ClangHeaderMinAccess);
   emitObjCConditional(os, [&] {
     llvm::StringMap<StringRef> exposedModuleHeaderNames;
     writeImports(os, imports, *M, bridgingHeader, frontendOpts,
@@ -642,14 +718,12 @@ bool swift::printAsClangHeader(raw_ostream &os, ModuleDecl *M,
   });
   writePostImportPrologue(os, *M);
   emitObjCConditional(os, [&] { os << "\n" << objcModuleContents.str(); });
-  writeObjCEpilogue(os);
+  writeBlockEpilogue(os);
 
   // C++ content
   emitCxxConditional(os, [&] {
-    // FIXME: Expose Swift with @expose by default.
-    bool enableCxx = frontendOpts.ClangHeaderExposedDecls.has_value() ||
-                     M->DeclContext::getASTContext().LangOpts.EnableCXXInterop;
-    if (!enableCxx)
+    if (!frontendOpts.clangHeaderHasCxxContent(
+            M->DeclContext::getASTContext().LangOpts.EnableCXXInterop))
       return;
 
     llvm::StringSet<> exposedModules;
@@ -657,19 +731,15 @@ bool swift::printAsClangHeader(raw_ostream &os, ModuleDecl *M,
       exposedModules.insert(mod.moduleName);
 
     // Include the shim header only in the C++ mode.
+    if (M->getASTContext().LangOpts.hasFeature(
+            Feature::CxxExistentialInterop))
+      os << "#define SWIFT_CXX_EXISTENTIAL_INTEROP 1\n";
     ClangSyntaxPrinter(M->getASTContext(), os).printIncludeForShimHeader(
         "_SwiftCxxInteroperability.h");
 
     // Explicit @expose attribute is required only when the user specifies
     // -clang-header-expose-decls flag.
-    // FIXME: should we detect any presence of @expose and require it then?
-    bool requiresExplicitExpose =
-        frontendOpts.ClangHeaderExposedDecls.has_value() &&
-        (*frontendOpts.ClangHeaderExposedDecls ==
-             FrontendOptions::ClangHeaderExposeBehavior::HasExposeAttr ||
-         *frontendOpts.ClangHeaderExposedDecls ==
-             FrontendOptions::ClangHeaderExposeBehavior::
-                 HasExposeAttrOrImplicitDeps);
+    bool requiresExplicitExpose = frontendOpts.clangHeaderRequiresExposeAttr();
     // Swift stdlib dependencies are emitted into the same header when
     // -clang-header-expose-decls flag is not specified, or when it allows
     // implicit dependency emission.
@@ -685,6 +755,7 @@ bool swift::printAsClangHeader(raw_ostream &os, ModuleDecl *M,
     llvm::raw_string_ostream moduleContents{moduleContentsBuf};
     auto deps = printModuleContentsAsCxx(
         moduleContents, *M, interopContext,
+        frontendOpts.ClangHeaderMinAccess.value_or(AccessLevel::Public),
         /*requiresExposedAttribute=*/requiresExplicitExpose, exposedModules);
     // FIXME: In ObjC++ mode, we do not need to reimport duplicate modules.
     llvm::StringMap<StringRef> exposedModuleHeaderNames;
@@ -701,9 +772,10 @@ bool swift::printAsClangHeader(raw_ostream &os, ModuleDecl *M,
       auto macroGuard = computeMacroGuard(M->getASTContext().getStdlibModule());
       os << "#ifndef " << macroGuard << "\n";
       os << "#define " << macroGuard << "\n";
-      printModuleContentsAsCxx(
-          os, *M->getASTContext().getStdlibModule(), interopContext,
-          /*requiresExposedAttribute=*/true, exposedModules);
+      printModuleContentsAsCxx(os, *M->getASTContext().getStdlibModule(),
+                               interopContext, AccessLevel::Public,
+                               /*requiresExposedAttribute=*/true,
+                               exposedModules);
       os << "#endif // " << macroGuard << "\n";
     }
 

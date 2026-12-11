@@ -14,7 +14,8 @@
 ///
 /// - Parameters:
 ///   - x: An instance to preserve until this function returns.
-@_alwaysEmitIntoClient
+@export(implementation)
+@_transparent
 public func extendLifetime<T: ~Copyable & ~Escapable>(
   _ x: borrowing T
 ) {
@@ -30,7 +31,8 @@ public func extendLifetime<T: ~Copyable & ~Escapable>(
 ///     extended. If `body` has a return value, that value is also used as the
 ///     return value for the `withExtendedLifetime(_:_:)` method.
 /// - Returns: The return value, if any, of the `body` closure parameter.
-@_alwaysEmitIntoClient
+@export(implementation)
+@inline(always)
 public func withExtendedLifetime<
   T: ~Copyable & ~Escapable,
   E: Error,
@@ -63,7 +65,8 @@ internal func __abi_withExtendedLifetime<T, Result>(
 ///     extended. If `body` has a return value, that value is also used as the
 ///     return value for the `withExtendedLifetime(_:_:)` method.
 /// - Returns: The return value, if any, of the `body` closure parameter.
-@_alwaysEmitIntoClient
+@export(implementation)
+@inline(always)
 public func withExtendedLifetime<
   T: ~Copyable & ~Escapable,
   E: Error,
@@ -116,7 +119,9 @@ public func _fixLifetime<T: ~Copyable & ~Escapable>(_ x: borrowing T) {
 ///     The pointer argument is valid only for the duration of the function's
 ///     execution.
 /// - Returns: The return value, if any, of the `body` closure.
-@_alwaysEmitIntoClient
+@export(implementation)
+@inline(always)
+@safe
 public func withUnsafeMutablePointer<
   T: ~Copyable, E: Error, Result: ~Copyable
 >(
@@ -140,7 +145,8 @@ internal func __abi_se0413_withUnsafeMutablePointer<T, Result>(
 ///
 /// This function is similar to `withUnsafeMutablePointer`, except that it
 /// doesn't trigger stack protection for the pointer.
-@_alwaysEmitIntoClient
+@export(implementation)
+@inline(always)
 public func _withUnprotectedUnsafeMutablePointer<
   T: ~Copyable, E: Error, Result: ~Copyable
 >(
@@ -175,7 +181,9 @@ public func _withUnprotectedUnsafeMutablePointer<
 ///     type. If you need to mutate the argument through the pointer, use
 ///     `withUnsafeMutablePointer(to:_:)` instead.
 /// - Returns: The return value, if any, of the `body` closure.
-@_alwaysEmitIntoClient
+@export(implementation)
+@inline(always)
+@safe
 public func withUnsafePointer<T: ~Copyable, E: Error, Result: ~Copyable>(
   to value: borrowing T,
   _ body: (UnsafePointer<T>) throws(E) -> Result
@@ -184,6 +192,7 @@ public func withUnsafePointer<T: ~Copyable, E: Error, Result: ~Copyable>(
   return try unsafe body(UnsafePointer<T>(Builtin.addressOfBorrow(value)))
 }
 
+#if !$Embedded
 /// ABI: Historical withUnsafePointer(to:_:) rethrows, expressed as "throws",
 /// which is ABI-compatible with "rethrows".
 @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
@@ -196,6 +205,7 @@ internal func __abi_withUnsafePointer<T, Result>(
 {
   return try unsafe body(UnsafePointer<T>(Builtin.addressOfBorrow(value)))
 }
+#endif
 
 /// Invokes the given closure with a pointer to the given argument.
 ///
@@ -221,7 +231,9 @@ internal func __abi_withUnsafePointer<T, Result>(
 ///     type. If you need to mutate the argument through the pointer, use
 ///     `withUnsafeMutablePointer(to:_:)` instead.
 /// - Returns: The return value, if any, of the `body` closure.
-@_alwaysEmitIntoClient
+@export(implementation)
+@inline(always)
+@safe
 public func withUnsafePointer<T: ~Copyable, E: Error, Result: ~Copyable>(
   to value: inout T,
   _ body: (UnsafePointer<T>) throws(E) -> Result
@@ -229,6 +241,7 @@ public func withUnsafePointer<T: ~Copyable, E: Error, Result: ~Copyable>(
   try unsafe body(UnsafePointer<T>(Builtin.addressof(&value)))
 }
 
+#if !$Embedded
 /// ABI: Historical withUnsafePointer(to:_:) rethrows,
 /// expressed as "throws", which is ABI-compatible with "rethrows".
 @_spi(SwiftStdlibLegacyABI) @available(swift, obsoleted: 1)
@@ -240,12 +253,14 @@ internal func __abi_se0413_withUnsafePointer<T, Result>(
 ) throws -> Result {
   return try unsafe body(UnsafePointer<T>(Builtin.addressof(&value)))
 }
+#endif
 
 /// Invokes the given closure with a pointer to the given argument.
 ///
 /// This function is similar to `withUnsafePointer`, except that it
 /// doesn't trigger stack protection for the pointer.
-@_alwaysEmitIntoClient
+@export(implementation)
+@inline(always)
 public func _withUnprotectedUnsafePointer<
   T: ~Copyable, E: Error, Result: ~Copyable
 >(
@@ -263,7 +278,8 @@ public func _withUnprotectedUnsafePointer<
 ///
 /// This function is similar to `withUnsafePointer`, except that it
 /// doesn't trigger stack protection for the pointer.
-@_alwaysEmitIntoClient
+@export(implementation)
+@inline(always)
 public func _withUnprotectedUnsafePointer<
   T: ~Copyable, E: Error, Result: ~Copyable
 >(
@@ -274,8 +290,7 @@ public func _withUnprotectedUnsafePointer<
 }
 
 @available(*, deprecated, message: "Use the copy operator")
-@_alwaysEmitIntoClient
-@inlinable
+@export(implementation)
 @_transparent
 @_semantics("lifetimemanagement.copy")
 public func _copy<T>(_ value: T) -> T {
@@ -287,9 +302,9 @@ public func _copy<T>(_ value: T) -> T {
 /// borrow scope of the `source` argument.
 @unsafe
 @_unsafeNonescapableResult
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
-@lifetime(borrow source)
+@_lifetime(borrow source)
 public func _overrideLifetime<
   T: ~Copyable & ~Escapable, U: ~Copyable & ~Escapable
 >(
@@ -303,9 +318,9 @@ public func _overrideLifetime<
 /// the `source` argument.
 @unsafe
 @_unsafeNonescapableResult
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
-@lifetime(copy source)
+@_lifetime(copy source)
 public func _overrideLifetime<
   T: ~Copyable & ~Escapable, U: ~Copyable & ~Escapable
 >(
@@ -319,9 +334,9 @@ public func _overrideLifetime<
 /// on the caller's exclusive borrow scope of the `source` argument.
 @unsafe
 @_unsafeNonescapableResult
-@_alwaysEmitIntoClient
+@export(implementation)
 @_transparent
-@lifetime(&source)
+@_lifetime(&source)
 public func _overrideLifetime<
   T: ~Copyable & ~Escapable, U: ~Copyable & ~Escapable
 >(
@@ -330,3 +345,17 @@ public func _overrideLifetime<
 ) -> T {
   dependent
 }
+
+/// Unsafely discard any lifetime dependency on the `dependent` inout
+/// argument. Return a value identical to `dependent` with a lifetime dependency
+/// on the caller's borrow scope of the `source` argument.
+@unsafe
+@_unsafeNonescapableResult
+@export(implementation)
+@_transparent
+@_lifetime(dependent: borrow source)
+public func _overrideLifetime<
+  T: ~Copyable & ~Escapable, U: ~Copyable & ~Escapable
+>(
+  _ dependent: inout T, borrowing source: borrowing U
+) {}

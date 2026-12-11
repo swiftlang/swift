@@ -14,8 +14,8 @@
 
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsCommon.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
+#include "swift/Basic/WarningGroupBehaviorRule.h"
 
 using namespace swift;
 
@@ -32,6 +32,13 @@ BridgedDiagnosticArgument::BridgedDiagnosticArgument(SwiftInt i)
 BridgedDiagnosticArgument::BridgedDiagnosticArgument(BridgedStringRef s)
     : BridgedDiagnosticArgument(DiagnosticArgument(s.unbridged())) {}
 
+BridgedDiagnosticArgument::BridgedDiagnosticArgument(Identifier identifier)
+    : BridgedDiagnosticArgument(DiagnosticArgument(identifier)) {}
+
+BridgedDiagnosticArgument BridgedDiagnosticArgument_createUnsigned(unsigned value) {
+  return BridgedDiagnosticArgument(DiagnosticArgument(value));
+}
+
 static_assert(sizeof(BridgedDiagnosticFixIt) >= sizeof(DiagnosticInfo::FixIt),
               "BridgedDiagnosticFixIt has wrong size");
 
@@ -39,19 +46,17 @@ const swift::DiagnosticInfo::FixIt &unbridge(const BridgedDiagnosticFixIt &fixit
   return *reinterpret_cast<const swift::DiagnosticInfo::FixIt *>(&fixit.storage);
 }
 
-BridgedDiagnosticFixIt::BridgedDiagnosticFixIt(BridgedSourceLoc start,
-                                               uint32_t length,
+BridgedDiagnosticFixIt::BridgedDiagnosticFixIt(SourceLoc start, uint32_t length,
                                                BridgedStringRef text) {
-  DiagnosticInfo::FixIt fixit(
-          CharSourceRange(start.unbridged(), length), text.unbridged(),
-          llvm::ArrayRef<DiagnosticArgument>());
-  *reinterpret_cast<swift::DiagnosticInfo::FixIt *>(&storage) = fixit;
+  new (&storage) DiagnosticInfo::FixIt(CharSourceRange(start, length),
+                                       text.unbridged(),
+                                       llvm::ArrayRef<DiagnosticArgument>());
 }
 
 void BridgedDiagnosticEngine_diagnose(
-    BridgedDiagnosticEngine bridgedEngine, BridgedSourceLoc loc, DiagID diagID,
+    BridgedDiagnosticEngine bridgedEngine, SourceLoc loc, DiagID diagID,
     BridgedArrayRef /*BridgedDiagnosticArgument*/ bridgedArguments,
-    BridgedSourceLoc highlightStart, uint32_t hightlightLength,
+    SourceLoc highlightStart, uint32_t hightlightLength,
     BridgedArrayRef /*BridgedDiagnosticFixIt*/ bridgedFixIts) {
   auto *D = bridgedEngine.unbridged();
 
@@ -59,12 +64,11 @@ void BridgedDiagnosticEngine_diagnose(
   for (auto arg : bridgedArguments.unbridged<BridgedDiagnosticArgument>()) {
     arguments.push_back(arg.unbridged());
   }
-  auto inflight = D->diagnose(loc.unbridged(), diagID, arguments);
+  auto inflight = D->diagnose(loc, diagID, arguments);
 
   // Add highlight.
-  if (highlightStart.unbridged().isValid()) {
-    CharSourceRange highlight(highlightStart.unbridged(),
-                              (unsigned)hightlightLength);
+  if (highlightStart.isValid()) {
+    CharSourceRange highlight(highlightStart, (unsigned)hightlightLength);
     inflight.highlightChars(highlight.getStart(), highlight.getEnd());
   }
 
@@ -77,12 +81,12 @@ void BridgedDiagnosticEngine_diagnose(
   }
 }
 
-BridgedSourceLoc BridgedDiagnostic_getLocationFromExternalSource(
-    BridgedDiagnosticEngine bridgedEngine, BridgedStringRef path,
-    SwiftInt line, SwiftInt column) {
+SourceLoc BridgedDiagnostic_getLocationFromExternalSource(
+    BridgedDiagnosticEngine bridgedEngine, BridgedStringRef path, SwiftInt line,
+    SwiftInt column) {
   auto *d = bridgedEngine.unbridged();
   auto loc = d->SourceMgr.getLocFromExternalSource(path.unbridged(), line, column);
-  return BridgedSourceLoc(loc.getOpaquePointerValue());
+  return loc;
 }
 
 bool BridgedDiagnosticEngine_hadAnyError(
@@ -114,15 +118,13 @@ struct BridgedDiagnostic::Impl {
   }
 };
 
-BridgedDiagnostic BridgedDiagnostic_create(BridgedSourceLoc cLoc,
+BridgedDiagnostic BridgedDiagnostic_create(SourceLoc loc,
                                            BridgedStringRef cText,
                                            DiagnosticKind severity,
                                            BridgedDiagnosticEngine cDiags) {
   StringRef origText = cText.unbridged();
   BridgedDiagnostic::Impl::Allocator alloc;
   StringRef text = origText.copy(alloc);
-
-  SourceLoc loc = cLoc.unbridged();
 
   Diag<StringRef> diagID;
   switch (severity) {
@@ -145,25 +147,16 @@ BridgedDiagnostic BridgedDiagnostic_create(BridgedSourceLoc cLoc,
 }
 
 /// Highlight a source range as part of the diagnostic.
-void BridgedDiagnostic_highlight(BridgedDiagnostic cDiag,
-                                 BridgedSourceLoc cStartLoc,
-                                 BridgedSourceLoc cEndLoc) {
-  SourceLoc startLoc = cStartLoc.unbridged();
-  SourceLoc endLoc = cEndLoc.unbridged();
-
+void BridgedDiagnostic_highlight(BridgedDiagnostic cDiag, SourceLoc startLoc,
+                                 SourceLoc endLoc) {
   BridgedDiagnostic::Impl *diag = cDiag.unbridged();
   diag->inFlight.highlightChars(startLoc, endLoc);
 }
 
 /// Add a Fix-It to replace a source range as part of the diagnostic.
-void BridgedDiagnostic_fixItReplace(BridgedDiagnostic cDiag,
-                                    BridgedSourceLoc cStartLoc,
-                                    BridgedSourceLoc cEndLoc,
+void BridgedDiagnostic_fixItReplace(BridgedDiagnostic cDiag, SourceLoc startLoc,
+                                    SourceLoc endLoc,
                                     BridgedStringRef cReplaceText) {
-
-  SourceLoc startLoc = cStartLoc.unbridged();
-  SourceLoc endLoc = cEndLoc.unbridged();
-
   StringRef origReplaceText = cReplaceText.unbridged();
   BridgedDiagnostic::Impl::Allocator alloc;
   StringRef replaceText = origReplaceText.copy(alloc);
@@ -177,4 +170,29 @@ void BridgedDiagnostic_fixItReplace(BridgedDiagnostic cDiag,
 void BridgedDiagnostic_finish(BridgedDiagnostic cDiag) {
   BridgedDiagnostic::Impl *diag = cDiag.unbridged();
   delete diag;
+}
+
+//===----------------------------------------------------------------------===//
+// MARK: WarningGroupBehaviorRule
+//===----------------------------------------------------------------------===//
+
+BridgedStringRef BridgedWarningGroupBehaviorRule_getGroupName(BridgedWarningGroupBehaviorRule rule) {
+  if (rule.unbridged()->hasGroup())
+    return BridgedStringRef(getDiagGroupInfoByID(rule.unbridged()->getGroup()).name);
+  return BridgedStringRef("no_group");
+}
+
+swift::WarningGroupBehavior
+BridgedWarningGroupBehaviorRule_getBehavior(BridgedWarningGroupBehaviorRule rule) {
+  return rule.unbridged()->getValue();
+}
+
+SwiftInt BridgedDiagnosticGroupLinks_getCount() {
+  return DiagLinksCount;
+}
+
+std::pair<BridgedStringRef, BridgedStringRef>
+BridgedDiagnosticGroupLinks_getLink(SwiftInt index) {
+  return std::make_pair(BridgedStringRef(DiagnosticGroupLinks[index].first),
+                        BridgedStringRef(DiagnosticGroupLinks[index].second));
 }

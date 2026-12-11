@@ -20,16 +20,11 @@
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsParse.h"
 #include "swift/AST/FileUnit.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/Basic/Version.h"
 #include "swift/Parse/IDEInspectionCallbacks.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/Parser.h"
 #include "swift/Subsystems.h"
-#include "llvm/ADT/PointerUnion.h"
-#include "llvm/ADT/SmallSet.h"
-#include "llvm/ADT/Twine.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/SaveAndRestore.h"
 
@@ -230,7 +225,7 @@ static bool isAtStartOfSwitchCase(Parser &parser,
 
     parser.consumeToken(tok::at_sign);
     parser.consumeToken(tok::identifier);
-    if (parser.Tok.is(tok::l_paren))
+    if (parser.isAtAttributeLParen())
       parser.skipSingle();
   }
 
@@ -404,7 +399,10 @@ ParserStatus Parser::parseBraceItems(SmallVectorImpl<ASTNode> &Entries,
       ParserStatus Status = parseLineDirective(false);
       BraceItemsStatus |= Status;
       NeedParseErrorRecovery = Status.isErrorOrHasCompletion();
-    } else if (isStartOfSwiftDecl()) {
+    } else if (isStartOfSwiftDecl() ||
+               // Force parsing '@<identifier>' as a declaration, as there's no
+               // valid expression or statement starting with an attribute.
+               (Tok.is(tok::at_sign) && peekToken().is(tok::identifier))) {
       SmallVector<Decl*, 8> TmpDecls;
       ParserStatus DeclResult =
           parseDecl(IsAtStartOfLineOrPreviousHadSemi,
@@ -461,10 +459,13 @@ ParserStatus Parser::parseBraceItems(SmallVectorImpl<ASTNode> &Entries,
       }
       if (Status.isErrorOrHasCompletion())
         NeedParseErrorRecovery = true;
-      else if (!allowTopLevelCode()) {
-        diagnose(StartLoc,
-                 Result.is<Stmt*>() ? diag::illegal_top_level_stmt
-                                    : diag::illegal_top_level_expr);
+      else if (!allowTopLevelCode() &&
+               // For parity with ASTGen, don't diagnose inactive clauses in a main
+               // file whose top-levelcode was disabled by an '@main' type.
+               !(InInactiveClauseEnvironment &&
+                 SF.Kind == SourceFileKind::Main)) {
+        diagnose(StartLoc, isa<Stmt *>(Result) ? diag::illegal_top_level_stmt
+                                               : diag::illegal_top_level_expr);
       }
 
       if (!Result.isNull()) {
@@ -472,7 +473,7 @@ ParserStatus Parser::parseBraceItems(SmallVectorImpl<ASTNode> &Entries,
         //       explicit '{' or '}', so the start and end locations should be
         //       the same as those of the result node, plus any junk consumed
         //       afterwards
-        auto Brace = BraceStmt::create(Context, Result.getStartLoc(),
+        auto Brace = BraceStmt::create(Context, StartLoc,
                                        Result, PreviousLoc, /*Implicit=*/true);
         TLCD->setBody(Brace);
         Entries.push_back(TLCD);
@@ -481,7 +482,7 @@ ParserStatus Parser::parseBraceItems(SmallVectorImpl<ASTNode> &Entries,
         // must mark all functions following one. This makes them behave
         // as if they were in local context for the purposes of capture
         // emission in SILGen.
-        if (auto *stmt = Result.dyn_cast<Stmt *>())
+        if (auto *stmt = dyn_cast<Stmt *>(Result))
           if (isa<GuardStmt>(stmt))
             IsFollowingGuard = true;
       }
@@ -496,11 +497,11 @@ ParserStatus Parser::parseBraceItems(SmallVectorImpl<ASTNode> &Entries,
 
     if (!NeedParseErrorRecovery && Tok.is(tok::semi)) {
       PreviousHadSemi = true;
-      if (auto *E = Result.dyn_cast<Expr*>())
+      if (auto *E = dyn_cast_if_present<Expr *>(Result))
         E->TrailingSemiLoc = consumeToken(tok::semi);
-      else if (auto *S = Result.dyn_cast<Stmt*>())
+      else if (auto *S = dyn_cast_if_present<Stmt *>(Result))
         S->TrailingSemiLoc = consumeToken(tok::semi);
-      else if (auto *D = Result.dyn_cast<Decl*>())
+      else if (auto *D = dyn_cast_if_present<Decl *>(Result))
         D->TrailingSemiLoc = consumeToken(tok::semi);
       else
         assert(!Result && "Unsupported AST node");
@@ -1095,6 +1096,10 @@ ParserResult<Stmt> Parser::parseStmtDefer() {
       return nullptr;
     Status |= Body;
 
+    if (bool(Body.get()->findAsyncNode())) {
+      DS->makeAsync(Context);
+    }
+
     // Clone the current hasher and extract a Fingerprint.
     StableHasher currentHash{*CurrentTokenHash};
     Fingerprint fp(std::move(currentHash));
@@ -1302,7 +1307,7 @@ validateAvailabilitySpecList(Parser &P,
     }
   }
 
-  if (WildcardSpecLoc)
+  if (WildcardSpecLoc && Specs.size() > 1)
     P.diagnose(*WildcardSpecLoc, diag::attr_availability_wildcard_in_macro);
 }
 
@@ -1918,7 +1923,7 @@ ParserResult<Stmt> Parser::parseStmtIf(LabeledStmtInfo LabelInfo,
   if (IfWasImplicitlyInserted) {
     // The code was invalid due to a missing 'if' (e.g. 'else x < y {') and a
     // fixit implicitly inserted it.
-    IfLoc = Tok.getLoc();
+    IfLoc = PreviousLoc;
   } else {
     IfLoc = consumeToken(tok::kw_if);
   }
@@ -2500,11 +2505,10 @@ ParserResult<Stmt> Parser::parseStmtForEach(LabeledStmtInfo LabelInfo) {
         Body, BraceStmt::create(Context, ForLoc, {}, PreviousLoc, true));
 
   return makeParserResult(
-      Status,
-      new (Context) ForEachStmt(LabelInfo, ForLoc, TryLoc, AwaitLoc, UnsafeLoc,
-                                pattern.get(), InLoc,
-                                Container.get(), WhereLoc, Where.getPtrOrNull(),
-                                Body.get()));
+      Status, new (Context) ForEachStmt(
+                  LabelInfo, ForLoc, TryLoc, AwaitLoc, UnsafeLoc, pattern.get(),
+                  InLoc, Container.get(), WhereLoc, Where.getPtrOrNull(),
+                  Body.get(), CurDeclContext));
 }
 
 ///
@@ -2712,7 +2716,7 @@ ParserResult<CaseStmt> Parser::parseStmtCase(bool IsActive) {
       }
       consumeToken(tok::identifier);
 
-      if (Tok.is(tok::l_paren)) {
+      if (isAtAttributeLParen()) {
         diagnose(Tok, diag::unexpected_lparen_in_attribute, "unknown");
         skipSingle();
       }
@@ -2723,7 +2727,7 @@ ParserResult<CaseStmt> Parser::parseStmtCase(bool IsActive) {
       diagnose(Tok, diag::unknown_attr_name, Tok.getText());
       consumeToken(tok::identifier);
 
-      if (Tok.is(tok::l_paren))
+      if (isAtAttributeLParen())
         skipSingle();
     }
   }

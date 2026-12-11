@@ -10,7 +10,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/SILBuiltinVisitor.h"
 #include "swift/SIL/SILModule.h"
@@ -52,30 +51,43 @@ public:
     return OwnershipKind::OWNERSHIP;                                           \
   }
 
+// Like CONSTANT_OWNERSHIP_INST, but yields None ownership when the result type
+// is trivial. strong_copy_*_value normally produces an owned value, but its
+// result type is trivial for C++ foreign reference types imported with
+// immortal/unsafe (no-op) retain/release.
+#define CONSTANT_OR_TRIVIAL_OWNERSHIP_INST(OWNERSHIP, INST)                    \
+  ValueOwnershipKind ValueOwnershipKindClassifier::visit##INST##Inst(          \
+      INST##Inst *I) {                                                         \
+    if (I->getType().isTrivial(*I->getFunction()))                            \
+      return OwnershipKind::None;                                              \
+    return OwnershipKind::OWNERSHIP;                                           \
+  }
+
 CONSTANT_OWNERSHIP_INST(Owned, UnownedCopyValue)
 CONSTANT_OWNERSHIP_INST(Owned, WeakCopyValue)
 #define NEVER_LOADABLE_CHECKED_REF_STORAGE(Name, ...)                          \
-  CONSTANT_OWNERSHIP_INST(Owned, StrongCopy##Name##Value)                      \
+  CONSTANT_OR_TRIVIAL_OWNERSHIP_INST(Owned, StrongCopy##Name##Value)           \
   CONSTANT_OWNERSHIP_INST(Owned, Load##Name)
 #define ALWAYS_LOADABLE_CHECKED_REF_STORAGE(Name, ...)                         \
   CONSTANT_OWNERSHIP_INST(Unowned, RefTo##Name)                                \
   CONSTANT_OWNERSHIP_INST(Unowned, Name##ToRef)                                \
-  CONSTANT_OWNERSHIP_INST(Owned, StrongCopy##Name##Value)
+  CONSTANT_OR_TRIVIAL_OWNERSHIP_INST(Owned, StrongCopy##Name##Value)
 #define SOMETIMES_LOADABLE_CHECKED_REF_STORAGE(Name, ...)                      \
   CONSTANT_OWNERSHIP_INST(Owned, Load##Name)                                   \
   CONSTANT_OWNERSHIP_INST(Unowned, RefTo##Name)                                \
   CONSTANT_OWNERSHIP_INST(Unowned, Name##ToRef)                                \
-  CONSTANT_OWNERSHIP_INST(Owned, StrongCopy##Name##Value)
+  CONSTANT_OR_TRIVIAL_OWNERSHIP_INST(Owned, StrongCopy##Name##Value)
 #define UNCHECKED_REF_STORAGE(Name, ...)                                       \
   CONSTANT_OWNERSHIP_INST(None, RefTo##Name)                                   \
   CONSTANT_OWNERSHIP_INST(Unowned, Name##ToRef)                                \
-  CONSTANT_OWNERSHIP_INST(Owned, StrongCopy##Name##Value)
+  CONSTANT_OR_TRIVIAL_OWNERSHIP_INST(Owned, StrongCopy##Name##Value)
 #include "swift/AST/ReferenceStorage.def"
 
 CONSTANT_OWNERSHIP_INST(Guaranteed, BeginBorrow)
 CONSTANT_OWNERSHIP_INST(Guaranteed, BorrowedFrom)
 CONSTANT_OWNERSHIP_INST(Guaranteed, LoadBorrow)
 CONSTANT_OWNERSHIP_INST(Guaranteed, FunctionExtractIsolation)
+CONSTANT_OWNERSHIP_INST(Guaranteed, ImplicitActorToOpaqueIsolationCast)
 CONSTANT_OWNERSHIP_INST(None, GlobalValue)
 CONSTANT_OWNERSHIP_INST(Owned, AllocBox)
 CONSTANT_OWNERSHIP_INST(Owned, AllocExistentialBox)
@@ -117,6 +129,7 @@ CONSTANT_OWNERSHIP_INST(None, BridgeObjectToWord)
 CONSTANT_OWNERSHIP_INST(None, ClassMethod)
 CONSTANT_OWNERSHIP_INST(None, ClassifyBridgeObject)
 CONSTANT_OWNERSHIP_INST(None, ObjCMethod)
+CONSTANT_OWNERSHIP_INST(None, COMMethod)
 CONSTANT_OWNERSHIP_INST(None, ExistentialMetatype)
 CONSTANT_OWNERSHIP_INST(None, FloatLiteral)
 CONSTANT_OWNERSHIP_INST(None, FunctionRef)
@@ -140,6 +153,7 @@ CONSTANT_OWNERSHIP_INST(None, OpenExistentialAddr)
 CONSTANT_OWNERSHIP_INST(None, OpenExistentialBox)
 CONSTANT_OWNERSHIP_INST(None, OpenExistentialMetatype)
 CONSTANT_OWNERSHIP_INST(None, PointerToAddress)
+CONSTANT_OWNERSHIP_INST(None, ValueToAddress)
 CONSTANT_OWNERSHIP_INST(None, ProjectBlockStorage)
 CONSTANT_OWNERSHIP_INST(None, ProjectBox)
 CONSTANT_OWNERSHIP_INST(None, ProjectExistentialBox)
@@ -157,6 +171,8 @@ CONSTANT_OWNERSHIP_INST(None, ThickToObjCMetatype)
 CONSTANT_OWNERSHIP_INST(None, TupleElementAddr)
 CONSTANT_OWNERSHIP_INST(None, UncheckedAddrCast)
 CONSTANT_OWNERSHIP_INST(None, UncheckedTakeEnumDataAddr)
+CONSTANT_OWNERSHIP_INST(None, UncheckedBorrowEnumDataAddr)
+CONSTANT_OWNERSHIP_INST(None, UncheckedInPlaceEnumDataAddr)
 CONSTANT_OWNERSHIP_INST(None, UncheckedTrivialBitCast)
 CONSTANT_OWNERSHIP_INST(None, ValueMetatype)
 CONSTANT_OWNERSHIP_INST(None, WitnessMethod)
@@ -164,10 +180,9 @@ CONSTANT_OWNERSHIP_INST(None, StoreBorrow)
 CONSTANT_OWNERSHIP_INST(Owned, ConvertEscapeToNoEscape)
 CONSTANT_OWNERSHIP_INST(Unowned, InitBlockStorageHeader)
 CONSTANT_OWNERSHIP_INST(None, DifferentiabilityWitnessFunction)
-// TODO: It would be great to get rid of these.
-CONSTANT_OWNERSHIP_INST(Unowned, RawPointerToRef)
+// TODO: It would be great to get rid of this.
 CONSTANT_OWNERSHIP_INST(Unowned, ObjCProtocol)
-CONSTANT_OWNERSHIP_INST(Unowned, ValueToBridgeObject)
+CONSTANT_OWNERSHIP_INST(None, ValueToBridgeObject)
 CONSTANT_OWNERSHIP_INST(None, GetAsyncContinuation)
 CONSTANT_OWNERSHIP_INST(None, GetAsyncContinuationAddr)
 CONSTANT_OWNERSHIP_INST(None, ThinToThickFunction)
@@ -181,8 +196,21 @@ CONSTANT_OWNERSHIP_INST(None, TuplePackElementAddr)
 CONSTANT_OWNERSHIP_INST(None, Object)
 CONSTANT_OWNERSHIP_INST(None, Vector)
 CONSTANT_OWNERSHIP_INST(None, TypeValue)
+CONSTANT_OWNERSHIP_INST(None, MakeBorrow)
+CONSTANT_OWNERSHIP_INST(None, MakeAddrBorrow)
+CONSTANT_OWNERSHIP_INST(None, DereferenceAddrBorrow)
+CONSTANT_OWNERSHIP_INST(None, DereferenceBorrowAddr)
 
 #undef CONSTANT_OWNERSHIP_INST
+
+// An immortal object doesn't need to be released, so the result doesn't need
+// any ownership. Otherwise the result is a newly "created" +1 reference.
+ValueOwnershipKind ValueOwnershipKindClassifier::visitRawPointerToRefInst(
+    RawPointerToRefInst *i) {
+  if (i->isImmortal())
+    return OwnershipKind::None;
+  return OwnershipKind::Owned;
+}
 
 ValueOwnershipKind ValueOwnershipKindClassifier::visitStructExtractInst(StructExtractInst *sei) {
   if (sei->getType().isTrivial(*sei->getFunction()) ||
@@ -234,9 +262,8 @@ CONSTANT_OR_NONE_OWNERSHIP_INST(Owned, MarkUninitialized)
 
 // In raw SIL, a MoveValue delimits the scope of trivial variables.
 CONSTANT_OR_NONE_OWNERSHIP_INST(Owned, MoveValue)
+CONSTANT_OR_NONE_OWNERSHIP_INST(Guaranteed, DereferenceBorrow)
 
-// result.
-//
 // If the operand is nontrivial and the result is trivial, then it is the
 // programmer's responsibility to use Builtin.fixLifetime.
 //
@@ -273,15 +300,7 @@ ValueOwnershipKindClassifier::visitForwardingInst(SILInstruction *i,
         return op.get()->getOwnershipKind();
       }));
 
-  if (!mergedValue) {
-    // If we have mismatched SILOwnership and sil ownership is not enabled,
-    // just return None for staging purposes. If SILOwnership is enabled, then
-    // we must assert!
-    if (!i->getModule().getOptions().VerifySILOwnership) {
-      return OwnershipKind::None;
-    }
-    llvm_unreachable("Forwarding inst with mismatching ownership kinds?!");
-  }
+  ASSERT(mergedValue && "Forwarding inst with mismatching ownership kinds?!");
 
   return mergedValue;
 }
@@ -296,6 +315,7 @@ ValueOwnershipKindClassifier::visitForwardingInst(SILInstruction *i,
 FORWARDING_OWNERSHIP_INST(BridgeObjectToRef)
 FORWARDING_OWNERSHIP_INST(ConvertFunction)
 FORWARDING_OWNERSHIP_INST(OpenExistentialRef)
+FORWARDING_OWNERSHIP_INST(OpenCOMExistential)
 FORWARDING_OWNERSHIP_INST(RefToBridgeObject)
 FORWARDING_OWNERSHIP_INST(Struct)
 FORWARDING_OWNERSHIP_INST(Tuple)
@@ -322,17 +342,17 @@ FORWARDING_OWNERSHIP_INST(MarkUnresolvedReferenceBinding)
 FORWARDING_OWNERSHIP_INST(MoveOnlyWrapperToCopyableValue)
 FORWARDING_OWNERSHIP_INST(CopyableToMoveOnlyWrapperValue)
 FORWARDING_OWNERSHIP_INST(MoveOnlyWrapperToCopyableBox)
+FORWARDING_OWNERSHIP_INST(UncheckedOwnership)
 #undef FORWARDING_OWNERSHIP_INST
 
 ValueOwnershipKind
 ValueOwnershipKindClassifier::visitEnumInst(EnumInst *I) {
-  if (!I->getModule().useLoweredAddresses() && I->getType().isAddressOnly(*I->getFunction())) {
-    // During address lowering, an address-only enum instruction will eventually
-    // be lowered to inject_enum_addr/init_enum_data_addr, initializing a
-    // non-trivial storage location.  So prior to AddressLowering (in opaque
-    // values mode) such an enum instruction produces a non-trivial value,
-    // without regard to whether it is in a trivial case.  Otherwise, non-trivial
-    // storage would fail to be destroy_addr'd.
+  if (!I->getFunction()->hasLoweredAddresses() && I->getType().isAddressOnly(*I->getFunction())) {
+    // In opaque-values mode an address-only `enum` is still an SSA value here.
+    // AddressLowering will later replace it with address storage (alloc_stack),
+    // which is non-trivial and must be destroy_addr'd. So the enum's result
+    // must be Owned now, even when the selected case is trivial/payloadless,
+    // otherwise no destroy is emitted for it and the lowered storage leaks.
     assert(!I->getType().isTrivial(*I->getFunction()));
     // An enum instruction is representation changing, so its address-only
     // operand must be owned.
@@ -384,7 +404,19 @@ static ValueOwnershipKind visitFullApplySite(FullApplySite fai,
   if (isTrivial)
     return OwnershipKind::None;
 
-  SILFunctionConventions fnConv(fai.getSubstCalleeType(), f->getModule());
+  // If the result type is an address, avoid consulting SILFunctionConventions
+  // to determine its ownership; we know it's None.
+  //
+  // This short-cut is needed _during_ AddressLowering for a @guaranteed_address
+  // result, as a new ApplyInst it creates with an address result happens before
+  // the global lowered-addresses flag is changed to influence getOwnershipKind.
+  if (ResultType.isAddress())
+    return OwnershipKind::None;
+
+  // Per-function conventions (via getSubstCalleeConv): an already-lowered
+  // function's apply has its formally-indirect results as address arguments
+  // with no direct result, even while the module stage is still Raw.
+  SILFunctionConventions fnConv = fai.getSubstCalleeConv();
   auto results = fnConv.getDirectSILResults();
   // No results => None.
   if (results.empty())
@@ -470,6 +502,7 @@ struct ValueOwnershipKindBuiltinVisitor
 // This returns a value at +1 that is destroyed strictly /after/ the
 // UnsafeGuaranteedEnd. This provides the guarantee that we want.
 CONSTANT_OWNERSHIP_BUILTIN(Owned, COWBufferForReading)
+CONSTANT_OWNERSHIP_BUILTIN(None, InitializeForeignReferenceSubclassVTables)
 CONSTANT_OWNERSHIP_BUILTIN(None, AddressOfBorrowOpaque)
 CONSTANT_OWNERSHIP_BUILTIN(None, UnprotectedAddressOfBorrowOpaque)
 CONSTANT_OWNERSHIP_BUILTIN(None, AShr)
@@ -479,6 +512,7 @@ CONSTANT_OWNERSHIP_BUILTIN(None, GenericAdd)
 CONSTANT_OWNERSHIP_BUILTIN(None, And)
 CONSTANT_OWNERSHIP_BUILTIN(None, GenericAnd)
 CONSTANT_OWNERSHIP_BUILTIN(None, AssumeAlignment)
+CONSTANT_OWNERSHIP_BUILTIN(None, Dereferenceable)
 CONSTANT_OWNERSHIP_BUILTIN(None, AssumeNonNegative)
 CONSTANT_OWNERSHIP_BUILTIN(None, AssumeTrue)
 CONSTANT_OWNERSHIP_BUILTIN(None, BitCast)
@@ -488,6 +522,7 @@ CONSTANT_OWNERSHIP_BUILTIN(None, GenericExactSDiv)
 CONSTANT_OWNERSHIP_BUILTIN(None, ExactUDiv)
 CONSTANT_OWNERSHIP_BUILTIN(None, GenericExactUDiv)
 CONSTANT_OWNERSHIP_BUILTIN(None, FAdd)
+CONSTANT_OWNERSHIP_BUILTIN(None, FAddRelaxed)
 CONSTANT_OWNERSHIP_BUILTIN(None, GenericFAdd)
 CONSTANT_OWNERSHIP_BUILTIN(None, FCMP_OEQ)
 CONSTANT_OWNERSHIP_BUILTIN(None, FCMP_OGE)
@@ -504,6 +539,7 @@ CONSTANT_OWNERSHIP_BUILTIN(None, FCMP_UNE)
 CONSTANT_OWNERSHIP_BUILTIN(None, FDiv)
 CONSTANT_OWNERSHIP_BUILTIN(None, GenericFDiv)
 CONSTANT_OWNERSHIP_BUILTIN(None, FMul)
+CONSTANT_OWNERSHIP_BUILTIN(None, FMulRelaxed)
 CONSTANT_OWNERSHIP_BUILTIN(None, GenericFMul)
 CONSTANT_OWNERSHIP_BUILTIN(None, FNeg)
 CONSTANT_OWNERSHIP_BUILTIN(None, FPExt)
@@ -513,6 +549,7 @@ CONSTANT_OWNERSHIP_BUILTIN(None, FPTrunc)
 CONSTANT_OWNERSHIP_BUILTIN(None, FRem)
 CONSTANT_OWNERSHIP_BUILTIN(None, GenericFRem)
 CONSTANT_OWNERSHIP_BUILTIN(None, FSub)
+CONSTANT_OWNERSHIP_BUILTIN(None, FSubRelaxed)
 CONSTANT_OWNERSHIP_BUILTIN(None, GenericFSub)
 CONSTANT_OWNERSHIP_BUILTIN(None, Freeze)
 CONSTANT_OWNERSHIP_BUILTIN(None, ICMP_EQ)
@@ -568,6 +605,7 @@ CONSTANT_OWNERSHIP_BUILTIN(None, OnFastPath)
 CONSTANT_OWNERSHIP_BUILTIN(None, IsOptionalType)
 CONSTANT_OWNERSHIP_BUILTIN(None, Sizeof)
 CONSTANT_OWNERSHIP_BUILTIN(None, Strideof)
+CONSTANT_OWNERSHIP_BUILTIN(None, TypedAllocationID)
 CONSTANT_OWNERSHIP_BUILTIN(None, StringObjectOr)
 CONSTANT_OWNERSHIP_BUILTIN(None, IsPOD)
 CONSTANT_OWNERSHIP_BUILTIN(None, IsConcrete)
@@ -575,7 +613,10 @@ CONSTANT_OWNERSHIP_BUILTIN(None, IsBitwiseTakable)
 CONSTANT_OWNERSHIP_BUILTIN(None, IsSameMetatype)
 CONSTANT_OWNERSHIP_BUILTIN(None, Alignof)
 CONSTANT_OWNERSHIP_BUILTIN(None, AllocRaw)
+CONSTANT_OWNERSHIP_BUILTIN(None, AllocRawTyped)
+CONSTANT_OWNERSHIP_BUILTIN(None, AllocErrorBoxTyped)
 CONSTANT_OWNERSHIP_BUILTIN(None, AssertConf)
+CONSTANT_OWNERSHIP_BUILTIN(None, InfiniteLoopTrueCondition)
 CONSTANT_OWNERSHIP_BUILTIN(None, UToSCheckedTrunc)
 CONSTANT_OWNERSHIP_BUILTIN(None, StackAlloc)
 CONSTANT_OWNERSHIP_BUILTIN(None, UnprotectedStackAlloc)
@@ -615,6 +656,8 @@ CONSTANT_OWNERSHIP_BUILTIN(None, AssignTakeArray)
 CONSTANT_OWNERSHIP_BUILTIN(None, UnexpectedError)
 CONSTANT_OWNERSHIP_BUILTIN(None, ErrorInMain)
 CONSTANT_OWNERSHIP_BUILTIN(None, DeallocRaw)
+CONSTANT_OWNERSHIP_BUILTIN(None, DeallocRawTyped)
+CONSTANT_OWNERSHIP_BUILTIN(None, DeallocErrorBoxTyped)
 CONSTANT_OWNERSHIP_BUILTIN(None, Fence)
 CONSTANT_OWNERSHIP_BUILTIN(None, Ifdef)
 CONSTANT_OWNERSHIP_BUILTIN(None, AtomicStore)
@@ -628,12 +671,11 @@ CONSTANT_OWNERSHIP_BUILTIN(None, TargetVariantOSVersionAtLeast)
 CONSTANT_OWNERSHIP_BUILTIN(None, TargetOSVersionOrVariantOSVersionAtLeast)
 CONSTANT_OWNERSHIP_BUILTIN(None, GlobalStringTablePointer)
 CONSTANT_OWNERSHIP_BUILTIN(None, GetCurrentAsyncTask)
-CONSTANT_OWNERSHIP_BUILTIN(None, CancelAsyncTask)
 CONSTANT_OWNERSHIP_BUILTIN(Owned, CreateAsyncTask)
 CONSTANT_OWNERSHIP_BUILTIN(None, ConvertTaskToJob)
 CONSTANT_OWNERSHIP_BUILTIN(None, InitializeDefaultActor)
 CONSTANT_OWNERSHIP_BUILTIN(None, DestroyDefaultActor)
-CONSTANT_OWNERSHIP_BUILTIN(None, InitializeDistributedRemoteActor)
+CONSTANT_OWNERSHIP_BUILTIN(Owned, InitializeDistributedRemoteActor)
 CONSTANT_OWNERSHIP_BUILTIN(None, InitializeNonDefaultDistributedActor)
 CONSTANT_OWNERSHIP_BUILTIN(Owned, AutoDiffCreateLinearMapContextWithType)
 CONSTANT_OWNERSHIP_BUILTIN(None, AutoDiffProjectTopLevelSubcontext)
@@ -642,19 +684,24 @@ CONSTANT_OWNERSHIP_BUILTIN(None, GetCurrentExecutor)
 CONSTANT_OWNERSHIP_BUILTIN(None, ResumeNonThrowingContinuationReturning)
 CONSTANT_OWNERSHIP_BUILTIN(None, ResumeThrowingContinuationReturning)
 CONSTANT_OWNERSHIP_BUILTIN(None, ResumeThrowingContinuationThrowing)
+CONSTANT_OWNERSHIP_BUILTIN(None, InitializeContinuationResult)
+CONSTANT_OWNERSHIP_BUILTIN(None, InitializeContinuationError)
+CONSTANT_OWNERSHIP_BUILTIN(None, InitializeContinuationUnboxedError)
+CONSTANT_OWNERSHIP_BUILTIN(None, ContinuationHasUnboxedError)
+CONSTANT_OWNERSHIP_BUILTIN(None, CreateSplitContinuation)
+CONSTANT_OWNERSHIP_BUILTIN(None, GetSplitContinuationAddr)
+CONSTANT_OWNERSHIP_BUILTIN(None, DestroySplitContinuation)
 CONSTANT_OWNERSHIP_BUILTIN(None, BuildOrdinaryTaskExecutorRef)
 CONSTANT_OWNERSHIP_BUILTIN(None, BuildOrdinarySerialExecutorRef)
 CONSTANT_OWNERSHIP_BUILTIN(None, BuildComplexEqualitySerialExecutorRef)
 CONSTANT_OWNERSHIP_BUILTIN(None, BuildDefaultActorExecutorRef)
 CONSTANT_OWNERSHIP_BUILTIN(None, BuildMainActorExecutorRef)
-CONSTANT_OWNERSHIP_BUILTIN(None, StartAsyncLet)
-CONSTANT_OWNERSHIP_BUILTIN(None, EndAsyncLet)
 CONSTANT_OWNERSHIP_BUILTIN(None, StartAsyncLetWithLocalBuffer)
+CONSTANT_OWNERSHIP_BUILTIN(None, FinishAsyncLet)
 CONSTANT_OWNERSHIP_BUILTIN(None, EndAsyncLetLifetime)
 CONSTANT_OWNERSHIP_BUILTIN(None, CreateTaskGroup)
 CONSTANT_OWNERSHIP_BUILTIN(None, CreateTaskGroupWithFlags)
 CONSTANT_OWNERSHIP_BUILTIN(None, DestroyTaskGroup)
-CONSTANT_OWNERSHIP_BUILTIN(None, TaskRunInline)
 CONSTANT_OWNERSHIP_BUILTIN(Owned, FlowSensitiveSelfIsolation)
 CONSTANT_OWNERSHIP_BUILTIN(Owned, FlowSensitiveDistributedSelfIsolation)
 CONSTANT_OWNERSHIP_BUILTIN(None, GetEnumTag)
@@ -662,6 +709,22 @@ CONSTANT_OWNERSHIP_BUILTIN(None, InjectEnumTag)
 CONSTANT_OWNERSHIP_BUILTIN(Owned, DistributedActorAsAnyActor)
 CONSTANT_OWNERSHIP_BUILTIN(Guaranteed, ExtractFunctionIsolation) // unreachable
 CONSTANT_OWNERSHIP_BUILTIN(None, AddressOfRawLayout)
+
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskAddCancellationHandler)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskAddCancellationHandlerWithReason)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskRemoveCancellationHandler)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskAddPriorityEscalationHandler)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskRemovePriorityEscalationHandler)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskLocalValuePush)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskLocalValuePop)
+CONSTANT_OWNERSHIP_BUILTIN(None, AddTaskLocalValue)
+CONSTANT_OWNERSHIP_BUILTIN(None, RemoveTaskLocalValue)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskCancellationShieldPush)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskCancellationShieldPop)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskCancellationScopePush)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskCancellationScopePop)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskPushDeadline)
+CONSTANT_OWNERSHIP_BUILTIN(None, TaskPopDeadline)
 
 #undef CONSTANT_OWNERSHIP_BUILTIN
 
@@ -697,6 +760,7 @@ UNOWNED_OR_NONE_DEPENDING_ON_RESULT(Deinterleave)
 // must be owned.
 OWNED_OR_NONE_DEPENDING_ON_RESULT(ZeroInitializer)
 OWNED_OR_NONE_DEPENDING_ON_RESULT(PrepareInitialization)
+OWNED_OR_NONE_DEPENDING_ON_RESULT(TaskRunInline)
 #undef OWNED_OR_NONE_DEPENDING_ON_RESULT
 
 #define BUILTIN(X,Y,Z)
@@ -732,6 +796,10 @@ ValueOwnershipKind ValueBase::getOwnershipKind() const {
     // variable. We don't verify ownership there so just return
     // OwnershipKind::None.
     if (!f)
+      return OwnershipKind::None;
+
+    // Debug reconstruction blocks don't participate in the ownership system.
+    if (block->isDebugReconstructionBlock())
       return OwnershipKind::None;
 
     // Now that we know that we do have a block/function, check if we have

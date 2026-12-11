@@ -13,7 +13,6 @@
 #define DEBUG_TYPE "sil-inliner"
 #include "swift/AST/Module.h"
 #include "swift/AST/SemanticAttrs.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/SIL/MemAccessUtils.h"
 #include "swift/SIL/OptimizationRemark.h"
 #include "swift/SILOptimizer/Analysis/BasicCalleeAnalysis.h"
@@ -216,7 +215,7 @@ class SILPerformanceInliner {
   llvm::DenseMap<SILFunction *, ShortestPathAnalysis *> SPAs;
   llvm::SpecificBumpPtrAllocator<ShortestPathAnalysis> SPAAllocator;
 
-  ColdBlockInfo CBI;
+  ColdBlockAnalysis *CBA;
 
   OptRemark::Emitter &ORE;
 
@@ -274,13 +273,13 @@ class SILPerformanceInliner {
 public:
   SILPerformanceInliner(StringRef PassName, SILOptFunctionBuilder &FuncBuilder,
                         InlineSelection WhatToInline, SILPassManager *pm,
-                        DominanceAnalysis *DA, PostDominanceAnalysis *PDA,
+                        DominanceAnalysis *DA, ColdBlockAnalysis *CBA,
                         SILLoopAnalysis *LA, BasicCalleeAnalysis *BCA,
                         IsSelfRecursiveAnalysis *SRA, OptimizationMode OptMode,
                         OptRemark::Emitter &ORE)
       : PassName(PassName), FuncBuilder(FuncBuilder),
         WhatToInline(WhatToInline), pm(pm), DA(DA), LA(LA), BCA(BCA), SRA(SRA),
-        CBI(DA, PDA), ORE(ORE), OptMode(OptMode) {}
+        CBA(CBA), ORE(ORE), OptMode(OptMode) {}
 
   bool inlineCallsIntoFunction(SILFunction *F);
 };
@@ -372,10 +371,6 @@ bool SILPerformanceInliner::isAutoDiffLinearMapWithControlFlow(
         if (auto *bi = dyn_cast<BranchInst>(predBB->getTerminator())) {
           val = bi->getArg(phiArg->getIndex());
           continue;
-        } else if (auto *cbi =
-                       dyn_cast<CondBranchInst>(predBB->getTerminator())) {
-          val = cbi->getArgForDestBB(phiArg->getParent(), phiArg->getIndex());
-          continue;
         } else if (auto *sei =
                        dyn_cast<SwitchEnumInst>(predBB->getTerminator())) {
           val = sei->getOperand();
@@ -393,7 +388,7 @@ bool SILPerformanceInliner::isAutoDiffLinearMapWithControlFlow(
   // We now need to check if this argument is an enum and named like an autodiff
   // branch tracing enum.
   if (auto *arg = dyn_cast<SILFunctionArgument>(val)) {
-    if (auto *enumDecl = arg->getType().getEnumOrBoundGenericEnum()) {
+    if (auto *enumDecl = arg->getType().getEnumDecl()) {
       return enumDecl->getName().str().starts_with(
           LinearMapBranchTracingEnumPrefix);
     }
@@ -431,7 +426,7 @@ bool SILPerformanceInliner::isTupleWithAllocsOrPartialApplies(SILValue val) {
 // TODO: VJPs of differentiable functions with custom silgen names are not
 // recognized as VJPs by this function. However, this is not a hard limitation
 // and can be fixed.
-bool isFunctionAutodiffVJP(SILFunction *callee) {
+static bool isFunctionAutodiffVJP(SILFunction *callee) {
   swift::Demangle::Context Ctx;
   if (auto *Root = Ctx.demangleSymbolAsNode(callee->getName())) {
     if (auto *node = Root->findByKind(
@@ -446,6 +441,14 @@ bool isFunctionAutodiffVJP(SILFunction *callee) {
     }
   }
 
+  // Best-effort attempt to detect an explicit VJP
+  if (auto *afd = callee->getDeclRef().getAbstractFunctionDecl()) {
+    if (auto *derivativeAttr = afd->getAttrs().getAttribute<DerivativeAttr>()) {
+      return derivativeAttr->getDerivativeKind() ==
+             AutoDiffDerivativeFunctionKind::VJP;
+    }
+  }
+
   return false;
 }
 
@@ -457,13 +460,162 @@ bool isAllocator(SILFunction *callee) {
   return false;
 }
 
-bool isProfitableToInlineAutodiffVJP(SILFunction *vjp, SILFunction *caller,
-                                     InlineSelection whatToInline,
-                                     StringRef stageName) {
+// Check if we match one of the following patterns:
+// (I):
+//   %resAndPb = apply %vjp(...)
+//   (..., %pb) = destructure_tuple %resAndPb
+//   %topPb = partial_apply(..., %pb, ...)
+//   %tuple = tuple(..., %topPb)
+//   return %tuple
+// (II):
+//   %resAndPb = apply %vjp(...)
+//   %pb = tuple_extract %resAndPb, lastTupleIndex
+//   %topPb = partial_apply(..., %pb, ...)
+//   %tuple = tuple(..., %topPb)
+//   return %tuple
+// (III):
+//   %pb = apply %vjp(...)
+//   %topPb = partial_apply(..., %pb, ...)
+//   %tuple = tuple(..., %topPb)
+//   return %tuple
+// (IV), where %pb comes from (I), (II), or (III):
+//   %convertedPb = convert_function %pb to ...
+//   %subsetPb = partial_apply %subsetThunk(%convertedPb)
+//   %reabstractedPb = partial_apply %reabstractionThunk(%subsetPb)
+//   %topPb = partial_apply(..., %reabstractedPb, ...)
+//   %tuple = tuple(..., %topPb)
+//   return %tuple
+static bool hasPullbackOnlyDirectUses(FullApplySite applySiteOfVJP) {
+  auto *applyOfVJP = dyn_cast<ApplyInst>(applySiteOfVJP.getInstruction());
+  if (applyOfVJP == nullptr)
+    return false;
+
+  SILValue calleePullback = nullptr;
+  if (applyOfVJP->getType().isTuple()) {
+    auto numTupleElements = applyOfVJP->getType().getNumTupleElements();
+    assert(numTupleElements > 0);
+    for (auto user : applyOfVJP->getUsers()) {
+      if (auto *tei = dyn_cast<TupleExtractInst>(user)) {
+        if (tei->getFieldIndex() + 1 == numTupleElements) {
+          calleePullback = tei;
+          break;
+        }
+      } else if (auto *dti = dyn_cast<DestructureTupleInst>(user)) {
+        calleePullback = dti->getResult(numTupleElements - 1);
+        break;
+      } else {
+        return false;
+      }
+    }
+  } else {
+    calleePullback = applyOfVJP;
+  }
+  assert(calleePullback != nullptr);
+  assert(calleePullback->getType().isFunction());
+
+  auto getSingleUser = [](SILValue val) -> SILInstruction * {
+    auto *use = val->getSingleUse();
+    return use ? use->getUser() : nullptr;
+  };
+
+  // Treat reabstraction thunks and AutoDiff subset
+  // parameter thunks as transparent adapters.
+  auto isPullbackAdapter = [](PartialApplyInst *pai, SILValue pullback) {
+    if (pai->getNumArguments() != 1 || pai->getArgument(0) != pullback ||
+        !pullback->getType().isFunction())
+      return false;
+
+    auto *callee = pai->getReferencedFunctionOrNull();
+    if (!callee)
+      return false;
+    if (callee->isThunk() == IsReabstractionThunk)
+      return true;
+
+    swift::Demangle::Context ctx;
+    if (auto *root = ctx.demangleSymbolAsNode(callee->getName())) {
+      return root->findByKind(
+                 swift::Demangle::Node::Kind::AutoDiffSubsetParametersThunk,
+                 /*maxDepth=*/1) != nullptr;
+    }
+    return false;
+  };
+
+  auto lookThroughSingleUseConversions = [&](SILValue value) {
+    while (auto *conversion =
+               dyn_cast_or_null<ConvertFunctionInst>(getSingleUser(value)))
+      value = conversion;
+    return value;
+  };
+
+  calleePullback = lookThroughSingleUseConversions(calleePullback);
+  auto *pai = dyn_cast_or_null<PartialApplyInst>(getSingleUser(calleePullback));
+  while (pai && isPullbackAdapter(pai, calleePullback)) {
+    SILValue nextPullback = lookThroughSingleUseConversions(pai);
+    auto *next =
+        dyn_cast_or_null<PartialApplyInst>(getSingleUser(nextPullback));
+    if (!next)
+      break;
+    calleePullback = nextPullback;
+    pai = next;
+  }
+  if (!pai)
+    return false;
+
+  auto *ti = dyn_cast_or_null<TupleInst>(getSingleUser(pai));
+  if (!ti)
+    return false;
+
+  auto *ri = dyn_cast_or_null<ReturnInst>(getSingleUser(ti));
+  if (!ri)
+    return false;
+
+  return true;
+}
+
+// Treat VJP as trivial if both statements below hold.
+// 1. Callees for all full apply sites are known and are not VJPs.
+// 2. The only partial_apply is the one for top-level pullback.
+static bool isTrivialVJP(SILFunction *vjp) {
+  auto getSingleUser = [](SILValue val) -> SILInstruction * {
+    auto *use = val->getSingleUse();
+    return use ? use->getUser() : nullptr;
+  };
+
+  for (auto &bb : *vjp) {
+    for (auto &inst : bb) {
+      if (auto applySite = FullApplySite::isa(&inst)) {
+        SILFunction *callee = applySite.getCalleeFunction();
+        if (!callee)
+          return false;
+        if (isFunctionAutodiffVJP(callee))
+          return false;
+        continue;
+      }
+
+      auto *pai = dyn_cast<PartialApplyInst>(&inst);
+      if (!pai)
+        continue;
+
+      auto *ti = dyn_cast_or_null<TupleInst>(getSingleUser(pai));
+      if (!ti)
+        return false;
+
+      auto *ri = dyn_cast_or_null<ReturnInst>(getSingleUser(ti));
+      if (!ri)
+        return false;
+    }
+  }
+
+  return true;
+}
+
+static bool isProfitableToInlineAutodiffVJP(FullApplySite applySiteOfVJP,
+                                            StringRef stageName) {
+  SILFunction *caller = applySiteOfVJP.getFunction();
+  SILFunction *calleeVJP = applySiteOfVJP.getReferencedFunctionOrNull();
+  assert(calleeVJP);
+
   bool isLowLevelFunctionPassPipeline = stageName == "LowLevel,Function";
-  auto isHighLevelFunctionPassPipeline =
-      stageName == "HighLevel,Function+EarlyLoopOpt";
-  auto calleeHasControlFlow = vjp->size() > 1;
   auto isCallerVJP = isFunctionAutodiffVJP(caller);
   auto callerHasControlFlow = caller->size() > 1;
 
@@ -474,23 +626,36 @@ bool isProfitableToInlineAutodiffVJP(SILFunction *vjp, SILFunction *caller,
     return true;
   }
 
-  // If callee has control-flow it will definitely not be handled by the
-  // Autodiff closure-spec optimization. Therefore, we should consider it for
-  // inlining.
-  if (calleeHasControlFlow) {
+  // Always consider derivative thunks for inlining. It does not harm ADCS since
+  // explicit derivative is by itself subject for ADCS optimization.
+  if (calleeVJP->isThunk() == IsThunk_t::IsThunk) {
     return true;
   }
 
-  // If this is the EarlyPerfInline pass we want to have the Autodiff
-  // closure-spec optimization pass optimize VJPs in isolation before they are
-  // inlined into other VJPs.
-  if (isHighLevelFunctionPassPipeline) {
+  // Inlining of VJPs which are guaranteed to gain no optimization effect from
+  // ADCS does not harm ADCS effectiveness (we know in advance that it would not
+  // be effective). Always consider for inlining.
+  if (isTrivialVJP(calleeVJP)) {
+    return true;
+  }
+
+  // After inlining to a non-VJP caller, we can no longer run ADCS for the
+  // callee VJP. Skip inlining for now.
+  if (!isCallerVJP) {
     return false;
   }
 
-  // If this is not the EarlyPerfInline pass, VJPs should only be inlined into
-  // other VJPs that do not contain any control-flow.
-  if (!isCallerVJP || (isCallerVJP && callerHasControlFlow)) {
+  if (isCallerVJP && callerHasControlFlow) {
+    // If pullback extracted from this VJP call result is only passed to
+    // top-level pullback of caller VJP, consider this callee VJP for inlining.
+    // It does not harm ADCS effectiveness since it properly handles nested
+    // inlining by running multiple specialization rounds and immediately
+    // folding partial_apply+apply pairs in the specialized caller pullback.
+    if (hasPullbackOnlyDirectUses(applySiteOfVJP))
+      return true;
+
+    // TODO: allow inlining into VJP callers with control flow when ADCS handles
+    // this properly.
     return false;
   }
 
@@ -541,8 +706,7 @@ bool SILPerformanceInliner::isProfitableToInline(
   bool IsGeneric = AI.hasSubstitutions();
 
   if (isFunctionAutodiffVJP(Callee) &&
-      !isProfitableToInlineAutodiffVJP(Callee, AI.getFunction(), WhatToInline,
-                                       this->pm->getStageName())) {
+      !isProfitableToInlineAutodiffVJP(AI, this->pm->getStageName())) {
     return false;
   }
 
@@ -619,6 +783,18 @@ bool SILPerformanceInliner::isProfitableToInline(
     return false;
   }
 
+  // A function which must not be specialized in Osize mode must not be inlined
+  // in a generic context, either. Otherwise the generic specializer would
+  // specialize the inlined code (and its callees) in an Osize client.
+  // This also applies to inlining into a generic caller which is compiled with
+  // -O, because the caller's body may be serialized and used by an Osize client.
+  if (IsGeneric &&
+      Callee->hasSemanticsAttr(semantics::OPTIMIZE_SIL_SPECIALIZE_GENERIC_SIZE_NEVER) &&
+      (OptMode == OptimizationMode::ForSize ||
+       AI.getSubstitutionMap().getRecursiveProperties().hasArchetype())) {
+    return false;
+  }
+
   // Bail out if this is a generic call of a `@_specialize(exported:)` function
   // and we are in the early inliner. We want to give the generic specializer
   // the opportunity to see specialized call sites.
@@ -630,7 +806,7 @@ bool SILPerformanceInliner::isProfitableToInline(
   SILLoopInfo *CalleeLI = LA->get(Callee);
   ShortestPathAnalysis *CalleeSPA = getSPA(Callee, CalleeLI);
   if (!CalleeSPA->isValid()) {
-    CalleeSPA->analyze(CBI, [](FullApplySite FAS) {
+    CalleeSPA->analyze(CBA, [](FullApplySite FAS) {
       // We don't compute SPA for another call-level. Functions called from
       // the callee are assumed to have DefaultApplyLength.
       return DefaultApplyLength.getValue();
@@ -708,7 +884,7 @@ bool SILPerformanceInliner::isProfitableToInline(
         auto Subs = FAI.getSubstitutionMap();
 
         // Bail if it is not a generic call or inlining of generics is forbidden.
-        if (!EnableSILInliningOfGenerics || !Subs.hasAnySubstitutableParams())
+        if (!EnableSILInliningOfGenerics || !Subs.isEffectivelyGeneric())
           continue;
 
         if (!isa<FunctionRefInst>(def) && !isa<ClassMethodInst>(def) &&
@@ -745,10 +921,10 @@ bool SILPerformanceInliner::isProfitableToInline(
                      FAI.getInstruction()->dumpInContext());
           BlockW.updateBenefit(Benefit, GenericSpecializationBenefit);
         }
-      } else if (auto *LI = dyn_cast<LoadInst>(&I)) {
+      } else if (isa<LoadInst>(&I) || isa<LoadBorrowInst>(&I)) {
         // Check if it's a load from a stack location in the caller. Such a load
         // might be optimized away if inlined.
-        if (constTracker.isStackAddrInCaller(LI->getOperand()))
+        if (constTracker.isStackAddrInCaller(I.getOperand(0)))
           BlockW.updateBenefit(Benefit, RemovedLoadBenefit);
       } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
         // Check if it's a store to a stack location in the caller. Such a load
@@ -926,7 +1102,9 @@ static bool hasMaxNumberOfBasicBlocks(SILFunction *f, int limit) {
 static bool isInlineAlwaysCallSite(SILFunction *Callee, int numCallerBlocks) {
   if (Callee->isTransparent())
     return true;
-  if (Callee->getInlineStrategy() == AlwaysInline &&
+  if (Callee->getInlineStrategy() == AlwaysInline)
+    return true;
+  if (Callee->getInlineStrategy() == HeuristicAlwaysInline &&
       !Callee->getModule().getOptions().IgnoreAlwaysInline &&
 
       // Protect against misuse of @inline(__always).
@@ -1176,7 +1354,7 @@ void SILPerformanceInliner::collectAppliesToInline(
 
   // Compute the shortest-path analysis for the caller.
   ShortestPathAnalysis *SPA = getSPA(Caller, LI);
-  SPA->analyze(CBI, [&](FullApplySite FAS) -> int {
+  SPA->analyze(CBA, [&](FullApplySite FAS) -> int {
   
     // This closure returns the length of a called function.
 
@@ -1188,7 +1366,7 @@ void SILPerformanceInliner::collectAppliesToInline(
       SILLoopInfo *CalleeLI = LA->get(Callee);
       ShortestPathAnalysis *CalleeSPA = getSPA(Callee, CalleeLI);
       if (!CalleeSPA->isValid()) {
-        CalleeSPA->analyze(CBI, [](FullApplySite FAS) {
+        CalleeSPA->analyze(CBA, [](FullApplySite FAS) {
           // We don't compute SPA for another call-level. Functions called from
           // the callee are assumed to have DefaultApplyLength.
           return DefaultApplyLength.getValue();
@@ -1271,7 +1449,7 @@ void SILPerformanceInliner::collectAppliesToInline(
     }
 
     domOrder.pushChildrenIf(block, [&] (SILBasicBlock *child) {
-      if (CBI.isCold(child)) {
+      if (CBA->get(Caller)->isCold(child)) {
         // Handle cold blocks separately.
         visitColdBlocks(InitialCandidates, child, DT, NumCallerBlocks);
         return false;
@@ -1361,9 +1539,12 @@ bool SILPerformanceInliner::inlineCallsIntoFunction(SILFunction *Caller) {
     // unconditionally inline the function.
     //
     // If for whatever reason we can not inline this function, inlineFullApply
-    // will assert, so we are safe making this assumption.
-    SILInliner::inlineFullApply(AI, SILInliner::InlineKind::PerformanceInline,
-                                FuncBuilder, deleter);
+    // will return nullptr.
+    if (!SILInliner::inlineFullApply(AI,
+                                     SILInliner::InlineKind::PerformanceInline,
+                                     FuncBuilder, deleter)) {
+      continue;
+    }
     // When inlining an OSSA function into a non-OSSA function, ownership of
     // nonescaping closures is lowered.  At that point, they are recognized as
     // stack users.  Since they weren't recognized as such before, they may not
@@ -1386,8 +1567,7 @@ bool SILPerformanceInliner::inlineCallsIntoFunction(SILFunction *Caller) {
         invalidatedStackNesting = false;
       }
 
-      Caller->verify();
-      pm->runSwiftFunctionVerification(Caller);
+      pm->runVerification(Caller);
     }
   }
   deleter.cleanupDeadInstructions();
@@ -1405,8 +1585,7 @@ bool SILPerformanceInliner::inlineCallsIntoFunction(SILFunction *Caller) {
   // find into it, do so now. This makes it easier to catch verification bugs in
   // the inliner without running the entire inliner.
   if (EnableVerifyAfterInlining) {
-    Caller->verify();
-    pm->runSwiftFunctionVerification(Caller);
+    pm->runVerification(Caller);
   }
 
   return true;
@@ -1451,7 +1630,7 @@ public:
 
   void run() override {
     DominanceAnalysis *DA = PM->getAnalysis<DominanceAnalysis>();
-    PostDominanceAnalysis *PDA = PM->getAnalysis<PostDominanceAnalysis>();
+    ColdBlockAnalysis *CBA = PM->getAnalysis<ColdBlockAnalysis>();
     SILLoopAnalysis *LA = PM->getAnalysis<SILLoopAnalysis>();
     BasicCalleeAnalysis *BCA = PM->getAnalysis<BasicCalleeAnalysis>();
     IsSelfRecursiveAnalysis *SRA = PM->getAnalysis<IsSelfRecursiveAnalysis>();
@@ -1466,7 +1645,7 @@ public:
     SILOptFunctionBuilder FuncBuilder(*this);
 
     SILPerformanceInliner Inliner(getID(), FuncBuilder, WhatToInline,
-                                  getPassManager(), DA, PDA, LA, BCA, SRA,
+                                  getPassManager(), DA, CBA, LA, BCA, SRA,
                                   OptMode, ORE);
 
     assert(getFunction()->isDefinition() &&
@@ -1479,17 +1658,18 @@ public:
     if (Inliner.inlineCallsIntoFunction(getFunction())) {
       removeUnreachableBlocks(*getFunction());
       invalidateAnalysis(SILAnalysis::InvalidationKind::FunctionBody);
+
+      if (getFunction()->needBreakInfiniteLoops())
+        breakInfiniteLoops(getPassManager(), getFunction());
+      if (getFunction()->needCompleteLifetimes())
+        completeAllLifetimes(getPassManager(), getFunction());
+
       restartPassPipeline();
     }
   }
 
 };
 } // end anonymous namespace
-
-SILTransform *swift::createAlwaysInlineInliner() {
-  return new SILPerformanceInlinerPass(InlineSelection::OnlyInlineAlways,
-                                       "InlineAlways Performance Inliner");
-}
 
 /// Create an inliner pass that does not inline functions that are marked with
 /// the @_semantics or @_effects attributes.

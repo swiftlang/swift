@@ -15,9 +15,7 @@
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticsFrontend.h"
-#include "swift/AST/DiagnosticsSema.h"
 #include "swift/AST/ExistentialLayout.h"
-#include "swift/AST/FileSystem.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/ModuleNameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
@@ -25,20 +23,9 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/TypeRepr.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/STLExtras.h"
-#include "swift/Frontend/Frontend.h"
-#include "swift/Frontend/PrintingDiagnosticConsumer.h"
-#include "swift/SILOptimizer/PassManager/Passes.h"
-#include "swift/Serialization/SerializationOptions.h"
-#include "swift/Serialization/Validation.h"
 #include "clang/Basic/Module.h"
-#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SmallSet.h"
-#include "llvm/ADT/StringSet.h"
-#include "llvm/Support/Path.h"
 #include "llvm/Support/Regex.h"
-#include "llvm/Support/StringSaver.h"
 
 using namespace swift;
 
@@ -155,88 +142,6 @@ llvm::Regex swift::getSwiftInterfaceCompilerToolsVersionRegex() {
   return llvm::Regex("Swift version ([0-9\\.]+)", llvm::Regex::Newline);
 }
 
-// MARK(https://github.com/apple/swift/issues/43510): Module name shadowing warnings
-//
-// When swiftc emits a module interface, it qualifies most types with their
-// module name. This usually makes the interface less ambiguous, but if a type
-// exists with the same name as a module, then references to that module will
-// incorrectly look inside the type instead. This breakage is not obvious until
-// someone tries to load the module interface, and may sometimes only occur in
-// clients' module interfaces.
-//
-// Truly fixing this will require a new module-qualification syntax which
-// completely ignores shadowing. In lieu of that, we detect and warn about three
-// common examples which are relatively actionable:
-//
-// 1. An `import` statement written into the module interface will
-//    (transitively) import a type with the module interface's name.
-//
-// 2. The module interface declares a type with the same name as the module the
-//    interface is for.
-//
-// 3. The module interface declares a type with the same name as a module it has
-//     (transitively) imported without `@_implementationOnly`.
-//
-// We do not check for shadowing between imported module names and imported
-// declarations; this is both much rarer and much more difficult to solve.
-// We silence these warnings if you use the temporary workaround flag,
-// '-module-interface-preserve-types-as-written'.
-
-/// Emit a warning explaining that \p shadowingDecl will interfere with
-/// references to types in \p shadowedModule in the module interfaces of
-/// \p brokenModule and its clients.
-static void
-diagnoseDeclShadowsModule(ModuleInterfaceOptions const &Opts,
-                          TypeDecl *shadowingDecl, ModuleDecl *shadowedModule,
-                          ModuleDecl *brokenModule) {
-  if (Opts.PreserveTypesAsWritten || Opts.AliasModuleNames ||
-      shadowingDecl == shadowedModule)
-    return;
-
-  shadowingDecl->diagnose(
-      diag::warning_module_shadowing_may_break_module_interface,
-      shadowingDecl->getDescriptiveKind(),
-      FullyQualified<Type>(shadowingDecl->getDeclaredInterfaceType()),
-      shadowedModule, brokenModule);
-}
-
-/// Check whether importing \p importedModule will bring in any declarations
-/// that will shadow \p importingModule, and diagnose them if so.
-static void
-diagnoseIfModuleImportsShadowingDecl(ModuleInterfaceOptions const &Opts,
-                                     ModuleDecl *importedModule,
-                                     ModuleDecl *importingModule) {
-  using namespace namelookup;
-
-  SmallVector<ValueDecl *, 4> decls;
-  lookupInModule(importedModule, importingModule->getName(), decls,
-                 NLKind::UnqualifiedLookup, ResolutionKind::TypesOnly,
-                 importedModule, SourceLoc(),
-                 NL_UnqualifiedDefault | NL_IncludeUsableFromInline);
-  for (auto decl : decls)
-    diagnoseDeclShadowsModule(Opts, cast<TypeDecl>(decl), importingModule,
-                              importingModule);
-}
-
-/// Check whether \p D will shadow any modules imported by \p M, and diagnose
-/// them if so.
-static void diagnoseIfDeclShadowsKnownModule(ModuleInterfaceOptions const &Opts,
-                                             Decl *D, ModuleDecl *M) {
-  ASTContext &ctx = M->getASTContext();
-
-  // We only care about types (and modules, which are a subclass of TypeDecl);
-  // when the grammar expects a type name, it ignores non-types during lookup.
-  TypeDecl *TD = dyn_cast<TypeDecl>(D);
-  if (!TD)
-    return;
-
-  ModuleDecl *shadowedModule = ctx.getLoadedModule(TD->getName());
-  if (!shadowedModule || M->isImportedImplementationOnly(shadowedModule))
-    return;
-
-  diagnoseDeclShadowsModule(Opts, TD, shadowedModule, M);
-}
-
 // MARK: Import statements
 
 /// Diagnose any scoped imports in \p imports, i.e. those with a non-empty
@@ -271,6 +176,9 @@ static void printImports(raw_ostream &out,
       ModuleDecl::ImportFilterKind::Default,
       ModuleDecl::ImportFilterKind::ShadowedByCrossImportOverlay};
 
+  // FIXME: Scan over all imports in the module once to build up the attribute
+  // set for printed imports, instead of repeatedly doing linear scans for each
+  // kind of attribute.
   using ImportSet = llvm::SmallSet<ImportedModule, 8, ImportedModule::Order>;
   auto getImports = [M](ModuleDecl::ImportFilter filter) -> ImportSet {
     SmallVector<ImportedModule, 8> matchingImports;
@@ -307,7 +215,7 @@ static void printImports(raw_ostream &out,
   // Track the `public` imports here to determine whether to override.
   ImportSet publicImportSet = getImports(allImportFilter);
 
-  // Used to determine whether `package import` should be overriden below.
+  // Used to determine whether `package import` should be overridden below.
   ImportSet packageOnlyImportSet;
   if (Opts.printPackageInterface()) {
     packageOnlyImportSet =
@@ -326,7 +234,8 @@ static void printImports(raw_ostream &out,
 
   for (auto import : allImports) {
     auto importedModule = import.importedModule;
-    if (importedModule->isOnoneSupportModule()) {
+    if (importedModule->isOnoneSupportModule() ||
+        importedModule->isClangBridgingHeaderImportModule()) {
       continue;
     }
 
@@ -355,6 +264,9 @@ static void printImports(raw_ostream &out,
         out << "@_spi(" << spiName << ") ";
     }
 
+    if (M->isModuleImportedPreconcurrency(importedModule))
+      out << "@preconcurrency ";
+
     if (Opts.printPackageInterface() &&
         !publicImportSet.count(import) &&
         packageOnlyImportSet.count(import))
@@ -379,33 +291,17 @@ static void printImports(raw_ostream &out,
     }
 
     out << "\n";
-
-    diagnoseIfModuleImportsShadowingDecl(Opts, importedModule, M);
   }
 }
 
 // MARK: Dummy protocol conformances
 
-// FIXME: Copied from ASTPrinter.cpp...
-static bool isPublicOrUsableFromInline(const ValueDecl *VD) {
-  AccessScope scope =
-      VD->getFormalAccessScope(/*useDC*/nullptr,
-                               /*treatUsableFromInlineAsPublic*/true);
-  return scope.isPublic();
+static bool isPrinted(const Decl *D, const PrintOptions &printOptions) {
+  return printOptions.printsInterfaceVisibility(getInterfaceVisibility(D));
 }
 
-static bool isPublicOrUsableFromInline(Type ty) {
-  // Note the double negative here: we're looking for any referenced decls that
-  // are *not* public-or-usableFromInline.
-  return !ty.findIf([](Type typePart) -> bool {
-    // FIXME: If we have an internal typealias for a non-internal type, we ought
-    // to be able to print it by desugaring.
-    if (auto *aliasTy = dyn_cast<TypeAliasType>(typePart.getPointer()))
-      return !isPublicOrUsableFromInline(aliasTy->getDecl());
-    if (auto *nominal = typePart->getAnyNominal())
-      return !isPublicOrUsableFromInline(nominal);
-    return false;
-  });
+static bool isPrinted(Type ty, const PrintOptions &printOptions) {
+  return printOptions.printsInterfaceVisibility(getInterfaceVisibility(ty));
 }
 
 namespace {
@@ -445,19 +341,24 @@ class InheritedProtocolCollector {
       return cache.value();
 
     cache.emplace();
+    llvm::SmallVector<SemanticAvailableAttr, 8> pendingAttrs;
     while (D) {
       for (auto nextAttr : D->getSemanticAvailableAttrs()) {
         // FIXME: This is just approximating the effects of nested availability
         // attributes for the same platform; formally they'd need to be merged.
-        // FIXME: [availability] This should compare availability domains.
-        bool alreadyHasMoreSpecificAttrForThisPlatform = llvm::any_of(
+        bool alreadyHasActiveAttrForDomain = llvm::any_of(
             *cache, [nextAttr](SemanticAvailableAttr existingAttr) {
-              return existingAttr.getPlatform() == nextAttr.getPlatform();
+              if (nextAttr.getParsedAttr()->getKind() !=
+                  existingAttr.getParsedAttr()->getKind())
+                return false;
+              return existingAttr.getDomain().contains(nextAttr.getDomain());
             });
-        if (alreadyHasMoreSpecificAttrForThisPlatform)
+        if (alreadyHasActiveAttrForDomain)
           continue;
-        cache->push_back(nextAttr);
+        pendingAttrs.push_back(nextAttr);
       }
+      cache->append(pendingAttrs);
+      pendingAttrs.clear();
       D = D->getDeclContext()->getAsDecl();
     }
 
@@ -475,10 +376,6 @@ class InheritedProtocolCollector {
       D = D->getDeclContext()->getAsDecl();
     }
     return results;
-  }
-
-  static bool canPrintProtocolTypeNormally(Type type, const Decl *D) {
-    return isPublicOrUsableFromInline(type);
   }
 
   static ProtocolConformanceOptions filterOptions(ProtocolConformanceOptions options) {
@@ -501,6 +398,7 @@ class InheritedProtocolCollector {
   /// print, such as synthesized conformances or conformances to non-public
   /// protocols.
   void recordProtocols(InheritedTypes directlyInherited, const Decl *D,
+                       const PrintOptions &printOptions,
                        bool skipExtra = false) {
     PrettyStackTraceDecl stackTrace("recording protocols for", D);
     std::optional<AvailableAttrList> availableAttrs;
@@ -510,7 +408,13 @@ class InheritedProtocolCollector {
       if (!inheritedTy || !inheritedTy->isExistentialType())
         continue;
 
-      bool canPrintNormally = canPrintProtocolTypeNormally(inheritedTy, D);
+      // Treat SPI protocols as printable even in the public interface, so that
+      // the public protocols they inherit from aren't printed as synthesized
+      // conformances. Conformances declared through SPI stay out of the public
+      // interface.
+      auto visibility = getInterfaceVisibility(inheritedTy);
+      bool canPrintNormally = visibility == InterfaceVisibility::SPI ||
+                              printOptions.printsInterfaceVisibility(visibility);
       if (!canPrintNormally && skipExtra)
         continue;
 
@@ -549,7 +453,8 @@ class InheritedProtocolCollector {
 
   /// For each type directly inherited by \p extension, record any protocols
   /// that we would have printed in ConditionalConformanceProtocols.
-  void recordConditionalConformances(const ExtensionDecl *extension) {
+  void recordConditionalConformances(const ExtensionDecl *extension,
+                                     const PrintOptions &printOptions) {
     auto inheritedTypes = extension->getInherited();
     for (unsigned i : inheritedTypes.getIndices()) {
       Type inheritedTy = inheritedTypes.getResolvedType(i);
@@ -558,8 +463,17 @@ class InheritedProtocolCollector {
 
       ExistentialLayout layout = inheritedTy->getExistentialLayout();
       for (ProtocolDecl *protoDecl : layout.getProtocols()) {
+        // Do not record conformances to invertible protocols, as their
+        // conformances are always re-inferred using the interface itself.
+        // Note that the existential layout of an inherited type synthesizes
+        // entries for every invertible protocol that the type does not
+        // suppress, so these are usually not conformances that the extension
+        // actually declares.
+        if (protoDecl->getInvertibleProtocolKind())
+          continue;
+
         auto protoTy = protoDecl->getDeclaredInterfaceType()->castTo<ProtocolType>();
-        if (!isPublicOrUsableFromInline(protoTy))
+        if (!isPrinted(protoTy, printOptions))
           continue;
         ConditionalConformanceProtocols.push_back(protoTy);
       }
@@ -575,7 +489,8 @@ public:
   /// Given that we're about to print \p D, record its protocols in \p map.
   ///
   /// \sa recordProtocols
-  static void collectProtocols(PerTypeMap &map, const Decl *D) {
+  static void collectProtocols(PerTypeMap &map, const Decl *D,
+                               const PrintOptions &printOptions) {
     PrettyStackTraceDecl stackTrace("collecting protocols for", D);
     InheritedTypes directlyInherited = InheritedTypes(D);
     const NominalTypeDecl *nominal;
@@ -610,19 +525,19 @@ public:
       return;
     }
 
-    if (!isPublicOrUsableFromInline(nominal))
+    if (!isPrinted(nominal, printOptions))
       return;
 
-    map[nominal].recordProtocols(directlyInherited, D);
+    map[nominal].recordProtocols(directlyInherited, D, printOptions);
     // Collect protocols inherited from super classes
     if (auto *CD = dyn_cast<ClassDecl>(D)) {
       for (auto *SD = CD->getSuperclassDecl(); SD;
            SD = SD->getSuperclassDecl()) {
-        map[nominal].recordProtocols(SD->getInherited(), SD,
+        map[nominal].recordProtocols(SD->getInherited(), SD, printOptions,
                                      /*skipExtra=*/true);
         for (auto *Ext: SD->getExtensions()) {
           if (shouldInclude(Ext)) {
-            map[nominal].recordProtocols(Ext->getInherited(), Ext,
+            map[nominal].recordProtocols(Ext->getInherited(), Ext, printOptions,
                                          /*skipExtra=*/true);
           }
         }
@@ -631,7 +546,7 @@ public:
 
     // Recurse to find any nested types.
     for (const Decl *member : memberContext->getMembers())
-      collectProtocols(map, member);
+      collectProtocols(map, member, printOptions);
   }
 
   /// If \p D is an extension providing conditional conformances, record those
@@ -646,15 +561,16 @@ public:
     if (!extension || !extension->isConstrainedExtension())
       return;
 
-    // Skip SPI extensions in the public interface.
-    if (printOptions.printPublicInterface() && extension->isSPI())
+    // Skip extensions that aren't visible in this interface, such as SPI
+    // extensions in the public interface.
+    if (!isPrinted(extension, printOptions))
       return;
 
     const NominalTypeDecl *nominal = extension->getExtendedNominal();
-    if (!isPublicOrUsableFromInline(nominal))
+    if (!isPrinted(nominal, printOptions))
       return;
 
-    map[nominal].recordConditionalConformances(extension);
+    map[nominal].recordConditionalConformances(extension, printOptions);
     // No recursion here because extensions are never nested.
   }
 
@@ -688,18 +604,37 @@ public:
     if (!printOptions.shouldPrint(nominal))
       return;
 
-    /// is this nominal specifically an 'actor'?
-    bool actorClass = false;
-    if (auto klass = dyn_cast<ClassDecl>(nominal))
-      actorClass = klass->isActor();
+    // Is this nominal specifically an 'actor' or 'distributed actor'?
+    bool anyActorClass = false;
+    if (auto klass = dyn_cast<ClassDecl>(nominal)) {
+      anyActorClass = klass->isAnyActor();
+    }
 
     SmallPtrSet<ProtocolDecl *, 16> handledProtocols;
 
     // First record all protocols that have already been handled.
-    for (ProtocolDecl *proto : IncludedProtocols) {
+    auto recordHandled = [&](ProtocolDecl *proto) {
       handledProtocols.insert(proto);
       auto allInherited = proto->getAllInheritedProtocols();
       handledProtocols.insert(allInherited.begin(), allInherited.end());
+    };
+    for (ProtocolDecl *proto : IncludedProtocols)
+      recordHandled(proto);
+
+    // The ASTPrinter may also print conformances in the inheritance clause that
+    // aren't written in source, such as the synthesized Sendable conformances
+    // of package types.
+    SmallVector<InheritedEntry, 8> printedInherited;
+    getInheritedForPrinting(nominal, printOptions, printedInherited);
+    for (const auto &entry : printedInherited) {
+      if (entry.isSuppressed())
+        continue;
+      auto ty = entry.getType();
+      if (!ty || !ty->isExistentialType())
+        continue;
+      ExistentialLayout layout = ty->getExistentialLayout();
+      for (ProtocolDecl *proto : layout.getProtocols())
+        recordHandled(proto);
     }
 
     // Preserve the behavior of previous implementations which formatted of
@@ -726,9 +661,11 @@ public:
         // There is a special restriction on the Actor protocol in that
         // it is only valid to conform to Actor on an 'actor' decl,
         // not extensions of that 'actor'.
-        if (actorClass &&
-            inherited->isSpecificProtocol(KnownProtocolKind::Actor))
-          return TypeWalker::Action::SkipNode;
+        if (anyActorClass) {
+          if (inherited->isSpecificProtocol(KnownProtocolKind::Actor) ||
+              inherited->isSpecificProtocol(KnownProtocolKind::DistributedActor))
+            return TypeWalker::Action::SkipNode;
+        }
 
         // Do not synthesize an extension to print a conformance to an
         // invertible protocol, as their conformances are always re-inferred
@@ -737,10 +674,7 @@ public:
           if (getInvertibleProtocolKind(*kp))
             return TypeWalker::Action::SkipNode;
 
-        if (inherited->isSPI() && printOptions.printPublicInterface())
-          return TypeWalker::Action::Continue;
-
-        if (isPublicOrUsableFromInline(inherited) &&
+        if (isPrinted(inherited, printOptions) &&
             conformanceDeclaredInModule(M, nominal, inherited) &&
             !M->isImportedImplementationOnly(inherited->getParentModule())) {
           auto protoAndAvailability = ProtocolAndAvailability(
@@ -795,7 +729,7 @@ public:
     // the order in which previous implementations printed these attributes.
     for (auto attr = clonedAttrs.rbegin(), end = clonedAttrs.rend();
          attr != end; ++attr) {
-      extension->getAttrs().add(const_cast<DeclAttribute *>(*attr));
+      extension->addAttribute(const_cast<DeclAttribute *>(*attr));
     }
 
     ctx.evaluator.cacheOutput(ExtendedTypeRequest{extension},
@@ -816,35 +750,20 @@ public:
       return false;
     assert(nominal->isGenericContext());
 
-    auto emitExtension =
-        [&](ArrayRef<const ProtocolType *> conformanceProtos) {
-      if (!printOptions.printPublicInterface())
-        out << "@_spi(" << DummyProtocolName << ")\n";
-      out << "@available(*, unavailable)\nextension ";
-      nominal->getDeclaredType().print(out, printOptions);
-      out << " : ";
-      llvm::interleave(
-          conformanceProtos,
-          [&out, &printOptions](const ProtocolType *protoTy) {
-            protoTy->print(out, printOptions);
-          },
-          [&out] { out << ", "; });
-      out << " where "
-          << nominal->getGenericSignature().getGenericParams()[0]->getName()
-          << " : " << DummyProtocolName << " {}\n";
-    };
-
-    // We have to print conformances for invertible protocols in separate
-    // extensions, so do those first and save the rest for one extension.
-    SmallVector<const ProtocolType *, 8> regulars;
-    for (auto *proto : ConditionalConformanceProtocols) {
-      if (proto->getDecl()->getInvertibleProtocolKind()) {
-        emitExtension(proto);
-        continue;
-      }
-      regulars.push_back(proto);
-    }
-    emitExtension(regulars);
+    if (!printOptions.printPublicInterface())
+      out << "@_spi(" << DummyProtocolName << ")\n";
+    out << "@available(*, unavailable)\nextension ";
+    nominal->getDeclaredType().print(out, printOptions);
+    out << " : ";
+    llvm::interleave(
+        ConditionalConformanceProtocols,
+        [&out, &printOptions](const ProtocolType *protoTy) {
+          protoTy->print(out, printOptions);
+        },
+        [&out] { out << ", "; });
+    out << " where "
+        << nominal->getGenericSignature().getGenericParams()[0]->getName()
+        << " : " << DummyProtocolName << " {}\n";
     return true;
   }
 
@@ -874,19 +793,31 @@ bool swift::emitSwiftInterface(raw_ostream &out,
 
   printImports(out, Opts, M, aliasModuleNamesTargets);
 
-  bool useExportedModuleNames = Opts.printPublicInterface();
+  // Apply module selector blocklist.
+  bool useModuleSelectors = Opts.UseModuleSelectors;
+  if (useModuleSelectors && M->getASTContext().blockListConfig
+        .hasBlockListAction(M->getNameStr(), BlockListKeyKind::ModuleName,
+                            BlockListAction::
+                              DisableModuleSelectorsInModuleInterface))
+    useModuleSelectors = false;
 
+  auto useExportedModuleNames = Opts.printPublicInterface()
+    ? PrintOptions::ExportedModuleNameUsage::Always
+    : PrintOptions::ExportedModuleNameUsage::IfLoaded;
   const PrintOptions printOptions = PrintOptions::printSwiftInterfaceFile(
-      M, Opts.PreserveTypesAsWritten, Opts.PrintFullConvention,
+      M, useModuleSelectors, Opts.PreserveTypesAsWritten,
+      Opts.PrintFullConvention,
       Opts.InterfaceContentMode,
       useExportedModuleNames,
       Opts.AliasModuleNames, &aliasModuleNamesTargets);
+
   InheritedProtocolCollector::PerTypeMap inheritedProtocolMap;
 
   SmallVector<Decl *, 16> topLevelDecls;
   M->getTopLevelDeclsWithAuxiliaryDecls(topLevelDecls);
   for (const Decl *D : topLevelDecls) {
-    InheritedProtocolCollector::collectProtocols(inheritedProtocolMap, D);
+    InheritedProtocolCollector::collectProtocols(inheritedProtocolMap, D,
+                                                 printOptions);
 
     if (!D->shouldPrintInContext(printOptions) ||
         !printOptions.shouldPrint(D)) {
@@ -898,8 +829,6 @@ bool swift::emitSwiftInterface(raw_ostream &out,
 
     D->print(out, printOptions);
     out << "\n";
-
-    diagnoseIfDeclShadowsKnownModule(Opts, const_cast<Decl *>(D), M);
   }
 
   // Print dummy extensions for any protocols that were indirectly conformed to.

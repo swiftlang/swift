@@ -12,13 +12,14 @@
 
 #define DEBUG_TYPE "sil-memory-lifetime-verifier"
 #include "swift/Basic/Assertions.h"
-#include "swift/SIL/MemoryLocations.h"
-#include "swift/SIL/BitDataflow.h"
-#include "swift/SIL/CalleeCache.h"
-#include "swift/SIL/SILBasicBlock.h"
-#include "swift/SIL/SILFunction.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
+#include "swift/SIL/BasicBlockUtils.h"
+#include "swift/SIL/BitDataflow.h"
+#include "swift/SIL/CalleeCache.h"
+#include "swift/SIL/MemoryLocations.h"
+#include "swift/SIL/SILBasicBlock.h"
+#include "swift/SIL/SILFunction.h"
 #include "llvm/Support/CommandLine.h"
 
 using namespace swift;
@@ -43,6 +44,7 @@ class MemoryLifetimeVerifier {
 
   SILFunction *function;
   CalleeCache *calleeCache;
+  DeadEndBlocks *deadEndBlocks;
   MemoryLocations locations;
 
   /// alloc_stack memory locations which are used for store_borrow.
@@ -83,7 +85,33 @@ class MemoryLifetimeVerifier {
 
   void requireBitsSetForArgument(const Bits &bits, Operand *argOp);
 
+  /// Returns true if no subLocation bit of the location, associated with
+  /// \p addr, is set in \p bits.
+  /// Also returns true if \p addr is not a tracked location.
+  bool isLocationUninitialized(const Bits &bits, SILValue addr) {
+    auto *loc = locations.getLocation(addr);
+    return !loc || !bits.anyCommon(loc->subLocations);
+  }
+
+  void clearBitsForInArgument(Bits &bits, Operand *argOp, SILValue addr);
+
+  /// Iterate the callees of the apply that owns \p argOp and OR the results
+  /// of `hasArgumentEffect(callee, argOp, addr)`. Handles cases where callee
+  /// info is unavailable:
+  ///   - partial_apply                          → \p partialApplyResult
+  ///   - callee list unknown/incomplete         → \p unknownCalleesResult
+  ///   - \p addr is null                        → \p noAddressResult
+  ///   - callee has no argument effects computed → skipped
+  bool anyCalleeHasArgumentEffect(
+      Operand *argOp, SILValue addr, bool partialApplyResult,
+      bool unknownCalleesResult, bool noAddressResult,
+      llvm::function_ref<bool(SILFunction *, Operand *, SILValue)>
+          hasArgumentEffect);
+
   bool applyMayRead(Operand *argOp, SILValue addr);
+  /// Returns true if apply has known memory effects that indicate it cannot
+  /// write to addr.
+  bool applyMayNotWrite(Operand *argOp, SILValue addr);
 
   bool isStoreBorrowLocation(SILValue addr) {
     auto *loc = locations.getLocation(addr);
@@ -115,7 +143,7 @@ class MemoryLifetimeVerifier {
   /// Helper function to set bits for function arguments and returns.
   void setFuncOperandBits(BlockState &state, Operand &op,
                           SILArgumentConvention convention,
-                          bool isTryApply);
+                          SILInstruction *applyInst);
 
   /// Perform all checks in the function after the data flow has been computed.
   void checkFunction(BitDataflow &dataFlow);
@@ -139,12 +167,28 @@ class MemoryLifetimeVerifier {
     locations.killBits(blockState.genSet, blockState.killSet, addr);
   }
 
+  bool isTrivialIndirectApplyArgumentNotWritten(Operand *argOp, SILValue addr) {
+    if (!ApplySite::classof(argOp->getUser())) {
+      // Not an apply
+      return false;
+    }
+    return addr->getType().isTrivial(function) && applyMayNotWrite(argOp, addr);
+  }
+
+  void killBitsForInArgument(BitDataflow::BlockState &blockState,
+                             Operand &argOp) {
+    SILValue addr = argOp.get();
+    if (isTrivialIndirectApplyArgumentNotWritten(&argOp, addr)) {
+      return;
+    }
+    killBits(blockState, addr);
+  }
+
 public:
-  MemoryLifetimeVerifier(SILFunction *function, CalleeCache *calleeCache) :
-    function(function),
-    calleeCache(calleeCache),
-    locations(/*handleNonTrivialProjections*/ true,
-              /*handleTrivialLocations*/ true) {}
+  MemoryLifetimeVerifier(SILFunction *function, CalleeCache *calleeCache,
+                         DeadEndBlocks *deadEndBlocks)
+      : function(function), calleeCache(calleeCache),
+        deadEndBlocks(deadEndBlocks) {}
 
   /// The main entry point to verify the lifetime of all memory locations in
   /// the function.
@@ -229,13 +273,8 @@ bool MemoryLifetimeVerifier::isTrivialEnumSuccessor(SILBasicBlock *block,
   } else if (auto *switchEnumAddr = dyn_cast<SwitchEnumAddrInst>(term)) {
     elem = switchEnumAddr->getUniqueCaseForDestination(succ);
     enumTy = switchEnumAddr->getOperand()->getType();
-  } else if (auto *switchValue = dyn_cast<SwitchValueInst>(term)) {
-    auto destCase = switchValue->getUniqueCaseForDestination(succ);
-    assert(destCase.has_value());
-    auto caseValue =
-        cast<IntegerLiteralInst>(switchValue->getCase(*destCase).first);
-    auto testValue = dyn_cast<IntegerLiteralInst>(switchValue->getOperand());
-    return testValue ? testValue->getValue() != caseValue->getValue() : true;
+  } else if (isa<SwitchValueInst>(term)) {
+    return true;
   } else {
     return false;
   }
@@ -292,47 +331,114 @@ void MemoryLifetimeVerifier::requireBitsSet(const Bits &bits, SILValue addr,
 }
 
 void MemoryLifetimeVerifier::requireBitsSetForArgument(const Bits &bits, Operand *argOp) {
-  if (auto *loc = locations.getLocation(argOp->get())) {
-    Bits missingBits = ~bits & loc->subLocations;
-    for (int errorLocIdx = missingBits.find_first(); errorLocIdx >= 0;
-         errorLocIdx = missingBits.find_next(errorLocIdx)) {
-      auto *errorLoc = locations.getLocation(errorLocIdx);
+  int locIdx = locations.getLocationIdx(argOp->get());
+  if (locIdx < 0)
+    return;
 
-      if (applyMayRead(argOp, errorLoc->representativeValue)) {
-        reportError("memory is not initialized, but should be",
-                    errorLocIdx, argOp->getUser());
-      }
+  auto *loc = locations.getLocation(locIdx);
+  Bits missingBits = ~bits & loc->subLocations;
+  for (int errorLocIdx = missingBits.find_first(); errorLocIdx >= 0;
+       errorLocIdx = missingBits.find_next(errorLocIdx)) {
+    auto *errorLoc = locations.getLocation(errorLocIdx);
+
+    // We only have a valid address if this is not the "self" bit of a
+    // partially covered location. In that case the "self" bit represents the
+    // untracked fields, but the representative value is the address of the
+    // whole location - which is too imprecise to check if the callee reads
+    // from the untracked fields.
+    SILValue addr;
+    if (!errorLoc->selfBitRepresentsUnknownSubFields() ||
+        // If the location has no sub-locations at all, its "self" bit represents
+        // the whole location and the representative value is its exact address.
+        !locations.hasSubLocations(errorLocIdx)) {
+      addr = errorLoc->representativeValue;
+    }
+
+    if (applyMayRead(argOp, addr)) {
+      reportError("argument memory is not initialized, but should be",
+                  errorLocIdx, argOp->getUser());
     }
   }
 }
 
-bool MemoryLifetimeVerifier::applyMayRead(Operand *argOp, SILValue addr) {
-  // Conservatively assume that a partial_apply does _not_ read an argument.
+void MemoryLifetimeVerifier::clearBitsForInArgument(Bits &bits, Operand *argOp,
+                                                    SILValue addr) {
+  // If a trivial type is passed as @in and the memory effects indicate that the
+  // address is not written to, then we can consider the address to still be
+  // initialised.
+  if (isTrivialIndirectApplyArgumentNotWritten(argOp, addr)) {
+    return;
+  }
+
+  locations.clearBits(bits, addr);
+}
+
+bool MemoryLifetimeVerifier::anyCalleeHasArgumentEffect(
+    Operand *argOp, SILValue addr, bool partialApplyResult,
+    bool unknownCalleesResult, bool noAddressResult,
+    llvm::function_ref<bool(SILFunction *, Operand *, SILValue)>
+        hasArgumentEffect) {
   if (isa<PartialApplyInst>(argOp->getUser()))
-    return false;
-  
+    return partialApplyResult;
+  if (isa<YieldInst>(argOp->getUser()))
+    return unknownCalleesResult;
+
   FullApplySite as(argOp->getUser());
   CalleeList callees;
   if (calleeCache) {
     callees = calleeCache->getCalleeList(as);
     if (callees.isIncomplete())
-      return true;
+      return unknownCalleesResult;
   } else if (auto *callee = as.getReferencedFunctionOrNull()) {
     callees = CalleeList(callee);
   } else {
-    return false;
+    return unknownCalleesResult;
   }
 
+  if (!addr)
+    return noAddressResult;
+
   for (SILFunction *callee : callees) {
-    if (callee->argumentMayRead(argOp, addr))
+    if (hasArgumentEffect(callee, argOp, addr))
       return true;
   }
   return false;
 }
 
+bool MemoryLifetimeVerifier::applyMayRead(Operand *argOp, SILValue addr) {
+  return anyCalleeHasArgumentEffect(
+      argOp, addr,
+      /*partialApplyResult=*/false,
+      /*unknownCalleesResult=*/true,
+      /*noAddressResult=*/false,
+      [](SILFunction *callee, Operand *op, SILValue a) {
+        // If the callee has no side-effects computed, yet, ignore it.
+        // This can happen if a store to an unused inout has been eliminated at
+        // a call site and afterwards the callee is specialized and therefore
+        // doesn't have the required side-effects computed, yet.
+        // Note that this must not check `hasArgumentEffects()`: a specialized
+        // function can inherit _escape_ effects from its generic function
+        // without having any side-effects computed.
+        return callee->hasComputedSideEffects() && callee->argumentMayRead(op, a);
+      });
+}
+
+bool MemoryLifetimeVerifier::applyMayNotWrite(Operand *argOp, SILValue addr) {
+  // Conservative direction is flipped: any uncertainty means we cannot prove
+  // the apply does *not* write, so we must return false in those cases.
+  return !anyCalleeHasArgumentEffect(
+      argOp, addr,
+      /*partialApplyResult=*/true,
+      /*unknownCalleesResult=*/true,
+      /*noAddressResult=*/true,
+      [](SILFunction *callee, Operand *op, SILValue a) {
+        return !callee->hasComputedSideEffects() || callee->argumentMayWrite(op, a);
+      });
+}
+
 void MemoryLifetimeVerifier::requireNoStoreBorrowLocation(
     SILValue addr, SILInstruction *where) {
-  if (isa<StoreBorrowInst>(addr)) {
+  if (isStoreBorrowLocation(addr)) {
     reportError("store-borrow location cannot be written",
                 locations.getLocationIdx(addr), where);
   }
@@ -457,7 +563,9 @@ void MemoryLifetimeVerifier::initDataflowInBlock(SILBasicBlock *block,
       case SILInstructionKind::UnconditionalCheckedCastAddrInst: {
         SILValue src = I.getOperand(CopyLikeInstruction::Src);
         SILValue dest = I.getOperand(CopyLikeInstruction::Dest);
-        killBits(state, src);
+        auto *cast = dyn_cast<UnconditionalCheckedCastAddrInst>(&I);
+        if (!cast || !cast->isCopy())
+          killBits(state, src);
         genBits(state, dest);
         break;
       }
@@ -467,14 +575,19 @@ void MemoryLifetimeVerifier::initDataflowInBlock(SILBasicBlock *block,
         ApplySite AS(&I);
         for (Operand &op : I.getAllOperands()) {
           if (AS.isArgumentOperand(op)) {
-            setFuncOperandBits(state, op, AS.getCaptureConvention(op),
-                              isa<TryApplyInst>(&I));
+            setFuncOperandBits(state, op, AS.getCaptureConvention(op), &I);
           }
         }
         break;
       }
       case SILInstructionKind::BeginApplyInst: {
         auto *BAI = cast<BeginApplyInst>(&I);
+        // The coroutine takes its arguments when it starts, like any call.
+        ApplySite AS(BAI);
+        for (Operand &op : BAI->getAllOperands()) {
+          if (AS.isArgumentOperand(op))
+            setFuncOperandBits(state, op, AS.getArgumentConvention(op), BAI);
+        }
         auto yieldedValues = BAI->getYieldedValues();
         for (auto index : indices(yieldedValues)) {
           auto fnType = BAI->getSubstCalleeType();
@@ -509,8 +622,7 @@ void MemoryLifetimeVerifier::initDataflowInBlock(SILBasicBlock *block,
       case SILInstructionKind::YieldInst: {
         auto *YI = cast<YieldInst>(&I);
         for (Operand &op : YI->getAllOperands()) {
-          setFuncOperandBits(state, op, YI->getArgumentConventionForOperand(op),
-                             /*isTryApply=*/ false);
+          setFuncOperandBits(state, op, YI->getArgumentConventionForOperand(op), &I);
         }
         break;
       }
@@ -561,25 +673,40 @@ void MemoryLifetimeVerifier::setBitsOfPredecessor(Bits &getSet, Bits &killSet,
       break;
     case CastConsumptionKind::BorrowAlways:
       llvm_unreachable("checked_cast_addr_br cannot have BorrowAlways");
+    case CastConsumptionKind::TestOnly:
+      break;
     }
-    if (castInst->getSuccessBB() == block)
+    // A test_only cast produces no value and has no destination, so there is
+    // nothing to mark initialized on the success edge.
+    if (castInst->getSuccessBB() == block && castInst->hasDest())
       locations.genBits(getSet, killSet, castInst->getDest());
   }
 }
 
+static bool isNoThrowApply(SILInstruction *applyInst) {
+  if (auto *apply = dyn_cast<ApplyInst>(applyInst)) {
+    return apply->isNonThrowing();
+  }
+  return false;
+}
+
 void MemoryLifetimeVerifier::setFuncOperandBits(BlockState &state, Operand &op,
                                         SILArgumentConvention convention,
-                                        bool isTryApply) {
+                                        SILInstruction *applyInst) {
   switch (convention) {
     case SILArgumentConvention::Indirect_In_CXX:
     case SILArgumentConvention::Indirect_In:
-      killBits(state, op.get());
+      killBitsForInArgument(state, op);
       break;
     case SILArgumentConvention::Indirect_Out:
+      // An `apply [nothrow]` does not initialize the indirect error result.
+      if (ApplySite(applyInst).isIndirectErrorResultOperand(op) && isNoThrowApply(applyInst))
+        break;
+
       // try_apply is special, because an @out result is only initialized
       // in the normal-block, but not in the throw-block.
       // We handle the @out result of try_apply in setBitsOfPredecessor.
-      if (!isTryApply)
+      if (!isa<TryApplyInst>(applyInst))
         genBits(state, op.get());
       break;
     case SILArgumentConvention::Indirect_In_Guaranteed:
@@ -601,6 +728,7 @@ void MemoryLifetimeVerifier::checkFunction(BitDataflow &dataFlow) {
   // Collect the bits which we require to be set at function exits.
   Bits expectedReturnBits(locations.getNumLocations());
   Bits expectedThrowBits(locations.getNumLocations());
+  Bits expectedUnwindBits(locations.getNumLocations());
   for (SILArgument *arg : function->getArguments()) {
     SILFunctionArgument *funcArg = cast<SILFunctionArgument>(arg);
     switch (funcArg->getArgumentConvention()) {
@@ -608,6 +736,7 @@ void MemoryLifetimeVerifier::checkFunction(BitDataflow &dataFlow) {
     case SILArgumentConvention::Indirect_In_Guaranteed:
       locations.setBits(expectedReturnBits, funcArg);
       locations.setBits(expectedThrowBits, funcArg);
+      locations.setBits(expectedUnwindBits, funcArg);
       break;
     case SILArgumentConvention::Indirect_Out:
       if (funcArg->isIndirectErrorResult()) {
@@ -647,11 +776,18 @@ void MemoryLifetimeVerifier::checkFunction(BitDataflow &dataFlow) {
     assert(bits == bs.data.exitSet || isa<TryApplyInst>(term));
     switch (term->getKind()) {
       case SILInstructionKind::ReturnInst:
-      case SILInstructionKind::UnwindInst:
         require(expectedReturnBits & ~bs.data.exitSet,
           "indirect argument is not alive at function return", term);
         require(bs.data.exitSet & ~expectedReturnBits & nonTrivialLocations,
                 "memory is initialized at function return but shouldn't be",
+                term,
+                /*excludeTrivialEnums*/ true);
+        break;
+      case SILInstructionKind::UnwindInst:
+        require(expectedUnwindBits & ~bs.data.exitSet,
+                "indirect argument is not alive at coroutine return", term);
+        require(bs.data.exitSet & ~expectedUnwindBits & nonTrivialLocations,
+                "memory is initialized at coroutine return but shouldn't be",
                 term,
                 /*excludeTrivialEnums*/ true);
         break;
@@ -699,6 +835,7 @@ void MemoryLifetimeVerifier::checkBlock(SILBasicBlock *block, Bits &bits) {
             break;
           case StoreOwnershipQualifier::Assign:
             requireBitsSet(bits | ~nonTrivialLocations, SI->getDest(), &I);
+            locations.setBits(bits, SI->getDest());
             break;
           case StoreOwnershipQualifier::Trivial:
             locations.setBits(bits, SI->getDest());
@@ -739,18 +876,19 @@ void MemoryLifetimeVerifier::checkBlock(SILBasicBlock *block, Bits &bits) {
             // initialization. See initDataflowInBlock().
             requireBitsClear(bits & nonTrivialLocations, IEAI->getOperand(), &I);
             locations.setBits(bits, IEAI->getOperand());
-          } else {
-            requireBitsSet(bits, IEAI->getOperand(), &I);
           }
         }
         requireNoStoreBorrowLocation(IEAI->getOperand(), &I);
         break;
       }
-      case SILInstructionKind::InitExistentialAddrInst:
-      case SILInstructionKind::InitEnumDataAddrInst: {
+      case SILInstructionKind::InitExistentialAddrInst: {
         SILValue addr = I.getOperand(0);
         requireBitsClear(bits & nonTrivialLocations, addr, &I);
         requireNoStoreBorrowLocation(addr, &I);
+        break;
+      }
+      case SILInstructionKind::InitEnumDataAddrInst: {
+        requireNoStoreBorrowLocation(I.getOperand(0), &I);
         break;
       }
       case SILInstructionKind::OpenExistentialAddrInst:
@@ -762,28 +900,14 @@ void MemoryLifetimeVerifier::checkBlock(SILBasicBlock *block, Bits &bits) {
         requireBitsSet(bits, I.getOperand(0), &I);
         break;
       case SILInstructionKind::DebugValueInst:
-        // We don't want to check `debug_value` instructions that
-        // are used to mark variable declarations (e.g. its SSA value is
-        // an alloc_stack), which don't have any `op_deref` in its
-        // di-expression, because that memory doesn't need to be initialized
-        // when `debug_value` is referencing it.
-        if (!DebugValueInst::hasAddrVal(&I))
-          requireBitsSet(bits, I.getOperand(0), &I);
         break;
       case SILInstructionKind::UncheckedTakeEnumDataAddrInst: {
-        // Note that despite the name, unchecked_take_enum_data_addr does _not_
-        // "take" the payload of the Swift.Optional enum. This is a terrible
-        // hack in SIL.
         auto enumInst = cast<UncheckedTakeEnumDataAddrInst>(&I);
-        // For some enums, projecting the enum data requires masking out
-        // embedded tag bits, which invalidates the value as an enum.
-        if (enumInst->isDestructive()) {
-          SILValue enumAddr = enumInst->getOperand();
-          int enumIdx = locations.getLocationIdx(enumAddr);
-          if (enumIdx >= 0)
-            requireBitsSet(bits, enumAddr, &I);
-          requireNoStoreBorrowLocation(enumAddr, &I);
-        }
+        SILValue enumAddr = enumInst->getOperand();
+        int enumIdx = locations.getLocationIdx(enumAddr);
+        if (enumIdx >= 0)
+          requireBitsSet(bits, enumAddr, &I);
+        requireNoStoreBorrowLocation(enumAddr, &I);
         break;
       }
       case SILInstructionKind::DestroyAddrInst: {
@@ -800,7 +924,7 @@ void MemoryLifetimeVerifier::checkBlock(SILBasicBlock *block, Bits &bits) {
           locations.clearBits(bits, sbi->getDest());
         } else if (auto *lbi = dyn_cast<LoadBorrowInst>(ebi->getOperand())) {
           if (!lbi->isUnchecked()) {
-            requireBitsSet(bits, lbi->getOperand(), &I);
+            requireBitsSet(bits, lbi->getAddress(), &I);
           }
         }
         break;
@@ -810,7 +934,9 @@ void MemoryLifetimeVerifier::checkBlock(SILBasicBlock *block, Bits &bits) {
         SILValue src = I.getOperand(CopyLikeInstruction::Src);
         SILValue dest = I.getOperand(CopyLikeInstruction::Dest);
         requireBitsSet(bits, src, &I);
-        locations.clearBits(bits, src);
+        auto *cast = dyn_cast<UnconditionalCheckedCastAddrInst>(&I);
+        if (!cast || !cast->isCopy())
+          locations.clearBits(bits, src);
         requireBitsClear(bits & nonTrivialLocations, dest, &I);
         locations.setBits(bits, dest);
         requireNoStoreBorrowLocation(dest, &I);
@@ -819,7 +945,9 @@ void MemoryLifetimeVerifier::checkBlock(SILBasicBlock *block, Bits &bits) {
       case SILInstructionKind::CheckedCastAddrBranchInst: {
         auto *castInst = cast<CheckedCastAddrBranchInst>(&I);
         requireBitsSet(bits, castInst->getSrc(), &I);
-        requireBitsClear(bits & nonTrivialLocations, castInst->getDest(), &I);
+        // A test_only cast has no destination to require uninitialized.
+        if (castInst->hasDest())
+          requireBitsClear(bits & nonTrivialLocations, castInst->getDest(), &I);
         break;
       }
       case SILInstructionKind::PartialApplyInst:
@@ -834,6 +962,11 @@ void MemoryLifetimeVerifier::checkBlock(SILBasicBlock *block, Bits &bits) {
       }
       case SILInstructionKind::BeginApplyInst: {
         auto *BAI = cast<BeginApplyInst>(&I);
+        ApplySite AS(BAI);
+        for (Operand &op : BAI->getAllOperands()) {
+          if (AS.isArgumentOperand(op))
+            checkFuncArgument(bits, op, AS.getArgumentConvention(op), BAI);
+        }
         auto yieldedValues = BAI->getYieldedValues();
         for (auto index : indices(yieldedValues)) {
           auto fnType = BAI->getSubstCalleeType();
@@ -884,7 +1017,12 @@ void MemoryLifetimeVerifier::checkBlock(SILBasicBlock *block, Bits &bits) {
       }
       case SILInstructionKind::DeallocStackInst: {
         SILValue opVal = cast<DeallocStackInst>(&I)->getOperand();
-        requireBitsClear(bits & nonTrivialLocations, opVal, &I);
+        if (!deadEndBlocks->isDeadEnd(I.getParent())) {
+          // TODO: rdar://159311784: Maybe at some point the invariant will be
+          //                         enforced that values stored into addresses
+          //                         don't leak in dead-ends.
+          requireBitsClear(bits & nonTrivialLocations, opVal, &I);
+        }
         // Needed to clear any bits of trivial locations (which are not required
         // to be zero).
         locations.clearBits(bits, opVal);
@@ -919,15 +1057,19 @@ void MemoryLifetimeVerifier::checkFuncArgument(Bits &bits, Operand &argumentOp,
   switch (argumentConvention) {
     case SILArgumentConvention::Indirect_In_CXX:
     case SILArgumentConvention::Indirect_In:
-      requireBitsSetForArgument(bits, &argumentOp);
-      locations.clearBits(bits, argumentOp.get());
+      requireBitsSet(bits, argumentOp.get(), applyInst);
+      clearBitsForInArgument(bits, &argumentOp, argumentOp.get());
       break;
     case SILArgumentConvention::Indirect_Out:
       requireBitsClear(bits & locations.getNonTrivialLocations(),
                        argumentOp.get(), applyInst);
+      if (ApplySite(applyInst).isIndirectErrorResultOperand(argumentOp) && isNoThrowApply(applyInst))
+        break;
       locations.setBits(bits, argumentOp.get());
       break;
     case SILArgumentConvention::Indirect_In_Guaranteed:
+      requireBitsSet(bits, argumentOp.get(), applyInst);
+      break;
     case SILArgumentConvention::Indirect_Inout:
       requireBitsSetForArgument(bits, &argumentOp);
       break;
@@ -937,7 +1079,23 @@ void MemoryLifetimeVerifier::checkFuncArgument(Bits &bits, Operand &argumentOp,
       // closures (e.g. for the Bool '||' and '&&' operator arguments). Such
       // closures capture the whole "self". When this is done in an initializer
       // it can happen that not all fields of "self" are initialized, yet.
-      if (!isa<PartialApplyInst>(applyInst))
+      if (isa<PartialApplyInst>(applyInst))
+        break;
+
+      // For a full apply, only require initialization if the whole argument
+      // location is uninitialized. An inout_aliasable argument is a captured
+      // variable of a closure. Exclusivity guarantees that the closure doesn't
+      // access parts of the variable which are exclusively accessed by the
+      // caller at the same time. Such parts can be uninitialized, e.g. if the
+      // caller took a field value out of memory for the duration of the
+      // closure call. Typically this is the result of inlining a function
+      // which got the field as `@inout` argument, e.g.
+      //
+      //   self.buffer.withUnsafeMutableBufferPointer { /* reads self.flag */ }
+      //
+      // The closure's memory effects are usually not precise enough to prove
+      // that the closure doesn't read the uninitialized field.
+      if (isLocationUninitialized(bits, argumentOp.get()))
         requireBitsSetForArgument(bits, &argumentOp);
       break;
     case SILArgumentConvention::Direct_Owned:
@@ -974,7 +1132,8 @@ void MemoryLifetimeVerifier::verify() {
 
 } // anonymous namespace
 
-void SILFunction::verifyMemoryLifetime(CalleeCache *calleeCache) {
-  MemoryLifetimeVerifier verifier(this, calleeCache);
+void SILFunction::verifyMemoryLifetime(CalleeCache *calleeCache,
+                                       DeadEndBlocks *deadEndBlocks) {
+  MemoryLifetimeVerifier verifier(this, calleeCache, deadEndBlocks);
   verifier.verify();
 }

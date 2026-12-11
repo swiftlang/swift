@@ -406,6 +406,12 @@ class SILSymbolVisitorImpl : public ASTVisitor<SILSymbolVisitorImpl> {
     if (isa<ClangModuleUnit>(NTD->getDeclContext()->getModuleScopeContext()))
       return false;
 
+    // Don't skip a back-deployed type from another module that this module
+    // emits its own copy of, which has PublicNonUnique linkage. The members
+    // that this module adds to it in extensions still have symbols.
+    if (NTD->isBackDeployedIntoClient())
+      return false;
+
     return !(getDeclLinkage(NTD) == FormalLinkage::PublicUnique ||
              getDeclLinkage(NTD) == FormalLinkage::PackageUnique);
   }
@@ -464,13 +470,19 @@ public:
     // call site.
     auto index = 0;
     for (auto *param : *PL) {
-      if (param->isDefaultArgument())
+      if (param->hasDefaultArgumentGenerator())
         addFunction(SILDeclRef::getDefaultArgGenerator(VD, index));
       ++index;
     }
   }
 
   void visitAbstractFunctionDecl(AbstractFunctionDecl *AFD) {
+    // A '@specialized' declaration without a body has no symbol of its own,
+    // and the specialized bodies it exports are weak: other modules can export
+    // them too, so they aren't part of this module's interface.
+    if (SpecializedAttr::isSpecializationDeclaration(AFD))
+      return;
+
     // Add exported prespecialized symbols.
     for (auto *attr : AFD->getAttrs().getAttributes<AbstractSpecializeAttr>()) {
       if (!attr->isExported())
@@ -488,8 +500,28 @@ public:
         addFunction(SILDeclRef(AFD, erasedSignature), /*ignoreLinkage=*/true);
       }
     }
+    // And those that '@specialized' on its type gives it.
+    SmallVector<SpecializedAttr::TypeLevelSpecialization, 2> typeLevelSigs;
+    SpecializedAttr::getTypeLevelSpecializations(AFD, typeLevelSigs);
+    for (auto [sig, exported, module] : typeLevelSigs) {
+      if (!exported || module != AFD->getModuleContext())
+        continue;
+      SILDeclRef constant(AFD, sig);
+      addFunction(constant, /*ignoreLinkage=*/true);
+      // A class's designated initializer and deinit have a second entry point.
+      if (AFD->getDeclContext()->getSelfClassDecl()) {
+        auto *ctor = dyn_cast<ConstructorDecl>(AFD);
+        if (ctor && ctor->isDesignatedInit())
+          constant.kind = SILDeclRef::Kind::Initializer;
+        else if (isa<DestructorDecl>(AFD))
+          constant.kind = SILDeclRef::Kind::Destroyer;
+        else
+          continue;
+        addFunction(constant, /*ignoreLinkage=*/true);
+      }
+    }
 
-    addFunction(SILDeclRef(AFD));
+    addFunction(SILDeclRef(AFD).asForeign(AFD->hasOnlyCEntryPoint()));
 
     ASSERT(ABIRoleInfo(AFD).providesAPI()
               && "SILSymbolVisitorImpl visiting ABI-only decl?");
@@ -499,16 +531,29 @@ public:
       Visitor.addDynamicFunction(AFD, *dynKind);
     }
 
-    if (AFD->getAttrs().hasAttribute<CDeclAttr>()) {
-      // A @_cdecl("...") function has an extra symbol, with the name from the
-      // attribute.
+    // @_cdecl and @objc-on-a-top-level-function with bridged types emit a
+    // foreign thunk with an extra C symbol. Export it. C-compatible @objc
+    // globals use the single-symbol model and are already handled above.
+    if (AFD->getCDeclKind() == ForeignLanguage::ObjectiveC &&
+        !AFD->hasOnlyCEntryPoint())
       addFunction(SILDeclRef(AFD).asForeign());
-    }
 
-    if (auto distributedThunk = AFD->getDistributedThunk()) {
-      auto thunk = SILDeclRef(distributedThunk).asDistributed();
-      addFunction(thunk);
-      addAsyncFunctionPointer(thunk);
+    {
+      // Distributed functions emit a number of thunks that we need to replicate here.
+
+      // Record the 'distributed_thunk'
+      if (AFD->getDistributedThunk()) {
+        auto thunk = SILDeclRef(AFD).getDistributedThunkDeclRef();
+        addFunction(thunk);
+        addAsyncFunctionPointer(thunk);
+      }
+
+      // Record the recipient-side 'distributed_proxy_adapter_thunk'
+      if (auto adapter = AFD->getDistributedResolvableProxyAdapterThunk()) {
+        auto adapterRef = SILDeclRef(adapter);
+        addFunction(adapterRef);
+        addAsyncFunctionPointer(adapterRef);
+      }
     }
 
     // Add derivative function symbols.
@@ -526,15 +571,15 @@ public:
 
     for (const auto *derivativeAttr :
          AFD->getAttrs().getAttributes<DerivativeAttr>()) {
-      auto *resultIndices = autodiff::getFunctionSemanticResultIndices(
-        derivativeAttr->getOriginalFunction(AFD->getASTContext()),
-        derivativeAttr->getParameterIndices());
-      addDerivativeConfiguration(
-          DifferentiabilityKind::Reverse,
-          derivativeAttr->getOriginalFunction(AFD->getASTContext()),
-          AutoDiffConfig(derivativeAttr->getParameterIndices(),
-                         resultIndices,
-                         AFD->getGenericSignature()));
+      for (auto *originaAFD :
+           derivativeAttr->getOriginalFunctions(AFD->getASTContext())) {
+        auto *resultIndices = autodiff::getFunctionSemanticResultIndices(
+            originaAFD, derivativeAttr->getParameterIndices());
+        addDerivativeConfiguration(
+            DifferentiabilityKind::Reverse, originaAFD,
+            AutoDiffConfig(derivativeAttr->getParameterIndices(), resultIndices,
+                           AFD->getGenericSignature()));
+      }
     }
 
     visitDefaultArguments(AFD, AFD->getParameters());
@@ -543,10 +588,8 @@ public:
       addAsyncFunctionPointer(SILDeclRef(AFD));
     }
 
-    auto *accessor = dyn_cast<AccessorDecl>(AFD);
-    if (accessor &&
-        requiresFeatureCoroutineAccessors(accessor->getAccessorKind())) {
-      addCoroFunctionPointer(SILDeclRef(accessor));
+    if (SILDeclRef(AFD).isCalleeAllocatedCoroutine()) {
+      addCoroFunctionPointer(SILDeclRef(AFD));
     }
 
     // Skip non objc compatible methods or non-public methods.
@@ -615,12 +658,19 @@ public:
         }
         if (VD->isLazilyInitializedGlobal())
           addFunction(SILDeclRef(VD, SILDeclRef::Kind::GlobalAccessor));
+        // A @_silgen_name variable is not lazily initialized, but SILGen
+        // still emits an addressor for it when it has an initial value.
+        else if (VD->getAttrs().hasAttribute<SILGenNameAttr>() &&
+                 VD->hasInitialValue() && !VD->isTopLevelGlobal())
+          addFunction(SILDeclRef(VD, SILDeclRef::Kind::GlobalAccessor));
       }
       // Wrapped non-static member properties may have a backing initializer.
       auto initInfo = VD->getPropertyWrapperInitializerInfo();
       if (initInfo.hasInitFromWrappedValue() && !VD->isStatic()) {
         addFunction(SILDeclRef(
             VD, SILDeclRef::Kind::PropertyWrapperBackingInitializer));
+        addFunction(
+            SILDeclRef(VD, SILDeclRef::Kind::PropertyWrappedFieldInitAccessor));
       }
     }
     visitAbstractStorageDecl(VD);
@@ -644,16 +694,20 @@ public:
     if (canSkipNominal(NTD))
       return;
 
-    if (NTD->getASTContext().LangOpts.hasFeature(Feature::Embedded))
-      return;
-
     auto declaredType = NTD->getDeclaredType()->getCanonicalType();
 
     if (!NTD->getObjCImplementationDecl()) {
       Visitor.addNominalTypeDescriptor(NTD);
 
       // Generic types do not get metadata directly, only through the function.
-      if (!NTD->isGenericContext()) {
+      // Classes with resilient ancestry also do not get a static metadata
+      // address point; IRGen emits a metadata pattern via the Resilient
+      // strategy in that case.
+      bool hasResilientAncestry = false;
+      if (auto *CD = dyn_cast<ClassDecl>(NTD))
+        hasResilientAncestry = CD->checkAncestry(AncestryFlags::ResilientOther);
+
+      if (!NTD->isGenericContext() && !hasResilientAncestry) {
         Visitor.addTypeMetadataAddress(declaredType);
       }
     }
@@ -722,10 +776,15 @@ public:
     if (CD->getParent()->getSelfClassDecl()) {
       // Class constructors come in two forms, allocating and non-allocating.
       // The default ValueDecl handling gives the allocating one, so we have to
-      // manually include the non-allocating one.
-      addFunction(SILDeclRef(CD, SILDeclRef::Kind::Initializer));
-      if (CD->hasAsync()) {
-        addAsyncFunctionPointer(SILDeclRef(CD, SILDeclRef::Kind::Initializer));
+      // manually include the non-allocating one. Only designated and @objc
+      // convenience inits have a separate initializing entry point; non-@objc
+      // convenience inits are lowered as a single allocating entry point (see
+      // SILGenModule::emitConstructor).
+      if (CD->isDesignatedInit() || CD->isObjC()) {
+        addFunction(SILDeclRef(CD, SILDeclRef::Kind::Initializer));
+        if (CD->hasAsync()) {
+          addAsyncFunctionPointer(SILDeclRef(CD, SILDeclRef::Kind::Initializer));
+        }
       }
     }
 
@@ -804,7 +863,8 @@ public:
     case DeclKind::PostfixOperator:
     case DeclKind::Macro:
     case DeclKind::MacroExpansion:
-    case DeclKind::Using:
+    case DeclKind::FileDefault:
+    case DeclKind::HiddenTypeLayoutInfo:
       return false;
     case DeclKind::Missing:
       llvm_unreachable("missing decl should not show up here");
@@ -827,15 +887,18 @@ public:
         ProtocolDecl *PD;
         bool Resilient;
         bool WitnessMethodElimination;
+        bool HasWitnesses = false;
 
       public:
         WitnessVisitor(SILSymbolVisitorImpl &V, ProtocolDecl *PD)
             : Visitor{V.Visitor}, PD{PD},
-              Resilient{PD->getParentModule()->isResilient()},
+              Resilient{PD->getParentModule()->isResilient() &&
+                        !PD->isCOMInterface()},
               WitnessMethodElimination{
                   V.Ctx.getOpts().WitnessMethodElimination} {}
 
         void addMethod(SILDeclRef declRef) {
+          HasWitnesses = true;
           if (Resilient || WitnessMethodElimination) {
             Visitor.addDispatchThunk(declRef);
             Visitor.addMethodDescriptor(declRef);
@@ -844,34 +907,41 @@ public:
               llvm::dyn_cast_or_null<AbstractFunctionDecl>(declRef.getDecl());
           if (decl && decl->hasBody()) {
             Visitor.addFunction(declRef);
-            auto *accessor = dyn_cast<AccessorDecl>(decl);
-            if (accessor && requiresFeatureCoroutineAccessors(
-                                accessor->getAccessorKind())) {
-              Visitor.addCoroFunctionPointer(SILDeclRef(accessor));
+            if (SILDeclRef(decl).isCalleeAllocatedCoroutine()) {
+              Visitor.addCoroFunctionPointer(SILDeclRef(decl));
             }
           }
         }
 
         void addAssociatedType(AssociatedTypeDecl *assocType) {
+          HasWitnesses = true;
           Visitor.addAssociatedTypeDescriptor(assocType);
         }
 
-        void addProtocolConformanceDescriptor() {
-          Visitor.addProtocolRequirementsBaseDescriptor(PD);
-        }
+        void addProtocolConformanceDescriptor() {}
 
         void addOutOfLineBaseProtocol(ProtocolDecl *proto) {
+          HasWitnesses = true;
           Visitor.addBaseConformanceDescriptor(BaseConformance(PD, proto));
         }
 
         void addAssociatedConformance(AssociatedConformance associatedConf) {
+          HasWitnesses = true;
           Visitor.addAssociatedConformanceDescriptor(associatedConf);
         }
 
-        void addPlaceholder(MissingMemberDecl *decl) {}
+        void addPlaceholder(MissingMemberDecl *decl) {
+          if (decl->getNumberOfVTableEntries() > 0)
+            HasWitnesses = true;
+        }
 
         void doIt() {
           visitProtocolDecl(PD);
+
+          // IRGen only defines the requirements base descriptor for a protocol
+          // that has witnesses.
+          if (HasWitnesses)
+            Visitor.addProtocolRequirementsBaseDescriptor(PD);
         }
       };
 
@@ -917,7 +987,7 @@ public:
   UNINTERESTING_DECL(PrecedenceGroup)
   UNINTERESTING_DECL(TopLevelCode)
   UNINTERESTING_DECL(Value)
-  UNINTERESTING_DECL(Using)
+  UNINTERESTING_DECL(FileDefault)
 
 #undef UNINTERESTING_DECL
 };

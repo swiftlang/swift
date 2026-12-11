@@ -18,6 +18,9 @@
 #define SWIFT_SILGEN_CLEANUP_H
 
 #include "swift/Basic/Assertions.h"
+#ifndef SWIFT_INCLUDED_IN_SILGEN_SOURCES
+#define SWIFT_INCLUDED_IN_SILGEN_SOURCES 1
+#endif
 #include "swift/Basic/Debug.h"
 #include "swift/Basic/DiverseStack.h"
 #include "swift/SIL/SILLocation.h"
@@ -74,6 +77,10 @@ enum class CleanupState {
   PersistentlyActive
 };
 
+inline bool isActiveCleanupState(CleanupState state) {
+  return state >= CleanupState::Active;
+}
+
 llvm::raw_ostream &operator<<(raw_ostream &os, CleanupState state);
 
 class LLVM_LIBRARY_VISIBILITY Cleanup {
@@ -109,7 +116,7 @@ public:
   virtual void setState(SILGenFunction &SGF, CleanupState newState) {
     state = newState;
   }
-  bool isActive() const { return state >= CleanupState::Active; }
+  bool isActive() const { return isActiveCleanupState(state); }
   bool isDead() const { return state == CleanupState::Dead; }
 
   virtual void emit(SILGenFunction &SGF, CleanupLocation loc,
@@ -222,15 +229,13 @@ public:
                              ArrayRef<SILValue> args = {},
                              ForUnwind_t forUnwind = NotForUnwind);
 
-  /// Emit a branch to the given jump destination,
-  /// threading out through any cleanups we need to run. This does not pop the
-  /// cleanup stack.
+  /// Emit the cleanups necessary before branching to
+  /// the given jump destination. This does not pop the cleanup stack, nor does
+  /// it emit the actual branch.
   ///
   /// \param dest       The destination scope and block.
-  /// \param branchLoc  The location of the branch instruction.
-  /// \param args       Arguments to pass to the destination block.
-  void emitCleanupsForBranch(JumpDest dest, SILLocation branchLoc,
-                             ArrayRef<SILValue> args = {},
+  /// \param forUnwind  Whether the cleanups for this dest is for unwinding.
+  void emitCleanupsBeforeBranch(JumpDest dest,
                              ForUnwind_t forUnwind = NotForUnwind);
 
   /// emitCleanupsForReturn - Emit the top-level cleanups needed prior to a
@@ -268,6 +273,32 @@ public:
   T &pushCleanup(A &&... args) {
     return pushCleanupInState<T, A...>(CleanupState::Active,
                                        ::std::forward<A>(args)...);
+  }
+
+  /// Push a new active cleanup followed by \p tailBytes of storage that is
+  /// part of the cleanup's allocation. Cleanups are memcpy'd around and never
+  /// destroyed, so this is how a cleanup can have variable-sized data. The
+  /// cleanup must access the tail relative to 'this', and the tail must be
+  /// trivially relocatable.
+  template <class T, class... A>
+  T &pushCleanupWithTail(size_t tailBytes, A &&...args) {
+#ifndef NDEBUG
+    CleanupsDepth oldTop = stack.stable_begin();
+#endif
+
+    T &cleanup =
+        stack.pushWithTail<T, A...>(tailBytes, ::std::forward<A>(args)...);
+    T &result = static_cast<T &>(
+        initCleanup(cleanup, sizeof(T) + tailBytes, CleanupState::Active));
+    assert(result.allocated_size() == sizeof(T) + tailBytes &&
+           "cleanup allocation doesn't fit in allocatedSize");
+
+#ifndef NDEBUG
+    auto newTop = stack.begin();
+    ++newTop;
+    assert(newTop == stack.find(oldTop));
+#endif
+    return result;
   }
 
   /// Emit the given active cleanup now and transition it to being inactive.

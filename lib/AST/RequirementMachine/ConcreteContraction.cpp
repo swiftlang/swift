@@ -156,7 +156,7 @@ using namespace rewriting;
 /// Strip associated types from types used as keys to erase differences between
 /// resolved types coming from the parent generic signature and unresolved types
 /// coming from user-written requirements.
-static Type stripBoundDependentMemberTypes(Type t) {
+Type swift::rewriting::stripBoundDependentMemberTypes(Type t) {
   if (auto *depMemTy = t->getAs<DependentMemberType>()) {
     return DependentMemberType::get(
       stripBoundDependentMemberTypes(depMemTy->getBase()),
@@ -311,7 +311,9 @@ ConcreteContraction::substTypeParameterRec(Type type, Position position) const {
     lookupConcreteNestedType(*substBaseType, memberType->getName(), concreteDecls);
 
     auto *typeDecl = findBestConcreteNestedType(concreteDecls);
-    if (typeDecl == nullptr) {
+    if (typeDecl == nullptr ||
+        (isa<GenericTypeDecl>(typeDecl) &&
+         cast<GenericTypeDecl>(typeDecl)->isGenericOrUnboundTypeAlias())) {
       // The base type doesn't contain a member type with this name, in which
       // case the requirement remains unsubstituted.
       if (Debug) {
@@ -451,6 +453,7 @@ ConcreteContraction::substRequirement(const Requirement &req) const {
                        req.getLayoutConstraint());
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 bool ConcreteContraction::

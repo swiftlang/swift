@@ -19,9 +19,11 @@ set TEMP=%~dp0..\..\tmp
 mkdir %TEMP% 2>&1 1>nul
 echo set PYTHON_HOME=%PYTHON_HOME%> %TEMP%\call-build.cmd
 echo set SKIP_TESTS=%SKIP_TESTS%>> %TEMP%\call-build.cmd
-echo set SKIP_PACKAGING=%SKIP_PACKAGING%>> %TEMP%\call-build.cmd
+echo set INCLUDE_PACKAGING=%INCLUDE_PACKAGING%>> %TEMP%\call-build.cmd
 echo set SKIP_UPDATE_CHECKOUT=%SKIP_UPDATE_CHECKOUT%>> %TEMP%\call-build.cmd
 echo set REPO_SCHEME=%REPO_SCHEME%>> %TEMP%\call-build.cmd
+echo set WINDOWS_SDKS=%WINDOWS_SDKS%>> %TEMP%\call-build.cmd
+echo set HOST_ARCH_NAME=%HOST_ARCH_NAME%>> %TEMP%\call-build.cmd
 echo "%~f0">> %TEMP%\call-build.cmd
 start /i /b /wait cmd.exe /env=default /c "%TEMP%\call-build.cmd"
 set ec=%errorlevel%
@@ -60,30 +62,65 @@ set TMPDIR=%BuildRoot%\tmp
 set NINJA_STATUS=[%%f/%%t][%%p][%%es] 
 
 :: Build the -Test argument, if any, by subtracting skipped tests
-set TestArg=-Test lld,lldb,swift,dispatch,foundation,xctest,swift-format,sourcekit-lsp,
-for %%I in (%SKIP_TESTS%) do (call set TestArg=%%TestArg:%%I,=%%)
-if "%TestArg:~-1%"=="," (set TestArg=%TestArg:~0,-1%) else (set TestArg= )
+set TestsList=lld,lldb,lldb-swift,swift,dispatch,foundation,xctest,swift-format,sourcekit-lsp
+set "TestArg="
+:: Strip stray double quotes from SKIP_TESTS so the substring match below still works.
+set "SkipTests=%SKIP_TESTS:"=%"
+set "Skip=,%SkipTests%,"
+for %%I in (%TestsList%) do (
+  if "!Skip:,%%I,=!" == "!Skip!" (
+      set "TestArg=!TestArg!%%I,"
+  )
+)
+set "TestArg=-Test !TestArg!"
 
-:: Build the -SkipPackaging argument, if any
-set SkipPackagingArg=-SkipPackaging
-if not "%SKIP_PACKAGING%"=="1" set "SkipPackagingArg= "
+:: Build the packaging arguments (skipped for normal PRs and an added stage for toolchain PRs)
+set "PackagingArg="
+if not "%INCLUDE_PACKAGING%"=="" set "PackagingArg=-Package -Stage %PackageRoot%"
 
-:: Build the -WindowsSDKs argument, if any, otherwise build all the SDKs.
-set "WindowsSDKsArg= "
-if not "%WINDOWS_SDKS%"=="" set "WindowsSDKsArg=-WindowsSDKs %WINDOWS_SDKS%"
+:: The SBoM is only published with the installer.
+set "SBoMArg="
+if not "%INCLUDE_PACKAGING%"=="" set "SBoMArg=-IncludeSBoM"
+
+:: Build the arguments related to Windows SDK builds
+set "WindowsSDKArgs=-Windows"
+if "%INCLUDE_PACKAGING%"=="" set "WindowsSDKArgs=%WindowsSDKArgs% -WindowsSDKLinkModes dynamic"
+if not "%WINDOWS_SDKS%"=="" set "WindowsSDKArgs=%WindowsSDKArgs% -WindowsSDKArchitectures %WINDOWS_SDKS%"
+
+:: Build the -HostArchName argument, if any.
+set "HostArchNameArg="
+if not "%HOST_ARCH_NAME%"=="" set "HostArchNameArg=-HostArchName %HOST_ARCH_NAME%"
+
+:: Build the -DebugInfo argument, if any.
+set "DebugInfoArg="
+if not "%DEBUG_INFO%"=="" set "DebugInfoArg=-DebugInfo"
 
 call :CloneRepositories || (exit /b 1)
 
 :: We only have write access to BuildRoot, so use that as the image root.
 powershell.exe -ExecutionPolicy RemoteSigned -File %~dp0build.ps1 ^
+  %HostArchNameArg% ^
   -SourceCache %SourceRoot% ^
   -BinaryCache %BuildRoot% ^
-  -ImageRoot %BuildRoot% ^
-  %SkipPackagingArg% ^
-  %WindowsSDKsArg% ^
+  -ArtifactCache %BuildRoot%\ArtifactCache ^
+  -BuildRoot %BuildRoot% ^
+  -ObjectStore %BuildRoot%\ObjectStore ^
+  %WindowsSDKArgs% ^
+  %PackagingArg% ^
   %TestArg% ^
-  -Stage %PackageRoot% ^
-  -Summary || (exit /b 1)
+  %SBoMArg% ^
+  %DebugInfoArg% ^
+  -Summary ^
+  -Trace || (exit /b 1)
+
+:: Publish PDBs into a Microsoft-compatible symbol store and zip it so that
+:: CI can upload the archive to the Swift debug-symbols server.
+if not "%DEBUG_INFO%"=="" (
+  powershell.exe -ExecutionPolicy RemoteSigned -File %~dp0CreateSymStore.ps1 ^
+    -Search "%BuildRoot%\bin" ^
+    -SymbolStore "%BuildRoot%\symstore" ^
+    -Destination "%PackageRoot%\swift-windows-symbols.zip" || (exit /b 1)
+)
 
 :: Clean up the module cache
 rd /s /q %LocalAppData%\clang\ModuleCache
@@ -111,7 +148,7 @@ set "args=%args% --skip-repository ninja"
 set "args=%args% --skip-repository swift-integration-tests"
 set "args=%args% --skip-repository swift-stress-tester"
 
-call "%SourceRoot%\swift\utils\update-checkout.cmd" %args% --clone --skip-history --reset-to-remote --github-comment "%ghprbCommentBody%"
+call "%SourceRoot%\swift\utils\update-checkout.cmd" %args% --clone --skip-history --reset-to-remote --github-comment "!ghprbCommentBody!"
 
 goto :eof
 endlocal

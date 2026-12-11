@@ -27,10 +27,7 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/Stmt.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
-#include "llvm/ADT/APInt.h"
-#include "llvm/ADT/SmallString.h"
-#include "llvm/Support/raw_ostream.h"
+#include "swift/Basic/QuotedString.h"
 
 using namespace swift;
 
@@ -113,6 +110,13 @@ deriveBodyComparable_enum_hasAssociatedValues_lt(AbstractFunctionDecl *ltDecl, v
   for (auto elt : enumDecl->getAllElements()) {
     ++elementCount;
 
+    if (auto *unavailableElementCase =
+            DerivedConformance::unavailableEnumElementCaseStmt(
+                enumType, elt, ltDecl, /*subPatternCount=*/2)) {
+      cases.push_back(unavailableElementCase);
+      continue;
+    }
+
     // .<elt>(let l0, let l1, ...)
     SmallVector<VarDecl*, 4> lhsPayloadVars;
     auto *lhsSubpattern = DerivedConformance::enumElementPayloadSubpattern(
@@ -126,23 +130,6 @@ deriveBodyComparable_enum_hasAssociatedValues_lt(AbstractFunctionDecl *ltDecl, v
         elt, 'r', ltDecl, rhsPayloadVars);
     auto *rhsElemPat = EnumElementPattern::createImplicit(
         enumType, elt, rhsSubpattern, /*DC*/ ltDecl);
-
-    auto hasBoundDecls = !lhsPayloadVars.empty();
-    std::optional<MutableArrayRef<VarDecl *>> caseBodyVarDecls;
-    if (hasBoundDecls) {
-      // We allocated a direct copy of our lhs var decls for the case
-      // body.
-      auto copy = C.Allocate<VarDecl *>(lhsPayloadVars.size());
-      for (unsigned i : indices(lhsPayloadVars)) {
-        auto *vOld = lhsPayloadVars[i];
-        auto *vNew = new (C) VarDecl(
-            /*IsStatic*/ false, vOld->getIntroducer(),
-            vOld->getNameLoc(), vOld->getName(), vOld->getDeclContext());
-        vNew->setImplicit();
-        copy[i] = vNew;
-      }
-      caseBodyVarDecls.emplace(copy);
-    }
 
     // case (.<elt>(let l0, let l1, ...), .<elt>(let r0, let r1, ...))
     auto caseTuplePattern = TuplePattern::createImplicit(C, {
@@ -177,9 +164,8 @@ deriveBodyComparable_enum_hasAssociatedValues_lt(AbstractFunctionDecl *ltDecl, v
 
     auto body = BraceStmt::create(C, SourceLoc(), statementsInCase,
                                   SourceLoc());
-    cases.push_back(CaseStmt::create(C, CaseParentKind::Switch, SourceLoc(),
-                                     labelItem, SourceLoc(), SourceLoc(), body,
-                                     caseBodyVarDecls));
+    cases.push_back(
+        CaseStmt::createImplicit(C, CaseParentKind::Switch, labelItem, body));
   }
 
   // default: result = <enum index>(lhs) < <enum index>(rhs)
@@ -190,10 +176,8 @@ deriveBodyComparable_enum_hasAssociatedValues_lt(AbstractFunctionDecl *ltDecl, v
     auto defaultPattern = AnyPattern::createImplicit(C);
     auto defaultItem = CaseLabelItem::getDefault(defaultPattern);
     auto body = deriveBodyComparable_enum_noAssociatedValues_lt(ltDecl, nullptr).first;
-    cases.push_back(CaseStmt::create(C, CaseParentKind::Switch, SourceLoc(),
-                                     defaultItem, SourceLoc(), SourceLoc(),
-                                     body,
-                                     /*case body var decls*/ std::nullopt));
+    cases.push_back(
+        CaseStmt::createImplicit(C, CaseParentKind::Switch, defaultItem, body));
   }
 
   // switch (a, b) { <case statements> }
@@ -220,13 +204,9 @@ deriveComparable_lt(
   auto selfIfaceTy = parentDC->getDeclaredInterfaceType();
 
   auto getParamDecl = [&](StringRef s) -> ParamDecl * {
-    auto *param = new (C) ParamDecl(SourceLoc(),
-                                    SourceLoc(), Identifier(), SourceLoc(),
-                                    C.getIdentifier(s), parentDC);
-    param->setSpecifier(ParamSpecifier::Default);
-    param->setInterfaceType(selfIfaceTy);
-    param->setImplicit();
-    return param;
+    return ParamDecl::createImplicit(C, Identifier(), C.getIdentifier(s),
+                                     selfIfaceTy, parentDC,
+                                     ParamSpecifier::Default);
   };
 
   ParameterList *params = ParameterList::create(C, {
@@ -240,7 +220,7 @@ deriveComparable_lt(
   if (parentDC->getParentModule()->isResilient()) {
     generatedIdentifier = C.Id_LessThanOperator;
   } else {
-    assert(selfIfaceTy->getEnumOrBoundGenericEnum());
+    assert(selfIfaceTy->getEnumDecl());
     generatedIdentifier = C.Id_derived_enum_less_than;
   }
 
@@ -260,9 +240,8 @@ deriveComparable_lt(
     SmallVector<Identifier, 2> argumentLabels = { Identifier(), Identifier() };
     auto comparableDeclName = DeclName(C, DeclBaseName(C.Id_LessThanOperator),
                                    argumentLabels);
-    comparableDecl->getAttrs().add(ImplementsAttr::create(parentDC,
-                                                          comparable,
-                                                          comparableDeclName));
+    comparableDecl->addAttribute(
+        ImplementsAttr::create(parentDC, comparable, comparableDeclName));
   }
 
   if (!C.getLessThanIntDecl()) {
@@ -298,6 +277,22 @@ DerivedConformance::canDeriveComparable(DeclContext *context, EnumDecl *enumerat
   return allAssociatedValuesConformToProtocol(context, enumeration, comparable) && !enumeration->hasRawType();
 }
 
+static ValueDecl *deriveComparableViaMacros(DerivedConformance &derived,
+                                            ValueDecl *requirement) {
+  // Build the necessary decl.
+  auto enumeration = cast<EnumDecl>(derived.Nominal);
+  auto *parentDC = derived.getConformanceContext();
+
+  std::string macro;
+  auto out = llvm::raw_string_ostream(macro);
+  out << "#_deriveComparable("
+      << QuotedString(getEnumTypeInfoString(enumeration)) << ", isResilient: "
+      << (parentDC->getParentModule()->isResilient() ? "true" : "false") << ")";
+  return deriveRequirementViaMacro(
+      derived, requirement, macro,
+      BuiltinDerivedConformanceMacroKind::DeriveComparable);
+}
+
 ValueDecl *DerivedConformance::deriveComparable(ValueDecl *requirement) {
   if (checkAndDiagnoseDisallowedContext(requirement)) {
     return nullptr;
@@ -306,11 +301,13 @@ ValueDecl *DerivedConformance::deriveComparable(ValueDecl *requirement) {
     requirement->diagnose(diag::broken_comparable_requirement);
     return nullptr;
   }
-  
+
+  if (Context.LangOpts.hasFeature(Feature::DeriveConformancesViaMacros))
+    return deriveComparableViaMacros(*this, requirement);
+
   // Build the necessary decl.
-  auto enumeration = dyn_cast<EnumDecl>(this->Nominal);
-  assert(enumeration);
-  
+  auto enumeration = cast<EnumDecl>(this->Nominal);
+
   std::pair<BraceStmt *, bool> (*synthesizer)(AbstractFunctionDecl *, void *);
   if (enumeration->hasCases()) {
     if (enumeration->hasOnlyCasesWithoutAssociatedValues()) {

@@ -78,13 +78,10 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/SubstitutionMap.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/OptimizationMode.h"
 #include "swift/Demangling/Demangle.h"
 #include "swift/Demangling/Demangler.h"
 #include "swift/SIL/BasicBlockBits.h"
 #include "swift/SIL/BasicBlockUtils.h"
-#include "swift/SIL/CFG.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/SILBasicBlock.h"
@@ -102,10 +99,8 @@
 #include "swift/SILOptimizer/Utils/ConstExpr.h"
 #include "swift/SILOptimizer/Utils/InstructionDeleter.h"
 #include "swift/SILOptimizer/Utils/SILInliner.h"
-#include "swift/SILOptimizer/Utils/SILOptFunctionBuilder.h"
 #include "swift/SILOptimizer/Utils/ValueLifetime.h"
 #include "llvm/ADT/BreadthFirstIterator.h"
-#include "llvm/ADT/MapVector.h"
 
 using namespace swift;
 using namespace Lowering;
@@ -243,7 +238,7 @@ static bool isIntegerOrBoolType(SILType silType, ASTContext &astContext) {
   if (silType.is<BuiltinIntegerType>()) {
     return true;
   }
-  NominalTypeDecl *nominalDecl = silType.getNominalOrBoundGenericNominal();
+  NominalTypeDecl *nominalDecl = silType.getNominalDecl();
   return nominalDecl && isStdlibIntegerOrBoolDecl(nominalDecl, astContext);
 }
 
@@ -429,6 +424,18 @@ static std::optional<SymbolicValue> collectConstants(FoldState &foldState) {
     // Initialize string info from this instruction if possible.
     foldState.stringInfo.extractStringInfoFromInstruction(currInst);
 
+    // The memory of an indirect result is uninitialized before the call, so
+    // its alloc_stack can be evaluated lazily. AddressLowering may place that
+    // alloc_stack before the beginning of the interpolation, where it would
+    // otherwise never be evaluated.
+    if (auto *apply = dyn_cast<ApplyInst>(currInst)) {
+      for (SILValue result : apply->getIndirectSILResults()) {
+        auto *alloc = dyn_cast<AllocStackInst>(result);
+        if (alloc && !constantEvaluator.lookupConstValue(alloc))
+          constantEvaluator.evaluate(alloc->getIterator());
+      }
+    }
+
     std::optional<SymbolicValue> errorInfo = std::nullopt;
     std::optional<SILBasicBlock::iterator> nextI = std::nullopt;
 
@@ -557,15 +564,10 @@ static SILValue emitCodeForConstantArray(ArrayRef<SILValue> elements,
   unsigned elementIndex = 0;
   for (SILValue elementSIL : elements) {
     // Compute the address where the element must be stored.
-    SILValue currentStorageAddr;
-    if (elementIndex != 0) {
-      SILValue indexSIL = builder.createIntegerLiteral(
-          loc, SILType::getBuiltinWordType(astContext), elementIndex);
-      currentStorageAddr = builder.createIndexAddr(loc, storageAddr, indexSIL,
-                              /*needsStackProtection=*/ false);
-    } else {
-      currentStorageAddr = storageAddr;
-    }
+    SILValue indexSIL = builder.createIntegerLiteral(
+        loc, SILType::getBuiltinWordType(astContext), elementIndex);
+    SILValue currentStorageAddr = builder.createIndexAddr(loc, storageAddr, indexSIL,
+                            /*needsStackProtection=*/ false, /*isProjection=*/ true);
     // Store the generated element into the currentStorageAddr. This is an
     // initializing store and therefore there is no need to free any existing
     // element.
@@ -580,38 +582,6 @@ static SILValue emitCodeForConstantArray(ArrayRef<SILValue> elements,
                                    ArrayRef<SILValue>(arraySIL));
   }
   return arraySIL;
-}
-
-/// Given a SILValue \p value, return the instruction immediately following the
-/// definition of the value. That is, if the value is defined by an
-/// instruction, return the instruction following the definition. Otherwise, if
-/// the value is a basic block parameter, return the first instruction of the
-/// basic block.
-SILInstruction *getInstructionFollowingValueDefinition(SILValue value) {
-  SILInstruction *definingInst = value->getDefiningInstruction();
-  if (definingInst) {
-    return &*std::next(definingInst->getIterator());
-  }
-  // Here value must be a basic block argument.
-  SILBasicBlock *bb = value->getParentBlock();
-  return &*bb->begin();
-}
-
-/// Given a SILValue \p value, create a copy of the value using copy_value in
-/// OSSA or retain in non-OSSA, if \p value is a non-trivial type. Otherwise, if
-/// \p value is a trivial type, return the value itself.
-SILValue makeOwnedCopyOfSILValue(SILValue value, SILFunction &fun) {
-  SILType type = value->getType();
-  if (type.isTrivial(fun) || type.isAddress())
-    return value;
-
-  SILInstruction *instAfterValueDefinition =
-      getInstructionFollowingValueDefinition(value);
-  SILLocation copyLoc = instAfterValueDefinition->getLoc();
-  SILBuilderWithScope builder(instAfterValueDefinition);
-  const TypeLowering &typeLowering = builder.getTypeLowering(type);
-  SILValue copy = typeLowering.emitCopyValue(builder, copyLoc, value);
-  return copy;
 }
 
 /// Generate SIL code that computes the constant given by the symbolic value
@@ -675,7 +645,7 @@ static SILValue emitCodeForSymbolicValue(SymbolicValue symVal,
   }
   case SymbolicValue::Aggregate: {
     // Support only stdlib integer or bool structs.
-    StructDecl *structDecl = expectedType->getStructOrBoundGenericStruct();
+    StructDecl *structDecl = expectedType->getStructDecl();
     assert(structDecl);
     assert(isStdlibIntegerOrBoolDecl(structDecl, astContext));
     assert(symVal.getAggregateType()->isEqual(expectedType) &&
@@ -731,7 +701,8 @@ static SILValue emitCodeForSymbolicValue(SymbolicValue symVal,
     if (originalClosureInst->getFunction() == &fun) {
       // Copy the closure, since the returned value must be owned and the
       // closure's lifetime must be extended until this point.
-      resultVal = makeOwnedCopyOfSILValue(originalClosureInst, fun);
+      resultVal = makeCopiedValueAvailable(originalClosureInst,
+                                           builder.getInsertionBB());
     } else {
       // If the closure captures a value that is not a constant, it should only
       // come from the caller of the log call. It should be handled by the then
@@ -778,8 +749,7 @@ static SILValue emitCodeForSymbolicValue(SymbolicValue symVal,
       // Convert to the expected type if necessary.
       if (expectedFnType != resultType) {
         auto convert = builder.createConvertFunction(
-            loc, resultVal, SILType::getPrimitiveObjectType(expectedFnType),
-            false);
+            loc, resultVal, SILType::getPrimitiveObjectType(expectedFnType));
         return convert;
       }
     }
@@ -1030,7 +1000,7 @@ static bool checkOSLogMessageIsConstant(SingleValueInstruction *osLogMessage,
   // Check if every property of the OSLogInterpolation instance has a constant
   // value.
   SILType osLogMessageType = osLogMessage->getType();
-  StructDecl *structDecl = osLogMessageType.getStructOrBoundGenericStruct();
+  StructDecl *structDecl = osLogMessageType.getStructDecl();
   assert(structDecl);
 
   auto typeExpansionContext =
@@ -1039,7 +1009,7 @@ static bool checkOSLogMessageIsConstant(SingleValueInstruction *osLogMessage,
   SILType osLogInterpolationType = osLogMessageType.getFieldType(
       interpolationPropDecl, module, typeExpansionContext);
   StructDecl *interpolationStruct =
-      osLogInterpolationType.getStructOrBoundGenericStruct();
+      osLogInterpolationType.getStructDecl();
   assert(interpolationStruct);
 
   auto propertyDecls = interpolationStruct->getStoredProperties();
@@ -1206,7 +1176,7 @@ static bool tryEliminateOSLogMessage(SingleValueInstruction *oslogMessage) {
         }
         (void)deletedInstructions.insert(deadInst);
       });
-  InstructionDeleter deleter(std::move(callbacks));
+  InstructionDeleter deleter(std::move(callbacks), /*assumeFixedLifetimes=*/ false);
 
   unsigned startIndex = 0;
   while (startIndex < worklist.size()) {
@@ -1433,7 +1403,7 @@ suppressGlobalStringTablePointerError(SingleValueInstruction *oslogMessage) {
 
   // Replace the globalStringTablePointer builtins by a string_literal
   // instruction for an empty string and clean up dead code.
-  InstructionDeleter deleter;
+  InstructionDeleter deleter(/*assumeFixedLifetimes=*/ false);
   for (BuiltinInst *bi : globalStringTablePointerInsts) {
     SILBuilderWithScope builder(bi);
     StringLiteralInst *stringLiteral = builder.createStringLiteral(

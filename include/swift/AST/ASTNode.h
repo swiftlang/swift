@@ -45,9 +45,15 @@ namespace swift {
   enum class PatternKind : uint8_t;
   enum class StmtKind;
 
-  struct ASTNode
-      : public llvm::PointerUnion<Expr *, Stmt *, Decl *, Pattern *, TypeRepr *,
-                                  StmtConditionElement *, CaseLabelItem *> {
+  namespace detail {
+  using ASTNodeBase =
+      llvm::PointerUnion<Expr *, Stmt *, Decl *, Pattern *, TypeRepr *,
+                         StmtConditionElement *, CaseLabelItem *>;
+  } // end namespace detail
+
+  struct ASTNode : public detail::ASTNodeBase {
+    using Base = detail::ASTNodeBase;
+
     // Inherit the constructors from PointerUnion.
     using PointerUnion::PointerUnion;
 
@@ -85,7 +91,7 @@ namespace swift {
 
     static inline ASTNode getFromOpaqueValue(void *ptr) {
       ASTNode result;
-      result.Val = decltype(result.Val)::getFromOpaqueValue(ptr);
+      result.Val = reinterpret_cast<intptr_t>(ptr);
       return result;
     }
 
@@ -105,17 +111,26 @@ namespace swift {
   SourceRange getUnexpandedMacroRange(const SourceManager &SM,
                                       SourceRange range);
 
+  /// The source location in the outermost source file for \p loc.
+  ///
+  /// For a \p loc in a macro expansion buffer, that is the location found by
+  /// walking up the macro expansion buffer tree to the outermost source file.
+  /// For any other \p loc, it is \p loc itself.
+  SourceLoc getLocInOutermostSourceFile(const SourceManager &SM, SourceLoc loc);
+
 } // namespace swift
 
 namespace llvm {
   using swift::ASTNode;
+
+  /// `isa`, `dyn_cast`, `cast` for `ASTNode`.
+  template <typename To>
+  struct CastInfo<To, ASTNode> : public CastInfo<To, ASTNode::Base> {};
+  template <typename To>
+  struct CastInfo<To, const ASTNode>
+      : public CastInfo<To, const ASTNode::Base> {};
+
   template <> struct DenseMapInfo<ASTNode> {
-    static inline ASTNode getEmptyKey() {
-      return DenseMapInfo<swift::Expr *>::getEmptyKey();
-    }
-    static inline ASTNode getTombstoneKey() {
-      return DenseMapInfo<swift::Expr *>::getTombstoneKey();
-    }
     static unsigned getHashValue(const ASTNode Val) {
       return DenseMapInfo<void *>::getHashValue(Val.getOpaqueValue());
     }

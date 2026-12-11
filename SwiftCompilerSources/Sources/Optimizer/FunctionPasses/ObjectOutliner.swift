@@ -55,8 +55,13 @@ import SIL
 let objectOutliner = FunctionPass(name: "object-outliner") {
   (function: Function, context: FunctionPassContext) in
 
-  if function.hasOwnership && !function.isSwift51RuntimeAvailable {
-    // Since Swift 5.1 global objects have immortal ref counts. And that's required for ownership.
+  // Since Swift 5.1 global objects have immortal ref counts. And that's required for global objects.
+  guard function.isSwift51RuntimeAvailable else {
+    return
+  }
+
+  if function.linkage.isExternal {
+    // Don't outline objects in external functions because this would "duplicate" singletons.
     return
   }
 
@@ -109,11 +114,12 @@ private func optimizeObjectAllocation(allocRef: AllocRefInstBase, _ context: Fun
         type: allocRef.type, linkage: .private,
         // Only if it's a COW object we can be sure that the object allocated in the global is not mutated.
         // If someone wants to mutate it, it has to be copied first.
-        isLet: endOfInitInst is EndCOWMutationInst)
+        isLet: endOfInitInst is EndCOWMutationInst,
+        markedAsUsed: false)
 
   constructObject(of: allocRef, inInitializerOf: outlinedGlobal, storesToClassFields, storesToTailElements, context)
-  context.erase(instructions: storesToClassFields)
-  context.erase(instructions: storesToTailElements)
+  erase(stores: storesToClassFields, context)
+  erase(stores: storesToTailElements, context)
 
   return replace(object: allocRef, with: outlinedGlobal, context)
 }
@@ -168,7 +174,25 @@ private func getInitialization(of allocRef: AllocRefInstBase, ignore ignoreInst:
   //   store %0 to %3
   //   %4 = tuple_element_addr %2, 1
   //   store %1 to %4
-  let tailCount = numTailElements != 0 ? numTailElements * allocRef.numStoresPerTailElement : 0
+  let tailCount: Int
+  if numTailElements != 0 {
+    let (product, overflow) = numTailElements.multipliedReportingOverflow(by: allocRef.numStoresPerTailElement)
+    if overflow || numTailElements < 0 {
+      return nil
+    }
+    tailCount = product
+  } else {
+    tailCount = 0
+  }
+
+  // Each tail element (or tuple element) must be initialized by a separate store instruction.
+  // Bail out early if there cannot be enough instructions in the function for all the stores.
+  // This avoids allocating a huge `tailStores` array for large constant tail counts, e.g.
+  // `alloc_ref [tail_elems $UInt8 * 4294967296]`.
+  if tailCount > 1024 && !allocRef.parentFunction.instructions.countExceeds(tailCount) {
+    return nil
+  }
+
   var tailStores = Array<StoreInst?>(repeating: nil, count: tailCount)
 
   if !findInitStores(of: allocRef, &fieldStores, &tailStores, ignore: ignoreInst, context) {
@@ -306,7 +330,8 @@ private func isValidUseOfObject(_ use: Operand) -> Bool {
        is StrongRetainInst,
        is StrongReleaseInst,
        is FixLifetimeInst,
-       is MarkDependenceAddrInst:
+       is MarkDependenceAddrInst,
+       is EndBorrowInst:
     return true
 
   case let mdi as MarkDependenceInst:
@@ -320,6 +345,14 @@ private func isValidUseOfObject(_ use: Operand) -> Bool {
     }
     return true
 
+  case let store as StoreInst:
+    // Tolerate a redundant store of the (not yet fully initialized) object into
+    // the global variable this function is initializing.
+    return use == store.sourceOperand &&
+           (store.destination as? GlobalAddrInst).map {
+             $0.global.isLet && $0.parentFunction.initializedGlobal == $0.global
+           } ?? false
+
   case is StructElementAddrInst,
        is AddressToPointerInst,
        is StructInst,
@@ -330,6 +363,7 @@ private func isValidUseOfObject(_ use: Operand) -> Bool {
        is UncheckedRefCastInst,
        is UpcastInst,
        is BeginDeallocRefInst,
+       is BeginBorrowInst,
        is RefTailAddrInst,
        is RefElementAddrInst:
     for instUse in (inst as! SingleValueInstruction).uses {
@@ -363,13 +397,13 @@ private func constructObject(of allocRef: AllocRefInstBase,
                              inInitializerOf global: GlobalVariable,
                              _ storesToClassFields: [StoreInst], _ storesToTailElements: [StoreInst],
                              _ context: FunctionPassContext) {
-  var cloner = StaticInitCloner(cloneTo: global, context)
+  var cloner = Cloner(cloneToGlobal: global, context)
   defer { cloner.deinitialize() }
 
   // Create the initializers for the fields
   var objectArgs = [Value]()
   for store in storesToClassFields {
-    objectArgs.append(cloner.clone(store.source as! SingleValueInstruction))
+    objectArgs.append(cloner.cloneRecursively(globalInitValue: store.source as! SingleValueInstruction))
   }
   let globalBuilder = Builder(staticInitializerOf: global, context)
 
@@ -381,7 +415,7 @@ private func constructObject(of allocRef: AllocRefInstBase,
       for elementIdx in 0..<allocRef.numTailElements! {
         let tupleElems = (0..<numTailTupleElems).map { tupleIdx in
             let store = storesToTailElements[elementIdx * numTailTupleElems + tupleIdx]
-            return cloner.clone(store.source as! SingleValueInstruction)
+            return cloner.cloneRecursively(globalInitValue: store.source as! SingleValueInstruction)
         }
         let tuple = globalBuilder.createTuple(type: allocRef.tailAllocatedTypes[0], elements: tupleElems)
         objectArgs.append(tuple)
@@ -389,7 +423,7 @@ private func constructObject(of allocRef: AllocRefInstBase,
     } else {
       // The non-tuple element case.
       for store in storesToTailElements {
-        objectArgs.append(cloner.clone(store.source as! SingleValueInstruction))
+        objectArgs.append(cloner.cloneRecursively(globalInitValue: store.source as! SingleValueInstruction))
       }
     }
   }
@@ -400,6 +434,16 @@ private func constructObject(of allocRef: AllocRefInstBase,
   //   let a = [UnsafePointer(&p)]
   //
   global.stripAccessInstructionFromInitializer(context)
+}
+
+private func erase(stores: [StoreInst], _ context: FunctionPassContext) {
+  for store in stores {
+    if store.source.ownership == .owned {
+      let builder = Builder(before: store, context)
+      builder.createEndLifetime(of: store.source)
+    }
+    context.erase(instruction: store)
+  }
 }
 
 private func replace(object allocRef: AllocRefInstBase,
@@ -442,8 +486,13 @@ private func rewriteUses(of startValue: Value, _ context: FunctionPassContext) {
       worklist.pushIfNotVisited(usersOf: refCast)
     case let moveValue as MoveValueInst:
       worklist.pushIfNotVisited(usersOf: moveValue)
-    case is DeallocRefInst, is DeallocStackRefInst:
-      context.erase(instruction: inst)
+    case let deallocRef as DeallocRefInst:
+      if deallocRef.parentFunction.hasOwnership {
+        Builder(before: deallocRef, context).createEndLifetime(of: deallocRef.operand.value)
+      }
+      context.erase(instruction: deallocRef)
+    case let deallocStack as DeallocStackRefInst:
+      context.erase(instruction: deallocStack)
     default:
       break
     }
@@ -463,6 +512,14 @@ private extension AllocRefInstBase {
       return false
     }
     if isObjC {
+      return false
+    }
+    // IRGen lays out class fields with the minimal type expansion, where a field of opaque type
+    // (e.g. `some View`) has no fixed offset. Such an object cannot be statically initialized
+    // because the offset is only known after the class metadata is initialized. Bail out outlining if
+    // the class fields are not known (resilient class) or if a field has an opaque type.
+    if type.getNominalFields(in: parentFunction, withMinimalTypeExpansion: true)?
+         .contains(where: { $0.hasOpaqueArchetype }) ?? true {
       return false
     }
     return true
@@ -555,7 +612,7 @@ private func replace(findStringCall: ApplyInst,
 
   // Create an "opaque" global variable which is passed as inout to
   // _findStringSwitchCaseWithCache and into which the function stores the "cache".
-  let cacheVar = context.createGlobalVariable(name: name, type: cacheType, linkage: .private, isLet: false)
+  let cacheVar = context.createGlobalVariable(name: name, type: cacheType, linkage: .private, isLet: false, markedAsUsed: false)
 
   let varBuilder = Builder(staticInitializerOf: cacheVar, context)
   let zero = varBuilder.createIntegerLiteral(0, type: wordTy)

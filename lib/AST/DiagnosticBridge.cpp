@@ -21,6 +21,7 @@
 #include "swift/Basic/SourceManager.h"
 #include "swift/Bridging/ASTGen.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace swift;
@@ -28,9 +29,8 @@ using namespace swift;
 #if SWIFT_BUILD_SWIFT_SYNTAX
 
 /// Enqueue a diagnostic with ASTGen's diagnostic rendering.
-static void addQueueDiagnostic(void *queuedDiagnostics,
-                               void *perFrontendState,
-                               const DiagnosticInfo &info, SourceManager &SM) {
+void DiagnosticBridge::addQueueDiagnostic(const DiagnosticInfo &info,
+                                          SourceManager &SM) {
   llvm::SmallString<256> text;
   {
     llvm::raw_svector_ostream out(text);
@@ -38,34 +38,36 @@ static void addQueueDiagnostic(void *queuedDiagnostics,
                                            info.FormatArgs);
   }
 
-  // Map the highlight ranges.
-  SmallVector<BridgedCharSourceRange, 2> highlightRanges;
-  for (const auto &range : info.Ranges) {
-    if (range.isValid())
-      highlightRanges.push_back(range);
+  SmallVector<BridgedDiagnosticCategoryEntry, 4> bridgedDiagGroupChain;
+  for (const auto &entry : info.CategoryChain) {
+    bridgedDiagGroupChain.push_back(
+        {BridgedStringRef(entry.Name),
+         BridgedStringRef(StringRef(entry.DocumentationURL))});
   }
-
-  StringRef documentationPath = info.CategoryDocumentationURL;
 
   SmallVector<BridgedFixIt, 2> fixIts;
   for (const auto &fixIt : info.FixIts) {
     fixIts.push_back(BridgedFixIt{ fixIt.getRange(), fixIt.getText() });
   }
 
+  StringRef diagnosticID = DiagnosticEngine::diagnosticIDStringFor(info.ID);
+
   swift_ASTGen_addQueuedDiagnostic(
       queuedDiagnostics, perFrontendState,
       text.str(),
       info.Kind, info.Loc,
-      info.Category,
-      documentationPath,
-      highlightRanges.data(), highlightRanges.size(),
+      diagnosticID,
+      bridgedDiagGroupChain.data(), bridgedDiagGroupChain.size(),
+      info.Ranges.data(), info.Ranges.size(),
       llvm::ArrayRef<BridgedFixIt>(fixIts));
 
   // TODO: A better way to do this would be to pass the notes as an
   // argument to `swift_ASTGen_addQueuedDiagnostic` but that requires
   // bridging of `Note` structure and new serialization.
   for (auto *childNote : info.ChildDiagnosticInfo) {
-    addQueueDiagnostic(queuedDiagnostics, perFrontendState, *childNote, SM);
+    if (childNote->Loc.isValid())
+      queueBuffer(SM, SM.findBufferContainingLoc(childNote->Loc));
+    addQueueDiagnostic(*childNote, SM);
   }
 }
 
@@ -85,10 +87,18 @@ void DiagnosticBridge::emitDiagnosticWithoutLocation(
                                            info.FormatArgs);
   }
 
+  SmallVector<BridgedDiagnosticCategoryEntry, 4> bridgedDiagGroupChain;
+  for (const auto &entry : info.CategoryChain) {
+    bridgedDiagGroupChain.push_back(
+        {BridgedStringRef(entry.Name),
+         BridgedStringRef(StringRef(entry.DocumentationURL))});
+  }
+
   BridgedStringRef bridgedRenderedString{nullptr, 0};
   swift_ASTGen_renderSingleDiagnostic(
-      perFrontendState, text.str(), info.Kind, info.Category,
-      llvm::StringRef(info.CategoryDocumentationURL), forceColors ? 1 : 0,
+      perFrontendState, text.str(), info.Kind,
+      bridgedDiagGroupChain.data(), bridgedDiagGroupChain.size(),
+      forceColors ? 1 : 0,
       &bridgedRenderedString);
 
   auto renderedString = bridgedRenderedString.unbridged();
@@ -102,7 +112,7 @@ void DiagnosticBridge::emitDiagnosticWithoutLocation(
 
 void DiagnosticBridge::enqueueDiagnostic(SourceManager &SM,
                                          const DiagnosticInfo &Info,
-                                         unsigned innermostBufferID) {
+                                         std::optional<unsigned> innermostBufferID) {
   // If we didn't have per-frontend state before, create it now.
   if (!perFrontendState) {
     perFrontendState = swift_ASTGen_createPerFrontendDiagnosticState();
@@ -113,8 +123,63 @@ void DiagnosticBridge::enqueueDiagnostic(SourceManager &SM,
   if (!queuedDiagnostics)
     queuedDiagnostics = swift_ASTGen_createQueuedDiagnostics();
 
-  queueBuffer(SM, innermostBufferID);
-  addQueueDiagnostic(queuedDiagnostics, perFrontendState, Info, SM);
+  // A diagnostic without a source location has no buffer to queue;
+  // addQueueDiagnostic records it without a location, which is how it reaches
+  // the serialized log.
+  if (innermostBufferID)
+    queueBuffer(SM, *innermostBufferID);
+
+  addQueueDiagnostic(Info, SM);
+}
+
+llvm::Expected<std::string>
+DiagnosticBridge::takeQueuedDiagnosticsAsSARIF(StringRef compilerVersion) {
+  // The queue is consumed whether or not rendering succeeds, so release it on
+  // every path out of here; the destructor asserts nothing is left unflushed.
+  llvm::scope_exit consumeQueue([&] { clearQueuedDiagnostics(); });
+
+#if !SWIFT_BUILD_SARIF
+  return llvm::createStringError(
+      llvm::inconvertibleErrorCode(),
+      "this compiler was built without SARIF support");
+#else
+  BridgedStringRef bridgedOutput{nullptr, 0};
+  BridgedStringRef bridgedError{nullptr, 0};
+
+  const bool result = swift_ASTGen_renderQueuedDiagnosticsAsSARIF(
+      queuedDiagnostics, compilerVersion, &bridgedOutput, &bridgedError);
+
+  if (!result) {
+    std::string errorMessage;
+
+    if (auto error = bridgedError.unbridged(); error.data()) {
+      errorMessage = error.str();
+      swift_ASTGen_freeBridgedString(error);
+    } else {
+      errorMessage = "could not serialize SARIF diagnostics";
+    }
+
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   errorMessage);
+  }
+
+  std::string output;
+  auto rendered = bridgedOutput.unbridged();
+  if (rendered.data()) {
+    output = rendered.str();
+    swift_ASTGen_freeBridgedString(rendered);
+  }
+  return output;
+#endif
+}
+
+void DiagnosticBridge::clearQueuedDiagnostics() {
+  if (!queuedDiagnostics)
+    return;
+
+  swift_ASTGen_destroyQueuedDiagnostics(queuedDiagnostics);
+  queuedDiagnostics = nullptr;
+  queuedBuffers.clear();
 }
 
 void DiagnosticBridge::flush(llvm::raw_ostream &OS, bool includeTrailingBreak,
@@ -131,9 +196,7 @@ void DiagnosticBridge::flush(llvm::raw_ostream &OS, bool includeTrailingBreak,
     OS.write(renderedString.data(), renderedString.size());
     swift_ASTGen_freeBridgedString(renderedString);
   }
-  swift_ASTGen_destroyQueuedDiagnostics(queuedDiagnostics);
-  queuedDiagnostics = nullptr;
-  queuedBuffers.clear();
+  clearQueuedDiagnostics();
 
   if (includeTrailingBreak)
     OS << "\n";
@@ -169,6 +232,37 @@ void *DiagnosticBridge::getSourceFileSyntax(SourceManager &sourceMgr,
 
   sourceFileSyntax[{&sourceMgr, bufferID}] = sourceFile;
   return sourceFile;
+}
+
+/// Name the \c #sourceLocation regions of \p sourceFile, the syntax of
+/// \p bufferID, as \p sourceMgr does. The parser may have opened a region
+/// under a different name than its directive spells (see
+/// \c SourceFile::resolveVirtualFileName), and diagnostics should agree with
+/// the rest of the compiler about which file a location is in.
+static void renameVirtualFilesAsSourceManager(SourceManager &sourceMgr,
+                                              unsigned bufferID,
+                                              void *sourceFile) {
+  BridgedVirtualFile *virtualFiles = nullptr;
+  size_t numVirtualFiles = swift_ASTGen_virtualFiles(sourceFile, &virtualFiles);
+  llvm::scope_exit freeVirtualFiles([&] {
+    swift_ASTGen_freeBridgedVirtualFiles(virtualFiles, numVirtualFiles);
+  });
+
+  SourceLoc bufferStart = sourceMgr.getLocForBufferStart(bufferID);
+  SmallVector<BridgedStringRef, 1> names;
+  bool renamed = false;
+  for (size_t i = 0; i != numVirtualFiles; ++i) {
+    StringRef name = virtualFiles[i].Name.unbridged();
+    if (auto *virtualFile = sourceMgr.getVirtualFile(
+            bufferStart.getAdvancedLoc(virtualFiles[i].StartPosition))) {
+      renamed |= virtualFile->Name != name;
+      name = virtualFile->Name;
+    }
+    names.push_back(name);
+  }
+
+  if (renamed)
+    swift_ASTGen_renameVirtualFiles(sourceFile, names.data(), names.size());
 }
 
 void DiagnosticBridge::queueBuffer(SourceManager &sourceMgr,
@@ -207,6 +301,9 @@ void DiagnosticBridge::queueBuffer(SourceManager &sourceMgr,
   }
 
   auto sourceFile = getSourceFileSyntax(sourceMgr, bufferID, displayName);
+  // The source manager may only learn of a region once the parser reaches it,
+  // which can be after this buffer's syntax was cached, so check every time.
+  renameVirtualFilesAsSourceManager(sourceMgr, bufferID, sourceFile);
   swift_ASTGen_addQueuedSourceFile(queuedDiagnostics, bufferID, sourceFile,
                                    (const uint8_t *)displayName.data(),
                                    displayName.size(), parentID,

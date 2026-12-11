@@ -31,16 +31,13 @@
 #include "MoveOnlyTypeUtils.h"
 
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/BlotSetVector.h"
 #include "swift/Basic/Defer.h"
 #include "swift/Basic/FrozenMultiMap.h"
 #include "swift/SIL/FieldSensitivePrunedLiveness.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SILOptimizer/Analysis/Analysis.h"
-#include "swift/SILOptimizer/Analysis/DeadEndBlocksAnalysis.h"
 #include "swift/SILOptimizer/Analysis/PostOrderAnalysis.h"
-#include "swift/SILOptimizer/PassManager/Passes.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -143,17 +140,19 @@ struct AvailableValueStore {
                   liveness.getNumSubElements()),
         numBits(liveness.getNumSubElements()) {}
 
-  std::pair<AvailableValues *, bool> get(SILBasicBlock *block) {
+  std::pair<AvailableValues, bool> get(SILBasicBlock *block) {
     auto iter = blockToValues.try_emplace(block, AvailableValues());
 
     if (!iter.second) {
-      return {&iter.first->second, false};
+      return {iter.first->second, false};
     }
+
+    ASSERT(dataStore.size() >= (nextOffset + numBits) && "underallocated!");
 
     iter.first->second.values =
         MutableArrayRef<SILValue>(&dataStore[nextOffset], numBits);
     nextOffset += numBits;
-    return {&iter.first->second, true};
+    return {iter.first->second, true};
   }
 };
 
@@ -239,7 +238,7 @@ struct borrowtodestructure::Implementation {
 
   void cleanup();
 
-  AvailableValues &computeAvailableValues(SILBasicBlock *block);
+  AvailableValues computeAvailableValues(SILBasicBlock *block);
 
   /// Returns mark_unresolved_non_copyable_value if we are processing borrows or
   /// the enum argument if we are processing switch_enum.
@@ -295,6 +294,7 @@ bool Implementation::gatherUses(SILValue value) {
     case OperandOwnership::TrivialUse:
     case OperandOwnership::InstantaneousUse:
     case OperandOwnership::UnownedInstantaneousUse:
+    case OperandOwnership::DebugUse:
     case OperandOwnership::InteriorPointer:
     case OperandOwnership::AnyInteriorPointer:
     case OperandOwnership::BitwiseEscape: {
@@ -302,6 +302,17 @@ bool Implementation::gatherUses(SILValue value) {
       // copyable values as normal uses.
       if (auto *cvi = dyn_cast<CopyValueInst>(nextUse->getUser())) {
         if (cvi->getOperand()->getType().isMoveOnly()) {
+          // Borrow accessor's callsite consists of copy_value +
+          // mark_unresolved_non_copyable_value instructions.
+          // It's diagnostics are driven by the
+          // mark_unresolved_non_copyable_value instruction.
+          // Ignore the copy_value uses to avoid an incoherent error.
+          if (cvi->getOperand()->isBorrowAccessorResult()) {
+            assert(isa<MarkUnresolvedNonCopyableValueInst>(
+                cvi->getSingleConsumingUse()->getUser()));
+            continue;
+          }
+
           LLVM_DEBUG(llvm::dbgs() << "        Found copy value of move only "
                                      "field... looking through!\n");
           for (auto *use : cvi->getUses())
@@ -384,10 +395,17 @@ bool Implementation::gatherUses(SILValue value) {
       // since the control flow is significant, and we can't destructure through
       // the switch dispatch. If the final pattern match ends up destructuring
       // the value, then SILGen emits that as a separate access.
-      if (auto switchEnum = dyn_cast<SwitchEnumInst>(nextUse->getUser())) {
+      //
+      // Likewise treat opening a borrowed existential as a full liveness use of
+      // the existential: its payload is not part of the existential's type
+      // tree, so we can't destructure through it. The same goes for the
+      // isolation of a function.
+      if (isa<SwitchEnumInst>(nextUse->getUser()) ||
+          (isa<OpenExistentialValueInst>(nextUse->getUser()) &&
+           isa<BeginBorrowInst>(nextUse->get())) ||
+          isa<FunctionExtractIsolationInst>(nextUse->getUser())) {
         SmallVector<TypeTreeLeafTypeRange, 2> leafRanges;
-        TypeTreeLeafTypeRange::get(&switchEnum->getOperandRef(), getRootValue(),
-                                   leafRanges);
+        TypeTreeLeafTypeRange::get(nextUse, getRootValue(), leafRanges);
         if (!leafRanges.size()) {
           LLVM_DEBUG(llvm::dbgs() << "        Failed to compute leaf range?!\n");
           return false;
@@ -405,7 +423,7 @@ bool Implementation::gatherUses(SILValue value) {
         instToInterestingOperandIndexMap.insert(nextUse->getUser(), nextUse);
         continue;
       }
-    
+
       // Look through guaranteed forwarding if we have at least one non-trivial
       // value. If we have all non-trivial values, treat this as a liveness use.
       SmallVector<SILValue, 8> forwardedValues;
@@ -691,23 +709,24 @@ static void dumpSmallestTypeAvailable(
 /// ensures that we match at the source level the assumption by users that they
 /// can use entire valid parts as late as possible. If we were to do it earlier
 /// we would emit errors too early.
-AvailableValues &Implementation::computeAvailableValues(SILBasicBlock *block) {
+AvailableValues Implementation::computeAvailableValues(SILBasicBlock *block) {
   LLVM_DEBUG(llvm::dbgs() << "    Computing Available Values For bb"
                           << block->getDebugID() << '\n');
 
   // First grab our block. If we already have state for the block, just return
   // its available values. We already computed the available values and
   // potentially updated it with new destructured values for our block.
+  ASSERT(blockToAvailableValues.has_value());
   auto pair = blockToAvailableValues->get(block);
   if (!pair.second) {
     LLVM_DEBUG(llvm::dbgs()
                << "        Already have values! Returning them!\n");
-    LLVM_DEBUG(pair.first->print(llvm::dbgs(), "            "));
-    return *pair.first;
+    LLVM_DEBUG(pair.first.print(llvm::dbgs(), "            "));
+    return pair.first;
   }
 
   LLVM_DEBUG(llvm::dbgs() << "        No values computed! Initializing!\n");
-  auto &newValues = *pair.first;
+  AvailableValues newValues = pair.first;
 
   // Otherwise, we need to initialize our available values with predecessor
   // information.
@@ -814,7 +833,7 @@ AvailableValues &Implementation::computeAvailableValues(SILBasicBlock *block) {
                  << "        Recursively loading its available values to "
                     "compute initial smallest type available for block bb"
                  << block->getDebugID() << '\n');
-      auto &predAvailableValues = computeAvailableValues(bb);
+      auto predAvailableValues = computeAvailableValues(bb);
       LLVM_DEBUG(
           llvm::dbgs()
           << "        Computing initial smallest type available for block bb"
@@ -841,7 +860,7 @@ AvailableValues &Implementation::computeAvailableValues(SILBasicBlock *block) {
                               << bb->getDebugID() << '\n');
       LLVM_DEBUG(llvm::dbgs()
                  << "        Recursively loading its available values!\n");
-      auto &predAvailableValues = computeAvailableValues(bb);
+      auto predAvailableValues = computeAvailableValues(bb);
       for (unsigned i : range(predAvailableValues.size())) {
         if (!smallestTypeAvailable[i].has_value())
           continue;
@@ -881,7 +900,7 @@ AvailableValues &Implementation::computeAvailableValues(SILBasicBlock *block) {
   for (auto *predBlock : predsSkippingBackEdges) {
     SWIFT_DEFER { typeSpanToValue.clear(); };
 
-    auto &predAvailableValues = computeAvailableValues(predBlock);
+    auto predAvailableValues = computeAvailableValues(predBlock);
 
     // First go through our available values and initialize our interval map. We
     // should never fail to insert. We want to insert /all/ available values so
@@ -930,7 +949,8 @@ AvailableValues &Implementation::computeAvailableValues(SILBasicBlock *block) {
       // earlier value required. Instead, we do a final loop afterwards using
       // the interval map to update each available value.
       auto loc = getSafeLoc(predBlock->getTerminator());
-      SILBuilderWithScope builder(predBlock->getTerminator());
+      SILBuilderWithScope builder(predBlock->getTerminator(),
+                                  &interface.createdDestructures);
 
       while (smallestOffsetSize->first.size < iterOffsetSize.size) {
         // Before we destructure ourselves, erase our entire value from the
@@ -952,11 +972,21 @@ AvailableValues &Implementation::computeAvailableValues(SILBasicBlock *block) {
             loc, predAvailableValues[i], [&](unsigned index, SILValue value) {
               // Now, wire up our new value to its span in the interval map.
               TypeSubElementCount childSize(value);
-              typeSpanToValue.insert(childOffsetIterator, childSize, value);
+              typeSpanToValue.insert(childOffsetIterator,
+                                     childOffsetIterator + childSize, value);
 
               // Update childOffsetIterator so it points at our next child.
               childOffsetIterator += childSize;
             });
+
+        {
+          // Update iterOffsetSize based on the current state of
+          // typeSpanToValue.
+          auto iter = typeSpanToValue.find(i);
+          assert(iter != typeSpanToValue.end());
+          auto iterValue = iter.value();
+          iterOffsetSize = TypeOffsetSizePair(iterValue, getRootValue());
+        }
       }
     }
 
@@ -997,7 +1027,7 @@ AvailableValues &Implementation::computeAvailableValues(SILBasicBlock *block) {
     // phis.
     SILValue sameValue;
     for (auto *predBlock : predsSkippingBackEdges) {
-      auto &predAvailableValues = computeAvailableValues(predBlock);
+      auto predAvailableValues = computeAvailableValues(predBlock);
       if (!sameValue) {
         sameValue = predAvailableValues[i];
       } else if (sameValue != predAvailableValues[i]) {
@@ -1018,7 +1048,7 @@ AvailableValues &Implementation::computeAvailableValues(SILBasicBlock *block) {
     }
 
     for (auto *predBlock : predsSkippingBackEdges) {
-      auto &predAvailableValues = computeAvailableValues(predBlock);
+      auto predAvailableValues = computeAvailableValues(predBlock);
       addNewEdgeValueToBranch(predBlock->getTerminator(), block,
                               predAvailableValues[i], deleter);
     }
@@ -1093,24 +1123,24 @@ static void insertEndBorrowsForNonConsumingUse(Operand *op,
                                  borrow);
       return true;
     });
-  } else if (auto swi = dyn_cast<SwitchEnumInst>(op->getUser())) {
-    LLVM_DEBUG(llvm::dbgs() << "    -- Ending borrow for switch:\n"
+  } else if (isa<SwitchEnumInst>(op->getUser()) ||
+             isa<OpenExistentialValueInst>(op->getUser()) ||
+             isa<FunctionExtractIsolationInst>(op->getUser())) {
+    LLVM_DEBUG(llvm::dbgs() << "    -- Ending borrow for switch, opened "
+                               "existential, or function isolation:\n"
                                "    ";
-               swi->print(llvm::dbgs()));
+               op->getUser()->print(llvm::dbgs()));
     // End the borrow where the original borrow of the subject was ended.
-    // TODO: handle if the switch isn't directly on a borrow?
-    auto beginBorrow = cast<BeginBorrowInst>(swi->getOperand());
-    // FIXME: ignoring the visitScopeEndingUses result ignores unknown uses.
-    BorrowingOperand(&beginBorrow->getOperandRef())
-      .visitScopeEndingUses([&](Operand *endScope) -> bool {
-        auto *endScopeInst = endScope->getUser();
-        LLVM_DEBUG(llvm::dbgs() << "       ";
-                   endScopeInst->print(llvm::dbgs()));
-        SILBuilderWithScope endBuilder(endScopeInst);
-        endBuilder.createEndBorrow(getSafeLoc(endScopeInst),
-                                   borrow);
-        return true;
-      });
+    auto borrowedValue = getSingleBorrowIntroducingValue(op->get());
+    // FIXME: ignoring the visitLocalScopeEndingUses result ignores unknown
+    // uses.
+    borrowedValue.visitLocalScopeEndingUses([&](Operand *endScope) -> bool {
+      auto *endScopeInst = endScope->getUser();
+      LLVM_DEBUG(llvm::dbgs() << "       "; endScopeInst->print(llvm::dbgs()));
+      SILBuilderWithScope endBuilder(endScopeInst);
+      endBuilder.createEndBorrow(getSafeLoc(endScopeInst), borrow);
+      return true;
+    });
   } else {
     auto *nextInst = op->getUser()->getNextInstruction();
     LLVM_DEBUG(llvm::dbgs() << "    -- Ending borrow after momentary use at: ";
@@ -1118,7 +1148,6 @@ static void insertEndBorrowsForNonConsumingUse(Operand *op,
     SILBuilderWithScope endBuilder(nextInst);
     endBuilder.createEndBorrow(getSafeLoc(nextInst), borrow);
   }
-  
 }
 
 void Implementation::rewriteUses(InstructionDeleter *deleter) {
@@ -1181,7 +1210,7 @@ void Implementation::rewriteUses(InstructionDeleter *deleter) {
     // block.
     LLVM_DEBUG(llvm::dbgs()
                << "    Found needed bits! Propagating available values!\n");
-    auto &availableValues = computeAvailableValues(block);
+    auto availableValues = computeAvailableValues(block);
     LLVM_DEBUG(llvm::dbgs() << "    Computed available values for block bb"
                             << block->getDebugID() << '\n';
                availableValues.print(llvm::dbgs(), "        "));
@@ -1339,7 +1368,12 @@ void Implementation::rewriteUses(InstructionDeleter *deleter) {
                 operand.getOperandOwnership() == OperandOwnership::TrivialUse) {
               SILBuilderWithScope endBuilder(inst);
               endBuilder.createEndBorrow(getSafeLoc(inst), borrow);
-              goto update_operand;
+            } else if (operand.getOperandOwnership() ==
+                       OperandOwnership::GuaranteedForwarding) {
+              // For guaranteed forwarding terminators, the borrow must be
+              // extended to outlive transitive uses of the forwarded values, so
+              // call insertEndBorrowsForNonConsumingUse as normal.
+              insertEndBorrowsForNonConsumingUse(&operand, borrow);
             } else {
               // Otherwise, put the end_borrow.
               for (auto *succBlock : ti->getSuccessorBlocks()) {
@@ -1347,12 +1381,11 @@ void Implementation::rewriteUses(InstructionDeleter *deleter) {
                 SILBuilderWithScope endBuilder(nextInst);
                 endBuilder.createEndBorrow(getSafeLoc(nextInst), borrow);
               }
-              goto update_operand;
             }
+          } else {
+            insertEndBorrowsForNonConsumingUse(&operand, borrow);
           }
 
-          insertEndBorrowsForNonConsumingUse(&operand, borrow);
-update_operand:
           // We update the operand after placing end_borrows, since we might
           // need the original operand's lifetime to correctly delineate the
           // new lifetime, such as if there is an InteriorPointerOperand.
@@ -1502,6 +1535,43 @@ void Implementation::cleanup() {
 //                   MARK: Borrow and SwitchEnum Gathering
 //===----------------------------------------------------------------------===//
 
+/// Whether \p bbi is borrowed only so that its value can be copied into a
+/// `mark_unresolved_non_copyable_value [no_consume_or_assign]`.
+///
+/// SILGen emits this for the pattern variables that a `where` clause borrows
+/// from the subject of a `switch consume` while it evaluates the condition. The
+/// mark is checked on its own, and eraseMarkWithCopiedOperand replaces the copy
+/// with the borrow once it has been checked. There is nothing to destructure.
+/// Converting such a borrow would turn the copy into a copy of the owned value
+/// and the mark into a consume of that copy, which the checker rejects when the
+/// owned value is consumed afterwards by the case body.
+static bool isBorrowOfNoConsumeCopiesOnly(BeginBorrowInst *bbi) {
+  if (!bbi->isFixed())
+    return false;
+
+  bool foundCopy = false;
+  for (auto *use : bbi->getUses()) {
+    auto *user = use->getUser();
+    if (isa<EndBorrowInst>(user))
+      continue;
+
+    auto *cvi = dyn_cast<CopyValueInst>(user);
+    if (!cvi)
+      return false;
+    auto *copyUse = cvi->getSingleUse();
+    if (!copyUse)
+      return false;
+    auto *mark =
+        dyn_cast<MarkUnresolvedNonCopyableValueInst>(copyUse->getUser());
+    if (!mark ||
+        mark->getCheckKind() !=
+            MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign)
+      return false;
+    foundCopy = true;
+  }
+  return foundCopy;
+}
+
 /// Visit all of the uses of \p mmci and find all begin_borrows.
 ///
 /// Returns false if we found an escape and thus cannot process. It is assumed
@@ -1550,6 +1620,7 @@ static bool gatherBorrows(SILValue rootValue,
 
     case OperandOwnership::InstantaneousUse:
     case OperandOwnership::UnownedInstantaneousUse:
+    case OperandOwnership::DebugUse:
     case OperandOwnership::BitwiseEscape:
       // We don't care about these types of uses.
       continue;
@@ -1577,6 +1648,11 @@ static bool gatherBorrows(SILValue rootValue,
       continue;
     case OperandOwnership::Borrow:
       if (auto *bbi = dyn_cast<BeginBorrowInst>(use->getUser())) {
+        if (isBorrowOfNoConsumeCopiesOnly(bbi)) {
+          LLVM_DEBUG(llvm::dbgs()
+                     << "    Skipping borrow of no-consume copies: " << *bbi);
+          continue;
+        }
         LLVM_DEBUG(llvm::dbgs() << "    Found borrow: " << *bbi);
         borrowWorklist.push_back(bbi);
       }

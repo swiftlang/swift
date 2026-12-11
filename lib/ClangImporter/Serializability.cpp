@@ -22,7 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ImporterImpl.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/AST/ClangModuleLoader.h"
 #include "swift/ClangImporter/SwiftAbstractBasicWriter.h"
 
 using namespace swift;
@@ -37,7 +37,8 @@ namespace {
 class SerializationPathFinder {
   ClangImporter::Implementation &Impl;
 public:
-  SerializationPathFinder(ClangImporter::Implementation &impl) : Impl(impl) {}
+  explicit SerializationPathFinder(ClangImporter::Implementation &impl)
+      : Impl(impl) {}
 
   StableSerializationPath find(const clang::Decl *decl) {
     // We can't do anything with non-NamedDecl declarations.
@@ -61,7 +62,7 @@ public:
   }
 
 private:
-  Identifier getIdentifier(const clang::IdentifierInfo *clangIdent) {
+  Identifier getIdentifier(const clang::IdentifierInfo *clangIdent) const {
     return Impl.SwiftContext.getIdentifier(clangIdent->getName());
   }
 
@@ -293,11 +294,12 @@ namespace {
       DataStreamBasicWriter<ClangTypeSerializationChecker> {
     ClangImporter::Implementation &Impl;
     bool IsSerializable = true;
+    bool HasSwiftDecl = false;
 
-    ClangTypeSerializationChecker(ClangImporter::Implementation &impl)
-      : DataStreamBasicWriter<ClangTypeSerializationChecker>(
-          impl.getClangASTContext()),
-        Impl(impl) {}
+    explicit ClangTypeSerializationChecker(ClangImporter::Implementation &impl)
+        : DataStreamBasicWriter<ClangTypeSerializationChecker>(
+              impl.getClangASTContext()),
+          Impl(impl) {}
 
     void writeUInt64(uint64_t value) {}
     void writeIdentifier(const clang::IdentifierInfo *ident) {}
@@ -306,8 +308,15 @@ namespace {
         IsSerializable = false;
     }
     void writeDeclRef(const clang::Decl *decl) {
-      if (decl && !Impl.findStableSerializationPath(decl))
+      if (!decl)
+        return;
+      auto path = Impl.findStableSerializationPath(decl);
+      if (!path) {
         IsSerializable = false;
+        return;
+      }
+      if (Impl.SwiftContext.getSwiftDeclForExportedClangDecl(decl))
+        HasSwiftDecl = true;
     }
     void writeSourceLocation(clang::SourceLocation loc) {
       // If a source location is written into a type, it's likely to be
@@ -330,16 +339,21 @@ namespace {
     void writeTypeCoupledDeclRefInfo(clang::TypeCoupledDeclRefInfo info) {
       llvm_unreachable("TypeCoupledDeclRefInfo shouldn't be reached from swift");
     }
+    void writeHLSLSpirvOperand(clang::SpirvOperand) {
+      llvm_unreachable("SpirvOperand shouldn't be reached from swift");
+    }
   };
-}
+  } // namespace
 
-bool ClangImporter::isSerializable(const clang::Type *type,
-                                   bool checkCanonical) const {
+ClangModuleLoader::SerializableInfo
+ClangImporter::isSerializable(const clang::Type *type,
+                              bool checkCanonical) const {
   return Impl.isSerializable(clang::QualType(type, 0), checkCanonical);
 }
 
-bool ClangImporter::Implementation::isSerializable(clang::QualType type,
-                                                   bool checkCanonical) {
+ClangModuleLoader::SerializableInfo
+ClangImporter::Implementation::isSerializable(clang::QualType type,
+                                              bool checkCanonical) {
   if (checkCanonical)
     type = getClangASTContext().getCanonicalType(type);
 
@@ -347,5 +361,5 @@ bool ClangImporter::Implementation::isSerializable(clang::QualType type,
   // anything that we can't stably serialize.
   ClangTypeSerializationChecker checker(*this);
   checker.writeQualType(type);
-  return checker.IsSerializable;
+  return {checker.IsSerializable, checker.HasSwiftDecl};
 }

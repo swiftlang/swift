@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2017 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/Sema/IDETypeChecking.h"
+#include "ReadyForTypeCheckingCallback.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTDemangler.h"
 #include "swift/AST/ASTPrinter.h"
@@ -27,14 +28,17 @@
 #include "swift/AST/Requirement.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/IDE/IDERequests.h"
 #include "swift/IDE/SourceEntityWalker.h"
 #include "swift/Parse/Lexer.h"
+#include "swift/Sema/ConformanceCache.h"
 #include "swift/Sema/IDETypeCheckingRequests.h"
+#include "swift/Sema/Subtyping.h"
+#include "swift/Subsystems.h"
 #include "llvm/ADT/SmallVector.h"
 
 using namespace swift;
+using namespace ide;
 
 void swift::getTopLevelDeclsForDisplay(ModuleDecl *M,
                                        SmallVectorImpl<Decl *> &Results,
@@ -116,7 +120,7 @@ PrintOptions PrintOptions::printTypeInterface(Type T,
   result.TransformContext = TypeTransformContext(T);
   result.printExtensionContentAsMembers = [T](const ExtensionDecl *ED) {
     return isExtensionApplied(
-        T->getNominalOrBoundGenericNominal()->getDeclContext(), T, ED);
+        T->getNominalDecl()->getDeclContext(), T, ED);
   };
   result.CurrentPrintabilityChecker.reset(new ModulePrinterPrintableChecker());
   return result;
@@ -277,22 +281,17 @@ struct SynthesizedExtensionAnalyzer::Implementation {
   using MergeGroupVector = std::vector<ExtensionMergeGroup>;
 
   NominalTypeDecl *Target;
-  Type BaseType;
   DeclContext *DC;
   bool IncludeUnconditional;
   PrintOptions Options;
   MergeGroupVector AllGroups;
   ExtensionInfoMap InfoMap;
 
-  Implementation(NominalTypeDecl *Target,
-                 bool IncludeUnconditional,
-                 PrintOptions &&Options):
-  Target(Target),
-  BaseType(Target->getDeclaredInterfaceType()),
-  DC(Target),
-  IncludeUnconditional(IncludeUnconditional),
-  Options(std::move(Options)), AllGroups(MergeGroupVector()),
-  InfoMap(collectSynthesizedExtensionInfo(AllGroups)) {}
+  Implementation(NominalTypeDecl *Target, bool IncludeUnconditional,
+                 PrintOptions &&Options)
+      : Target(Target), DC(Target), IncludeUnconditional(IncludeUnconditional),
+        Options(std::move(Options)), AllGroups(MergeGroupVector()),
+        InfoMap(collectSynthesizedExtensionInfo(AllGroups)) {}
 
   unsigned countInherits(ExtensionDecl *ED) {
     SmallVector<InheritedEntry, 4> Results;
@@ -316,19 +315,24 @@ struct SynthesizedExtensionAnalyzer::Implementation {
     // extension SomeType: SomeProtocol where T: SomeProtocol {}. The former is
     // Ext and the latter is EnablingExt/Conf. Either of these can be
     // conditional in ways that need to be considered when merging.
-    auto conformanceIsConditional =
-        Conf && !Conf->getConditionalRequirements().empty();
-    if (!Ext->isConstrainedExtension() && !conformanceIsConditional) {
+    auto isConditionalEnablingExt =
+        Conf && EnablingExt && !Conf->getConditionalRequirements().empty();
+    if (!Ext->isConstrainedExtension() && !isConditionalEnablingExt) {
       if (IncludeUnconditional)
         Result.Ext = Ext;
       return {Result, MergeInfo};
     }
 
-    auto handleRequirements = [&](SubstitutionMap subMap,
-                                  ExtensionDecl *OwningExt,
+    auto handleRequirements = [&](ExtensionDecl *OwningExt,
                                   ArrayRef<Requirement> Reqs) {
-      ProtocolDecl *BaseProto = OwningExt->getInnermostDeclContext()
-        ->getSelfProtocolDecl();
+      ProtocolDecl *BaseProto = OwningExt->getSelfProtocolDecl();
+      // Substitute the base conforming type into a protocol's generic signature
+      // if needed.
+      SubstitutionMap subMap;
+      if (Conf && BaseProto) {
+        subMap = SubstitutionMap::getProtocolSubstitutions(
+            ProtocolConformanceRef(Conf));
+      }
       for (auto Req : Reqs) {
         // Skip protocol's Self : <Protocol> requirement.
         if (BaseProto &&
@@ -337,10 +341,13 @@ struct SynthesizedExtensionAnalyzer::Implementation {
             Req.getProtocolDecl() == BaseProto)
           continue;
 
-        if (!BaseType->isExistentialType()) {
+        if (subMap) {
           // Apply any substitutions we need to map the requirements from a
-          // a protocol extension to an extension on the conforming type.
-          Req = Req.subst(subMap);
+          // a protocol extension to an extension on the conforming type. We
+          // need to lookup conformances outside of the substitution map since
+          // the extension may introduce new conformance constraints.
+          Req = Req.subst(QuerySubstitutionMap{subMap},
+                          LookUpConformanceInModule());
           if (Req.hasError()) {
             // Substitution with interface type bases can only fail
             // if a concrete type fails to conform to a protocol.
@@ -353,6 +360,14 @@ struct SynthesizedExtensionAnalyzer::Implementation {
         if (Req.getKind() != RequirementKind::Layout)
           assert(!Req.getSecondType()->hasArchetype());
 
+        // FIXME: This doesn't correctly handle conformance requirements, e.g:
+        //
+        // extension P where X: Q, X.Y == Int {}
+        //
+        // Since the archetype we have for `X` doesn't necessarily have a
+        // conformance to `Q` in the conforming type's generic environment. This
+        // results in a substitution failure for `X.Y`.
+        // https://github.com/swiftlang/swift/issues/83564
         auto *env = Target->getGenericEnvironment();
         SmallVector<Requirement, 2> subReqs;
         subReqs.push_back(
@@ -385,30 +400,14 @@ struct SynthesizedExtensionAnalyzer::Implementation {
     };
 
     if (Ext->isConstrainedExtension()) {
-      // Get the substitutions from the generic signature of
-      // the extension to the interface types of the base type's
-      // declaration.
-      SubstitutionMap subMap;
-      if (!BaseType->isExistentialType()) {
-        if (auto *NTD = Ext->getExtendedNominal())
-          subMap = BaseType->getContextSubstitutionMap(NTD);
-      }
-
       assert(Ext->getGenericSignature() && "No generic signature.");
       auto GenericSig = Ext->getGenericSignature();
-      if (handleRequirements(subMap, Ext, GenericSig.getRequirements()))
+      if (handleRequirements(Ext, GenericSig.getRequirements()))
         return {Result, MergeInfo};
     }
 
-    if (Conf) {
-      SubstitutionMap subMap;
-      if (!BaseType->isExistentialType()) {
-        if (auto *NTD = EnablingExt->getExtendedNominal())
-          subMap = BaseType->getContextSubstitutionMap(NTD);
-      }
-      if (handleRequirements(subMap,
-                             EnablingExt,
-                             Conf->getConditionalRequirements()))
+    if (isConditionalEnablingExt) {
+      if (handleRequirements(EnablingExt, Conf->getConditionalRequirements()))
         return {Result, MergeInfo};
     }
 
@@ -479,7 +478,6 @@ struct SynthesizedExtensionAnalyzer::Implementation {
 
     ExtensionInfoMap InfoMap;
     ExtensionMergeInfoMap MergeInfoMap;
-    std::vector<NominalTypeDecl*> Unhandled;
 
     auto handleExtension = [&](ExtensionDecl *E, bool Synthesized,
                                ExtensionDecl *EnablingE,
@@ -500,31 +498,17 @@ struct SynthesizedExtensionAnalyzer::Implementation {
       }
     };
 
-    // We want to visit the protocols of any normal conformances we see, but
-    // we have to avoid doing this to self-conformances or we can end up with
-    // a cycle.  Otherwise this is cycle-proof on valid code.
-    // We also want to ignore inherited conformances. Members from these will
-    // be included in the class they were inherited from.
-    auto addConformance = [&](ProtocolConformance *Conf) {
-      if (isa<InheritedProtocolConformance>(Conf))
-        return;
-      auto RootConf = Conf->getRootConformance();
-      if (isa<NormalProtocolConformance>(RootConf))
-        Unhandled.push_back(RootConf->getProtocol());
-    };
+    for (auto *LocalConf : Target->getLocalConformances()) {
+      if (isa<InheritedProtocolConformance>(LocalConf))
+        continue;
 
-    for (auto *Conf : Target->getLocalConformances()) {
-      addConformance(Conf);
-    }
-    while (!Unhandled.empty()) {
-      NominalTypeDecl* Back = Unhandled.back();
-      Unhandled.pop_back();
-      for (ExtensionDecl *E : Back->getExtensions()) {
-        handleExtension(E, true, nullptr, nullptr);
-      }
-      for (auto *Conf : Back->getLocalConformances()) {
-        addConformance(Conf);
-      }
+      auto RootConf = LocalConf->getRootConformance();
+      auto *Conf = dyn_cast<NormalProtocolConformance>(RootConf);
+      if (!Conf)
+        continue;
+
+      for (auto *E : Conf->getProtocol()->getExtensions())
+        handleExtension(E, true, nullptr, Conf);
     }
 
     // Merge with actual extensions.
@@ -928,8 +912,7 @@ bool swift::isMemberDeclApplied(const DeclContext *DC, Type BaseTy,
     IsDeclApplicableRequest(DeclApplicabilityOwner(DC, BaseTy, VD)), false);
 }
 
-Type swift::tryMergeBaseTypeForCompletionLookup(Type ty1, Type ty2,
-                                                DeclContext *dc) {
+Type swift::tryMergeBaseTypeForCompletionLookup(Type ty1, Type ty2) {
   // Easy case, equivalent so just pick one.
   if (ty1->isEqual(ty2))
     return ty1;
@@ -957,11 +940,19 @@ Type swift::tryMergeBaseTypeForCompletionLookup(Type ty1, Type ty2,
       return Type();
   }
 
-  // In general we want to prefer a subtype over a supertype.
-  if (isSubtypeOf(ty1, ty2, dc))
+  constraints::ConformanceCache cache;
+  auto lt = canConvertTo(cache, ty1, ty2);
+  auto gt = canConvertTo(cache, ty2, ty1);
+
+  if (lt && gt) {
+    // The two types convert to each other, but they're distinct. Give up.
+    return Type();
+  } else if (lt) {
+    // Otherwise, prefer a subtype over a supertype.
     return ty1;
-  if (isSubtypeOf(ty2, ty1, dc))
+  } else if (gt) {
     return ty2;
+  }
 
   // Incomparable, return null.
   return Type();
@@ -972,12 +963,6 @@ bool swift::isConvertibleTo(Type T1, Type T2, bool openArchetypes,
   return evaluateOrDefault(DC.getASTContext().evaluator,
     TypeRelationCheckRequest(TypeRelationCheckInput(&DC, T1, T2,
       TypeRelation::ConvertTo, openArchetypes)), false);
-}
-
-bool swift::isSubtypeOf(Type T1, Type T2, DeclContext *DC) {
-  return evaluateOrDefault(DC->getASTContext().evaluator,
-    TypeRelationCheckRequest(TypeRelationCheckInput(DC, T1, T2,
-      TypeRelation::SubtypeOf, /*openArchetypes*/ false)), false);
 }
 
 Type swift::getRootTypeOfKeypathDynamicMember(SubscriptDecl *SD) {
@@ -1047,4 +1032,12 @@ swift::getShorthandShadows(LabeledConditionalStmt *CondStmt, DeclContext *DC) {
     });
   }
   return Result;
+}
+
+void ReadyForTypeCheckingCallback::doneParsing(SourceFile *SrcFile) {
+  // Import resolution will have already been done by IDEInspectionInstance,
+  // we need to bind extensions here though since IDEInspectionSecondPassRequest
+  // can mutate the AST.
+  bindExtensions(*SrcFile->getParentModule());
+  readyForTypeChecking(SrcFile);
 }

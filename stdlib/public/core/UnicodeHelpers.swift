@@ -61,7 +61,7 @@ internal func _decodeUTF8(
   return Unicode.Scalar(_unchecked: value)
 }
 
-@inlinable
+@inlinable @inline(__always)
 internal func _decodeScalar(
   _ utf8: UnsafeBufferPointer<UInt8>, startingAt i: Int
 ) -> (Unicode.Scalar, scalarLength: Int) {
@@ -156,7 +156,7 @@ extension _StringGuts {
   }
 
   @inline(never) // slow-path
-  @_alwaysEmitIntoClient // Swift 5.1
+  @export(implementation) // Swift 5.1
   @_effects(releasenone)
   internal func scalarAlignSlow(_ idx: Index) -> Index {
     _internalInvariant_5_1(!idx._isScalarAligned)
@@ -178,7 +178,7 @@ extension _StringGuts {
       return foreignIdx
     }
 
-    return unsafe String.Index(_encodedOffset:
+    return String.Index(_encodedOffset:
       self.withFastUTF8 { unsafe _scalarAlign($0, idx._encodedOffset) }
     )
   }
@@ -186,7 +186,7 @@ extension _StringGuts {
   @inlinable
   internal func fastUTF8ScalarLength(startingAt i: Int) -> Int {
     _internalInvariant(isFastUTF8)
-    let len = unsafe _utf8ScalarLength(self.withFastUTF8 { unsafe $0[_unchecked: i] })
+    let len = _utf8ScalarLength(self.withFastUTF8 { unsafe $0[_unchecked: i] })
     _internalInvariant((1...4) ~= len)
     return len
   }
@@ -195,7 +195,7 @@ extension _StringGuts {
   internal func fastUTF8ScalarLength(endingAt i: Int) -> Int {
     _internalInvariant(isFastUTF8)
 
-    return unsafe self.withFastUTF8 { utf8 in
+    return self.withFastUTF8 { utf8 in
       unsafe _internalInvariant(i == utf8.count || !UTF8.isContinuation(utf8[i]))
       var len = 1
       while unsafe UTF8.isContinuation(utf8[i &- len]) {
@@ -207,13 +207,13 @@ extension _StringGuts {
     }
   }
 
-  @inlinable
+  @inlinable @inline(__always)
   internal func fastUTF8Scalar(startingAt i: Int) -> Unicode.Scalar {
     _internalInvariant(isFastUTF8)
-    return unsafe self.withFastUTF8 { unsafe _decodeScalar($0, startingAt: i).0 }
+    return self.withFastUTF8 { unsafe _decodeScalar($0, startingAt: i).0 }
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @inline(__always)
   internal func isOnUnicodeScalarBoundary(_ offset: Int) -> Bool {
     isOnUnicodeScalarBoundary(String.Index(_encodedOffset: offset))
@@ -230,7 +230,7 @@ extension _StringGuts {
     if i == self.startIndex || i == self.endIndex { return true }
 
     if _fastPath(isFastUTF8) {
-      return unsafe self.withFastUTF8 {
+      return self.withFastUTF8 {
         return unsafe !UTF8.isContinuation($0[_unchecked: i._encodedOffset])
       }
     }
@@ -377,13 +377,18 @@ extension _StringGuts {
     // Both a fast-path for single-code-unit graphemes and validation:
     //    treat isolated surrogates as isolated graphemes
     let count = end &- start
-    if start &- end == 1 {
-      return Character(String(self.foreignErrorCorrectedScalar(
-        startingAt: String.Index(_encodedOffset: start)
-      ).0))
+    if count == 1 {
+      // Any surrogate here is automatically invalid, since we don't have room
+      // for its partner. So either we produce a non-surrogate, or we replace
+      // the invalid unpaired surrogate with the replacement character
+      let cu = _getForeignCodeUnit(at: start)
+      if _slowPath(UTF16.isSurrogate(cu)) {
+        return Character(Unicode.Scalar._replacementCharacter)
+      }
+      return Character(Unicode.Scalar(_unchecked: UInt32(cu)))
     }
 
-    return unsafe withUnsafeTemporaryAllocation(
+    return withUnsafeTemporaryAllocation(
       of: UInt16.self, capacity: count
     ) { buffer in
       self._object.withCocoaObject {
@@ -410,7 +415,7 @@ extension _StringGuts {
     startingAt i: Int
   ) -> (Unicode.Scalar, scalarLength: Int) {
     if _fastPath(isFastUTF8) {
-      return unsafe withFastUTF8 { unsafe _decodeScalar($0, startingAt: i) }
+      return withFastUTF8 { unsafe _decodeScalar($0, startingAt: i) }
     }
     return foreignErrorCorrectedScalar(
       startingAt: String.Index(_encodedOffset: i))
@@ -420,7 +425,7 @@ extension _StringGuts {
     startingAt start: Int, endingAt end: Int
   ) -> Character {
     if _fastPath(isFastUTF8) {
-      return unsafe withFastUTF8(range: start..<end) { utf8 in
+      return withFastUTF8(range: start..<end) { utf8 in
         return unsafe Character(unchecked: String._uncheckedFromUTF8(utf8))
       }
     }

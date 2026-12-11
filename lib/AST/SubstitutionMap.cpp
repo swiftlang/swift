@@ -35,7 +35,6 @@
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
-#include "llvm/Support/Debug.h"
 
 using namespace swift;
 
@@ -90,11 +89,8 @@ bool SubstitutionMap::empty() const {
   return getGenericSignature().isNull();
 }
 
-bool SubstitutionMap::hasAnySubstitutableParams() const {
-  auto genericSig = getGenericSignature();
-  if (!genericSig) return false;
-
-  return !genericSig->areAllParamsConcrete();
+bool SubstitutionMap::isEffectivelyGeneric() const {
+  return getGenericSignature().isEffectivelyGeneric();
 }
 
 RecursiveTypeProperties SubstitutionMap::getRecursiveProperties() const {
@@ -262,11 +258,23 @@ SubstitutionMap::lookupConformance(CanType type, ProtocolDecl *proto) const {
   // from these requirements.
   if (!genericSig->requiresProtocol(type, proto)) {
     Type substType = type.subst(*this);
+
+    // A missing conformance might be satisfied by the replacement type.
+    if (ProtocolConformanceRef::canBeMissing(proto) &&
+        !substType->isTypeParameter() &&
+        !substType->isTypeVariableOrMember()) {
+      if (auto found = swift::lookupConformance(substType, proto,
+                                                /*allowMissing=*/true))
+        return found;
+    }
+
     return ProtocolConformanceRef::forMissingOrInvalid(substType, proto);
   }
 
   // If the protocol is invertible, fall back to a global lookup instead of
   // evaluating a conformance path, to avoid an infinite substitution issue.
+  //
+  // FIXME: Figure out a more principled way of breaking this cycle.
   if (proto->getInvertibleProtocolKind())
     return swift::lookupConformance(type.subst(*this), proto);
 
@@ -281,20 +289,6 @@ SubstitutionMap::lookupConformance(CanType type, ProtocolDecl *proto) const {
 
   // For each remaining step, project an associated conformance.
   while (iter != path.end()) {
-    // FIXME: Remove this hack. It is unsound, because we may not have diagnosed
-    // anything but still end up with an ErrorType in the AST.
-    if (conformance.isConcrete()) {
-      auto concrete = conformance.getConcrete();
-      if (auto normal = dyn_cast<NormalProtocolConformance>(concrete->getRootConformance())) {
-        if (!normal->hasComputedAssociatedConformances()) {
-          if (proto->getASTContext().evaluator.hasActiveRequest(
-                ResolveTypeWitnessesRequest{normal})) {
-            return ProtocolConformanceRef::forInvalid();
-          }
-        }
-      }
-    }
-
     const auto step = *iter++;
     conformance = conformance.getAssociatedConformance(step.first, step.second);
   }
@@ -302,9 +296,9 @@ SubstitutionMap::lookupConformance(CanType type, ProtocolDecl *proto) const {
   return conformance;
 }
 
-SubstitutionMap SubstitutionMap::mapReplacementTypesOutOfContext() const {
+SubstitutionMap SubstitutionMap::mapReplacementTypesOutOfEnvironment() const {
   return subst(MapTypeOutOfContext(),
-               MakeAbstractConformanceForGenericType(),
+               LookUpConformanceInModule(),
                SubstFlags::PreservePackExpansionLevel |
                SubstFlags::SubstitutePrimaryArchetypes);
 }
@@ -324,6 +318,13 @@ SubstitutionMap SubstitutionMap::subst(TypeSubstitutionFn subs,
 
 SubstitutionMap SubstitutionMap::subst(InFlightSubstitution &IFS) const {
   if (empty()) return SubstitutionMap();
+
+  // FIXME: Get this caching working with pack expansions as well.
+  if (IFS.ActivePackExpansions.empty()) {
+    auto found = IFS.SubMaps.find(*this);
+    if (found != IFS.SubMaps.end())
+      return found->second;
+  }
 
   SmallVector<Type, 4> newSubs;
   for (Type type : getReplacementTypes()) {
@@ -345,7 +346,12 @@ SubstitutionMap SubstitutionMap::subst(InFlightSubstitution &IFS) const {
   }
 
   assert(oldConformances.empty());
-  return SubstitutionMap(genericSig, newSubs, newConformances);
+  auto result = SubstitutionMap(genericSig, newSubs, newConformances);
+
+  if (IFS.ActivePackExpansions.empty())
+    (void) IFS.SubMaps.insert(std::make_pair(*this, result));
+
+  return result;
 }
 
 SubstitutionMap
@@ -412,14 +418,14 @@ OverrideSubsInfo::OverrideSubsInfo(const NominalTypeDecl *baseNominal,
     // substitution map to store the concrete conformance C: P
     // and not the abstract conformance T: P.
     if (genericEnv) {
-      derivedNominalTy = genericEnv->mapTypeIntoContext(
+      derivedNominalTy = genericEnv->mapTypeIntoEnvironment(
           derivedNominalTy);
     }
 
     BaseSubMap = derivedNominalTy->getContextSubstitutionMap(
         baseNominal, genericEnv);
 
-    BaseSubMap = BaseSubMap.mapReplacementTypesOutOfContext();
+    BaseSubMap = BaseSubMap.mapReplacementTypesOutOfEnvironment();
   }
 
   if (auto derivedNominalSig = derivedNominal->getGenericSignature())
@@ -427,19 +433,32 @@ OverrideSubsInfo::OverrideSubsInfo(const NominalTypeDecl *baseNominal,
 }
 
 Type QueryOverrideSubs::operator()(SubstitutableType *type) const {
-  if (auto gp = type->getAs<GenericTypeParamType>()) {
-    if (gp->getDepth() >= info.BaseDepth) {
-      assert(gp->getDepth() == info.BaseDepth);
-      if (info.DerivedParams != nullptr) {
-        return info.DerivedParams->getParams()[gp->getIndex()]
-            ->getDeclaredInterfaceType();
-      }
+  auto *gp = type->castTo<GenericTypeParamType>();
+  if (gp->getDepth() >= info.BaseDepth) {
+    assert(gp->getDepth() == info.BaseDepth);
 
-      return gp->withDepth(gp->getDepth() + info.OrigDepth - info.BaseDepth);
+    Type resultTy;
+    if (info.DerivedParams != nullptr) {
+      resultTy = info.DerivedParams->getParams()[gp->getIndex()]
+          ->getDeclaredInterfaceType();
+    } else {
+      resultTy = gp->withDepth(gp->getDepth() +
+                               info.OrigDepth -
+                               info.BaseDepth);
     }
+
+    if (gp->isParameterPack())
+      return PackType::getSingletonPackExpansion(resultTy);
+    return resultTy;
   }
 
-  return Type(type).subst(info.BaseSubMap);
+  Type origTy;
+  if (gp->isParameterPack())
+    origTy = PackType::getSingletonPackExpansion(gp);
+  else
+    origTy = gp;
+
+  return origTy.subst(info.BaseSubMap);
 }
 
 ProtocolConformanceRef
@@ -447,7 +466,7 @@ LookUpConformanceInOverrideSubs::operator()(InFlightSubstitution &IFS,
                                             Type type,
                                             ProtocolDecl *proto) const {
   if (type->getRootGenericParam()->getDepth() >= info.BaseDepth)
-    return ProtocolConformanceRef::forAbstract(type.subst(IFS), proto);
+    return lookupConformance(type.subst(IFS), proto);
 
   if (auto conformance = info.BaseSubMap.lookupConformance(
         type->getCanonicalType(), proto)) {
@@ -519,8 +538,8 @@ void SubstitutionMap::verify(bool allowInvalid) const {
           !substType->is<PackElementType>() &&
           !substType->is<ArchetypeType>() &&
           !substType->isTypeVariableOrMember() &&
-          !substType->is<UnresolvedType>() &&
           !substType->is<PlaceholderType>() &&
+          !substType->is<HoleType>() &&
           !substType->is<ErrorType>()) {
         ABORT([&](auto &out) {
           out << "Unexpected abstract conformance in substitution map:\n";
@@ -621,12 +640,38 @@ bool SubstitutionMap::isIdentity() const {
 
 SubstitutionMap swift::substOpaqueTypesWithUnderlyingTypes(
     SubstitutionMap subs, TypeExpansionContext context) {
+  if (!context.shouldLookThroughOpaqueTypeArchetypes())
+    return subs;
+
+  if (!subs.getRecursiveProperties().hasOpaqueArchetype() &&
+      !llvm::any_of(subs.getConformances(),
+                    [&](ProtocolConformanceRef ref) {
+                      return (!ref.isInvalid() &&
+                              ref.getType()->hasOpaqueArchetype());
+                    })) {
+    return subs;
+  }
+
   ReplaceOpaqueTypesWithUnderlyingTypes replacer(
       context.getContext(), context.getResilienceExpansion(),
       context.isWholeModuleContext());
-  return subs.subst(replacer, replacer,
-                    SubstFlags::SubstituteOpaqueArchetypes |
-                    SubstFlags::PreservePackExpansionLevel);
+  InFlightSubstitution IFS(replacer, replacer,
+                           SubstFlags::SubstituteOpaqueArchetypes |
+                           SubstFlags::PreservePackExpansionLevel);
+
+  auto substSubs = subs.subst(IFS);
+
+  if (IFS.wasLimitReached()) {
+    ABORT([&](auto &out) {
+      out << "Possible non-terminating type substitution detected\n\n";
+      out << "Original substitution map:\n";
+      subs.dump(out, SubstitutionMap::DumpStyle::NoConformances);
+      out << "Substituted substitution map:\n";
+      substSubs.dump(out, SubstitutionMap::DumpStyle::NoConformances);
+    });
+  }
+
+  return substSubs;
 }
 
 Type OuterSubstitutions::operator()(SubstitutableType *type) const {

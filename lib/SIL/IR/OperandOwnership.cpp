@@ -22,7 +22,7 @@ using namespace swift;
 
 /// Return true if all OperandOwnership invariants hold.
 bool swift::checkOperandOwnershipInvariants(const Operand *operand,
-                                            SILModuleConventions *silConv) {
+                                            SILAddressConventions *silConv) {
   OperandOwnership opOwnership = operand->getOperandOwnership(silConv);
   if (opOwnership == OperandOwnership::Borrow) {
     // Must be a valid BorrowingOperand.
@@ -40,9 +40,10 @@ namespace {
 class OperandOwnershipClassifier
   : public SILInstructionVisitor<OperandOwnershipClassifier, OperandOwnership> {
   LLVM_ATTRIBUTE_UNUSED SILModule &mod;
-  // Allow module conventions to be overridden while lowering between canonical
-  // and lowered SIL stages.
-  SILModuleConventions silConv;
+  // Address conventions for classifying this operand. Overridable so
+  // AddressLowering can classify operands in address form before the function's
+  // lowered bit is set.
+  SILAddressConventions silConv;
 
   const Operand &op;
 
@@ -54,7 +55,7 @@ public:
   /// should be the subobject and Value should be the parent object. An example
   /// of where one would want to do this is in the case of value projections
   /// like struct_extract.
-  OperandOwnershipClassifier(SILModuleConventions silConv, const Operand &op)
+  OperandOwnershipClassifier(SILAddressConventions silConv, const Operand &op)
       : mod(silConv.getModule()), silConv(silConv), op(op) {}
 
   SILValue getValue() const { return op.get(); }
@@ -181,7 +182,6 @@ OPERAND_OWNERSHIP(TrivialUse, InitExistentialMetatype)
 OPERAND_OWNERSHIP(TrivialUse, InjectEnumAddr)
 OPERAND_OWNERSHIP(TrivialUse, IsUnique)
 OPERAND_OWNERSHIP(TrivialUse, Load)
-OPERAND_OWNERSHIP(TrivialUse, LoadBorrow)
 OPERAND_OWNERSHIP(TrivialUse, MarkFunctionEscape)
 OPERAND_OWNERSHIP(TrivialUse, ObjCExistentialMetatypeToObject)
 OPERAND_OWNERSHIP(TrivialUse, ObjCMetatypeToObject)
@@ -203,6 +203,8 @@ OPERAND_OWNERSHIP(TrivialUse, TupleElementAddr)
 OPERAND_OWNERSHIP(TrivialUse, UncheckedAddrCast)
 OPERAND_OWNERSHIP(TrivialUse, UncheckedRefCastAddr)
 OPERAND_OWNERSHIP(TrivialUse, UncheckedTakeEnumDataAddr)
+OPERAND_OWNERSHIP(TrivialUse, UncheckedInPlaceEnumDataAddr)
+OPERAND_OWNERSHIP(TrivialUse, UncheckedBorrowEnumDataAddr)
 OPERAND_OWNERSHIP(TrivialUse, UnconditionalCheckedCastAddr)
 OPERAND_OWNERSHIP(TrivialUse, DynamicPackIndex)
 OPERAND_OWNERSHIP(TrivialUse, PackPackIndex)
@@ -210,10 +212,18 @@ OPERAND_OWNERSHIP(TrivialUse, PackElementGet)
 OPERAND_OWNERSHIP(TrivialUse, PackElementSet)
 OPERAND_OWNERSHIP(TrivialUse, TuplePackElementAddr)
 OPERAND_OWNERSHIP(TrivialUse, GlobalAddr)
+OPERAND_OWNERSHIP(TrivialUse, MakeAddrBorrow)
+OPERAND_OWNERSHIP(TrivialUse, InitBorrowAddr)
+OPERAND_OWNERSHIP(TrivialUse, DereferenceBorrow)
+OPERAND_OWNERSHIP(TrivialUse, DereferenceAddrBorrow)
+OPERAND_OWNERSHIP(TrivialUse, DereferenceBorrowAddr)
 
-// The dealloc_stack_ref operand needs to have NonUse ownership because
-// this use comes after the last consuming use (which is usually a dealloc_ref).
+// A dealloc_stack_ref or end_formal_scope operand needs to have NonUse
+// ownership because this use comes after the last consuming use (which is
+// usually a dealloc_ref).
 OPERAND_OWNERSHIP(NonUse, DeallocStackRef)
+OPERAND_OWNERSHIP(NonUse, EndFormalScope)
+
 OPERAND_OWNERSHIP(InstantaneousUse, IgnoredUse)
 
 // Use an owned or guaranteed value only for the duration of the operation.
@@ -228,21 +238,29 @@ OPERAND_OWNERSHIP(InstantaneousUse, ClassifyBridgeObject)
 OPERAND_OWNERSHIP(InstantaneousUse, UnownedCopyValue)
 OPERAND_OWNERSHIP(InstantaneousUse, WeakCopyValue)
 OPERAND_OWNERSHIP(InstantaneousUse, ExtendLifetime)
+OPERAND_OWNERSHIP(InstantaneousUse, Diagnose)
 OPERAND_OWNERSHIP(InstantaneousUse, MergeIsolationRegion)
 #define REF_STORAGE(Name, ...)                                                 \
   OPERAND_OWNERSHIP(InstantaneousUse, StrongCopy##Name##Value)
 #include "swift/AST/ReferenceStorage.def"
 
+// A debug_value use does not require liveness for ownership verification.
+// Uses can appear out of lifetime after instruction salvaging in optimizations.
+// OwnershipModelEliminator will kill debug uses after a destroy_value.
+OPERAND_OWNERSHIP(DebugUse, DebugValue)
+
 // Unowned uses ignore the value's ownership
-OPERAND_OWNERSHIP(UnownedInstantaneousUse, DebugValue)
 OPERAND_OWNERSHIP(UnownedInstantaneousUse, CopyBlock)
 OPERAND_OWNERSHIP(UnownedInstantaneousUse, CopyValue)
 OPERAND_OWNERSHIP(UnownedInstantaneousUse, ExplicitCopyValue)
 OPERAND_OWNERSHIP(UnownedInstantaneousUse, ObjCMethod)
+OPERAND_OWNERSHIP(UnownedInstantaneousUse, COMMethod)
 OPERAND_OWNERSHIP(UnownedInstantaneousUse, ObjCSuperMethod)
 OPERAND_OWNERSHIP(UnownedInstantaneousUse, UnmanagedRetainValue)
 OPERAND_OWNERSHIP(UnownedInstantaneousUse, UnmanagedReleaseValue)
 OPERAND_OWNERSHIP(UnownedInstantaneousUse, UnmanagedAutoreleaseValue)
+
+OPERAND_OWNERSHIP(NonUse, UncheckedOwnership)
 
 // These act as a form of conversion that does not imply ownership. Thus from an
 // operand perspective we treat them as a pointer escape and from a value
@@ -260,7 +278,25 @@ OPERAND_OWNERSHIP(UnownedInstantaneousUse, UnmanagedAutoreleaseValue)
 OPERAND_OWNERSHIP(PointerEscape, ProjectBox) // The result is a T*.
 OPERAND_OWNERSHIP(PointerEscape, ProjectExistentialBox)
 OPERAND_OWNERSHIP(PointerEscape, UncheckedOwnershipConversion)
-OPERAND_OWNERSHIP(PointerEscape, ConvertEscapeToNoEscape)
+
+// For an ordinary (copyable) escaping closure, the pre-conversion operand
+// may still be used again after the conversion (e.g. a `var` read again
+// later), so treat the conversion conservatively as a non-consuming pointer
+// escape.
+//
+// A noncopyable function value is single-owner and move-only-checked,
+// so pre-conversion value doesn't survive to be used again -- any further
+// use would already be diagnosed as a double consumption by the move-only
+// checker. Treat the conversion as an ordinary forwarding consume in that
+// case, matching how `convert_function` and other function type conversions
+// are already treated, so ownership-based analyses don't need to
+// special-case this instruction.
+OperandOwnership OperandOwnershipClassifier::visitConvertEscapeToNoEscapeInst(
+    ConvertEscapeToNoEscapeInst *i) {
+  return i->getType().castTo<SILFunctionType>()->isNoncopyable()
+             ? OperandOwnership::ForwardingConsume
+             : OperandOwnership::PointerEscape;
+}
 
 // UncheckedBitwiseCast ownership behaves like RefToUnowned. It produces an
 // Unowned value from a non-trivial value, without consuming or borrowing the
@@ -296,7 +332,6 @@ OPERAND_OWNERSHIP(BitwiseEscape, BridgeObjectToWord)
 OPERAND_OWNERSHIP(DestroyingConsume, AutoreleaseValue)
 OPERAND_OWNERSHIP(DestroyingConsume, DeallocBox)
 OPERAND_OWNERSHIP(DestroyingConsume, DeallocExistentialBox)
-OPERAND_OWNERSHIP(DestroyingConsume, DeallocRef)
 OPERAND_OWNERSHIP(DestroyingConsume, DestroyValue)
 OPERAND_OWNERSHIP(DestroyingConsume, DestroyNotEscapedClosure)
 OPERAND_OWNERSHIP(DestroyingConsume, EndLifetime)
@@ -318,6 +353,7 @@ OPERAND_OWNERSHIP(ForwardingConsume, Thunk)
 OPERAND_OWNERSHIP(InteriorPointer, RefElementAddr)
 OPERAND_OWNERSHIP(InteriorPointer, RefTailAddr)
 OPERAND_OWNERSHIP(InteriorPointer, OpenExistentialBox)
+OPERAND_OWNERSHIP(AnyInteriorPointer, ValueToAddress)
 OPERAND_OWNERSHIP(InstantaneousUse, HopToExecutor)
 OPERAND_OWNERSHIP(PointerEscape, ExtractExecutor)
 
@@ -332,6 +368,7 @@ OPERAND_OWNERSHIP(GuaranteedForwarding, LinearFunctionExtract)
 OPERAND_OWNERSHIP(GuaranteedForwarding, OpenExistentialValue)
 OPERAND_OWNERSHIP(GuaranteedForwarding, OpenExistentialBoxValue)
 OPERAND_OWNERSHIP(GuaranteedForwarding, FunctionExtractIsolation)
+OPERAND_OWNERSHIP(GuaranteedForwarding, ImplicitActorToOpaqueIsolationCast)
 
 OPERAND_OWNERSHIP(EndBorrow, EndBorrow)
 
@@ -371,6 +408,7 @@ OPERAND_OWNERSHIP(EndBorrow, AbortApply)
         /*allowUnowned*/ false);                                               \
   }
 FORWARDING_OWNERSHIP(OpenExistentialRef)
+FORWARDING_OWNERSHIP(OpenCOMExistential)
 FORWARDING_OWNERSHIP(ConvertFunction)
 FORWARDING_OWNERSHIP(RefToBridgeObject)
 FORWARDING_OWNERSHIP(BridgeObjectToRef)
@@ -426,6 +464,28 @@ AGGREGATE_OWNERSHIP(SwitchEnum)
 OperandOwnership
 OperandOwnershipClassifier::visitBeginBorrowInst(BeginBorrowInst *borrow) {
   return OperandOwnership::Borrow;
+}
+
+// A make_borrow is nested in the referent's scope. It creates a value with no
+// ownership, which cannot be tracked by OSSA utilities. Normally, we
+// conservatively declare such untracked uses as PointerEscape. But, if we
+// treated make_borrow as an escape, then liveness would bailout causing
+// diagnostic errors, particularly in the move-checker. That would render
+// Builtin.makeBorrow useless, So instead, we optimistically treat make_borrow
+// like an InstantaneousUse. This assumes, without verification, that all uses
+// are already guarded by a mark_dependence.
+//
+// TODO: Correctness currently relies on cooperation by the programmer to
+// correctly use Builtin.makeBorrow with no compiler checking. Instead, we
+// should treat the result of make_borrow like a non-Escapable value. It's
+// operand ownership should be `Borrow`, it should produce an `Owned`
+// non-Escapable value, OSSA liveness should find all dependent uses (just like
+// mark_dependence), and LifetimeDependenceDiagnostics should verify that all
+// dependent uses are within the original borrow scope. To do this, it will need
+// to look through stores into the field of a wrapper type (Borrow<T>).
+OperandOwnership
+OperandOwnershipClassifier::visitMakeBorrowInst(MakeBorrowInst *borrow) {
+  return OperandOwnership::InstantaneousUse;
 }
 
 OperandOwnership
@@ -501,7 +561,6 @@ static OperandOwnership getFunctionArgOwnership(SILArgumentConvention argConv,
   // explicit borrow scope in the caller so we must treat arguments passed to it
   // as being borrowed for the entire region of coroutine execution.
   case SILArgumentConvention::Indirect_In_Guaranteed:
-  case SILArgumentConvention::Direct_Guaranteed:
   case SILArgumentConvention::Pack_Guaranteed:
   case SILArgumentConvention::Pack_Inout:
   case SILArgumentConvention::Pack_Out:
@@ -509,6 +568,13 @@ static OperandOwnership getFunctionArgOwnership(SILArgumentConvention argConv,
     // throughout the caller's borrow scope.
     return hasScopeInCaller ? OperandOwnership::Borrow
                             : OperandOwnership::InstantaneousUse;
+
+  case SILArgumentConvention::Direct_Guaranteed: {
+    if (hasScopeInCaller) {
+      return OperandOwnership::Borrow;
+    }
+    return OperandOwnership::InstantaneousUse;
+  }
 
   case SILArgumentConvention::Direct_Unowned:
     return OperandOwnership::UnownedInstantaneousUse;
@@ -528,20 +594,34 @@ OperandOwnershipClassifier::visitFullApply(FullApplySite apply) {
   if (getValue()->getType().isAddress()) {
     return OperandOwnership::TrivialUse;
   }
+  // The object self of a borrow or mutate accessor with an address result is
+  // an InteriorPointerOperand.
+  if (auto *ai = dyn_cast<ApplyInst>(apply.getInstruction())) {
+    if (ai->getSelfObjectOfAddressBorrowMutateAccessorResult() == &op) {
+      return OperandOwnership::AnyInteriorPointer;
+    }
+  }
   auto calleeTy = apply.getSubstCalleeType();
   SILArgumentConvention argConv = [&]() {
     if (apply.isCalleeOperand(op)) {
       return SILArgumentConvention(calleeTy->getCalleeConvention());
     } else {
-      unsigned calleeArgIdx = apply.getCalleeArgIndexOfFirstAppliedArg()
+      unsigned calleeArgIdx = apply.getSubstCalleeArgIndexOfFirstAppliedArg()
                               + apply.getAppliedArgIndex(op);
       return silConv.getFunctionConventions(calleeTy).getSILArgumentConvention(
           calleeArgIdx);
     }
   }();
 
-  auto argOwnership = getFunctionArgOwnership(
-    argConv, /*hasScopeInCaller*/ apply.beginsCoroutineEvaluation());
+  // The @guaranteed self of a borrow accessor is borrowed over the scope of
+  // the result, like the operand of a begin_borrow.
+  bool hasScopeInCaller = apply.beginsCoroutineEvaluation();
+  if (auto *ai = dyn_cast<ApplyInst>(apply.getInstruction())) {
+    if (ai->getSelfObjectOfGuaranteedBorrowAccessorResult() == &op) {
+      hasScopeInCaller = true;
+    }
+  }
+  auto argOwnership = getFunctionArgOwnership(argConv, hasScopeInCaller);
 
   // OSSA cleanup needs to handle each of these callee ownership cases.
   //
@@ -583,14 +663,17 @@ OperandOwnershipClassifier::visitPartialApplyInst(PartialApplyInst *i) {
     if (operandTy.isTrivial(*i->getFunction())) {
       return OperandOwnership::TrivialUse;
     }
-    
+
     // Borrowing of address operands is ultimately handled by the move-only
     // address checker and/or exclusivity checker rather than by value ownership.
     if (operandTy.isAddress()) {
       return OperandOwnership::TrivialUse;
     }
-  
-    return OperandOwnership::Borrow;
+
+    // A noncopyable closure's context owns, and so consumes, the values that
+    // the closure consumes.
+    return i->contextBorrowsArgument(op) ? OperandOwnership::Borrow
+                                         : OperandOwnership::ForwardingConsume;
   }
   // All non-trivial types should be captured.
   return OperandOwnership::ForwardingConsume;
@@ -610,8 +693,12 @@ OperandOwnership OperandOwnershipClassifier::visitYieldInst(YieldInst *i) {
 OperandOwnership OperandOwnershipClassifier::visitReturnInst(ReturnInst *i) {
   switch (i->getOwnershipKind()) {
   case OwnershipKind::Any:
-  case OwnershipKind::Guaranteed:
     llvm_unreachable("invalid value ownership");
+  case OwnershipKind::Guaranteed:
+    // TODO: Could this be treated as a Reborrow? That would let the return
+    // be understood as a lifetime-ender for the borrow.
+    // return OperandOwnership::Reborrow;
+    return OperandOwnership::GuaranteedForwarding;
   case OwnershipKind::None:
     return OperandOwnership::TrivialUse;
   case OwnershipKind::Unowned:
@@ -622,22 +709,21 @@ OperandOwnership OperandOwnershipClassifier::visitReturnInst(ReturnInst *i) {
   llvm_unreachable("covered switch");
 }
 
+OperandOwnership
+OperandOwnershipClassifier::visitReturnBorrowInst(ReturnBorrowInst *rbi) {
+  if (getOperandIndex() != 0) {
+    return OperandOwnership::EndBorrow;
+  }
+  return getValue()->getType().isAddress()
+             ? OperandOwnership::TrivialUse
+             : OperandOwnership::GuaranteedForwarding;
+}
+
 OperandOwnership OperandOwnershipClassifier::visitAssignInst(AssignInst *i) {
   if (getValue() != i->getSrc()) {
     return OperandOwnership::TrivialUse;
   }
   return OperandOwnership::DestroyingConsume;
-}
-
-OperandOwnership
-OperandOwnershipClassifier::visitAssignByWrapperInst(AssignByWrapperInst *i) {
-  if (getValue() == i->getSrc()) {
-    return OperandOwnership::DestroyingConsume;
-  }
-  if (getValue() == i->getDest()) {
-    return OperandOwnership::TrivialUse;
-  }
-  return OperandOwnership::InstantaneousUse; // initializer/setter closure
 }
 
 OperandOwnership
@@ -664,11 +750,6 @@ OperandOwnership OperandOwnershipClassifier::visitCopyBlockWithoutEscapingInst(
     return OperandOwnership::ForwardingConsume;
   }
   return OperandOwnership::UnownedInstantaneousUse;
-}
-
-template<SILInstructionKind Opc, typename Derived>
-static OperandOwnership
-visitMarkDependenceInstBase(MarkDependenceInstBase<Opc, Derived> *mdi) {
 }
 
 OperandOwnership
@@ -705,6 +786,22 @@ visitMarkDependenceAddrInst(MarkDependenceAddrInst *mdai) {
   return OperandOwnership::PointerEscape;
 }
 
+OperandOwnership OperandOwnershipClassifier::
+visitLoadBorrowInst(LoadBorrowInst *lbi) {
+  if (getOperandIndex() == 0) {
+    return OperandOwnership::TrivialUse;
+  }
+  return OperandOwnership::NonUse;
+}
+
+OperandOwnership
+OperandOwnershipClassifier::visitDeallocRefInst(DeallocRefInst *dri) {
+  // The instance; the tail element counts are trivial.
+  if (getOperandIndex() == 0)
+    return OperandOwnership::DestroyingConsume;
+  return OperandOwnership::TrivialUse;
+}
+
 OperandOwnership
 OperandOwnershipClassifier::visitBeginDeallocRefInst(BeginDeallocRefInst *bdr) {
   if (getOperandIndex() == 0) {
@@ -737,7 +834,7 @@ namespace {
 struct OperandOwnershipBuiltinClassifier
     : SILBuiltinVisitor<OperandOwnershipBuiltinClassifier, OperandOwnership> {
   using Map = OperandOwnership;
-      
+
   const Operand &op;
   OperandOwnershipBuiltinClassifier(const Operand &op) : op(op) {}
 
@@ -772,20 +869,25 @@ BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, UnexpectedError)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, WillThrow)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AddressOfBorrowOpaque)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, UnprotectedAddressOfBorrowOpaque)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, InitializeForeignReferenceSubclassVTables)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AShr)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericAShr)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, Add)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericAdd)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, Alignof)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AllocRaw)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AllocRawTyped)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AllocErrorBoxTyped)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, And)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericAnd)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AssertConf)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, InfiniteLoopTrueCondition)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AssignCopyArrayNoAlias)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AssignCopyArrayFrontToBack)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AssignCopyArrayBackToFront)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AssignTakeArray)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AssumeAlignment)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, Dereferenceable)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AssumeNonNegative)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AssumeTrue)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AtomicLoad)
@@ -798,6 +900,8 @@ BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, CmpXChg)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, CondUnreachable)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, CopyArray)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, DeallocRaw)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, DeallocRawTyped)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, DeallocErrorBoxTyped)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, DestroyArray)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, ExactSDiv)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericExactSDiv)
@@ -805,6 +909,7 @@ BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, ExactUDiv)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericExactUDiv)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, ExtractElement)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FAdd)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FAddRelaxed)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericFAdd)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FCMP_OEQ)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FCMP_OGE)
@@ -823,6 +928,7 @@ BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FCMP_UNO)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FDiv)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericFDiv)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FMul)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FMulRelaxed)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericFMul)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FNeg)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FPExt)
@@ -832,6 +938,7 @@ BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FPTrunc)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FRem)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericFRem)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FSub)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FSubRelaxed)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GenericFSub)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, Fence)
 BUILTIN_OPERAND_OWNERSHIP(TrivialUse, Freeze)
@@ -892,6 +999,7 @@ BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, ShuffleVector)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, Interleave)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, Deinterleave)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, Sizeof)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, TypedAllocationID)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, StaticReport)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, Strideof)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, StringObjectOr)
@@ -931,8 +1039,7 @@ BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, GetEnumTag)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, InjectEnumTag)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, DistributedActorAsAnyActor)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, AddressOfRawLayout)
-BUILTIN_OPERAND_OWNERSHIP(DestroyingConsume, StartAsyncLet)
-BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, EndAsyncLet)
+BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, FinishAsyncLet)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, EndAsyncLetLifetime)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, CreateTaskGroup)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, CreateTaskGroupWithFlags)
@@ -971,7 +1078,7 @@ OperandOwnershipBuiltinClassifier
     // The result buffer pointer is a trivial use.
     return OperandOwnership::TrivialUse;
   }
-  
+
   // The closure is borrowed while the async let task is executing.
   return OperandOwnership::Borrow;
 }
@@ -990,6 +1097,32 @@ OperandOwnershipBuiltinClassifier::visitCreateAsyncTask(BuiltinInst *bi,
     return OperandOwnership::DestroyingConsume;
 
   return OperandOwnership::InstantaneousUse;
+}
+
+// Both AddTaskLocalValue and TaskLocalValuePush have the same signature:
+// operand 0 is the key (Builtin.RawPointer), always trivial; operand 1 is
+// the generic value that is consumed.
+static OperandOwnership visitTaskLocalValueOperand(const Operand &op,
+                                                   BuiltinInst *bi) {
+  if (&op == &bi->getOperandRef(0))
+    return OperandOwnership::TrivialUse;
+
+  assert(&op == &bi->getOperandRef(1));
+  if (op.get()->getType().isAddress())
+    return OperandOwnership::TrivialUse;
+  return OperandOwnership::DestroyingConsume;
+}
+
+OperandOwnership
+OperandOwnershipBuiltinClassifier::visitAddTaskLocalValue(BuiltinInst *bi,
+                                                          StringRef attr) {
+  return visitTaskLocalValueOperand(op, bi);
+}
+
+OperandOwnership
+OperandOwnershipBuiltinClassifier::visitTaskLocalValuePush(BuiltinInst *bi,
+                                                           StringRef attr) {
+  return visitTaskLocalValueOperand(op, bi);
 }
 
 OperandOwnership OperandOwnershipBuiltinClassifier::
@@ -1019,9 +1152,37 @@ visitResumeThrowingContinuationThrowing(BuiltinInst *bi, StringRef attr) {
   return OperandOwnership::TrivialUse;
 }
 
+OperandOwnership OperandOwnershipBuiltinClassifier::
+visitInitializeContinuationResult(BuiltinInst *bi, StringRef attr) {
+  // The value operand is consumed.
+  if (&op == &bi->getOperandRef(1))
+    return OperandOwnership::DestroyingConsume;
+
+  return OperandOwnership::TrivialUse;
+}
+
+OperandOwnership OperandOwnershipBuiltinClassifier::
+visitInitializeContinuationError(BuiltinInst *bi, StringRef attr) {
+  // The error operand is consumed.
+  if (&op == &bi->getOperandRef(1))
+    return OperandOwnership::DestroyingConsume;
+
+  return OperandOwnership::TrivialUse;
+}
+
+OperandOwnership OperandOwnershipBuiltinClassifier::
+visitInitializeContinuationUnboxedError(BuiltinInst *bi, StringRef attr) {
+  // The error operand is consumed.
+  if (&op == &bi->getOperandRef(1))
+    return OperandOwnership::DestroyingConsume;
+
+  return OperandOwnership::TrivialUse;
+}
+
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, ContinuationHasUnboxedError)
+
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, TaskRunInline)
 
-BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, CancelAsyncTask)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, InitializeDefaultActor)
 BUILTIN_OPERAND_OWNERSHIP(InstantaneousUse, DestroyDefaultActor)
 
@@ -1043,6 +1204,47 @@ BUILTIN_OPERAND_OWNERSHIP(BitwiseEscape, BuildDefaultActorExecutorRef)
 BUILTIN_OPERAND_OWNERSHIP(BitwiseEscape, BuildMainActorExecutorRef)
 
 BUILTIN_OPERAND_OWNERSHIP(TrivialUse, AutoDiffCreateLinearMapContextWithType)
+
+// InstantaneousUse since we take in a closure at +0.
+BUILTIN_OPERAND_OWNERSHIP(BitwiseEscape, TaskAddCancellationHandler)
+// InstantaneousUse since we take in a closure at +0.
+BUILTIN_OPERAND_OWNERSHIP(BitwiseEscape, TaskAddCancellationHandlerWithReason)
+// Trivial use since our operand is just an UnsafeRawPointer.
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, TaskRemoveCancellationHandler)
+// InstantaneousUse since we take in a closure at +0.
+BUILTIN_OPERAND_OWNERSHIP(BitwiseEscape, TaskAddPriorityEscalationHandler)
+// Trivial use since our operand is just an UnsafeRawPointer.
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, TaskRemovePriorityEscalationHandler)
+// Trivial use of the token result of AddTaskLocalValue.
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, RemoveTaskLocalValue)
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, TaskCancellationShieldPush)
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, TaskCancellationShieldPop)
+
+// TaskCancellationScopePush takes no operands.
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, TaskCancellationScopePush)
+// Trivial use since our operand is just an UnsafeRawPointer.
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, TaskCancellationScopePop)
+
+// TaskPushDeadline's two generic operands are addresses except under opaque
+// values, where the builtin is an instantaneous use of each.
+OperandOwnership
+OperandOwnershipBuiltinClassifier::visitTaskPushDeadline(BuiltinInst *bi,
+                                                         StringRef attr) {
+  if (op.get()->getType().isAddress())
+    return OperandOwnership::TrivialUse;
+  return OperandOwnership::InstantaneousUse;
+}
+
+// Trivial use since our operand is just an UnsafeRawPointer.
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, TaskPopDeadline)
+
+// The buffers are passed by address, and address operands are trivial at the
+// SIL level.
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, CreateSplitContinuation)
+// The runtime uses the handlers until the await resumes.
+BUILTIN_OPERAND_OWNERSHIP(BitwiseEscape, GetSplitContinuationAddr)
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, DestroySplitContinuation)
+
 #undef BUILTIN_OPERAND_OWNERSHIP
 
 #define SHOULD_NEVER_VISIT_BUILTIN(ID)                                         \
@@ -1053,6 +1255,7 @@ BUILTIN_OPERAND_OWNERSHIP(TrivialUse, AutoDiffCreateLinearMapContextWithType)
   }
 SHOULD_NEVER_VISIT_BUILTIN(GetCurrentAsyncTask)
 SHOULD_NEVER_VISIT_BUILTIN(GetCurrentExecutor)
+SHOULD_NEVER_VISIT_BUILTIN(TaskLocalValuePop)
 #undef SHOULD_NEVER_VISIT_BUILTIN
 
 // Builtins that should be lowered to SIL instructions so we should never see
@@ -1074,7 +1277,7 @@ OperandOwnership OperandOwnershipClassifier::visitBuiltinInst(BuiltinInst *bi) {
 //===----------------------------------------------------------------------===//
 
 OperandOwnership
-Operand::getOperandOwnership(SILModuleConventions *silConv) const {
+Operand::getOperandOwnership(SILAddressConventions *silConv) const {
   // A type-dependent operand is a NonUse (as opposed to say an
   // InstantaneousUse) because it does not require liveness.
   if (isTypeDependent())
@@ -1095,8 +1298,12 @@ Operand::getOperandOwnership(SILModuleConventions *silConv) const {
       return OperandOwnership(OperandOwnership::InstantaneousUse);
     }
   }
-  SILModuleConventions overrideConv =
-      silConv ? *silConv : SILModuleConventions(getUser()->getModule());
+  // Default to the lowered-addresses state of the function containing this
+  // operand's user, not the module stage: an already-lowered function must
+  // classify its operands in address form even while the module flag is false.
+  SILAddressConventions overrideConv =
+      silConv ? *silConv
+              : SILAddressConventions::forFunction(*getUser()->getFunction());
   OperandOwnershipClassifier classifier(overrideConv, *this);
   return classifier.visit(const_cast<SILInstruction *>(getUser()));
 }

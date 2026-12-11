@@ -68,7 +68,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/ASTContext.h"
-#include "swift/AST/ASTWalker.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/IRGenOptions.h"
@@ -77,12 +76,12 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/ClangImporter/ClangImporter.h"
 #include "swift/IRGen/Linking.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/CodeGen/CodeGenABITypes.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -90,13 +89,11 @@
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Module.h"
 #include "llvm/ProfileData/InstrProf.h"
-#include "llvm/Support/Debug.h"
 
 #include "BitPatternBuilder.h"
 #include "CallEmission.h"
 #include "Callee.h"
 #include "ConstantBuilder.h"
-#include "EnumPayload.h"
 #include "Explosion.h"
 #include "FixedTypeInfo.h"
 #include "GenCall.h"
@@ -229,6 +226,19 @@ namespace {
       return new ThinFuncTypeInfo(formalType, storageType, size, align,
                                   spareBits);
     }
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     void initialize(IRGenFunction &IGF, Explosion &src, Address addr,
                     bool isOutlined) const override {
       auto *fn = src.claimNext();
@@ -258,6 +268,18 @@ namespace {
       return new ObjCFuncTypeInfo(formalType, storageType, size, align,
                                   spareBits);
     }
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
   };
 
 
@@ -283,6 +305,18 @@ namespace {
       return new FuncTypeInfo(formalType, storageType, size, align,
                               std::move(spareBits), pod);
     }
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
     
     // Function types do not satisfy allowsOwnership.
 #define REF_STORAGE(Name, name, ...) \
@@ -297,7 +331,9 @@ namespace {
     *buildTypeLayoutEntry(IRGenModule &IGM,
                           SILType T,
                           bool useStructLayouts) const override {
-      if (!useStructLayouts) {
+      // A scalar entry would release the context instead of destroying it.
+      if (!useStructLayouts ||
+          isClosureContextDestroyedDirectly(IGM, FormalType)) {
         return IGM.typeLayoutCache.getOrCreateTypeInfoBasedEntry(*this, T);
       } else if (isTriviallyDestroyable(ResilienceExpansion::Maximal)) {
         return IGM.typeLayoutCache.getOrCreateScalarEntry(*this, T,
@@ -344,6 +380,8 @@ namespace {
         IRGenFunction &IGF, llvm::Value *data,
         std::optional<Atomicity> atomicity = std::nullopt) const {
       if (!isTriviallyDestroyable(ResilienceExpansion::Maximal)) {
+        assert(!isClosureContextDestroyedDirectly(IGF.IGM, FormalType) &&
+               "retaining a context that is destroyed without a release");
         if (!atomicity) atomicity = IGF.getDefaultAtomicity();
         IGF.emitNativeStrongRetain(data, *atomicity);
       }
@@ -352,16 +390,27 @@ namespace {
         IRGenFunction &IGF, llvm::Value *data,
         std::optional<Atomicity> atomicity = std::nullopt) const {
       if (!isTriviallyDestroyable(ResilienceExpansion::Maximal)) {
+        // In Embedded Swift, a noncopyable closure owns its context, so drop
+        // it without the runtime, which isn't available with -no-allocations.
+        if (isClosureContextDestroyedDirectly(IGF.IGM, FormalType)) {
+          emitDestroyEmbeddedNoncopyableClosureContext(IGF, data);
+          return;
+        }
         if (!atomicity) atomicity = IGF.getDefaultAtomicity();
         IGF.emitNativeStrongRelease(data, *atomicity);
       }
     }
     void emitAssignSecondElement(IRGenFunction &IGF, llvm::Value *context,
                                  Address dataAddr) const {
-      if (isTriviallyDestroyable(ResilienceExpansion::Maximal))
+      if (isTriviallyDestroyable(ResilienceExpansion::Maximal)) {
         IGF.Builder.CreateStore(context, dataAddr);
-      else
+      } else if (isClosureContextDestroyedDirectly(IGF.IGM, FormalType)) {
+        llvm::Value *oldContext = IGF.Builder.CreateLoad(dataAddr);
+        IGF.Builder.CreateStore(context, dataAddr);
+        emitDestroyEmbeddedNoncopyableClosureContext(IGF, oldContext);
+      } else {
         IGF.emitNativeStrongAssign(context, dataAddr);
+      }
     }
 
     Address projectFunction(IRGenFunction &IGF, Address address) const {
@@ -478,6 +527,18 @@ namespace {
                      align),
         FuncSignatureInfo(ty) {}
 
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
+
     ReferenceCounting getReferenceCounting() const {
       return ReferenceCounting::Block;
     }
@@ -509,6 +570,18 @@ namespace {
                          IsFixedSize, IsABIAccessible),
         CaptureOffset(captureOffset)
     {}
+
+    void printForAbstractTypeLayoutInfo(
+        IRGenModule &IGM, llvm::raw_ostream &OS,
+        unsigned indentation) const override {
+      printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+    }
+
+    std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+    createSerializableHiddenTypeInfoRepresentation(
+        IRGenModule &) const override {
+      unsupportedSerializableHiddenTypeInfoRepresentation();
+    }
     
     TypeLayoutEntry
     *buildTypeLayoutEntry(IRGenModule &IGM,
@@ -531,6 +604,8 @@ namespace {
     Address projectCapture(IRGenFunction &IGF, Address storage) const {
       return IGF.Builder.CreateStructGEP(storage, 1, CaptureOffset);
     }
+
+    Size getCaptureOffset() const { return CaptureOffset; }
     
     // TODO
     // The frontend will currently never emit copy_addr or destroy_addr for
@@ -626,6 +701,7 @@ const TypeInfo *TypeConverter::convertFunctionType(SILFunctionType *T) {
       
   case SILFunctionType::Representation::Thin:
   case SILFunctionType::Representation::Method:
+  case SILFunctionType::Representation::COMMethod:
   case SILFunctionType::Representation::CXXMethod:
   case SILFunctionType::Representation::WitnessMethod:
   case SILFunctionType::Representation::CFunctionPointer:
@@ -654,8 +730,8 @@ const TypeInfo *TypeConverter::convertFunctionType(SILFunctionType *T) {
     // contexts into the pointer value, so let's not take any spare bits from
     // it.
     spareBits.appendClearBits(IGM.getPointerSize().getValueInBits());
-    
-    if (T->isNoEscape()) {
+
+    if (T->isTrivialNoEscape()) {
       // @noescape thick functions are trivial types.
       return FuncTypeInfo::create(
           CanSILFunctionType(T), IGM.NoEscapeFunctionPairTy,
@@ -718,6 +794,7 @@ getFuncSignatureInfoForLowered(IRGenModule &IGM, CanSILFunctionType type) {
   case SILFunctionType::Representation::Thin:
   case SILFunctionType::Representation::CFunctionPointer:
   case SILFunctionType::Representation::Method:
+  case SILFunctionType::Representation::COMMethod:
   case SILFunctionType::Representation::CXXMethod:
   case SILFunctionType::Representation::WitnessMethod:
   case SILFunctionType::Representation::Closure:
@@ -803,9 +880,7 @@ static void emitApplyArgument(IRGenFunction &IGF,
     
     // If a substitution is in play, just bitcast the address.
     if (isSubstituted) {
-      auto origType = IGF.IGM.getStoragePointerType(
-          silConv.getSILType(origParam, origFnTy, context));
-      addr = IGF.Builder.CreateBitCast(addr, origType);
+      addr = IGF.Builder.CreateBitCast(addr, IGF.IGM.PtrTy);
     }
     
     out.add(addr);
@@ -830,8 +905,30 @@ static void emitApplyArgument(IRGenFunction &IGF,
                         out);
 }
 
+/// Whether the context of the closure that \c outType describes captures an
+/// indirect argument with the given convention and type by address, instead of
+/// owning the value.
+static bool capturesIndirectArgumentByAddress(CanSILFunctionType outType,
+                                              ParameterConvention convention,
+                                              SILType argType) {
+  // The context of an escaping closure owns its indirect arguments.
+  if (!outType->isNoEscape())
+    return false;
+
+  // A noncopyable closure is the exception for a noncopyable argument that it
+  // consumes. Like the other consumed captures of such a closure, its context
+  // owns the value.
+  if (convention == ParameterConvention::Indirect_In &&
+      outType->isNoncopyable() && argType.isMoveOnly())
+    return false;
+
+  // A stack-promoted closure doesn't own most of its indirect arguments, so it
+  // captures their addresses.
+  return true;
+}
+
 CanType irgen::getArgumentLoweringType(CanType type, SILParameterInfo paramInfo,
-                                       bool isNoEscape) {
+                                       bool capturesIndirectByAddress) {
   switch (paramInfo.getConvention()) {
   // Capture value parameters by value, consuming them.
   case ParameterConvention::Direct_Owned:
@@ -846,12 +943,12 @@ CanType irgen::getArgumentLoweringType(CanType type, SILParameterInfo paramInfo,
     return type;
 
   // Capture indirect parameters if the closure is not [onstack]. [onstack]
-  // closures don't take ownership of their arguments so we just capture the
-  // address.
+  // closures don't take ownership of most of their arguments so we just capture
+  // the address.
   case ParameterConvention::Indirect_In:
   case ParameterConvention::Indirect_In_Guaranteed:
   case ParameterConvention::Indirect_In_CXX:
-    if (isNoEscape)
+    if (capturesIndirectByAddress)
       return CanInOutType::get(type);
     else
       return type;
@@ -865,37 +962,93 @@ CanType irgen::getArgumentLoweringType(CanType type, SILParameterInfo paramInfo,
 }
 
 llvm::Constant *irgen::getCoroFrameAllocStubFn(IRGenModule &IGM) {
+  // If the coroutine allocation function is always available, call it directly.
+  auto coroAllocPtr = IGM.getCoroFrameAllocFn();
+  auto coroAllocFn = dyn_cast<llvm::Function>(coroAllocPtr);
+  if (coroAllocFn->getLinkage() != llvm::GlobalValue::ExternalWeakLinkage)
+    return coroAllocFn;
+
+  auto availability = IGM.Context.getTypedCoroAllocAvailability();
+  auto &sdkVersion = IGM.Context.LangOpts.SDKVersion;
+  bool sdkHasCoroFrameAlloc =
+      !sdkVersion || !availability.hasMinimumVersion() ||
+      *sdkVersion >= availability.getRawMinimumVersion();
+
+  // Otherwise, create a stub function to call it when available, or malloc
+  // when it isn't.
   return IGM.getOrCreateHelperFunction(
-    "__swift_coroFrameAllocStub", IGM.Int8PtrTy,
-    {IGM.SizeTy, IGM.Int64Ty},
-    [&](IRGenFunction &IGF) {
-      auto parameters = IGF.collectParameters();
-      auto *size = parameters.claimNext();
-      auto coroAllocPtr = IGF.IGM.getCoroFrameAllocFn();
-      auto coroAllocFn = dyn_cast<llvm::Function>(coroAllocPtr);
-      coroAllocFn->setLinkage(llvm::GlobalValue::ExternalWeakLinkage);
-      auto *coroFrameAllocFn = IGF.IGM.getOpaquePtr(coroAllocPtr);
-      auto *nullSwiftCoroFrameAlloc = IGF.Builder.CreateCmp(
-        llvm::CmpInst::Predicate::ICMP_NE, coroFrameAllocFn,
-        llvm::ConstantPointerNull::get(
-            cast<llvm::PointerType>(coroFrameAllocFn->getType())));
-      auto *coroFrameAllocReturn = IGF.createBasicBlock("return-coroFrameAlloc");
-      auto *mallocReturn = IGF.createBasicBlock("return-malloc");
-      IGF.Builder.CreateCondBr(nullSwiftCoroFrameAlloc, coroFrameAllocReturn, mallocReturn);
+      "__swift_coroFrameAllocStub", IGM.Int8PtrTy, {IGM.SizeTy, IGM.Int64Ty},
+      [&](IRGenFunction &IGF) {
+        auto parameters = IGF.collectParameters();
+        auto *size = parameters.claimNext();
+        // The weak reference still has to be resolved by the static linker
+        // for Darwin, so if the SDK's Swift runtime predates
+        // swift_coroFrameAlloc, always use malloc.
+        if (!sdkHasCoroFrameAlloc) {
+          (void)parameters.claimNext(); // The type id is unused.
+          IGF.Builder.CreateRet(IGF.Builder.CreateCall(
+              IGF.IGM.getMallocFunctionPointer(), {size}));
+          return;
+        }
+        auto *coroFrameAllocFn = IGF.IGM.getOpaquePtr(coroAllocPtr);
+        auto *nullSwiftCoroFrameAlloc = IGF.Builder.CreateCmp(
+            llvm::CmpInst::Predicate::ICMP_NE, coroFrameAllocFn,
+            llvm::ConstantPointerNull::get(
+                cast<llvm::PointerType>(coroFrameAllocFn->getType())));
+        auto *coroFrameAllocReturn =
+            IGF.createBasicBlock("return-coroFrameAlloc");
+        auto *mallocReturn = IGF.createBasicBlock("return-malloc");
+        IGF.Builder.CreateCondBr(nullSwiftCoroFrameAlloc, coroFrameAllocReturn,
+                                 mallocReturn);
 
-      IGF.Builder.emitBlock(coroFrameAllocReturn);
-      auto *mallocTypeId = parameters.claimNext();
-      auto *coroFrameAllocCall = IGF.Builder.CreateCall(IGF.IGM.getCoroFrameAllocFunctionPointer(), {size, mallocTypeId});
-      IGF.Builder.CreateRet(coroFrameAllocCall);
+        IGF.Builder.emitBlock(coroFrameAllocReturn);
+        auto *mallocTypeId = parameters.claimNext();
+        auto *coroFrameAllocCall = IGF.Builder.CreateCall(
+            IGF.IGM.getCoroFrameAllocFunctionPointer(), {size, mallocTypeId});
+        IGF.Builder.CreateRet(coroFrameAllocCall);
 
-      IGF.Builder.emitBlock(mallocReturn);
-      auto *mallocCall = IGF.Builder.CreateCall(IGF.IGM.getMallocFunctionPointer(), {size});
-      IGF.Builder.CreateRet(mallocCall);
-    },
-    /*setIsNoInline=*/false,
-    /*forPrologue=*/false,
-    /*isPerformanceConstraint=*/false,
-    /*optionalLinkageOverride=*/nullptr, llvm::CallingConv::C);
+        IGF.Builder.emitBlock(mallocReturn);
+        auto *mallocCall =
+            IGF.Builder.CreateCall(IGF.IGM.getMallocFunctionPointer(), {size});
+        IGF.Builder.CreateRet(mallocCall);
+      },
+      /*setIsNoInline=*/false,
+      /*forPrologue=*/false,
+      /*isPerformanceConstraint=*/false,
+      /*optionalLinkageOverride=*/nullptr, llvm::CallingConv::C);
+}
+
+FunctionPointer irgen::getCoroFrameAllocStubFunctionPointer(IRGenModule &IGM) {
+  auto *fn = cast<llvm::Function>(getCoroFrameAllocStubFn(IGM));
+  auto sig = Signature::forFunction(fn);
+  return FunctionPointer::forDirect(FunctionPointerKind::Function, fn, nullptr,
+                                    sig);
+}
+
+llvm::Constant *irgen::getCoroFrameDeallocTypedStubFn(IRGenFunction &IGF) {
+  auto &IGM = IGF.IGM;
+  llvm::SmallString<64> name;
+  llvm::raw_svector_ostream(name) << "__swift_coroFrameDeallocTypedStub_"
+                                  << IGF.CurFn->getName();
+  auto *typeId = IGF.getMallocTypeId();
+  return IGM.getOrCreateHelperFunction(
+      name, IGM.VoidTy, {IGM.Int8PtrTy},
+      [&](IRGenFunction &stubIGF) {
+        auto parameters = stubIGF.collectParameters();
+        auto *ptr = parameters.claimNext();
+        stubIGF.Builder.CreateCall(
+            stubIGF.IGM.getCoroFrameDeallocTypedFunctionPointer(),
+            {ptr, typeId});
+        stubIGF.Builder.CreateRetVoid();
+      },
+      /*setIsNoInline=*/false,
+      /*forPrologue=*/false,
+      /*isPerformanceConstraint=*/false,
+      /*optionalLinkageOverride=*/nullptr, llvm::CallingConv::C,
+      /*transformAttrs=*/[&IGM](llvm::AttributeList &attrs) {
+        attrs = attrs.addFnAttribute(IGM.getLLVMContext(),
+                                      llvm::Attribute::AlwaysInline);
+      });
 }
 
 static Size getOffsetOfOpaqueIsolationField(IRGenModule &IGM,
@@ -984,7 +1137,7 @@ protected:
 
   // Create a new explosion for potentially reabstracted parameters.
   Explosion args;
-  Address resultValueAddr;
+  StackAddress resultValueAddr;
 
   PartialApplicationForwarderEmission(
       IRGenModule &IGM, IRGenFunction &subIGF, llvm::Function *fwd,
@@ -996,8 +1149,8 @@ protected:
       : IGM(IGM), subIGF(subIGF), fwd(fwd), staticFnPtr(staticFnPtr),
         calleeHasContext(calleeHasContext), origSig(origSig),
         origType(origType), substType(substType), outType(outType), subs(subs),
-        conventions(conventions), origConv(origType, IGM.getSILModule()),
-        outConv(outType, IGM.getSILModule()),
+        conventions(conventions),
+        origConv(origType, IGM.silConv), outConv(outType, IGM.silConv),
         origParams(subIGF.collectParameters()) {}
 
 public:
@@ -1012,7 +1165,7 @@ public:
     // Lower the forwarded arguments in the original function's generic context.
     GenericContextScope scope(IGM, origType->getInvocationGenericSignature());
 
-    SILFunctionConventions origConv(origType, IGM.getSILModule());
+    SILFunctionConventions origConv(origType, IGM.silConv);
     auto &outResultTI = IGM.getTypeInfo(
         outConv.getSILResultType(IGM.getMaximalTypeExpansionContext()));
     auto &nativeResultSchema = outResultTI.nativeReturnValueSchema(IGM);
@@ -1026,20 +1179,18 @@ public:
     if (nativeResultSchema.requiresIndirect()) {
       assert(origNativeSchema.requiresIndirect());
       auto resultAddr = origParams.claimNext();
-      resultAddr = subIGF.Builder.CreateBitCast(
-          resultAddr, IGM.getStoragePointerType(origConv.getSILResultType(
-                          IGM.getMaximalTypeExpansionContext())));
+      resultAddr = subIGF.Builder.CreateBitCast(resultAddr, IGM.PtrTy);
       args.add(resultAddr);
       useSRet = false;
     } else if (origNativeSchema.requiresIndirect()) {
       assert(!nativeResultSchema.requiresIndirect());
-      auto stackAddr = outResultTI.allocateStack(
+      resultValueAddr = outResultTI.allocateStack(
           subIGF,
           outConv.getSILResultType(IGM.getMaximalTypeExpansionContext()),
           "return.temp");
-      resultValueAddr = stackAddr.getAddress();
       auto resultAddr = subIGF.Builder.CreateElementBitCast(
-          resultValueAddr, IGM.getStorageType(origConv.getSILResultType(
+          resultValueAddr.getAddress(),
+          IGM.getStorageType(origConv.getSILResultType(
                                IGM.getMaximalTypeExpansionContext())));
       args.add(resultAddr.getAddress());
       useSRet = false;
@@ -1050,8 +1201,7 @@ public:
     for (auto resultType : origConv.getIndirectSILResultTypes(
              IGM.getMaximalTypeExpansionContext())) {
       auto addr = origParams.claimNext();
-      addr = subIGF.Builder.CreateBitCast(
-          addr, IGM.getStoragePointerType(resultType));
+      addr = subIGF.Builder.CreateBitCast(addr, IGM.PtrTy);
       auto useOpaque =
           useSRet && !isa<FixedTypeInfo>(IGM.getTypeInfo(resultType));
       if (useOpaque)
@@ -1077,9 +1227,8 @@ public:
       bool isIndirectParam = origConv.isSILIndirect(origParamInfo);
       if (!isIndirectParam && nativeSchemaOrigParam.requiresIndirect()) {
         auto addr = origParams.claimNext();
-        if (addr->getType() != ti.getStorageType()->getPointerTo())
-          addr = subIGF.Builder.CreateBitCast(addr,
-                                           ti.getStorageType()->getPointerTo());
+        if (addr->getType() != IGM.PtrTy)
+          addr = subIGF.Builder.CreateBitCast(addr, IGM.PtrTy);
         args.add(addr);
         continue;
       }
@@ -1149,7 +1298,7 @@ public:
     return substType->getParameters()[index];
   }
 
-  llvm::Value *getContext() { return origParams.claimNext(); }
+  virtual llvm::Value *getContext() { return origParams.claimNext(); }
 
   virtual llvm::Value *getDynamicFunctionPointer() = 0;
   virtual llvm::Value *getDynamicFunctionContext() = 0;
@@ -1236,7 +1385,7 @@ public:
   }
   void createReturn(llvm::CallInst *call) override {
     // Reabstract the result value as substituted.
-    SILFunctionConventions origConv(origType, IGM.getSILModule());
+    SILFunctionConventions origConv(origType, IGM.silConv);
     auto &outResultTI = IGM.getTypeInfo(
         outConv.getSILResultType(IGM.getMaximalTypeExpansionContext()));
     auto &nativeResultSchema = outResultTI.nativeReturnValueSchema(IGM);
@@ -1249,7 +1398,7 @@ public:
         assert(!nativeResultSchema.requiresIndirect());
         Explosion loadedResult;
         cast<LoadableTypeInfo>(outResultTI)
-            .loadAsTake(subIGF, resultValueAddr, loadedResult);
+            .loadAsTake(subIGF, resultValueAddr.getAddress(), loadedResult);
         Explosion nativeResult = nativeResultSchema.mapIntoNative(
             IGM, subIGF, loadedResult,
             outConv.getSILResultType(IGM.getMaximalTypeExpansionContext()),
@@ -1399,6 +1548,10 @@ public:
     addArgument(explosion);
   }
 
+  // swiftself is the last parameter of the async entry signature, so
+  // takeLast() returns it.
+  llvm::Value *getContext() override { return origParams.takeLast(); }
+
   void forwardErrorResult() override {
     // The error result pointer is already in the appropriate position but the
     // type error address is not.
@@ -1416,8 +1569,9 @@ public:
           errorSchema.shouldReturnTypedErrorIndirectly() ||
           outConv.hasIndirectSILResults() ||
           outConv.hasIndirectSILErrorResults()) {
-        auto *typedErrorResultPtr = origParams.claimNext();
-        args.add(typedErrorResultPtr);
+        // The indirect error slot is now last, since getContext() already
+        // took swiftself.
+        args.add(origParams.takeLast());
       }
     }
   }
@@ -1492,7 +1646,8 @@ public:
     auto prototype = subIGF.IGM.getOpaquePtr(
       subIGF.IGM.getAddrOfContinuationPrototype(
         cast<SILFunctionType>(
-          unsubstType->mapTypeOutOfContext()->getCanonicalType())));
+          unsubstType->mapTypeOutOfEnvironment()->getCanonicalType()),
+        origType->getInvocationGenericSignature()));
 
     
     // Use free as our allocator.
@@ -1502,9 +1657,18 @@ public:
     llvm::Value *buffer = origParams.claimNext();
     llvm::Value *id;
     if (subIGF.IGM.getOptions().EmitTypeMallocForCoroFrame) {
-      // Use swift_coroFrameAllocStub to emit our allocator.
-      auto coroAllocFn = subIGF.IGM.getOpaquePtr(getCoroFrameAllocStubFn(subIGF.IGM));
       auto mallocTypeId = subIGF.getMallocTypeId();
+      llvm::Constant *coroAllocFn;
+      if (subIGF.IGM.isTypedAllocationAvailable()) {
+        coroAllocFn =
+            subIGF.IGM.getOpaquePtr(subIGF.IGM.getCoroFrameAllocTypedFn());
+        deallocFn =
+            subIGF.IGM.getOpaquePtr(getCoroFrameDeallocTypedStubFn(subIGF));
+      } else {
+        // Use swift_coroFrameAllocStub to emit our allocator.
+        coroAllocFn =
+            subIGF.IGM.getOpaquePtr(getCoroFrameAllocStubFn(subIGF.IGM));
+      }
       id = subIGF.Builder.CreateIntrinsicCall(
         llvm::Intrinsic::coro_id_retcon_once,
         {llvm::ConstantInt::get(
@@ -1631,7 +1795,6 @@ public:
 
     /// Get the continuation function pointer
     ///
-    auto sig = Signature::forCoroutineContinuation(subIGF.IGM, origType);
     auto schemaAndEntity =
       getCoroutineResumeFunctionPointerAuth(subIGF.IGM, origType);
     auto pointerAuth = PointerAuthInfo::emit(subIGF, schemaAndEntity.first,
@@ -1730,6 +1893,101 @@ getPartialApplicationForwarderEmission(
   }
 }
 
+/// Returns the fields of a stack-promoted closure context that the context
+/// doesn't own.
+static llvm::BitVector
+getUnownedContextFields(ArrayRef<ParameterConvention> conventions,
+                        ArrayRef<unsigned> borrowedFields) {
+  llvm::BitVector unownedFields(conventions.size());
+  for (unsigned i : borrowedFields)
+    unownedFields.set(i);
+  return unownedFields;
+}
+
+/// This is a parameter convention-aware version of \c createDtorFn.
+///
+/// It's used by the partial application forwarder emitter to avoid
+/// destroying non-Copyable value captures that are moved into the
+/// call when the parameter convention is `Direct_Owned`.
+void destroyClosureContext(IRGenModule &IGM, IRGenFunction &forwarder,
+                           HeapLayout const *layout, llvm::Value *rawContextPtr,
+                           Address contextPtr,
+                           const llvm::BitVector &consumedFields,
+                           const llvm::BitVector &unownedFields,
+                           bool contextIsOnStack, bool trapsOnDestroy) {
+  if (!layout) {
+    assert(!trapsOnDestroy && "trapping contexts always have a layout");
+    forwarder.emitNativeStrongRelease(rawContextPtr,
+                                      forwarder.getDefaultAtomicity());
+    return;
+  }
+
+  // For a closure that doesn't have any owned fields to destroy, just
+  // release the context object. We can't do that for a context whose
+  // destructor traps, though, because reaching the destructor indicates that
+  // the closure was dropped. Proceed to deallocating the context as
+  // uninitialized instead of releasing it in that case.
+  if (!trapsOnDestroy && (consumedFields.empty() || consumedFields.none())) {
+    if (!contextIsOnStack) {
+      forwarder.emitNativeStrongRelease(rawContextPtr,
+                                        forwarder.getDefaultAtomicity());
+      return;
+    }
+
+    // The caller deallocates a stack-allocated context, so releasing it would
+    // only call its destructor through the runtime. Call the destructor
+    // directly instead, unless it has nothing to destroy. The caller built the
+    // context's metadata, and with it the destructor, before emitting this
+    // forwarder.
+    auto *dtorFn = layout->getPrivateDestructor();
+    assert(dtorFn && "stack-allocated context without a destructor");
+    bool hasFieldsToDestroy = false;
+    for (unsigned i : indices(layout->getElements())) {
+      if (!layout->getElement(i).isTriviallyDestroyable() &&
+          (unownedFields.empty() || !unownedFields.test(i)))
+        hasFieldsToDestroy = true;
+    }
+    if (hasFieldsToDestroy) {
+      auto *call = forwarder.Builder.CreateCall(dtorFn->getFunctionType(),
+                                                dtorFn, {rawContextPtr});
+      call->addParamAttr(0, llvm::Attribute::SwiftSelf);
+    }
+    return;
+  }
+
+  HeapNonFixedOffsets offsets(forwarder, *layout);
+
+  // If not all of the parameters are owned by the call, let's destroy
+  // the un-owned ones which would completely de-initialize the
+  // context object and let us deallocate it as-if it was uninitialized.
+  llvm::BitVector fieldsToDestroy(consumedFields);
+  fieldsToDestroy.flip();
+
+  // A field that the context doesn't own is destroyed by its real owner.
+  if (!unownedFields.empty())
+    fieldsToDestroy.reset(unownedFields);
+  for (unsigned elementIdx : fieldsToDestroy.set_bits()) {
+    auto &field = layout->getElement(elementIdx);
+    if (field.isTriviallyDestroyable())
+      continue;
+
+    auto fieldTy = layout->getElementTypes()[elementIdx];
+    field.getType().destroy(
+        forwarder, field.project(forwarder, contextPtr, offsets), fieldTy,
+        /*isOutlined=*/true);
+  }
+
+  // A stack-allocated context's storage is going to be deallocated by the
+  // caller via `dealloc_stack` in their frame. All fields have already been
+  // handled above so there's nothing left to release here.
+  if (contextIsOnStack)
+    return;
+
+  emitDeallocateUninitializedHeapObject(
+      forwarder, rawContextPtr, offsets.getSize(), offsets.getAlignMask(),
+      layout->computeTypedMallocTypeDescriptor(IGM, /*isAllocation=*/false));
+}
+
 } // end anonymous namespace
 
 /// Emit the forwarding stub function for a partial application.
@@ -1742,11 +2000,12 @@ static llvm::Value *emitPartialApplicationForwarder(
     bool calleeHasContext, const Signature &origSig,
     CanSILFunctionType origType, CanSILFunctionType substType,
     CanSILFunctionType outType, SubstitutionMap subs, HeapLayout const *layout,
-    ArrayRef<ParameterConvention> conventions) {
+    ArrayRef<ParameterConvention> conventions,
+    ArrayRef<unsigned> borrowedFields) {
   auto outSig = IGM.getSignature(outType);
   llvm::AttributeList outAttrs = outSig.getAttributes();
   llvm::FunctionType *fwdTy = outSig.getType();
-  SILFunctionConventions outConv(outType, IGM.getSILModule());
+  SILFunctionConventions outConv(outType, IGM.silConv);
   std::optional<AsyncContextLayout> asyncLayout;
 
   StringRef FnName;
@@ -1866,9 +2125,9 @@ static llvm::Value *emitPartialApplicationForwarder(
   Explosion polyArgs;
 
   // Emit the polymorphic arguments.
-  assert((subs.hasAnySubstitutableParams()
+  assert((subs.isEffectivelyGeneric()
             == hasPolymorphicParameters(origType) ||
-         (!subs.hasAnySubstitutableParams() && origType->getRepresentation() ==
+         (!subs.isEffectivelyGeneric() && origType->getRepresentation() ==
              SILFunctionTypeRepresentation::WitnessMethod))
          && "should have substitutions iff original function is generic");
   WitnessMetadata witnessMetadata;
@@ -1920,8 +2179,11 @@ static llvm::Value *emitPartialApplicationForwarder(
   bool isMethodCallee =
       origType->getRepresentation() == SILFunctionTypeRepresentation::Method;
   Explosion witnessMethodSelfValue;
-
   llvm::Value *lastCapturedFieldPtr = nullptr;
+  llvm::BitVector consumedFields(layout ? layout->getElements().size() : 0);
+  llvm::BitVector unownedFields;
+  if (layout && outType->isNoEscape())
+    unownedFields = getUnownedContextFields(conventions, borrowedFields);
 
   // If there's a data pointer required, but it's a swift-retainable
   // value being passed as the context, just forward it down.
@@ -2033,14 +2295,19 @@ static llvm::Value *emitPartialApplicationForwarder(
 
         auto initStackCopy = [&addressesToDeallocate, &needsAllocas, &param,
                               &subIGF](const TypeInfo &fieldTI, SILType fieldTy,
-                                       Address fieldAddr) {
-          // The +1 argument is passed indirectly, so we need to copy into a
-          // temporary.
+                                       Address fieldAddr, bool isTake) {
+          // The +1 argument is passed indirectly, so we need to copy or move
+          // into a temporary.
           needsAllocas = true;
           auto stackAddr = fieldTI.allocateStack(subIGF, fieldTy, "arg.temp");
           auto addressPointer = stackAddr.getAddress().getAddress();
-          fieldTI.initializeWithCopy(subIGF, stackAddr.getAddress(), fieldAddr,
-                                     fieldTy, false);
+          if (isTake)
+            fieldTI.initializeWithTake(subIGF, stackAddr.getAddress(),
+                                       fieldAddr, fieldTy, false,
+                                       /*zeroizeIfSensitive=*/false);
+          else
+            fieldTI.initializeWithCopy(subIGF, stackAddr.getAddress(),
+                                       fieldAddr, fieldTy, false);
           param.add(addressPointer);
 
           // Remember to deallocate later.
@@ -2048,7 +2315,8 @@ static llvm::Value *emitPartialApplicationForwarder(
               AddressToDeallocate{fieldTy, fieldTI, stackAddr});
         };
 
-        if (outType->isNoEscape()) {
+        if (capturesIndirectArgumentByAddress(outType, fieldConvention,
+                                              fieldTy)) {
           // If the closure is [onstack] it only captured the address of the
           // value. Load that address from the context.
           Explosion addressExplosion;
@@ -2060,9 +2328,16 @@ static llvm::Value *emitPartialApplicationForwarder(
               subIGF.getTypeInfoForLowered(newFieldTy.getASTType());
           fieldAddr =
               newFieldTI.getAddressForPointer(addressExplosion.claimNext());
-          initStackCopy(newFieldTI, newFieldTy, fieldAddr);
+          initStackCopy(newFieldTI, newFieldTy, fieldAddr, /*isTake=*/false);
+        } else if (outType->isCallConsuming() &&
+                   fieldConvention == ParameterConvention::Indirect_In &&
+                   fieldTy.isMoveOnly()) {
+          // The call consumes the closure, so move the value out of the
+          // context, which then must not destroy it.
+          initStackCopy(fieldTI, fieldTy, fieldAddr, /*isTake=*/true);
+          consumedFields.set(fieldIndex);
         } else {
-          initStackCopy(fieldTI, fieldTy, fieldAddr);
+          initStackCopy(fieldTI, fieldTy, fieldAddr, /*isTake=*/false);
         }
         break;
       }
@@ -2098,8 +2373,14 @@ static llvm::Value *emitPartialApplicationForwarder(
         cast<LoadableTypeInfo>(fieldTI).loadAsTake(subIGF, fieldAddr, param);
         break;
       case ParameterConvention::Direct_Owned:
-        // Copy the value out at +1.
-        cast<LoadableTypeInfo>(fieldTI).loadAsCopy(subIGF, fieldAddr, param);
+        if (outType->isCallConsuming()) {
+          // Move value into the apply.
+          cast<LoadableTypeInfo>(fieldTI).loadAsTake(subIGF, fieldAddr, param);
+          consumedFields.set(fieldIndex);
+        } else {
+          // Copy the value out at +1.
+          cast<LoadableTypeInfo>(fieldTI).loadAsCopy(subIGF, fieldAddr, param);
+        }
         break;
       }
       
@@ -2152,8 +2433,11 @@ static llvm::Value *emitPartialApplicationForwarder(
     // so we can tail call. The safety of this assumes that neither this release
     // nor any of the loads can throw.
     if (consumesContext && !dependsOnContextLifetime && rawData) {
-      assert(!outType->isNoEscape() && "Trivial context must not be released");
-      subIGF.emitNativeStrongRelease(rawData, subIGF.getDefaultAtomicity());
+      assert(!outType->isTrivialNoEscape() &&
+             "Trivial closure context must not be released");
+      destroyClosureContext(IGM, subIGF, layout, rawData, data, consumedFields,
+                            unownedFields, outType->isNoEscape(),
+                            outType->isNondeinitable());
     }
 
     // Now that we have bound generic parameters from the captured arguments
@@ -2165,7 +2449,7 @@ static llvm::Value *emitPartialApplicationForwarder(
   }
 
   // Derive the callee function pointer.
-  auto fnTy = origSig.getType()->getPointerTo();
+  auto *fnTy = IGM.PtrTy;
   FunctionPointer fnPtr = [&]() -> FunctionPointer {
     // If we found a function pointer statically, great.
     if (staticFnPtr) {
@@ -2273,8 +2557,11 @@ static llvm::Value *emitPartialApplicationForwarder(
   
   // If the parameters depended on the context, consume the context now.
   if (rawData && consumesContext && dependsOnContextLifetime) {
-    assert(!outType->isNoEscape() && "Trivial context must not be released");
-    subIGF.emitNativeStrongRelease(rawData, subIGF.getDefaultAtomicity());
+    assert(!outType->isTrivialNoEscape() &&
+           "Trivial closure context must not be released");
+    destroyClosureContext(IGM, subIGF, layout, rawData, data, consumedFields,
+                          unownedFields, outType->isNoEscape(),
+                          outType->isNondeinitable());
   }
 
   emission->createReturn(call);
@@ -2290,7 +2577,7 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
     llvm::Value *fnContext, Explosion &args, ArrayRef<SILParameterInfo> params,
     SubstitutionMap subs, CanSILFunctionType origType,
     CanSILFunctionType substType, CanSILFunctionType outType, Explosion &out,
-    bool isOutlined) {
+    bool isOutlined, StackAllocationIsNested_t isNested) {
   // If we have a single Swift-refcounted context value, we can adopt it
   // directly as our closure context without creating a box and thunk.
   enum HasSingleSwiftRefcountedContext { Maybe, Yes, No, Thunkable }
@@ -2301,6 +2588,8 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
   SmallVector<const TypeInfo *, 4> argTypeInfos;
   SmallVector<SILType, 4> argValTypes;
   SmallVector<ParameterConvention, 4> argConventions;
+  // The fields of a stack-promoted context that hold the values it borrows.
+  SmallVector<unsigned, 2> borrowedFields;
 
   // A context's HeapLayout stores all of the partially applied args.
   // A HeapLayout is "fixed" if all of its fields have a fixed layout.
@@ -2317,8 +2606,10 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
   for (auto param : params) {
     SILType argType = IGF.IGM.silConv.getSILType(
         param, substType, IGF.IGM.getMaximalTypeExpansionContext());
-    auto argLoweringTy = getArgumentLoweringType(argType.getASTType(), param,
-                                                 outType->isNoEscape());
+    auto argLoweringTy =
+        getArgumentLoweringType(argType.getASTType(), param,
+                                capturesIndirectArgumentByAddress(
+                                    outType, param.getConvention(), argType));
     auto &ti = IGF.getTypeInfoForLowered(argLoweringTy);
 
     if (!isa<FixedTypeInfo>(ti)) {
@@ -2331,15 +2622,33 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
     SILType argType = IGF.IGM.silConv.getSILType(
         param, substType, IGF.IGM.getMaximalTypeExpansionContext());
 
-    auto argLoweringTy = getArgumentLoweringType(argType.getASTType(), param,
-                                                 outType->isNoEscape());
+    auto argLoweringTy =
+        getArgumentLoweringType(argType.getASTType(), param,
+                                capturesIndirectArgumentByAddress(
+                                    outType, param.getConvention(), argType));
 
     auto &ti = IGF.getTypeInfoForLowered(argLoweringTy);
 
-    // Empty values don't matter.
+    // Empty values don't matter, unless they still require a nontrivial
+    // destroy (e.g. a zero-sized `~Copyable` type with a user-defined
+    // deinit captured by an at-most-once closure).
     auto schema = ti.getSchema();
-    if (schema.empty() && !param.isFormalIndirect())
+    if (schema.empty() && !param.isFormalIndirect() &&
+        ti.isTriviallyDestroyable(ResilienceExpansion::Maximal))
       return;
+
+    // A stack-promoted context borrows each value that the closure doesn't
+    // consume. The context of a noncopyable closure, whose call consumes it,
+    // can't be such a value itself.
+    bool isBorrowed =
+        outType->isNoEscape() &&
+        (param.getConvention() == ParameterConvention::Direct_Guaranteed ||
+         param.getConvention() == ParameterConvention::Direct_Unowned);
+    if (isBorrowed) {
+      borrowedFields.push_back(argConventions.size());
+      if (outType->isNoncopyable())
+        hasSingleSwiftRefcountedContext = No;
+    }
 
     argValTypes.push_back(argType);
     argConventions.push_back(param.getConvention());
@@ -2455,6 +2764,15 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
     }
   }
 
+  // A nondeinitable closure always gets a context of its own so that its
+  // destructor can trap when the closure is dropped. That means it can't take
+  // advantage of the single ref-counted object optimization. Neither can a
+  // noncopyable closure in Embedded Swift, which is dropped by calling the
+  // destructor of its context directly.
+  if (outType->isNondeinitable() ||
+      isClosureContextDestroyedDirectly(IGF.IGM, outType))
+    hasSingleSwiftRefcountedContext = No;
+
   auto outAuthInfo = PointerAuthInfo::forFunctionPointer(IGF.IGM, outType);
   
   // If we have a single refcounted pointer context (and no polymorphic args
@@ -2507,10 +2825,9 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
 
     auto origSig = IGF.IGM.getSignature(origType);
 
-    llvm::Value *forwarder =
-      emitPartialApplicationForwarder(IGF.IGM, staticFn, fnContext != nullptr,
-                                      origSig, origType, substType,
-                                      outType, subs, nullptr, argConventions);
+    llvm::Value *forwarder = emitPartialApplicationForwarder(
+        IGF.IGM, staticFn, fnContext != nullptr, origSig, origType, substType,
+        outType, subs, nullptr, argConventions, borrowedFields);
     forwarder = emitPointerAuthSign(IGF, forwarder, outAuthInfo);
     forwarder = IGF.Builder.CreateBitCast(forwarder, IGF.IGM.Int8PtrTy);
     out.add(forwarder);
@@ -2554,8 +2871,11 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
 
   std::optional<StackAddress> stackAddr;
 
-  if (args.empty() && layout.isKnownEmpty()) {
-    if (outType->isNoEscape())
+  if (args.empty() && layout.isKnownEmpty() &&
+      layout.isTriviallyDestroyable()) {
+    if (outType->isNondeinitable())
+      data = IGF.IGM.getAddrOfExactlyOnceSharedContext();
+    else if (outType->isNoEscape())
       data = llvm::ConstantPointerNull::get(IGF.IGM.OpaquePtrTy);
     else
       data = IGF.IGM.RefCountedNull;
@@ -2564,19 +2884,42 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
     // Allocate a new object on the heap or stack.
     HeapNonFixedOffsets offsets(IGF, layout);
     if (outType->isNoEscape()) {
-      stackAddr = IGF.emitDynamicAlloca(
-          IGF.IGM.Int8Ty,
-          layout.isFixedLayout() ? layout.emitSize(IGF.IGM) : offsets.getSize(),
-          Alignment(16));
+      stackAddr = IGF.emitStackAllocation(
+        layout.isFixedLayout() ? layout.emitSize(IGF.IGM) : offsets.getSize(),
+        Alignment(MaximumAlignment), isNested);
       stackAddr = stackAddr->withAddress(IGF.Builder.CreateElementBitCast(
           stackAddr->getAddress(), IGF.IGM.OpaqueTy));
       data = stackAddr->getAddress().getAddress();
+
+      // Noncopyable closures always get a context even if they are
+      // stack promoted because they can have consuming captures.
+      if (outType->isNoncopyable()) {
+        assert(!outType->isTrivialNoEscape());
+
+        // Borrowed `~Copyable` captures aren't owned by stack-promoted closures
+        // and so they cannot be destroyed.
+        llvm::BitVector unownedFields =
+            getUnownedContextFields(argConventions, borrowedFields);
+
+        auto descriptor = IGF.IGM.getAddrOfCaptureDescriptor(SILFn, origType,
+                                                       substType, subs,
+                                                       layout);
+        auto maybeDescriptor = layout.computeTypedMallocTypeDescriptor(
+            IGF.IGM, /*isAllocation=*/true);
+        auto metadata = layout.getPrivateMetadata(
+            IGF.IGM, descriptor, maybeDescriptor, "closure", unownedFields,
+            /*isStackAllocated=*/true, outType->isNondeinitable());
+        auto object = IGF.Builder.CreateBitCast(data, IGF.IGM.RefCountedPtrTy);
+        object = IGF.emitInitStackObjectCall(metadata, object, "closure");
+        data = IGF.Builder.CreateBitCast(object, IGF.IGM.OpaquePtrTy);
+      }
     } else {
         auto descriptor = IGF.IGM.getAddrOfCaptureDescriptor(SILFn, origType,
                                                        substType, subs,
                                                        layout);
 
-        data = IGF.emitUnmanagedAlloc(layout, "closure", descriptor, &offsets);
+        data = IGF.emitUnmanagedAlloc(layout, "closure", descriptor, &offsets,
+                                      outType->isNondeinitable());
     }
     Address dataAddr = layout.emitCastTo(IGF, data);
     
@@ -2620,7 +2963,8 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
       case ParameterConvention::Indirect_In:
       case ParameterConvention::Indirect_In_CXX:
       case ParameterConvention::Indirect_In_Guaranteed: {
-        if (outType->isNoEscape()) {
+        if (capturesIndirectArgumentByAddress(outType, argConventions[i],
+                                              argValTypes[i])) {
           cast<LoadableTypeInfo>(fieldLayout.getType())
               .initialize(IGF, args, fieldAddr, isOutlined);
         } else {
@@ -2657,7 +3001,7 @@ std::optional<StackAddress> irgen::emitFunctionPartialApplication(
 
   llvm::Value *forwarder = emitPartialApplicationForwarder(
       IGF.IGM, staticFn, fnContext != nullptr, origSig, origType, substType,
-      outType, subs, &layout, argConventions);
+      outType, subs, &layout, argConventions, borrowedFields);
   forwarder = emitPointerAuthSign(IGF, forwarder, outAuthInfo);
   forwarder = IGF.Builder.CreateBitCast(forwarder, IGF.IGM.Int8PtrTy);
   out.add(forwarder);
@@ -2674,8 +3018,8 @@ static llvm::Function *emitBlockCopyHelper(IRGenModule &IGM,
   
   // Create the helper.
   llvm::Type *args[] = {
-    blockTL.getStorageType()->getPointerTo(),
-    blockTL.getStorageType()->getPointerTo(),
+      IGM.PtrTy,
+      IGM.PtrTy,
   };
   auto copyTy = llvm::FunctionType::get(IGM.VoidTy, args, /*vararg*/ false);
   // TODO: Give these predictable mangled names and shared linkage.
@@ -2713,9 +3057,8 @@ static llvm::Function *emitBlockDisposeHelper(IRGenModule &IGM,
   // TODO
   
   // Create the helper.
-  auto destroyTy = llvm::FunctionType::get(IGM.VoidTy,
-                                       blockTL.getStorageType()->getPointerTo(),
-                                       /*vararg*/ false);
+  auto destroyTy = llvm::FunctionType::get(IGM.VoidTy, IGM.PtrTy,
+                                           /*vararg*/ false);
   // TODO: Give these predictable mangled names and shared linkage.
   auto func = llvm::Function::Create(destroyTy,
                                      llvm::GlobalValue::InternalLinkage,
@@ -2740,6 +3083,151 @@ static llvm::Function *emitBlockDisposeHelper(IRGenModule &IGM,
   return func;
 }
 
+/// Get the block runtime's class object with the given name, such as
+/// _NSConcreteStackBlock or _NSConcreteGlobalBlock.
+static llvm::Constant *getBlockIsa(IRGenModule &IGM, StringRef name) {
+  auto isa = IGM.getModule()->getOrInsertGlobal(name, IGM.ObjCClassStructTy);
+  swift::ClangImporter *CI =
+      static_cast<ClangImporter *>(IGM.Context.getClangModuleLoader());
+  if (!CI->getCodeGenOpts().StaticClosure)
+    ApplyIRLinkage(IRLinkage::ExternalImport)
+        .to(cast<llvm::GlobalVariable>(isa));
+  return isa;
+}
+
+/// Compute the block flags and emit the block descriptor for a block
+/// with the given storage.
+///
+/// Global blocks are never copied or disposed, so they don't need copy
+/// and dispose helpers.
+static std::pair<uint32_t, llvm::Constant *>
+emitBlockFlagsAndDescriptor(IRGenModule &IGM,
+                            CanSILBlockStorageType blockTy,
+                            CanSILFunctionType invokeTy,
+                            ForeignFunctionInfo foreignInfo,
+                            bool isGlobal) {
+  auto &storageTL
+    = IGM.getTypeInfoForLowered(blockTy).as<BlockStorageTypeInfo>();
+
+  //
+  // Set the flags.
+  // - HAS_COPY_DISPOSE unless the capture type is POD or the block is global
+  uint32_t flags = 0;
+  auto &captureTL
+    = IGM.getTypeInfoForLowered(blockTy->getCaptureType());
+  bool needsHelpers = !isGlobal &&
+    !captureTL.isTriviallyDestroyable(ResilienceExpansion::Maximal);
+  if (needsHelpers)
+    flags |= 1 << 25;
+
+  // - IS_GLOBAL, if the block is a global
+  if (isGlobal)
+    flags |= 1 << 28;
+
+  // - HAS_STRET, if the invoke function is sret
+  assert(foreignInfo.ClangInfo);
+  if (foreignInfo.ClangInfo->getReturnInfo().isIndirect())
+    flags |= 1 << 29;
+
+  // - HAS_SIGNATURE
+  flags |= 1 << 30;
+
+  // Build the block descriptor.
+  ConstantInitBuilder builder(IGM);
+  auto descriptorFields = builder.beginStruct();
+
+  const clang::ASTContext &ASTContext = IGM.getClangASTContext();
+  llvm::IntegerType *UnsignedLongTy =
+      llvm::IntegerType::get(IGM.getLLVMContext(),
+                             ASTContext.getTypeSize(ASTContext.UnsignedLongTy));
+  descriptorFields.addInt(UnsignedLongTy, 0);
+  descriptorFields.addInt(UnsignedLongTy,
+                          storageTL.getFixedSize().getValue());
+
+  if (needsHelpers) {
+    // Define the copy and dispose helpers.
+    descriptorFields.addSignedPointer(
+                       emitBlockCopyHelper(IGM, blockTy, storageTL),
+                       IGM.getOptions().PointerAuth.BlockHelperFunctionPointers,
+                       PointerAuthEntity::Special::BlockCopyHelper);
+    descriptorFields.addSignedPointer(
+                       emitBlockDisposeHelper(IGM, blockTy, storageTL),
+                       IGM.getOptions().PointerAuth.BlockHelperFunctionPointers,
+                       PointerAuthEntity::Special::BlockDisposeHelper);
+  }
+
+  // Build the descriptor signature.
+  descriptorFields.add(getBlockTypeExtendedEncoding(IGM, invokeTy));
+
+  // Create the descriptor.
+  auto descriptor =
+    descriptorFields.finishAndCreateGlobal("block_descriptor",
+                                           IGM.getPointerAlignment(),
+                                           /*constant*/ true);
+
+  return {flags, descriptor};
+}
+
+bool irgen::canEmitGlobalBlocks(IRGenModule &IGM) {
+  // A reference to a dllimport'ed isa can't be used in a static initializer.
+  swift::ClangImporter *CI =
+      static_cast<ClangImporter *>(IGM.Context.getClangModuleLoader());
+  if (!CI->getCodeGenOpts().StaticClosure &&
+      IGM.Triple.isOSBinFormatCOFF() && !IGM.Triple.isOSCygMing())
+    return false;
+
+  return true;
+}
+
+llvm::Constant *irgen::emitGlobalBlock(IRGenModule &IGM,
+                                       CanSILBlockStorageType blockTy,
+                                       llvm::Constant *invokeFunction,
+                                       CanSILFunctionType invokeTy,
+                                       ForeignFunctionInfo foreignInfo,
+                                       llvm::Constant *capture) {
+  assert(canEmitGlobalBlocks(IGM));
+
+  auto &cachedBlock = IGM.GlobalBlocks[{invokeFunction, capture}];
+  if (cachedBlock)
+    return cachedBlock;
+
+  auto &storageTL
+    = IGM.getTypeInfoForLowered(blockTy).as<BlockStorageTypeInfo>();
+
+  auto [flags, descriptor] = emitBlockFlagsAndDescriptor(
+      IGM, blockTy, invokeTy, foreignInfo, /*isGlobal=*/true);
+
+  // Lay out the block header followed by the capture, matching the layout
+  // of the block storage.
+  ConstantInitBuilder builder(IGM);
+  auto blockFields = builder.beginStruct();
+
+  auto header = blockFields.beginStruct(IGM.ObjCBlockStructTy);
+  header.add(getBlockIsa(IGM, "_NSConcreteGlobalBlock"));
+  header.addInt32(flags);
+  header.addInt32(0);
+  header.addSignedPointer(
+      llvm::ConstantExpr::getBitCast(invokeFunction, IGM.FunctionPtrTy),
+      IGM.getOptions().PointerAuth.BlockInvocationFunctionPointers,
+      invokeTy);
+  header.addSignedPointer(descriptor,
+                          IGM.getOptions().PointerAuth.BlockDescriptorPointers,
+                          PointerAuthEntity());
+  header.finishAndAddTo(blockFields);
+
+  blockFields.addAlignmentPadding(storageTL.getFixedAlignment());
+  assert(blockFields.getNextOffsetFromGlobal() ==
+             storageTL.getCaptureOffset() &&
+         "global block capture doesn't match block storage layout");
+  blockFields.add(capture);
+
+  auto block = blockFields.finishAndCreateGlobal(
+      "block", storageTL.getFixedAlignment(), /*constant*/ true,
+      llvm::GlobalValue::PrivateLinkage);
+  cachedBlock = block;
+  return block;
+}
+
 /// Emit the block header into a block storage slot.
 void irgen::emitBlockHeader(IRGenFunction &IGF,
                             Address storage,
@@ -2754,76 +3242,20 @@ void irgen::emitBlockHeader(IRGenFunction &IGF,
 
   //
   // Initialize the "isa" pointer, which is _NSConcreteStackBlock.
-  auto NSConcreteStackBlock =
-      IGF.IGM.getModule()->getOrInsertGlobal("_NSConcreteStackBlock",
-                                             IGF.IGM.ObjCClassStructTy);
-  swift::ClangImporter *CI =
-      static_cast<ClangImporter *>(IGF.IGM.Context.getClangModuleLoader());
-  if (!CI->getCodeGenOpts().StaticClosure)
-    ApplyIRLinkage(IRLinkage::ExternalImport)
-        .to(cast<llvm::GlobalVariable>(NSConcreteStackBlock));
+  auto NSConcreteStackBlock = getBlockIsa(IGF.IGM, "_NSConcreteStackBlock");
 
-  //
-  // Set the flags.
-  // - HAS_COPY_DISPOSE unless the capture type is POD
-  uint32_t flags = 0;
-  auto &captureTL
-    = IGF.getTypeInfoForLowered(blockTy->getCaptureType());
-  bool isTriviallyDestroyable = captureTL.isTriviallyDestroyable(ResilienceExpansion::Maximal);
-  if (!isTriviallyDestroyable)
-    flags |= 1 << 25;
-  
-  // - HAS_STRET, if the invoke function is sret
-  assert(foreignInfo.ClangInfo);
-  if (foreignInfo.ClangInfo->getReturnInfo().isIndirect())
-    flags |= 1 << 29;
-  
-  // - HAS_SIGNATURE
-  flags |= 1 << 30;
-  
+  auto [flags, descriptor] = emitBlockFlagsAndDescriptor(
+      IGF.IGM, blockTy, invokeTy, foreignInfo, /*isGlobal=*/false);
   auto flagsVal = llvm::ConstantInt::get(IGF.IGM.Int32Ty, flags);
-  
+
   // Collect the reserved and invoke pointer fields.
   auto reserved = llvm::ConstantInt::get(IGF.IGM.Int32Ty, 0);
   llvm::Value *invokeVal = llvm::ConstantExpr::getBitCast(invokeFunction,
                                                       IGF.IGM.FunctionPtrTy);
-  
-  // Build the block descriptor.
-  ConstantInitBuilder builder(IGF.IGM);
-  auto descriptorFields = builder.beginStruct();
 
-  const clang::ASTContext &ASTContext = IGF.IGM.getClangASTContext();
-  llvm::IntegerType *UnsignedLongTy =
-      llvm::IntegerType::get(IGF.IGM.getLLVMContext(),
-                             ASTContext.getTypeSize(ASTContext.UnsignedLongTy));
-  descriptorFields.addInt(UnsignedLongTy, 0);
-  descriptorFields.addInt(UnsignedLongTy,
-                          storageTL.getFixedSize().getValue());
-  
-  if (!isTriviallyDestroyable) {
-    // Define the copy and dispose helpers.
-    descriptorFields.addSignedPointer(
-                       emitBlockCopyHelper(IGF.IGM, blockTy, storageTL),
-                       IGF.getOptions().PointerAuth.BlockHelperFunctionPointers,
-                       PointerAuthEntity::Special::BlockCopyHelper);
-    descriptorFields.addSignedPointer(
-                       emitBlockDisposeHelper(IGF.IGM, blockTy, storageTL),
-                       IGF.getOptions().PointerAuth.BlockHelperFunctionPointers,
-                       PointerAuthEntity::Special::BlockDisposeHelper);
-  }
-  
-  // Build the descriptor signature.
-  descriptorFields.add(getBlockTypeExtendedEncoding(IGF.IGM, invokeTy));
-  
-  // Create the descriptor.
-  auto descriptor =
-    descriptorFields.finishAndCreateGlobal("block_descriptor",
-                                           IGF.IGM.getPointerAlignment(),
-                                           /*constant*/ true);
+  llvm::Value *descriptorVal =
+      llvm::ConstantExpr::getBitCast(descriptor, IGF.IGM.Int8PtrTy);
 
-  auto descriptorVal = llvm::ConstantExpr::getBitCast(descriptor,
-                                                      IGF.IGM.Int8PtrTy);
-  
   // Store the block header.
   auto layout = IGF.IGM.DataLayout.getStructLayout(IGF.IGM.ObjCBlockStructTy);
   IGF.Builder.CreateStore(NSConcreteStackBlock,
@@ -2843,8 +3275,13 @@ void irgen::emitBlockHeader(IRGenFunction &IGF,
   }
   IGF.Builder.CreateStore(invokeVal, invokeAddr);
 
-  IGF.Builder.CreateStore(descriptorVal,
-                          IGF.Builder.CreateStructGEP(headerAddr, 4, layout));
+  auto descriptorAddr = IGF.Builder.CreateStructGEP(headerAddr, 4, layout);
+  if (auto &schema = IGF.getOptions().PointerAuth.BlockDescriptorPointers) {
+    auto descriptorAuthInfo = PointerAuthInfo::emit(
+        IGF, schema, descriptorAddr.getAddress(), PointerAuthEntity());
+    descriptorVal = emitPointerAuthSign(IGF, descriptorVal, descriptorAuthInfo);
+  }
+  IGF.Builder.CreateStore(descriptorVal, descriptorAddr);
 }
 
 llvm::Value *IRGenFunction::popAsyncContext(llvm::Value *calleeContext) {
@@ -2864,7 +3301,6 @@ IRGenFunction::emitAsyncResumeProjectContext(llvm::Value *calleeContext) {
   auto  callerContext = popAsyncContext(calleeContext);
 
   // TODO: remove this once all platforms support lowering the intrinsic.
-  // At the time of this writing only arm64 supports it.
   if (IGM.TargetInfo.canUseSwiftAsyncContextAddrIntrinsic()) {
     llvm::Value *storedCallerContext = callerContext;
     auto contextLocationInExtendedFrame =
@@ -3050,10 +3486,6 @@ llvm::Function *IRGenFunction::createAsyncSuspendFn() {
   suspendCall->setCallingConv(IGM.SwiftAsyncCC);
   suspendCall->setDoesNotThrow();
   suspendCall->setTailCallKind(IGM.AsyncTailCallKind);
-
-  llvm::AttributeList attrs = suspendCall->getAttributes();
-  IGM.addSwiftAsyncContextAttributes(attrs, /*context arg index*/ 0);
-  suspendCall->setAttributes(attrs);
 
   Builder.CreateRetVoid();
   return suspendFn;

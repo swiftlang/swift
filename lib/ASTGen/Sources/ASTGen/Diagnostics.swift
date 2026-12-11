@@ -116,13 +116,6 @@ extension ASTGenDiagnostic {
     )
   }
 
-  static func nonTrivialPatternForAccessor(_ pattern: some SyntaxProtocol) -> Self {
-    Self(
-      node: pattern,
-      message: "getter/setter can only be defined for a single variable"
-    )
-  }
-
   static func unknownAccessorSpecifier(_ specifier: TokenSyntax) -> Self {
     Self(
       node: specifier,
@@ -133,24 +126,10 @@ extension ASTGenDiagnostic {
 
 /// Decl diagnostics
 extension ASTGenDiagnostic {
-  static func illegalTopLevelStmt(_ stmt: some SyntaxProtocol) -> Self {
-    Self(
-      node: stmt,
-      message: "statements are not allowed at the top level"
-    )
-  }
-
-  static func illegalTopLevelExpr(_ expr: some SyntaxProtocol) -> Self {
-    Self(
-      node: expr,
-      message: "expressions are not allowed at the top level"
-    )
-  }
-
-  static func invalidDefaultIsolationSpecifier(_ specifier: some SyntaxProtocol) -> Self {
+  static func invalidFileDefaultSpecifier(_ specifier: some SyntaxProtocol) -> Self {
     Self(
       node: specifier,
-      message: "default isolation can only be set to '@MainActor' or 'nonisolated'"
+      message: "expected '@MainActor', 'nonisolated', '@available', or '@diagnose' after 'default'"
     )
   }
 }
@@ -169,6 +148,41 @@ extension ASTGenDiagnostic {
     Self(
       node: extra,
       message: "unexpected arguments in '\(attribute.attributeName.trimmedDescription)' attribute"
+    )
+  }
+
+  static func invalidArgumentInAttribute(_ attribute: AttributeSyntax, _ argument: some SyntaxProtocol) -> Self {
+    Self(
+      node: argument,
+      message: "invalid argument in '\(attribute.attributeName.trimmedDescription)' attribute"
+    )
+  }
+
+  static func expectedLParenInCallableAttribute(_ attribute: AttributeSyntax) -> Self {
+    Self(
+      node: attribute,
+      message: "expected '(' in 'callable' attribute"
+    )
+  }
+
+  static func expectedOnceInCallableAttribute(_ node: some SyntaxProtocol) -> Self {
+    Self(
+      node: node,
+      message: "expected 'once' in '@callable' attribute"
+    )
+  }
+
+  static func expectedStringLiteralArgument(_ node: some SyntaxProtocol) -> Self {
+    Self(
+      node: node,
+      message: "expected string literal"
+    )
+  }
+
+  static func forbiddenInterpolatedStringArgument(_ node: some SyntaxProtocol) -> Self {
+    Self(
+      node: node,
+      message: "argument cannot be an interpolated string literal"
     )
   }
 }

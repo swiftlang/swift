@@ -3,13 +3,13 @@
 
 /// Build the library A
 // RUN: %target-swift-frontend -emit-module %t/src/A.swift \
-// RUN: -target %target-swift-5.1-abi-triple -verify \
+// RUN: -target %target-swift-5.1-abi-triple -verify -verify-ignore-unrelated \
 // RUN: -module-name A -swift-version 6 \
 // RUN: -emit-module-path %t/A.swiftmodule
 
 // Build the client
 // RUN: %target-swift-frontend -emit-module %t/src/Client.swift \
-// RUN: -target %target-swift-5.1-abi-triple -verify \
+// RUN: -target %target-swift-5.1-abi-triple -verify -verify-ignore-unrelated \
 // RUN: -module-name Client -I %t -swift-version 6 \
 // RUN: -emit-module-path %t/Client.swiftmodule
 
@@ -40,7 +40,7 @@ actor A {
   func test() {
     var s = S()
     s.x += 0 // okay
-    // expected-error@+1 {{main actor-isolated property 'y' can not be mutated on a nonisolated actor instance}}
+    // expected-error@+1 {{main actor-isolated property 'y' can not be mutated on a different actor instance}}
     s.y += 1
     var sendable = ImplicitlySendable()
     sendable.prop = false // okay

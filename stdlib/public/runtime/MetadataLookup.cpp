@@ -23,7 +23,6 @@
 #include "swift/Basic/Range.h"
 #include "swift/Demangling/Demangler.h"
 #include "swift/Demangling/TypeDecoder.h"
-#include "swift/RemoteInspection/Records.h"
 #include "swift/Runtime/Casting.h"
 #include "swift/Runtime/Concurrent.h"
 #include "swift/Runtime/Debug.h"
@@ -48,7 +47,8 @@
 
 using namespace swift;
 using namespace Demangle;
-using namespace reflection;
+
+using FieldDescriptor = reflection::TargetFieldDescriptor<InProcess>;
 
 #if SWIFT_OBJC_INTEROP
 #include <objc/runtime.h>
@@ -286,7 +286,8 @@ ExpandResolvedSymbolicReferences::operator()(SymbolicReferenceKind kind,
 
 namespace {
   struct TypeMetadataSection {
-    const TypeMetadataRecord *Begin, *End;
+    const TypeMetadataRecord *__ptrauth_swift_type_metadata_section Begin;
+    const TypeMetadataRecord *__ptrauth_swift_type_metadata_section End;
     const TypeMetadataRecord *begin() const {
       return Begin;
     }
@@ -299,7 +300,7 @@ namespace {
   private:
     const char *Name;
     size_t NameLength;
-    const ContextDescriptor *Description;
+    const ContextDescriptor *__ptrauth_swift_type_descriptor Description;
 
   public:
     NominalTypeDescriptorCacheEntry(const llvm::StringRef name,
@@ -323,7 +324,7 @@ namespace {
     }
 
     template <class... T>
-    static size_t getExtraAllocationSize(T &&... ignored) {
+    [[maybe_unused]] static size_t getExtraAllocationSize(T &&... ignored) {
       return 0;
     }
   };
@@ -1055,21 +1056,29 @@ _findContextDescriptor(Demangle::NodePointer node,
 
 /// Function to check whether we're currently running on the given global
 /// actor.
-bool (* __ptrauth_swift_is_global_actor_function SWIFT_CC(swift)
+SWIFT_CC(swift) bool (* __ptrauth_swift_is_global_actor_function
         swift::_swift_task_isCurrentGlobalActorHook)(
-    const Metadata *, const WitnessTable *);
+    const Metadata *, const WitnessTable *, SWIFT_CONTEXT const Metadata *);
+
+/// Function that determines whether a distributed actor instance is a remote
+/// proxy.
+SWIFT_CC(swift) bool (* __ptrauth_swift_concurrency_hook
+        swift::_swift_distributedActorIsRemoteHook)(HeapObject *);
 
 void swift::_swift_registerConcurrencyRuntime(
     const ConcurrencyStandardTypeDescriptors *descriptors,
-    IsCurrentGlobalActor isCurrentGlobalActor) {
+    IsCurrentGlobalActor isCurrentGlobalActor,
+    IsDistributedActorRemote isDistributedActorRemote) {
   concurrencyDescriptors = descriptors;
   _swift_task_isCurrentGlobalActorHook = isCurrentGlobalActor;
+  _swift_distributedActorIsRemoteHook = isDistributedActorRemote;
 }
 
 #pragma mark Protocol descriptor cache
 namespace {
   struct ProtocolSection {
-    const ProtocolRecord *Begin, *End;
+    const ProtocolRecord *__ptrauth_swift_protocol_section Begin;
+    const ProtocolRecord *__ptrauth_swift_protocol_section End;
 
     const ProtocolRecord *begin() const {
       return Begin;
@@ -1083,7 +1092,7 @@ namespace {
   private:
     const char *Name;
     size_t NameLength;
-    const ProtocolDescriptor *Description;
+    const ProtocolDescriptor *__ptrauth_swift_protocol_descriptor Description;
 
   public:
     ProtocolDescriptorCacheEntry(const llvm::StringRef name,
@@ -1107,7 +1116,7 @@ namespace {
     }
 
     template <class... T>
-    static size_t getExtraAllocationSize(T &&... ignored) {
+    [[maybe_unused]] static size_t getExtraAllocationSize(T &&... ignored) {
       return 0;
     }
   };
@@ -1234,6 +1243,167 @@ _findProtocolDescriptor(NodePointer node,
   return foundProtocol;
 }
 
+#pragma mark Duplicate descriptor diagnostics
+
+/// Append every descriptor in \p sectionsToScan that matches \p node to
+/// \p matches, skipping any equal to one already there.
+template <typename SectionsContainer>
+static void _collectMatchingDescriptorsInSections(
+    SectionsContainer &sectionsToScan, NodePointer node,
+    llvm::SmallVectorImpl<const ContextDescriptor *> &matches) {
+  for (auto &section : sectionsToScan.snapshot()) {
+    for (const auto &record : section) {
+      auto context = getContextDescriptor(record);
+      if (!context || !_contextDescriptorMatchesMangling(context, node))
+        continue;
+      bool seen = false;
+      for (auto match : matches)
+        seen = seen || equalContexts(match, context);
+      if (!seen)
+        matches.push_back(context);
+    }
+  }
+}
+
+/// Find every descriptor in \p state's records that matches \p node.
+template <typename State>
+static void
+_collectMatchingDescriptors(State &state, NodePointer node,
+                            llvm::SmallVectorImpl<const ContextDescriptor *>
+                                &matches) {
+#if DYLD_GET_SWIFT_PRESPECIALIZED_DATA_DEFINED
+  _collectMatchingDescriptorsInSections(state.SharedCacheSectionsToScan, node,
+                                        matches);
+#endif
+  _collectMatchingDescriptorsInSections(state.SectionsToScan, node, matches);
+}
+
+namespace {
+/// Searches for duplicate types and protocols within the types and protocols
+/// referenced by a particular demangle node and logs a warning when duplicates
+/// are found. When duplicates are present, protocol conformances may attach to
+/// a different copy than the one that was found, causing type lookup errors due
+/// to conformances that exist in the source code but aren't found at runtime.
+/// This is a common cause of "impossible" type lookup errors, i.e.
+/// compiler-generated lookups that should succeed unconditionally based on
+/// what's known from the source code, so we want to check for this specific
+/// issue and warn when we find it.
+class DuplicateDescriptorDiagnoser {
+  Demangler &Dem;
+
+  /// Descriptors already searched, so each is reported at most once.
+  llvm::SmallVector<const ContextDescriptor *, 8> Searched;
+
+  bool alreadySearched(llvm::ArrayRef<const ContextDescriptor *> matches) {
+    for (auto match : matches)
+      for (auto searched : Searched)
+        if (equalContexts(match, searched))
+          return true;
+    return false;
+  }
+
+  void report(NodePointer node,
+              llvm::ArrayRef<const ContextDescriptor *> matches) {
+    std::string name;
+#if SWIFT_STDLIB_HAS_TYPE_PRINTING
+    name = nodeToString(node);
+#else
+    auto mangling = Demangle::mangleNode(
+        node, ExpandResolvedSymbolicReferences(Dem), Dem,
+        Mangle::ManglingFlavor::Default);
+    if (mangling.isSuccess())
+      name = mangling.result().str();
+#endif
+    if (name.empty())
+      name = "<unknown>";
+    std::string images;
+    for (auto match : matches) {
+      if (!images.empty())
+        images += ", ";
+      auto info = SymbolInfo::lookup(match);
+      const char *filename = info ? info->getFilename() : nullptr;
+      images += filename ? filename : "<unknown image>";
+    }
+    swift::warning(0,
+                   "%zu copies of %s are loaded, from: %s. This may cause "
+                   "protocol conformance checks to fail, type lookups to "
+                   "fail, runtime misbehavior, and crashes.\n",
+                   matches.size(), name.c_str(), images.c_str());
+  }
+
+  /// Search \p state for descriptors matching \p node, report duplicates, and
+  /// return the matches, or nothing if they were searched already.
+  template <typename State>
+  llvm::SmallVector<const ContextDescriptor *, 2>
+  search(State &state, NodePointer node) {
+    llvm::SmallVector<const ContextDescriptor *, 2> matches;
+    _collectMatchingDescriptors(state, node, matches);
+    if (matches.empty() || alreadySearched(matches))
+      return {};
+    Searched.append(matches.begin(), matches.end());
+    if (matches.size() > 1)
+      report(node, matches);
+    return matches;
+  }
+
+  /// Check the protocols in \p context's generic requirements, which a failed
+  /// requirement check names only in its error message.
+  void visitRequirementProtocols(const ContextDescriptor *context) {
+    auto generics = context->getGenericContext();
+    if (!generics)
+      return;
+    for (auto &req : generics->getGenericRequirements()) {
+      if (req.getKind() != GenericRequirementKind::Protocol)
+        continue;
+      auto protocol = req.getProtocol();
+      if (!protocol || protocol.isObjC())
+        continue;
+      if (auto node =
+              _buildDemanglingForContext(protocol.getSwiftProtocol(), {}, Dem))
+        search(Protocols.get(), node);
+    }
+  }
+
+public:
+  explicit DuplicateDescriptorDiagnoser(Demangler &dem) : Dem(dem) {}
+
+  void visit(NodePointer node) {
+    if (!node)
+      return;
+
+    switch (node->getKind()) {
+    case Node::Kind::Protocol:
+      // The children only name the protocol's parent context.
+      search(Protocols.get(), node);
+      return;
+
+    case Node::Kind::Class:
+    case Node::Kind::Enum:
+    case Node::Kind::OtherNominalType:
+    case Node::Kind::Structure:
+    case Node::Kind::TypeAlias: {
+      // Descriptors match the declaration, without the generic arguments of a
+      // parent such as Outer<Int> in Outer<Int>.Inner.
+      auto unspecialized = Demangle::getUnspecialized(node, Dem);
+      if (unspecialized.isSuccess())
+        for (auto match :
+             search(TypeMetadataRecords.get(), unspecialized.result()))
+          visitRequirementProtocols(match);
+      // The parent context may carry generic arguments.
+      if (node->getNumChildren() > 0)
+        visit(node->getChild(0));
+      return;
+    }
+
+    default:
+      for (auto child : *node)
+        visit(child);
+      return;
+    }
+  }
+};
+} // end anonymous namespace
+
 #pragma mark Type field descriptor cache
 namespace {
 struct FieldDescriptorCacheEntry {
@@ -1255,7 +1425,7 @@ public:
   }
 
   template <class... Args>
-  static size_t getExtraAllocationSize(Args &&... ignored) {
+  [[maybe_unused]] static size_t getExtraAllocationSize(Args &&... ignored) {
     return 0;
   }
 };
@@ -1955,6 +2125,35 @@ public:
     return createNominalType(typeAliasDecl, parent);
   }
 
+  /// Which of the \p numArgs generic arguments a mangled name binds to
+  /// \p anyTypeDecl are bound to value generic parameters. Returns an empty
+  /// vector if \p anyTypeDecl isn't a generic type, or if the argument count
+  /// matches neither of the two shapes createBoundGenericType accepts: just
+  /// this type's own parameters, or, for a type with no parent, the complete
+  /// set across every level of nesting.
+  llvm::SmallVector<bool, 8>
+  getValueGenericParameterFlags(BuiltTypeDecl anyTypeDecl,
+                                unsigned numArgs) const {
+    auto typeDecl = dyn_cast<TypeContextDescriptor>(anyTypeDecl);
+    if (!typeDecl || !typeDecl->isGeneric())
+      return {};
+    auto localParams = getLocalGenericParams(typeDecl);
+    auto allParams = typeDecl->getGenericContext()->getGenericParams();
+    llvm::ArrayRef<GenericParamDescriptor> params;
+    if (numArgs == localParams.size())
+      params = localParams;
+    else if (numArgs == allParams.size())
+      params = allParams;
+    else
+      return {};
+
+    llvm::SmallVector<bool, 8> flags;
+    flags.reserve(params.size());
+    for (auto param : params)
+      flags.push_back(param.getKind() == GenericParamKind::Value);
+    return flags;
+  }
+
   TypeLookupErrorOr<BuiltType>
   createBoundGenericType(BuiltTypeDecl anyTypeDecl,
                          llvm::ArrayRef<BuiltType> genericArgs,
@@ -2025,7 +2224,9 @@ public:
     for (auto arg : genArgs)
       allArgsVec.push_back(arg.getMetadata());
 
-    // Collect any other generic arguments.
+    // Collect any other generic arguments. The generalization signature never
+    // records inverses, so don't check its parameters for Copyable and
+    // Escapable.
     auto error = _checkGenericRequirements(
         genSig.getParams(), genSig.getRequirements(), allArgsVec,
         [genArgs](unsigned depth, unsigned index) -> const Metadata * {
@@ -2045,7 +2246,7 @@ public:
         [](const Metadata *type, unsigned index) -> const WitnessTable * {
           swift_unreachable("never called");
         },
-        nullptr);
+        nullptr, /*numParamsExemptFromInvertibleChecks=*/genArgs.size());
     if (error)
       return *error;
 
@@ -2221,8 +2422,8 @@ public:
       llvm::ArrayRef<Demangle::ImplFunctionResult<BuiltType>> results,
       std::optional<Demangle::ImplFunctionResult<BuiltType>> errorResult,
       ImplFunctionTypeFlags flags) {
-    // We can't realize the metadata for a SILFunctionType.
-    return BuiltType();
+    return TypeLookupError::unsupported(
+        "Cannot build metadata for a SIL function type");
   }
 
   TypeLookupErrorOr<BuiltType>
@@ -2289,7 +2490,8 @@ public:
 
   TypeLookupErrorOr<BuiltType>
   createSILPackType(llvm::ArrayRef<BuiltType> elements, bool isElementAddress) const {
-    return TYPE_LOOKUP_ERROR_FMT("Lowered SILPackType cannot be demangled");
+    return TypeLookupError::unsupported(
+        "Lowered SILPackType cannot be demangled");
   }
 
   size_t beginPackExpansion(BuiltType countType) {
@@ -2369,7 +2571,7 @@ public:
 
     if (base.isMetadata()) {
       return BuiltType(projectDependentMemberType(base.getMetadata()));
-    } else {
+    } else if (base.isMetadataPack()) {
       MetadataPackPointer basePack = base.getMetadataPack();
 
       llvm::SmallVector<const Metadata *, 4> packElts;
@@ -2380,6 +2582,8 @@ public:
 
       return BuiltType(swift_allocateMetadataPack(packElts.data(), packElts.size()));
     }
+
+    return TypeLookupError("Cannot create dependent member type with NULL base.");
   }
 
 #define REF_STORAGE(Name, ...)                                                 \
@@ -2391,7 +2595,8 @@ public:
 
   TypeLookupErrorOr<BuiltType> createSILBoxType(BuiltType base) const {
     // FIXME: Implement.
-    return BuiltType();
+    return TypeLookupError::unsupported(
+        "Cannot build metadata for a SIL box type");
   }
 
   struct BuiltSILBoxField {
@@ -2422,7 +2627,8 @@ public:
       llvm::ArrayRef<BuiltRequirement> Requirements,
       llvm::ArrayRef<BuiltInverseRequirement> InverseRequirements) const {
     // FIXME: Implement.
-    return BuiltType();
+    return TypeLookupError::unsupported(
+        "Cannot build metadata for a SIL box type");
   }
 
   bool isExistential(BuiltType) {
@@ -2436,29 +2642,34 @@ public:
 
   TypeLookupErrorOr<BuiltType> createOptionalType(BuiltType base) {
     // Mangled types for building metadata don't contain sugared types
-    return BuiltType();
+    return TypeLookupError::unsupported(
+        "Cannot build metadata for a sugared Optional type");
   }
 
   TypeLookupErrorOr<BuiltType> createArrayType(BuiltType base) {
     // Mangled types for building metadata don't contain sugared types
-    return BuiltType();
+    return TypeLookupError::unsupported(
+        "Cannot build metadata for a sugared Array type");
   }
 
   TypeLookupErrorOr<BuiltType> createInlineArrayType(BuiltType count,
                                                      BuiltType element) {
     // Mangled types for building metadata don't contain sugared types
-    return BuiltType();
+    return TypeLookupError::unsupported(
+        "Cannot build metadata for a sugared InlineArray type");
   }
 
   TypeLookupErrorOr<BuiltType> createDictionaryType(BuiltType key,
                                                     BuiltType value) {
     // Mangled types for building metadata don't contain sugared types
-    return BuiltType();
+    return TypeLookupError::unsupported(
+        "Cannot build metadata for a sugared Dictionary type");
   }
 
   TypeLookupErrorOr<BuiltType> createParenType(BuiltType base) {
     // Mangled types for building metadata don't contain sugared types
-    return BuiltType();
+    return TypeLookupError::unsupported(
+        "Cannot build metadata for a sugared Paren type");
   }
 
   TypeLookupErrorOr<BuiltType> createIntegerType(intptr_t value) {
@@ -2476,9 +2687,22 @@ public:
 
   TypeLookupErrorOr<BuiltType> createBuiltinFixedArrayType(BuiltType size,
                                                            BuiltType element) {
+    if (!element.isMetadata())
+      return TYPE_LOOKUP_ERROR_FMT("Tried to build a Builtin.FixedArray "
+                                   "without metadata for the element type");
+    // A count is indistinguishable from a metadata pointer or a pack here, so
+    // the decoder is where a count spelled as a type gets rejected.
     return BuiltType(swift_getFixedArrayTypeMetadata(MetadataState::Abstract,
                                                      size.getValue(),
                                                      element.getMetadata()));
+  }
+
+  TypeLookupErrorOr<BuiltType> createBuiltinBorrowType(BuiltType referent) {
+    // TODO: when borrow layout is complete, build the metadata:
+    // return BuiltType(swift_getBorrowTypeMetadata(MetadataState::Abstract,
+    //                                              referent.getMetadata()));
+    return TYPE_LOOKUP_ERROR_FMT("Builtin.Borrow is not supported in runtime "
+                                 "type lookup");
   }
 };
 
@@ -2509,7 +2733,9 @@ swift_getTypeByMangledNodeImpl(MetadataRequest request, Demangler &demangler,
   // swift_checkMetadataState after the fact.
   DecodedMetadataBuilder builder(demangler, substGenericParam,
                                  substWitnessTable);
-  auto type = Demangle::decodeMangledType(builder, node);
+  auto type =
+      Demangle::decodeMangledType(builder, node, /*forRequirement=*/false,
+                                  /*allowValue=*/false);
   if (type.isError()) {
     return *type.getError();
   }
@@ -2583,6 +2809,47 @@ swift_getTypeByMangledNameImpl(MetadataRequest request, StringRef typeName,
                                     substGenericParam, substWitnessTable);
 }
 
+/// Emit a warning when a type-by-name lookup failed, if failure logging is
+/// requested and SWIFT_DEBUG_FAILED_TYPE_LOOKUP is enabled. Returns the
+/// resolved metadata, which is null when the lookup failed.
+///
+/// \p logFailures should be true for callers that use the resulting metadata
+/// unconditionally (compiler-emitted metadata accessors, keypath
+/// instantiation), where a failure is always a real error. It should be false
+/// for probing callers that treat a null result as an expected outcome.
+/// Failures due to constructs the runtime doesn't support are never logged.
+static const Metadata *_Nullable handleTypeByMangledNameResult(
+    TypeLookupErrorOr<TypeInfo> result, const char *typeNameStart,
+    size_t typeNameLength, bool logFailures) {
+  if (logFailures && result.isError() && !result.getError()->isUnsupported() &&
+      runtime::environment::SWIFT_DEBUG_FAILED_TYPE_LOOKUP()) {
+    TypeLookupError *error = result.getError();
+    char *errorString = error->copyErrorString();
+    // The raw mangled name often contains symbolic references (control bytes in
+    // the 0x01-0x1F range followed by relative pointers) that don't print
+    // legibly. Demangle it, resolving symbolic references to the names of the
+    // entities they point to.
+    Demangler demangler;
+    NodePointer node =
+        demangler.demangleType(StringRef(typeNameStart, typeNameLength),
+                               ResolveToDemanglingForContext(demangler));
+#if SWIFT_STDLIB_HAS_TYPE_PRINTING
+    std::string demangled = node ? nodeToString(node) : std::string();
+    if (!demangled.empty()) {
+      swift::warning(0, "failed type lookup for %s: %s\n", demangled.c_str(),
+                     errorString);
+    } else
+#endif
+    {
+      swift::warning(0, "failed type lookup for %.*s: %s\n",
+                     (int)typeNameLength, typeNameStart, errorString);
+    }
+    error->freeErrorString(errorString);
+    DuplicateDescriptorDiagnoser(demangler).visit(node);
+  }
+  return result.getType().getMetadata();
+}
+
 SWIFT_CC(swift) SWIFT_RUNTIME_EXPORT
 const Metadata * _Nullable
 swift_getTypeByMangledNameInEnvironment(
@@ -2601,17 +2868,8 @@ swift_getTypeByMangledNameInEnvironment(
     [&substitutions](const Metadata *type, unsigned index) {
       return substitutions.getWitnessTable(type, index);
     });
-  if (result.isError()
-      && runtime::environment::SWIFT_DEBUG_FAILED_TYPE_LOOKUP()) {
-    TypeLookupError *error = result.getError();
-    char *errorString = error->copyErrorString();
-    swift::warning(0, "failed type lookup for %.*s: %s\n",
-                   (int)typeNameLength, typeNameStart,
-                   errorString);
-    error->freeErrorString(errorString);
-    return nullptr;
-  }
-  return result.getType().getMetadata();
+  return handleTypeByMangledNameResult(result, typeNameStart, typeNameLength,
+                                       /*logFailures=*/true);
 }
 
 SWIFT_CC(swift) SWIFT_RUNTIME_EXPORT
@@ -2633,26 +2891,14 @@ swift_getTypeByMangledNameInEnvironmentInMetadataState(
     [&substitutions](const Metadata *type, unsigned index) {
       return substitutions.getWitnessTable(type, index);
     });
-  if (result.isError()
-      && runtime::environment::SWIFT_DEBUG_FAILED_TYPE_LOOKUP()) {
-    TypeLookupError *error = result.getError();
-    char *errorString = error->copyErrorString();
-    swift::warning(0, "failed type lookup for %.*s: %s\n",
-                   (int)typeNameLength, typeNameStart,
-                   errorString);
-    error->freeErrorString(errorString);
-    return nullptr;
-  }
-  return result.getType().getMetadata();
+  return handleTypeByMangledNameResult(result, typeNameStart, typeNameLength,
+                                       /*logFailures=*/true);
 }
 
-static
-const Metadata * _Nullable
-swift_getTypeByMangledNameInContextImpl(
-                        const char *typeNameStart,
-                        size_t typeNameLength,
-                        const TargetContextDescriptor<InProcess> *context,
-                        const void * const *genericArgs) {
+static const Metadata *_Nullable swift_getTypeByMangledNameInContextImpl(
+    const char *typeNameStart, size_t typeNameLength,
+    const TargetContextDescriptor<InProcess> *context,
+    const void *const *genericArgs, bool logFailures) {
   llvm::StringRef typeName(typeNameStart, typeNameLength);
   SubstGenericParametersFromMetadata substitutions(context, genericArgs);
   TypeLookupErrorOr<TypeInfo> result = swift_getTypeByMangledName(
@@ -2664,17 +2910,8 @@ swift_getTypeByMangledNameInContextImpl(
     [&substitutions](const Metadata *type, unsigned index) {
       return substitutions.getWitnessTable(type, index);
     });
-  if (result.isError()
-      && runtime::environment::SWIFT_DEBUG_FAILED_TYPE_LOOKUP()) {
-    TypeLookupError *error = result.getError();
-    char *errorString = error->copyErrorString();
-    swift::warning(0, "failed type lookup for %.*s: %s\n",
-                   (int)typeNameLength, typeNameStart,
-                   errorString);
-    error->freeErrorString(errorString);
-    return nullptr;
-  }
-  return result.getType().getMetadata();
+  return handleTypeByMangledNameResult(result, typeNameStart, typeNameLength,
+                                       logFailures);
 }
 
 SWIFT_CC(swift) SWIFT_RUNTIME_EXPORT
@@ -2687,7 +2924,8 @@ swift_getTypeByMangledNameInContext2(
   context = swift_auth_data_non_address(
       context, SpecialPointerAuthDiscriminators::ContextDescriptor);
   return swift_getTypeByMangledNameInContextImpl(typeNameStart, typeNameLength,
-                                                 context, genericArgs);
+                                                 context, genericArgs,
+                                                 /*logFailures=*/true);
 }
 
 SWIFT_CC(swift) SWIFT_RUNTIME_EXPORT
@@ -2705,7 +2943,21 @@ swift_getTypeByMangledNameInContext(
   return swift_getTypeByMangledNameInContextImpl(
       typeNameStart, typeNameLength,
       static_cast<const TargetContextDescriptor<InProcess> *>(context),
-      genericArgs);
+      genericArgs, /*logFailures=*/true);
+}
+
+/// A variant of swift_getTypeByMangledNameInContext that never logs lookup
+/// failures, for probing callers (e.g. the debugger) that treat a null result
+/// as an expected outcome rather than an error.
+SWIFT_CC(swift)
+SWIFT_RUNTIME_STDLIB_INTERNAL const
+    Metadata *_Nullable swift_getTypeByMangledNameInContextQuiet(
+        const char *typeNameStart, size_t typeNameLength, const void *context,
+        const void *const *genericArgs) {
+  return swift_getTypeByMangledNameInContextImpl(
+      typeNameStart, typeNameLength,
+      static_cast<const TargetContextDescriptor<InProcess> *>(context),
+      genericArgs, /*logFailures=*/false);
 }
 
 static
@@ -2727,17 +2979,8 @@ swift_getTypeByMangledNameInContextInMetadataStateImpl(
     [&substitutions](const Metadata *type, unsigned index) {
       return substitutions.getWitnessTable(type, index);
     });
-  if (result.isError()
-      && runtime::environment::SWIFT_DEBUG_FAILED_TYPE_LOOKUP()) {
-    TypeLookupError *error = result.getError();
-    char *errorString = error->copyErrorString();
-    swift::warning(0, "failed type lookup for %.*s: %s\n",
-                   (int)typeNameLength, typeNameStart,
-                   errorString);
-    error->freeErrorString(errorString);
-    return nullptr;
-  }
-  return result.getType().getMetadata();
+  return handleTypeByMangledNameResult(result, typeNameStart, typeNameLength,
+                                       /*logFailures=*/true);
 }
 
 SWIFT_CC(swift) SWIFT_RUNTIME_EXPORT
@@ -2801,7 +3044,9 @@ swift::getTypePackByMangledName(StringRef typeName,
 
   DecodedMetadataBuilder builder(demangler, substGenericParam,
                                  substWitnessTable);
-  auto type = Demangle::decodeMangledType(builder, node);
+  auto type =
+      Demangle::decodeMangledType(builder, node, /*forRequirement=*/false,
+                                  /*allowValue=*/false);
   if (type.isError()) {
     return *type.getError();
   }
@@ -2871,40 +3116,78 @@ static NodePointer extractFunctionTypeFromMethod(Demangler &demangler,
   if (!node)
     return nullptr;
 
-  node = node->findByKind(Node::Kind::Type, /*maxDepth=*/2);
-  if (!node)
+  // The signature is the Function node's last child. Searching the subtree for
+  // a Type node instead would find the one belonging to the enclosing context,
+  // which is the Function's first child and can be an entity with a type of its
+  // own, such as a variable.
+  node = node->getLastChild();
+  if (!node || node->getKind() != Node::Kind::Type)
     return nullptr;
 
-  // If this is a generic function, it requires special handling.
-  if (auto genericType =
-          node->findByKind(Node::Kind::DependentGenericType, /*maxDepth=*/1)) {
-    node = genericType->findByKind(Node::Kind::Type, /*maxDepth=*/1);
-    return node->findByKind(Node::Kind::FunctionType, /*maxDepth=*/1);
+  auto funcType = node->getFirstChild();
+  if (!funcType)
+    return nullptr;
+
+  // A generic function wraps its signature in a DependentGenericType.
+  if (funcType->getKind() == Node::Kind::DependentGenericType) {
+    node = funcType->getLastChild();
+    if (!node || node->getKind() != Node::Kind::Type)
+      return nullptr;
+
+    funcType = node->getFirstChild();
+    if (!funcType)
+      return nullptr;
   }
 
-  auto funcType = node->getFirstChild();
-  assert(funcType->getKind() == Node::Kind::FunctionType);
+  if (funcType->getKind() != Node::Kind::FunctionType)
+    return nullptr;
+
   return funcType;
 }
 
 /// For a single unlabeled parameter this function returns whole
-/// `ArgumentTuple`, for everything else a `Tuple` element inside it.
+/// `ArgumentTuple`, for everything else a `Tuple` element inside it. Returns
+/// null if the function type doesn't have a well-formed parameter list.
 static NodePointer getParameterList(NodePointer funcType) {
   assert(funcType->getKind() == Node::Kind::FunctionType);
 
   auto parameterContainer =
       funcType->findByKind(Node::Kind::ArgumentTuple, /*maxDepth=*/1);
-  assert(parameterContainer->getNumChildren() > 0);
+  if (!parameterContainer)
+    return nullptr;
 
   // This is a type that covers entire parameter list.
   auto parameterList = parameterContainer->getFirstChild();
-  assert(parameterList->getKind() == Node::Kind::Type);
+  if (!parameterList || parameterList->getKind() != Node::Kind::Type)
+    return nullptr;
 
   auto parameters = parameterList->getFirstChild();
+  if (!parameters)
+    return nullptr;
+
   if (parameters->getKind() == Node::Kind::Tuple)
     return parameters;
 
   return parameterContainer;
+}
+
+/// Return the minimum length required for the decoded generic
+/// substitutions buffer, given the target's `GenericEnvironmentDescriptor`.
+/// 
+/// This acts as a guard before calling
+/// \c swift_func_getReturnTypeInfo, \c swift_func_getParameterTypeInfo
+/// and \c swift_distributed_getWitnessTables which assume the passed
+/// substitutions are sufficiently well formed.
+SWIFT_CC(swift)
+SWIFT_RUNTIME_STDLIB_SPI
+size_t swift_distributed_getGenericEnvironmentKeyArgumentCount(
+    GenericEnvironmentDescriptor *genericEnv) {
+  if (!genericEnv)
+    return 0;
+  return llvm::count_if(genericEnv->getGenericParameters(),
+                        [](const GenericParamDescriptor &param) {
+                          return param.hasKeyArgument();
+                        });
 }
 
 SWIFT_CC(swift)
@@ -2919,6 +3202,9 @@ unsigned swift_func_getParameterCount(const char *typeNameStart,
     return -1;
 
   auto parameterList = getParameterList(funcType);
+  if (!parameterList)
+    return -1;
+
   return parameterList->getNumChildren();
 }
 
@@ -2935,16 +3221,17 @@ swift_func_getReturnTypeInfo(const char *typeNameStart, size_t typeNameLength,
     return nullptr;
 
   auto resultType = funcType->getLastChild();
-  if (!resultType)
+  if (!resultType || resultType->getKind() != Node::Kind::ReturnType)
     return nullptr;
-
-  assert(resultType->getKind() == Node::Kind::ReturnType);
 
   SubstGenericParametersFromMetadata substFn(genericEnv, genericArguments);
 
   auto request = MetadataRequest(MetadataState::Complete);
 
   NodePointer nodePointer = resultType->getFirstChild();
+  if (!nodePointer)
+    return nullptr;
+
   auto typeInfoOrErr = swift_getTypeByMangledNode(
       request, demangler, nodePointer,
       /*arguments=*/genericArguments,
@@ -2995,10 +3282,13 @@ swift_func_getParameterTypeInfo(
     auto nodePointer = parameterList->getChild(index);
 
     if (nodePointer->getKind() == Node::Kind::TupleElement) {
-      assert(nodePointer->getNumChildren() == 1);
-      nodePointer = nodePointer->getFirstChild();
+      nodePointer = nodePointer->getLastChild();
+      if (!nodePointer)
+        return -3;
     }
-    assert(nodePointer->getKind() == Node::Kind::Type);
+
+    if (nodePointer->getKind() != Node::Kind::Type)
+      return -3;
 
     auto request = MetadataRequest(MetadataState::Complete);
 
@@ -3057,7 +3347,12 @@ swift_distributed_getWitnessTables(GenericEnvironmentDescriptor *genericEnv,
   if (witnessTables.empty())
     return {/*ptr=*/nullptr, 0};
 
-  void **tables = (void **)malloc(witnessTables.size() * sizeof(void *));
+  // Note: this MUST be swift_slowAlloc because it will be deallocated with
+  // Unsafe*Pointer which uses swift_slowDealloc which will use aligned deallocation.
+  // On Windows, aligned deallocations must match aligned allocations, even if
+  // other platforms are more flexible here.
+  void **tables = (void **)swift_slowAlloc(
+      witnessTables.size() * sizeof(void *), ~size_t(0));
   for (unsigned i = 0, n = witnessTables.size(); i != n; ++i)
     tables[i] = const_cast<void *>(witnessTables[i]);
 

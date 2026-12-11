@@ -24,9 +24,7 @@
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/SourceManager.h"
-#include "swift/Basic/STLExtras.h"
 #include "RequirementMachine/RequirementMachine.h"
-#include <functional>
 
 using namespace swift;
 
@@ -163,7 +161,7 @@ void GenericSignatureImpl::forEachParam(
     callback(genericParams[index], genericParamsAreCanonical[index]);
 }
 
-bool GenericSignatureImpl::areAllParamsConcrete() const {
+bool GenericSignatureImpl::isEffectivelyGeneric() const {
   unsigned numConcreteGenericParams = 0;
   for (const auto &req : getRequirements()) {
     switch (req.getKind()) {
@@ -184,7 +182,7 @@ bool GenericSignatureImpl::areAllParamsConcrete() const {
     }
   }
 
-  return numConcreteGenericParams == getGenericParams().size();
+  return numConcreteGenericParams != getGenericParams().size();
 }
 
 bool GenericSignatureImpl::hasParameterPack() const {
@@ -194,6 +192,23 @@ bool GenericSignatureImpl::hasParameterPack() const {
   }
 
   return false;
+}
+
+bool GenericSignatureImpl::canBeEmittedInEmbeddedSwift() const {
+  for (auto param: getGenericParams()) {
+    // Ignore parameters that are mapped to concrete types.
+    if (isConcreteType(Type(param)))
+      continue;
+
+    // Class-constrained parameters are okay.
+    if (auto layout = getLayoutConstraint(Type(param)))
+      if (layout->isClass())
+        continue;
+
+    return false;
+  }
+
+  return true;
 }
 
 ASTContext &GenericSignature::getASTContext(
@@ -230,6 +245,10 @@ ArrayRef<Requirement> GenericSignature::getRequirements() const {
       : getPointer()->getRequirements();
 }
 
+bool GenericSignature::isEffectivelyGeneric() const {
+  return !isNull() && getPointer()->isEffectivelyGeneric();
+}
+
 rewriting::RequirementMachine *
 GenericSignatureImpl::getRequirementMachine() const {
   if (Machine)
@@ -246,7 +265,7 @@ bool GenericSignatureImpl::isEqual(GenericSignature Other) const {
 }
 
 bool GenericSignatureImpl::isCanonical() const {
-  if (CanonicalSignatureOrASTContext.is<ASTContext *>())
+  if (isa<ASTContext *>(CanonicalSignatureOrASTContext))
     return true;
   return getCanonicalSignature().getPointer() == this;
 }
@@ -270,6 +289,40 @@ CanGenericSignature::getCanonical(ArrayRef<GenericTypeParamType *> params,
                     /*isKnownCanonical=*/true);
 
   return CanGenericSignature(canSig);
+}
+
+bool GenericSignature::isABIMoreGenericThan(GenericSignature outerSig) const {
+  auto canInnerSig = getCanonicalSignature();
+  auto canOuterSig = outerSig.getCanonicalSignature();
+  if (canInnerSig == canOuterSig)
+    return false;
+
+  // The inner signature added generic parameters.
+  if (canOuterSig.getGenericParams().size() !=
+        canInnerSig.getGenericParams().size())
+    return true;
+
+  // Look at the requirements of the inner signature that aren't satisfied
+  // by the outer signature, to see if there are any requirements that aren't
+  // just marker protocols.
+  auto requirements = canInnerSig.requirementsNotSatisfiedBy(canOuterSig);
+  for (const auto &req : requirements) {
+    switch (req.getKind()) {
+    case RequirementKind::Conformance:
+      if (req.getProtocolDecl()->isMarkerProtocol())
+        continue;
+
+      return true;
+
+    case RequirementKind::Superclass:
+    case RequirementKind::Layout:
+    case RequirementKind::SameShape:
+    case RequirementKind::SameType:
+      return true;
+    }
+  }
+
+  return false;
 }
 
 CanGenericSignature GenericSignature::getCanonicalSignature() const {
@@ -300,12 +353,12 @@ CanGenericSignature GenericSignatureImpl::getCanonicalSignature() const {
 
   // A stored ASTContext indicates that this is the canonical
   // signature.
-  if (CanonicalSignatureOrASTContext.is<ASTContext *>())
+  if (isa<ASTContext *>(CanonicalSignatureOrASTContext))
     return CanGenericSignature(this);
 
   // Otherwise, return the stored canonical signature.
   return CanGenericSignature(
-      CanonicalSignatureOrASTContext.get<const GenericSignatureImpl *>());
+      cast<const GenericSignatureImpl *>(CanonicalSignatureOrASTContext));
 }
 
 GenericEnvironment *GenericSignature::getGenericEnvironment() const {
@@ -332,7 +385,8 @@ GenericSignatureImpl::getLocalRequirements(Type depType) const {
 
 ASTContext &GenericSignatureImpl::getASTContext() const {
   // Canonical signatures store the ASTContext directly.
-  if (auto ctx = CanonicalSignatureOrASTContext.dyn_cast<ASTContext *>())
+  if (auto ctx =
+          dyn_cast_if_present<ASTContext *>(CanonicalSignatureOrASTContext))
     return *ctx;
 
   // For everything else, just get it from the generic parameter.
@@ -488,6 +542,7 @@ bool GenericSignatureImpl::isRequirementSatisfied(
   case CheckRequirementResult::SubstitutionFailure:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 SmallVector<Requirement, 4>
@@ -641,7 +696,7 @@ SubstitutionMap GenericSignatureImpl::getIdentitySubstitutionMap() const {
         return param;
       return PackType::getSingletonPackExpansion(param);
     },
-    MakeAbstractConformanceForGenericType());
+    LookUpConformanceInModule());
 }
 
 GenericTypeParamType *GenericSignatureImpl::getSugaredType(
@@ -777,7 +832,7 @@ Type GenericSignatureImpl::getExistentialType(Type paramTy) const {
                                   /*includeParameterizedProtocols=*/true);
   if (upperBound->isConstraintType())
     return ExistentialType::get(upperBound);
-  assert(upperBound->getClassOrBoundGenericClass());
+  assert(upperBound->getClassDecl());
   return upperBound;
 }
 
@@ -790,6 +845,14 @@ void GenericSignature::Profile(llvm::FoldingSetNodeID &ID,
                                ArrayRef<GenericTypeParamType *> genericParams,
                                ArrayRef<Requirement> requirements) {
   return GenericSignatureImpl::Profile(ID, genericParams, requirements);
+}
+
+void swift::simple_display(raw_ostream &out,
+                           DefaultRequirementOptions options) {
+  out << "DefaultRequirementOptions(expandingDefaults="
+      << options.contains(ExpandDefaults)
+      << ", inferOutOfScopeImpliedInverses="
+      << options.contains(InferOutOfScopeImpliedInverses) << ")";
 }
 
 void swift::simple_display(raw_ostream &out, GenericSignature sig) {
@@ -1179,20 +1242,18 @@ void swift::validateGenericSignature(ASTContext &context,
   {
     PrettyStackTraceGenericSignature debugStack("verifying", sig);
 
-    auto newSigWithError = buildGenericSignatureWithError(context,
-                                                      GenericSignature(),
-                                                      genericParams,
-                                                      requirements,
-                                                      /*allowInverses*/ false);
+    auto newSigWithError = buildGenericSignatureWithError(
+        context, GenericSignature(), genericParams, requirements,
+        DefaultRequirementOptions());
     // If there were any errors, the signature was invalid.
-    auto errorFlags = newSigWithError.getInt();
+    auto errorFlags = newSigWithError.Errors;
     if (errorFlags.contains(GenericSignatureErrorFlags::HasInvalidRequirements) ||
         errorFlags.contains(GenericSignatureErrorFlags::CompletionFailed)) {
       context.Diags.diagnose(SourceLoc(), diag::generic_signature_not_valid,
                              sig->getAsString());
     }
 
-    auto newSig = newSigWithError.getPointer();
+    auto newSig = newSigWithError.getGenericSignature();
 
     // The new signature should be equal.
     if (!newSig->isEqual(sig)) {
@@ -1218,15 +1279,15 @@ void swift::validateGenericSignature(ASTContext &context,
           nullptr,
           genericParams,
           newRequirements,
-          /*allowInverses=*/false},
+          DefaultRequirementOptions()},
         GenericSignatureWithError());
 
     // If there were any errors, we formed an invalid signature, so
     // just continue.
-    if (newSigWithError.getInt())
+    if (newSigWithError.Errors)
       continue;
 
-    auto newSig = newSigWithError.getPointer();
+    auto newSig = newSigWithError.getGenericSignature();
 
     // If the new signature once again contains the removed requirement, it's
     // not redundant.
@@ -1265,6 +1326,7 @@ void swift::validateGenericSignature(ASTContext &context,
         return (layout && layout == victim.getLayoutConstraint());
       }
       }
+      llvm_unreachable("covered switch");
     };
 
     if (satisfied(requirements[victimIndex])) {
@@ -1308,14 +1370,14 @@ swift::buildGenericSignatureWithError(ASTContext &ctx,
                              GenericSignature baseSignature,
                              SmallVector<GenericTypeParamType *, 2> addedParameters,
                              SmallVector<Requirement, 2> addedRequirements,
-                             bool allowInverses) {
+                             DefaultRequirementOptions options) {
   return evaluateOrDefault(
       ctx.evaluator,
       AbstractGenericSignatureRequest{
         baseSignature.getPointer(),
         addedParameters,
         addedRequirements,
-        allowInverses},
+        options},
       GenericSignatureWithError());
 }
 
@@ -1324,10 +1386,11 @@ swift::buildGenericSignature(ASTContext &ctx,
                              GenericSignature baseSignature,
                              SmallVector<GenericTypeParamType *, 2> addedParameters,
                              SmallVector<Requirement, 2> addedRequirements,
-                             bool allowInverses) {
+                             DefaultRequirementOptions options) {
+  // This ignores all errors, except for completion failure, which is fatal.
   return buildGenericSignatureWithError(ctx, baseSignature,
                                         addedParameters, addedRequirements,
-                                        allowInverses).getPointer();
+                                        options).getGenericSignature();
 }
 
 GenericSignature GenericSignature::withoutMarkerProtocols() const {
@@ -1354,38 +1417,138 @@ GenericSignature GenericSignature::withoutMarkerProtocols() const {
 void GenericSignatureImpl::getRequirementsWithInverses(
     SmallVector<Requirement, 2> &reqs,
     SmallVector<InverseRequirement, 2> &inverses) const {
+  getRequirementsWithInversesImpl(reqs, inverses, /*ForPrinting*/ false);
+}
+
+void GenericSignatureImpl::getRequirementsWithInversesForPrinting(
+    SmallVector<Requirement, 2> &reqs,
+    SmallVector<InverseRequirement, 2> &inverses) const {
+  getRequirementsWithInversesImpl(reqs, inverses, /*ForPrinting*/ true);
+}
+
+void GenericSignatureImpl::getRequirementsWithInversesImpl(
+    SmallVector<Requirement, 2> &reqs,
+    SmallVector<InverseRequirement, 2> &inverses,
+    bool ForPrinting) const {
   auto &ctx = getASTContext();
 
-  // Record the absence of conformances to invertible protocols.
-  for (auto gp : getGenericParams()) {
+  llvm::SmallSet<CanType, 12> seenDMTs;
+  auto addInverses = [&](Type tyParam) {
+    // We keep track of member types for which we tried to add an inverse,
+    // as they're the same set of types for which we should filter-out
+    // any positive requirements as well, as they may not need an inverse.
+    if (tyParam->getAs<DependentMemberType>() &&
+        !seenDMTs.insert(tyParam->getCanonicalType()).second)
+      return;
+
     // Any generic parameter with a superclass bound or concrete type does not
     // have an inverse.
-    if (getSuperclassBound(gp) || getConcreteType(gp))
-      continue;
+    if (getSuperclassBound(tyParam) || getConcreteType(tyParam))
+      return;
 
     // Variable generics never have inverses (or the positive thereof).
-    if (gp->isValue())
-      continue;
+    if (auto gp = tyParam->getAs<GenericTypeParamType>()) {
+      if (gp->isValue())
+        return;
+    }
 
     for (auto ip : InvertibleProtocolSet::allKnown()) {
       auto *proto = ctx.getProtocol(getKnownProtocolKind(ip));
 
       // If we can derive a conformance to this protocol, then don't add an
       // inverse.
-      if (requiresProtocol(gp, proto))
+      if (requiresProtocol(tyParam, proto))
         continue;
 
       // Nothing implies a conformance to this protocol, so record the inverse.
-      inverses.push_back({gp, proto, SourceLoc()});
+      inverses.push_back({tyParam, proto, SourceLoc()});
+    }
+  };
+
+  // Record the absence of conformances to invertible protocols
+  // for generic parameters.
+  for (auto gp : getGenericParams()) {
+    addInverses(gp);
+  }
+
+  const unsigned MinDepth = getGenericParams().front()->getDepth();
+
+  /// Add inverses for all primary associated types (PATs) that are suppressed.
+  /// For example, given this protocol:
+  ///
+  ///     public protocol P<A> {
+  ///       associatedtype A: ~Copyable
+  ///     }
+  ///     public func i<T: P>(..) where T.A: ~Copyable {}
+  ///     public func c<T: P>(..) where T.A: Copyable {}
+  ///
+  /// Function `i` WILL mention the inverse `T.A: ~Copyable` in its symbol
+  /// and interfaces, but `c` will NOT mention `T.A: Copyable`, as that's a
+  /// given for primary associated types.
+  ///
+  /// For non-primary associated types, it's the opposite.
+  /// Function `i` WILL NOT mention the inverse `T.A: ~Copyable` in its symbol
+  /// or interfaces, but `c` WILL mention `T.A: Copyable`, as that's NOT assumed
+  /// for a non-primary associated type.
+  ///
+  /// In theory this scheme is generalizable to any subset of associated types
+  /// for which a default is to be assumed for either Copyable and/or Escapable.
+  /// The idea is to mention what is NOT the default for the associatedtype.
+  for (auto req : getRequirements()) {
+
+    if (req.getKind() != RequirementKind::Conformance)
+      continue;
+
+    auto subject = req.getFirstType();
+    auto *proto = req.getProtocolDecl();
+
+    // Only consider conformance requirements whose subject is rooted in
+    // a generic parameter that is within this signature's depth.
+    if (subject->getRootGenericParam()->getDepth() < MinDepth)
+      continue;
+
+    // Try to add inverses all primary associated types, if they're suppressed
+    // within this signature.
+    for (auto pat : proto->getPrimaryAssociatedTypes()) {
+      auto member = DependentMemberType::get(subject, pat);
+
+      // Can end up in a situation where member is τ_1_0.Element under this sig:
+      //   <τ_1_0 where τ_0_0 : P7, τ_1_0 : Sequence, τ_0_0.A == τ_1_0.Element>
+      // and thus we end up with a type parameter τ_0_0.[P7:A] outside the sig.
+      if (!isValidTypeParameter(member))
+        continue;
+
+      addInverses(member);
     }
   }
 
-  // Filter out explicit conformances to invertible protocols.
+  // Filter out most explicit conformances to invertible protocols.
   for (auto req : getRequirements()) {
-    if (req.isInvertibleProtocolRequirement()) {
+    // If it's not a conformance to an invertible protocol, always include it.
+    if (req.getKind() != RequirementKind::Conformance ||
+        !req.getProtocolDecl()->getInvertibleProtocolKind()) {
+      reqs.push_back(req);
       continue;
     }
 
+    auto subject = req.getFirstType();
+
+    // Drop conformances to invertibles for generic type parameters, as we do
+    // infer a default for them.
+    if (subject->is<GenericTypeParamType>())
+      continue;
+
+    // If the subject matches a primary associated type we identified earlier,
+    // then we will infer a default for them, so drop this requirement.
+    //
+    // To maintain with compatability between SE-503 and the deprecated
+    // SuppressedAssociatedTypes, we preserve these requirements when the
+    // purpose is for the ASTPrinter.
+    if (!ForPrinting && seenDMTs.contains(subject->getCanonicalType()))
+      continue;
+
+    // Otherwise, for a non-primary associated type, no default is inferred,
+    // thus this conformance requirement was explicitly stated. Keep it.
     reqs.push_back(req);
   }
 }
@@ -1400,33 +1563,13 @@ RequirementSignature RequirementSignature::getPlaceholderRequirementSignature(
     const ProtocolDecl *proto, GenericSignatureErrors errors) {
   auto &ctx = proto->getASTContext();
 
-  SmallVector<ProtocolDecl *, 2> inheritedProtos;
-  for (auto *inheritedProto : proto->getInheritedProtocols()) {
-    inheritedProtos.push_back(inheritedProto);
-  }
-
+  // Pretend the protocol inherits from Copyable and Escapable.
+  SmallVector<Requirement, 2> requirements;
   for (auto ip : InvertibleProtocolSet::allKnown()) {
     auto *otherProto = ctx.getProtocol(getKnownProtocolKind(ip));
-    inheritedProtos.push_back(otherProto);
-  }
-
-  ProtocolType::canonicalizeProtocols(inheritedProtos);
-
-  SmallVector<Requirement, 2> requirements;
-
-  for (auto *inheritedProto : inheritedProtos) {
     requirements.emplace_back(RequirementKind::Conformance,
                               proto->getSelfInterfaceType(),
-                              inheritedProto->getDeclaredInterfaceType());
-  }
-
-  for (auto *assocTypeDecl : proto->getAssociatedTypeMembers()) {
-    for (auto ip : InvertibleProtocolSet::allKnown()) {
-      auto *otherProto = ctx.getProtocol(getKnownProtocolKind(ip));
-      requirements.emplace_back(RequirementKind::Conformance,
-                                assocTypeDecl->getDeclaredInterfaceType(),
-                                otherProto->getDeclaredInterfaceType());
-    }
+                              otherProto->getDeclaredInterfaceType());
   }
 
   // Maintain invariants.
@@ -1488,4 +1631,36 @@ void RequirementSignature::getRequirementsWithInverses(
 
     reqs.push_back(req);
   }
+}
+
+/// Report the result of completion in a context where we can't diagnose
+/// failure, either when building a rewrite system from an existing
+/// minimal signature (which should have been checked when it was
+/// minimized) or from buildGenericSignature() (where failure is fatal).
+void CompletionError::reportFatal() const {
+  ABORT([&](auto &out) {
+    switch (Kind) {
+    case CompletionError::MaxRuleCount:
+      out << "Rewrite system exceeded maximum rule count\n";
+      break;
+
+    case CompletionError::MaxRuleLength:
+      out << "Rewrite system exceeded rule length limit\n";
+      break;
+
+    case CompletionError::MaxConcreteNesting:
+      out << "Rewrite system exceeded concrete type nesting depth limit\n";
+      break;
+
+    case CompletionError::MaxConcreteSize:
+      out << "Rewrite system exceeded concrete type size limit\n";
+      break;
+
+    case CompletionError::MaxTypeDifferences:
+      out << "Rewrite system exceeded concrete type difference limit\n";
+      break;
+    }
+
+    out << "Failed rule was " << FailedRule << "\n";
+  });
 }

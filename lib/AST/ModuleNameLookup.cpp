@@ -16,7 +16,6 @@
 #include "swift/AST/ImportCache.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
-#include "swift/Basic/Assertions.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/ExprCXX.h"
 #include "llvm/Support/raw_ostream.h"
@@ -51,14 +50,31 @@ public:
         resolutionKind(resolutionKind),
         respectAccessControl(!ctx.isAccessControlDisabled()) {}
 
-  /// Performs a qualified lookup into the given module and, if necessary, its
-  /// reexports.
+  /// Performs the qualified lookup requested by \p LookupStrategy into the
+  /// given module and, if necessary, its reexports.
   ///
-  /// The results are appended to \p decls.
+  /// If 'moduleOrFile' is a ModuleDecl, we search the module and its
+  /// public imports. If 'moduleOrFile' is a SourceFile, we search the
+  /// file's parent module, the module's public imports, and the source
+  /// file's private imports.
+  ///
+  /// \param[out] decls Results are appended to this vector.
+  /// \param moduleOrFile The module or file unit to search, including imports.
+  /// \param accessPath The access path that was imported; if not empty, only
+  ///                   the named declaration will be imported.
+  /// \param moduleScopeContext The top-level context from which the lookup is
+  ///        being performed, for checking access. This must be either a
+  ///        FileUnit or a Module.
+  /// \param hasModuleSelector Whether \p name was originally qualified by a
+  ///        module selector. This information is threaded through to underlying
+  ///        lookup calls; the callee is responsible for actually applying the
+  ///        module selector.
+  /// \param options Lookup options to apply.
   void lookupInModule(SmallVectorImpl<ValueDecl *> &decls,
                       const DeclContext *moduleOrFile,
                       ImportPath::Access accessPath,
                       const DeclContext *moduleScopeContext,
+                      bool hasModuleSelector,
                       NLOptions options);
 };
 
@@ -77,6 +93,10 @@ class LookupByName : public ModuleNameLookup<LookupByName> {
   const NLKind lookupKind;
 
 public:
+  /// \param ctx The AST context that the lookup will be performed in.
+  /// \param name The name that will be looked up.
+  /// \param lookupKind Whether this lookup is qualified or unqualified.
+  /// \param resolutionKind What sort of decl is expected.
   LookupByName(ASTContext &ctx, ResolutionKind resolutionKind,
                DeclName name, NLKind lookupKind)
     : Super(ctx, resolutionKind), name(name),
@@ -89,6 +109,10 @@ private:
     return true;
   }
 
+  /// \param module The module to search for declarations in.
+  /// \param path The access path that was imported; if not empty, only the
+  ///             named declaration will be imported.
+  /// \param[out] localDecls Results are appended to this vector.
   void doLocalLookup(ModuleDecl *module, ImportPath::Access path,
                      OptionSet<ModuleLookupFlags> flags,
                      SmallVectorImpl<ValueDecl *> &localDecls) {
@@ -134,15 +158,15 @@ private:
 bool swift::declIsVisibleToNameLookup(
     const ValueDecl *decl, const DeclContext *moduleScopeContext,
     NLOptions options) {
-  // NL_IgnoreAccessControl only applies to the current module. If
+  // NLFlags::IgnoreAccessControl only applies to the current module. If
   // it applies here, the declaration is visible.
-  if ((options & NL_IgnoreAccessControl) &&
+  if (options.contains(NLFlags::IgnoreAccessControl) &&
       moduleScopeContext &&
       moduleScopeContext->getParentModule() ==
           decl->getDeclContext()->getParentModule())
     return true;
 
-  bool includeUsableFromInline = options & NL_IncludeUsableFromInline;
+  bool includeUsableFromInline = options.contains(NLFlags::IncludeUsableFromInline);
   return decl->isAccessibleFrom(moduleScopeContext, false,
                                 includeUsableFromInline);
 }
@@ -153,6 +177,7 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
     const DeclContext *moduleOrFile,
     ImportPath::Access accessPath,
     const DeclContext *moduleScopeContext,
+    bool hasModuleSelector,
     NLOptions options) {
   assert(moduleOrFile->isModuleScopeContext());
 
@@ -163,31 +188,38 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
       moduleOrFile->getParentModule(), overlays);
   if (!overlays.empty()) {
     // If so, look in each of those overlays.
-    for (auto overlay : overlays)
-      lookupInModule(decls, overlay, accessPath, moduleScopeContext, options);
+    bool selfOverlay = false;
+    for (auto overlay : overlays) {
+      if (overlay == moduleOrFile->getParentModule())
+        selfOverlay = true;
+      else
+        lookupInModule(decls, overlay, accessPath, moduleScopeContext,
+                       hasModuleSelector, options);
+    }
     // FIXME: This may not work gracefully if more than one of these lookups
     // finds something.
-    return;
+    if (!selfOverlay)
+      return;
   }
 
   const size_t initialCount = decls.size();
   size_t currentCount = decls.size();
 
-  auto updateNewDecls = [&](const DeclContext *moduleScopeContext) {
+  auto updateNewDecls = [&](const DeclContext *moduleScopeContext,
+                            bool fromScopedImport) {
     if (decls.size() == currentCount)
       return;
 
     auto newEnd = std::remove_if(
       decls.begin() + currentCount, decls.end(),
       [&](ValueDecl *VD) {
-        if (resolutionKind == ResolutionKind::TypesOnly && !isa<TypeDecl>(VD))
+        if (!isAcceptableLookupResult(VD, resolutionKind, options))
           return true;
-        if (resolutionKind == ResolutionKind::MacrosOnly && !isa<MacroDecl>(VD))
+        // Macros are not scoped-importable.
+        if (fromScopedImport && isa<MacroDecl>(VD))
           return true;
         if (respectAccessControl &&
             !declIsVisibleToNameLookup(VD, moduleScopeContext, options))
-          return true;
-        if (!ABIRoleInfo(VD).matchesOptions(options))
           return true;
         return false;
       });
@@ -197,16 +229,30 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
   };
 
   OptionSet<ModuleLookupFlags> currentModuleLookupFlags = {};
-  if (options & NL_ExcludeMacroExpansions)
+  if (options.contains(NLFlags::ExcludeMacroExpansions))
     currentModuleLookupFlags |= ModuleLookupFlags::ExcludeMacroExpansions;
-  if (options & NL_ABIProviding)
+  if (options.contains(NLFlags::ABIProviding))
     currentModuleLookupFlags |= ModuleLookupFlags::ABIProviding;
+  if (hasModuleSelector)
+    currentModuleLookupFlags |= ModuleLookupFlags::HasModuleSelector;
 
   // Do the lookup into the current module.
   auto *module = moduleOrFile->getParentModule();
   getDerived()->doLocalLookup(
       module, accessPath, currentModuleLookupFlags, decls);
-  updateNewDecls(moduleScopeContext);
+  // Treat as scoped if the access path is scoped, or the target module is
+  // only visible via scoped imports (e.g. `@StructAndMacro.Foo` referenced
+  // through `import struct StructAndMacro.Foo`).
+  bool fromScopedImport = !accessPath.empty();
+  if (!fromScopedImport && module != moduleScopeContext->getParentModule()) {
+    auto visiblePaths =
+        ctx.getImportCache().getAllVisibleAccessPaths(module, moduleScopeContext);
+    if (!visiblePaths.empty() &&
+        llvm::all_of(visiblePaths,
+                     [](ImportPath::Access p) { return !p.empty(); }))
+      fromScopedImport = true;
+  }
+  updateNewDecls(moduleScopeContext, fromScopedImport);
 
   bool canReturnEarly = (initialCount != decls.size() &&
                          getDerived()->canReturnEarly());
@@ -226,8 +272,9 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
     auto &imports = ctx.getImportCache().getImportSet(moduleOrFile);
 
     OptionSet<ModuleLookupFlags> importedModuleLookupFlags = {};
-    if (options & NL_ABIProviding)
+    if (options.contains(NLFlags::ABIProviding))
       currentModuleLookupFlags |= ModuleLookupFlags::ABIProviding;
+    // Do not propagate HasModuleSelector here; the selector wasn't specific.
 
     auto visitImport = [&](ImportedModule import,
                            const DeclContext *moduleScopeContext) {
@@ -239,7 +286,8 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
 
       getDerived()->doLocalLookup(import.importedModule, import.accessPath,
                                   importedModuleLookupFlags, decls);
-      updateNewDecls(moduleScopeContext);
+      updateNewDecls(moduleScopeContext,
+                     /*fromScopedImport=*/!import.accessPath.empty());
     };
 
     // If the ClangImporter's special header import module appears in the
@@ -330,27 +378,29 @@ void ModuleNameLookup<LookupStrategy>::lookupInModule(
 QualifiedLookupResult
 LookupInModuleRequest::evaluate(
     Evaluator &evaluator, const DeclContext *moduleOrFile, DeclName name,
-    NLKind lookupKind, ResolutionKind resolutionKind,
+    bool hasModuleSelector, NLKind lookupKind, ResolutionKind resolutionKind,
     const DeclContext *moduleScopeContext, NLOptions options) const {
   assert(moduleScopeContext->isModuleScopeContext());
 
   QualifiedLookupResult decls;
   LookupByName lookup(moduleOrFile->getASTContext(), resolutionKind,
                       name, lookupKind);
-  lookup.lookupInModule(decls, moduleOrFile, {}, moduleScopeContext, options);
+  lookup.lookupInModule(decls, moduleOrFile, {}, moduleScopeContext,
+                        hasModuleSelector, options);
   return decls;
 }
 
 void namelookup::lookupInModule(const DeclContext *moduleOrFile,
                                 DeclName name,
+                                bool hasModuleSelector,
                                 SmallVectorImpl<ValueDecl *> &decls,
                                 NLKind lookupKind,
                                 ResolutionKind resolutionKind,
                                 const DeclContext *moduleScopeContext,
                                 SourceLoc loc, NLOptions options) {
   auto &ctx = moduleOrFile->getASTContext();
-  LookupInModuleRequest req(moduleOrFile, name, lookupKind, resolutionKind,
-                            moduleScopeContext, loc, options);
+  LookupInModuleRequest req(moduleOrFile, name, hasModuleSelector, lookupKind,
+                            resolutionKind, moduleScopeContext, loc, options);
   auto results = evaluateOrDefault(ctx.evaluator, req, {});
   decls.append(results.begin(), results.end());
 }
@@ -366,7 +416,18 @@ void namelookup::lookupVisibleDeclsInModule(
   auto &ctx = moduleOrFile->getASTContext();
   LookupVisibleDecls lookup(ctx, resolutionKind, lookupKind);
   lookup.lookupInModule(decls, moduleOrFile, accessPath, moduleScopeContext,
-                        NL_QualifiedDefault);
+                        /*hasModuleSelector=*/false,
+                        NLFlags::QualifiedDefault);
+}
+
+bool namelookup::isAcceptableLookupResult(const ValueDecl *decl,
+                                          ResolutionKind resolutionKind,
+                                          NLOptions options) {
+  if (resolutionKind == ResolutionKind::TypesOnly && !isa<TypeDecl>(decl))
+    return false;
+  if (resolutionKind == ResolutionKind::MacrosOnly && !isa<MacroDecl>(decl))
+    return false;
+  return ABIRoleInfo(decl).matchesOptions(options);
 }
 
 void namelookup::simple_display(llvm::raw_ostream &out, ResolutionKind kind) {

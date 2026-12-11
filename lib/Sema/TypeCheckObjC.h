@@ -41,8 +41,10 @@ class ObjCReason {
 public:
   // The kind of reason.
   enum Kind {
-    /// Has the '@cdecl' attribute.
+    /// Has the '@c' attribute.
     ExplicitlyCDecl,
+    /// Has the '@cxx' attribute.
+    ExplicitlyCxxDecl,
     /// Has the '@_cdecl' attribute.
     ExplicitlyUnderscoreCDecl,
     /// Has the 'dynamic' modifier.
@@ -103,6 +105,7 @@ private:
   static bool requiresAttr(Kind kind) {
     switch (kind) {
     case ExplicitlyCDecl:
+    case ExplicitlyCxxDecl:
     case ExplicitlyUnderscoreCDecl:
     case ExplicitlyDynamic:
     case ExplicitlyObjC:
@@ -128,6 +131,7 @@ private:
     case Accessor:
       return false;
     }
+    llvm_unreachable("covered switch");
   }
 
 public:
@@ -156,19 +160,21 @@ public:
   /// requirement, retrieve the requirement.
   ValueDecl *getObjCRequirement() const {
     assert(kind == WitnessToObjC);
-    return declOrAttr.get<ValueDecl *>();
+    return cast<ValueDecl *>(declOrAttr);
   }
 
   DeclAttribute *getAttr() const {
     if (!requiresAttr(kind))
       return nullptr;
-    return declOrAttr.get<DeclAttribute *>();
+    return cast<DeclAttribute *>(declOrAttr);
   }
 
   // The foreign language targeted by the context.
   ForeignLanguage getForeignLanguage() const {
     if (kind == ExplicitlyCDecl)
       return ForeignLanguage::C;
+    if (kind == ExplicitlyCxxDecl)
+      return ForeignLanguage::Cxx;
     return ForeignLanguage::ObjectiveC;
   }
 

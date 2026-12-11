@@ -200,6 +200,18 @@ StringRef printAttr(DeclAttribute *attr,
   return str;
 }
 
+/// Returns true if \p attr affects only the ABI of the decl it's attached to.
+/// The ABI-only counterpart in an \c @abi attribute determines the ABI of the
+/// decl, so such an attribute has no effect on the API decl.
+bool affectsOnlyABI(DeclAttribute *attr) {
+  switch (attr->getKind()) {
+  case DeclAttrKind::PreInverseGenerics:
+    return true;
+  default:
+    return false;
+  }
+}
+
 /// Emit \c diag::attr_abi_matching_attr_here in the best available location.
 void noteAttrHere(DeclAttribute *attr, Decl *decl, bool isMatch = false) {
   auto &ctx = decl->getASTContext();
@@ -683,7 +695,8 @@ public:
   UNSUPPORTED_DECL(PrefixOperator)
   UNSUPPORTED_DECL(PostfixOperator)
   UNSUPPORTED_DECL(MacroExpansion)
-  UNSUPPORTED_DECL(Using)
+  UNSUPPORTED_DECL(FileDefault)
+  UNSUPPORTED_DECL(HiddenTypeLayoutInfo)
 
   bool visitAbstractFunctionDecl(AbstractFunctionDecl *api,
                                  AbstractFunctionDecl *abi) {
@@ -860,7 +873,10 @@ public:
       LLVM_FALLTHROUGH;
 
     case DeclAttribute::UnconstrainedInABIAttr:
-      // No checking required.
+      // Warn if the attribute is on the API decl but has no effect there. The
+      // decls can still have different attributes, so there's no mismatch.
+      if (api && affectsOnlyABI(api))
+        diagnoseUnusedAPIAttr(api, abi, abiDecl);
       return false;
 
     case DeclAttribute::ForbiddenInABIAttr:
@@ -923,6 +939,33 @@ public:
     llvm_unreachable("unknown InABIAttrMask behavior");
   }
 
+  /// Warn that \p api has no effect on the API decl. If the ABI decl doesn't
+  /// have the attribute (that is, \p abi is \c nullptr ), offer to move it
+  /// there; otherwise, offer to remove it.
+  void diagnoseUnusedAPIAttr(DeclAttribute *api, DeclAttribute *abi,
+                             Decl *abiDecl) {
+    auto diag = swift::diagnoseAttrWithRemovalFixIt(
+        diagnoseOnDecl, api, diag::attr_abi_unused_attr_on_api, api,
+        /*abiHasAttr=*/abi != nullptr);
+    if (abi)
+      return;
+
+    // Move the attribute as written, so that the fix-it preserves its spelling
+    // (the printer may choose a different but equivalent one).
+    SmallString<64> scratch;
+    auto range = api->getRangeWithAt();
+    if (range.isValid()) {
+      auto &SM = ctx.SourceMgr;
+      scratch =
+          SM.extractText(Lexer::getCharSourceRangeFromSourceRange(SM, range));
+      scratch.push_back(' ');
+    } else {
+      printAttr(api, diagnoseOnDecl, scratch, /*toInsert=*/true);
+    }
+    diag.fixItInsert(abiDecl->getAttributeInsertionLoc(api->isDeclModifier()),
+                     scratch);
+  }
+
   // MARK: @abi checking - types
 
   bool checkType(Type api, Type abi, SourceLoc apiLoc, SourceLoc abiLoc,
@@ -981,7 +1024,9 @@ public:
       .withSending(false)
       .withOwnershipSpecifier(ownership);
 
-    return AnyFunctionType::Param(ty, Identifier(), flags, Identifier());
+    // Discard scope information.
+    return AnyFunctionType::Param::bodyAccess(ty, Identifier(), flags,
+                                              Identifier());
   }
 
   /// Folds away \p original to one of \c Consuming , \c Borrowing , or
@@ -1006,6 +1051,7 @@ public:
       return ParamSpecifier::Consuming;
       break;
     }
+    llvm_unreachable("covered switch");
   }
 
   static GenericSignature normalizeGenericSignature(GenericSignature original) {
@@ -1025,13 +1071,14 @@ public:
   static std::optional<Type> tryNormalizeOutermostType(TypeBase *original) {
     // Function types: Eliminate anything that doesn't affect calling convention.
     if (auto func = original->getAs<AnyFunctionType>()) {
-      // Ignore `@escaping`, `@Sendable`, `sending` on result, and most
-      // isolation; they have no ABI effect.
+      // Ignore `@escaping`, `@Sendable`, `sending` on result, most isolation,
+      // and scope parameters; they have no ABI effect.
       auto normalizedExt = func->getExtInfo().intoBuilder()
         .withNoEscape(false)
         .withSendable(false)
         .withSendingResult(false)
         .withIsolation(normalizeIsolation(func->getIsolation()))
+        .withScopeSignature(ScopeSignature())
         .build();
 
       // Ignore ignorable parts of parameters.
@@ -1043,8 +1090,14 @@ public:
         normalizedParams.push_back(normalizedParam);
       }
 
+      SmallVector<AnyFunctionType::Yield, 1> normalizedYields;
+      for (auto yield : func->getYields()) {
+        normalizedYields.emplace_back(normalizeType(yield.getType()),
+                                      yield.getFlags());
+      }
+
       if (isa<FunctionType>(func))
-        return FunctionType::get(normalizedParams,
+        return FunctionType::get(normalizedParams, normalizedYields,
                                  normalizeType(func->getResult()),
                                  normalizedExt);
 
@@ -1052,11 +1105,15 @@ public:
 
       // Ignore ignorable parts of the generic signature.
       auto sig = original->getAs<GenericFunctionType>()->getGenericSignature();
-      return GenericFunctionType::get(normalizeGenericSignature(sig),
-                                      normalizedParams,
-                                      normalizeType(func->getResult()),
-                                      normalizedExt);
+      return GenericFunctionType::get(
+          normalizeGenericSignature(sig), normalizedParams, normalizedYields,
+          normalizeType(func->getResult()), normalizedExt);
     }
+
+    // Nominal types: Remove scope arguments, which only restrict lifetimes.
+    if (auto nominal = original->getAs<NominalType>();
+        nominal && nominal->hasScopeArgs())
+      return normalizeType(nominal->withoutScopeArgs());
 
     // Protocol-related types: Remove marker protocols.
     if (auto comp = original->getAs<ProtocolCompositionType>()) {

@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 
 // RUN: %target-swift-emit-silgen -Xllvm -sil-print-types -module-name statements -Xllvm -sil-full-demangle -parse-as-library -verify %s | %FileCheck %s
 
@@ -168,7 +169,7 @@ func for_loops2() {
   // CHECK: alloc_stack $Optional<MyClass>
   // CHECK-NEXT: [[WRITE:%.*]] = begin_access [modify] [unknown]
   // CHECK: [[NEXT:%[0-9]+]] = function_ref @$ss16IndexingIteratorV4next7ElementQzSgyF : $@convention(method) <τ_0_0 where τ_0_0 : Collection> (@inout IndexingIterator<τ_0_0>) -> @out Optional<τ_0_0.Element>
-  // CHECK-NEXT: apply [[NEXT]]<[MyClass]>
+  // CHECK-NEXT: apply [[NEXT]]<Array<MyClass>>
   let objects = [MyClass(), MyClass() ]
   for obj in objects {
     obj.foo()
@@ -459,10 +460,10 @@ func defer_test1() {
   // CHECK: [[C1:%.*]] = function_ref @$s10statements11defer_test1yyF6
   // CHECK: apply [[C1]]
 }
-// CHECK: sil private [ossa] @$s10statements11defer_test1yyF6
+// CHECK: sil private [closure] [ossa] @$s10statements11defer_test1yyF6
 // CHECK: function_ref @{{.*}}callee1yyF
 
-// CHECK: sil private [ossa] @$s10statements11defer_test1yyF6
+// CHECK: sil private [closure] [ossa] @$s10statements11defer_test1yyF6
 // CHECK: function_ref @{{.*}}callee2yyF
 
 // CHECK-LABEL: sil hidden [ossa] @$s10statements11defer_test2yySbF
@@ -516,9 +517,9 @@ func defer_in_generic<T>(_ x: T) {
 
 // CHECK-LABEL: sil hidden [ossa] @$s10statements017defer_in_closure_C8_genericyyxlF : $@convention(thin) <T> (@in_guaranteed T) -> ()
 func defer_in_closure_in_generic<T>(_ x: T) {
-  // CHECK-LABEL: sil private [ossa] @$s10statements017defer_in_closure_C8_genericyyxlFyycfU_ : $@convention(thin) <T> () -> ()
+  // CHECK-LABEL: sil private [closure] [ossa] @$s10statements017defer_in_closure_C8_genericyyxlFyycfU_ : $@convention(thin) <T> () -> ()
   _ = {
-    // CHECK-LABEL: sil private [ossa] @$s10statements017defer_in_closure_C8_genericyyxlFyycfU_6$deferL_yylF : $@convention(thin) <T> () -> ()
+    // CHECK-LABEL: sil private [closure] [ossa] @$s10statements017defer_in_closure_C8_genericyyxlFyycfU_6$deferL_yylF : $@convention(thin) <T> () -> ()
     defer { generic_callee_1(T.self) } // expected-warning {{'defer' statement at end of scope always executes immediately}}{{5-10=do}}
   }
 }
@@ -573,6 +574,7 @@ func testRequireExprPattern(_ a : Int) {
   // CHECK-NEXT: br bb3
 
   // CHECK: bb3:
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT: tuple ()
   // CHECK-NEXT: return
 }
@@ -587,7 +589,9 @@ func testRequireOptional1(_ a : Int?) -> Int {
   // CHECK: [[SOME]]([[PAYLOAD:%.*]] : $Int):
   // CHECK-NEXT:   [[MV_PAYLOAD:%.*]] = move_value [var_decl] [[PAYLOAD]] : $Int
   // CHECK-NEXT:   debug_value [[MV_PAYLOAD]] : $Int, let, name "t"
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:   extend_lifetime [[MV_PAYLOAD]] : $Int
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:   return [[MV_PAYLOAD]] : $Int
   guard let t = a else { abort() }
 
@@ -614,7 +618,9 @@ func testRequireOptional2(_ a : String?) -> String {
   // CHECK-NEXT:   [[BORROWED_STR:%.*]] = begin_borrow [[STRMOVE]]
   // CHECK-NEXT:   [[RETURN:%.*]] = copy_value [[BORROWED_STR]]
   // CHECK-NEXT:   end_borrow [[BORROWED_STR]]
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:   destroy_value [[STRMOVE]] : $String
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:   return [[RETURN]] : $String
 
   // CHECK: [[NONE_BB]]:
@@ -660,7 +666,9 @@ func test_as_pattern(_ y : BaseClass) -> DerivedClass {
   // CHECK-NEXT: [[BORROWED_PTR:%.*]] = begin_borrow [[MOVED_PTR]]
   // CHECK-NEXT: [[RESULT:%.*]] = copy_value [[BORROWED_PTR]]
   // CHECK-NEXT: end_borrow [[BORROWED_PTR]]
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT: destroy_value [[MOVED_PTR]] : $DerivedClass
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT: return [[RESULT]] : $DerivedClass
   return result
 }
@@ -779,8 +787,11 @@ func let_else_tuple_binding(_ a : (Int, Int)?) -> Int {
   // CHECK-NEXT:   [[MV_2:%.*]] = move_value [var_decl] [[PAYLOAD_2]] : $Int
   // CHECK-NEXT:   debug_value [[MV_2]] : $Int, let, name "y"
   // CHECK-NEXT:   ignored_use
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:   extend_lifetime [[MV_2]] : $Int
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:   extend_lifetime [[MV_1]] : $Int
+  // CHECK-NEXT: end_formal_scope
   // CHECK-NEXT:   return [[MV_1]] : $Int
 }
 

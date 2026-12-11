@@ -29,6 +29,7 @@
 
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -48,15 +49,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
+
+#define DEBUG_MEMSERVER 0
+
+#if DEBUG_MEMSERVER
+#include <stdio.h>
+#define memserver_error(x) perror(x)
+#else
+#define memserver_error(x)
+#endif
 
 #include "swift/Runtime/Backtrace.h"
 
 #include <cstring>
 
 #include "BacktracePrivate.h"
-
-// Run the memserver in a thread (0) or separate process (1)
-#define MEMSERVER_USE_PROCESS 0
 
 #ifndef lengthof
 #define lengthof(x)     (sizeof(x) / sizeof(x[0]))
@@ -76,6 +84,8 @@ uint32_t currently_paused();
 void wait_paused(uint32_t expected, const struct timespec *timeout);
 int  memserver_start();
 int  memserver_entry(void *);
+void memserver_stop();
+void closeFds(int memserver_master_fd);
 
 ssize_t safe_read(int fd, void *buf, size_t len) {
   uint8_t *ptr = (uint8_t *)buf;
@@ -85,9 +95,9 @@ ssize_t safe_read(int fd, void *buf, size_t len) {
   while (ptr < end) {
     ssize_t ret;
     do {
-      ret = read(fd, buf, len);
-    } while (ret < 0 && errno == EINTR);
-    if (ret < 0)
+      ret = read(fd, ptr, len);
+    } while (ret <= 0 && errno == EINTR);
+    if (ret <= 0)
       return ret;
     total += ret;
     ptr += ret;
@@ -105,9 +115,9 @@ ssize_t safe_write(int fd, const void *buf, size_t len) {
   while (ptr < end) {
     ssize_t ret;
     do {
-      ret = write(fd, buf, len);
-    } while (ret < 0 && errno == EINTR);
-    if (ret < 0)
+      ret = write(fd, ptr, len);
+    } while (ret <= 0 && errno == EINTR);
+    if (ret <= 0)
       return ret;
     total += ret;
     ptr += ret;
@@ -118,6 +128,7 @@ ssize_t safe_write(int fd, const void *buf, size_t len) {
 }
 
 CrashInfo crashInfo;
+int maxFdToClose = 1024;
 
 const int signalsToHandle[] = {
   SIGQUIT,
@@ -184,6 +195,11 @@ _swift_installCrashHandler()
     }
   }
 
+  // Read the per-process open-file limit once, for use in closeFds()
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0)
+    maxFdToClose = (int)rl.rlim_cur;
+
   return 0;
 }
 
@@ -193,7 +209,7 @@ _swift_installCrashHandler()
 
 namespace {
 
-// Older glibc and musl don't have these two syscalls
+// Older glibc and musl don't have these syscalls
 pid_t
 gettid()
 {
@@ -205,15 +221,37 @@ tgkill(int tgid, int tid, int sig) {
   return syscall(SYS_tgkill, tgid, tid, sig);
 }
 
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+
+#ifndef CLOSE_RANGE_UNSHARE
+#define CLOSE_RANGE_UNSHARE 0x2
+#endif
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC 0x4
+#endif
+
+static int _close_range(unsigned int first, unsigned int last, int flags) {
+  if (syscall(SYS_close_range, first, last, flags) == 0)
+    return 0;
+  if (errno != ENOSYS)
+    return -1;
+  for (unsigned int i = first; i <= last; i++) {
+    close(i);
+  }
+  return 0;
+}
+
 void
-reset_signal(int signum)
+reset_signal(int signum, struct sigaction *old_handler)
 {
   struct sigaction sa;
   sa.sa_handler = SIG_DFL;
   sa.sa_flags = 0;
   sigemptyset(&sa.sa_mask);
 
-  sigaction(signum, &sa, NULL);
+  sigaction(signum, &sa, old_handler);
 }
 
 void
@@ -227,19 +265,13 @@ handle_fatal_signal(int signum,
   // Prevent this from exploding if more than one thread gets here at once
   suspend_other_threads(&self);
 
+  struct sigaction old_handlers[lengthof(signalsToHandle)];
+
   // Remove our signal handlers; crashes should kill us here
   for (unsigned n = 0; n < lengthof(signalsToHandle); ++n)
-    reset_signal(signalsToHandle[n]);
+    reset_signal(signalsToHandle[n], &old_handlers[n]);
 
-  // Fill in crash info
-  crashInfo.crashing_thread = self.tid;
-  crashInfo.signal = signum;
-  crashInfo.fault_address = (uint64_t)pinfo->si_addr;
-
-  // Start the memory server
-  int fd = memserver_start();
-
-  // Display a progress message
+  // Find the program counter
   void *pc = 0;
   ucontext_t *ctx = (ucontext_t *)uctx;
 
@@ -257,7 +289,37 @@ handle_fatal_signal(int signum,
 #endif
 #endif
 
+  // Fill in crash info
+  crashInfo.crashing_thread = self.tid;
+  crashInfo.signal = signum;
+  switch (signum) {
+  case SIGILL:
+  case SIGFPE:
+  case SIGSEGV:
+  case SIGBUS:
+  case SIGTRAP:
+    // If this was sent deliberately by another process, the address
+    // won't be set; in that case, set the fault address to the program
+    // counter.
+    if (pinfo->si_code != SI_USER) {
+      crashInfo.fault_address = (uint64_t)pinfo->si_addr;
+    } else {
+      crashInfo.fault_address = (uint64_t)pc;
+    }
+    break;
+  default:
+    crashInfo.fault_address = (uint64_t)pc;
+  }
+
+  // Start the memory server
+  int fd = memserver_start();
+
+  // Display a progress message
   _swift_displayCrashMessage(signum, pc);
+
+  if (_swift_backtraceSettings.closeFds) {
+    closeFds(fd);
+  }
 
   // Actually start the backtracer
   if (!_swift_spawnBacktracer(&crashInfo, fd)) {
@@ -269,12 +331,30 @@ handle_fatal_signal(int signum,
       write(STDERR_FILENO, message, strlen(message));
   }
 
-#if !MEMSERVER_USE_PROCESS
-  /* If the memserver is in-process, it may have set signal handlers,
+  /* The memserver may have set signal handlers,
      so reset SIGSEGV and SIGBUS again */
-  reset_signal(SIGSEGV);
-  reset_signal(SIGBUS);
-#endif
+  reset_signal(SIGSEGV, nullptr);
+  reset_signal(SIGBUS, nullptr);
+
+  // If we were killed by another process, kill ourselves now
+  if (pinfo->si_code == SI_USER) {
+    pid_t our_pid = getpid();
+    if (our_pid != 1) {
+      // Since the signal handlers have been reset, this should cause
+      // us to terminate.
+      tgkill(our_pid, self.tid, signum);
+      _exit(EXIT_FAILURE);
+    } else {
+      // In PID 1, fatal signals won't actually terminate us(!), so in
+      // this case what we want to do is stop the memory server and
+      // reinstall the signal handlers in order that we catch future
+      // crashes.
+      memserver_stop();
+
+      for (unsigned n = 0; n < lengthof(signalsToHandle); ++n)
+        sigaction(signalsToHandle[n], &old_handlers[n], nullptr);
+    }
+  }
 
   // Restart the other threads
   resume_other_threads();
@@ -345,6 +425,12 @@ getdents(int fd, void *buf, size_t bufsiz)
   return syscall(SYS_getdents64, fd, buf, bufsiz);
 }
 
+// Write a string to stderr
+void
+warn(const char *str) {
+  write(STDERR_FILENO, str, strlen(str));
+}
+
 /* Find the signal to use to suspend the given thread.
 
    Sadly, libdispatch blocks SIGUSR1, so we can't just use that everywhere;
@@ -374,8 +460,10 @@ signal_for_suspend(int pid, int tid)
   strcat(status_file, "/status");   // 7 + 1 for NUL
 
   int fd = open(status_file, O_RDONLY);
-  if (fd < 0)
+  if (fd < 0) {
+    warn("swift-runtime: cannot open status file\n");
     return -1;
+  }
 
   enum match_state {
     Matching,
@@ -450,17 +538,9 @@ signal_for_suspend(int pid, int tid)
       return SIGUSR2;
     else if (!(mask & (1 << (SIGPROF - 1))))
       return SIGPROF;
-    else
-      return -1;
   }
 
   return -1;
-}
-
-// Write a string to stderr
-void
-warn(const char *str) {
-  write(STDERR_FILENO, str, strlen(str));
 }
 
 /* Stop all other threads in this process; we do this by establishing a
@@ -486,7 +566,7 @@ suspend_other_threads(struct thread *self)
 
   // Swap out the signal handlers first
   sigfillset(&sa.sa_mask);
-  sa.sa_flags = 0;
+  sa.sa_flags = SA_SIGINFO;
   sa.sa_handler = NULL;
   sa.sa_sigaction = pause_thread;
 
@@ -505,11 +585,13 @@ suspend_other_threads(struct thread *self)
 
   unsigned max_loops = 15;
   uint32_t pending = 0;
+  uint32_t waitingToSignal = 0;
 
   do {
     uint32_t paused = currently_paused();
 
     pending = 0;
+    waitingToSignal = 0;
 
     lseek(fd, 0, SEEK_SET);
 
@@ -531,29 +613,50 @@ suspend_other_threads(struct thread *self)
 
       int tid = atoi(dp->d_name);
 
+      // check if this thread is on our list of threads already known
       if ((int64_t)tid != self->tid && !seen_thread(tid)) {
+        // if not, try to find a suitable signal to suspend it
         int sig_to_use = signal_for_suspend(our_pid, tid);
 
         if (sig_to_use > 0) {
           tgkill(our_pid, tid, sig_to_use);
           ++pending;
         } else {
+          // try another time to see if we can signal via the outer loop...
+          ++waitingToSignal;
           warn("swift-runtime: failed to suspend thread ");
           warn(dp->d_name);
-          warn(" while processing a crash; backtraces will be missing "
-               "information\n");
+          warn(" retrying...\n");
         }
       }
     }
 
     // If we find no new threads, we're done
-    if (!pending)
+    if (!pending && !waitingToSignal)
       break;
+
+    if (!pending) {
+      // we are not waiting for any thread to pause, but we haven't exited
+      // so waitingToSignal > 0 and pending == 0
+      // when we are unable to get a suitable signal for at least one thread,
+      // a common cause is glibc masking signals temporarily, for things like
+      // pthread creation/termination, try a short pause, then we'll try again
+      // on the next iteration
+      struct timespec shortDelay;
+      shortDelay.tv_sec = 0;
+      shortDelay.tv_nsec = 10000000;
+      nanosleep(&shortDelay, NULL);
+    }
 
     // Wait for the threads to suspend
     struct timespec timeout = { 2, 0 };
     wait_paused(paused + pending, &timeout);
   } while (max_loops--);
+
+  if (waitingToSignal) {
+    warn("swift-runtime: failed to suspend thread while processing a crash; "
+      "backtraces will be missing information\n");
+  }
 
   // Close the directory
   close(fd);
@@ -646,9 +749,28 @@ wait_paused(uint32_t expected, const struct timespec *timeout)
 char memserver_stack[4096] __attribute__((aligned(SWIFT_PAGE_SIZE)));
 char memserver_buffer[4096];
 int memserver_fd;
-bool memserver_has_ptrace;
 sigjmp_buf memserver_fault_buf;
-pid_t memserver_pid;
+
+#define MIN_FD_TO_CLOSE 3
+
+void
+closeFds(int memserver_master_fd) {
+  // We don't attempt to close either of the file descriptors for the
+  // pipe used to communicate with the memserver thread.
+
+  // Otherwise we close all file descriptors after stderr except the end of
+  // the pipe used by swift-backtrace.
+
+  int keepOpen1 = memserver_master_fd < memserver_fd
+    ? memserver_master_fd : memserver_fd;
+  int keepOpen2 = memserver_master_fd < memserver_fd
+    ? memserver_fd : memserver_master_fd;
+
+  _close_range(MIN_FD_TO_CLOSE, keepOpen1-1, 0);
+  if (keepOpen2 > keepOpen1+1)
+    _close_range(keepOpen1+1, keepOpen2-1, 0);
+  _close_range(keepOpen2+1, maxFdToClose, 0);
+}
 
 int
 memserver_start()
@@ -657,32 +779,24 @@ memserver_start()
   int fds[2];
 
   ret = socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
-  if (ret < 0)
+  if (ret < 0) {
+    memserver_error("memserver_start: socketpair failed");
     return ret;
+  }
 
   memserver_fd = fds[0];
   ret = clone(memserver_entry, memserver_stack + sizeof(memserver_stack),
-#if MEMSERVER_USE_PROCESS
-              0,
-#else
-              CLONE_THREAD | CLONE_VM | CLONE_FILES
-              | CLONE_FS | CLONE_IO | CLONE_SIGHAND,
-#endif
+              #ifndef __musl__
+              // Can't use CLONE_THREAD on musl because the clone() function
+              // there returns EINVAL if we do.
+              CLONE_THREAD | CLONE_SIGHAND |
+              #endif
+              CLONE_VM | CLONE_FILES | CLONE_FS | CLONE_IO,
               NULL);
-  if (ret < 0)
+  if (ret < 0) {
+    memserver_error("memserver_start: clone failed");
     return ret;
-
-#if MEMSERVER_USE_PROCESS
-  memserver_pid = ret;
-
-  /* Tell the Yama LSM module, if it's running, that it's OK for
-     the memserver to read process memory */
-  prctl(PR_SET_PTRACER, ret);
-
-  close(fds[0]);
-#else
-  memserver_pid = getpid();
-#endif
+  }
 
   return fds[1];
 }
@@ -695,21 +809,18 @@ memserver_fault(int sig) {
 
 ssize_t __attribute__((noinline))
 memserver_read(void *to, const void *from, size_t len) {
-  if (memserver_has_ptrace) {
-// This won't run for older Android APIs anyway, but it can't be compiled
-// either, as process_vm_readv() isn't available.
-#if !(defined(__ANDROID_API__) && __ANDROID_API__ < 23)
-    struct iovec local = { to, len };
-    struct iovec remote = { const_cast<void *>(from), len };
-    return process_vm_readv(memserver_pid, &local, 1, &remote, 1, 0);
-#endif
+  /* Earlier versions of this code tried to use process_vm_readv() if they
+     detected that CAP_SYS_PTRACE was enabled.  This is theoretically
+     slightly safer than using signals and memcpy(), but in practice it
+     turns out that some kernels don't support process_vm_readv() even
+     when CAP_SYS_PTRACE is enabled.
+
+     It seems simpler just to use the signal handlers instead. */
+  if (!sigsetjmp(memserver_fault_buf, 1)) {
+    memcpy(to, from, len);
+    return len;
   } else {
-    if (!sigsetjmp(memserver_fault_buf, 1)) {
-      memcpy(to, from, len);
-      return len;
-    } else {
-      return -1;
-    }
+    return -1;
   }
 }
 
@@ -718,33 +829,22 @@ memserver_entry(void *dummy __attribute__((unused))) {
   int fd = memserver_fd;
   int result = 1;
 
-#if MEMSERVER_USE_PROCESS
-  prctl(PR_SET_NAME, "[backtrace]");
-#endif
-
-// process_vm_readv() is not available for older Android APIs.
-#if defined(__ANDROID_API__) && __ANDROID_API__ < 23
-  memserver_has_ptrace = false;
-#else
-  memserver_has_ptrace = !!prctl(PR_CAPBSET_READ, CAP_SYS_PTRACE);
-#endif
-
-  if (!memserver_has_ptrace) {
-    struct sigaction sa;
-    sigfillset(&sa.sa_mask);
-    sa.sa_handler = memserver_fault;
-    sa.sa_flags = SA_NODEFER;
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGBUS, &sa, NULL);
-  }
+  struct sigaction sa;
+  sigfillset(&sa.sa_mask);
+  sa.sa_handler = memserver_fault;
+  sa.sa_flags = SA_NODEFER;
+  sigaction(SIGSEGV, &sa, NULL);
+  sigaction(SIGBUS, &sa, NULL);
 
   for (;;) {
     struct memserver_req req;
     ssize_t ret;
 
     ret = safe_read(fd, &req, sizeof(req));
-    if (ret != sizeof(req))
+    if (ret != sizeof(req)) {
+      memserver_error("memserver: terminating because safe_read() returned wrong size");
       break;
+    }
 
     uint64_t addr = req.addr;
     uint64_t bytes = req.len;
@@ -761,15 +861,19 @@ memserver_entry(void *dummy __attribute__((unused))) {
       resp.len = ret;
 
       ret = safe_write(fd, &resp, sizeof(resp));
-      if (ret != sizeof(resp))
+      if (ret != sizeof(resp)) {
+        memserver_error("memserver: terminating because safe_write() failed");
         goto fail;
+      }
 
       if (resp.len < 0)
         break;
 
       ret = safe_write(fd, memserver_buffer, resp.len);
-      if (ret != resp.len)
+      if (ret != resp.len) {
+        memserver_error("memserver: terminating because safe_write() failed (2)");
         goto fail;
+      }
 
       addr += resp.len;
       bytes -= resp.len;
@@ -781,6 +885,11 @@ memserver_entry(void *dummy __attribute__((unused))) {
  fail:
   close(fd);
   return result;
+}
+
+void
+memserver_stop() {
+  close(memserver_fd);
 }
 
 } // namespace

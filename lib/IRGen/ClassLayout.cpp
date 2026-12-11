@@ -14,11 +14,14 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "swift/AST/ASTContext.h"
+#include "swift/SIL/SILType.h"
+#include "llvm/ADT/SmallVector.h"
 
+#include "ClassLayout.h"
+#include "ClassTypeInfo.h"
+#include "GenHeap.h"
 #include "IRGenFunction.h"
 #include "IRGenModule.h"
-#include "ClassLayout.h"
 #include "TypeInfo.h"
 
 using namespace swift;
@@ -80,4 +83,61 @@ Size ClassLayout::getInstanceStart() const {
 
   // If there are no non-empty elements, just return the computed size.
   return getSize();
+}
+
+void ClassLayout::collectAllStoredPropertyTypes(
+    IRGenModule &IGM, SILType classType, SmallVectorImpl<SILType> &fieldTypes) {
+  auto *classDecl = classType.getClassDecl();
+  // ClassLayout::AllStoredProperties for a class is populated to
+  // include its ancestors' properties only when the class includes a
+  // generic parameter and fully specialized (which is the same
+  // condition as collectStoredProperties in
+  // addDirectFieldsFromClass()). We need to walk the superclass chain
+  // up to find the first class that meets that condition.
+  bool alreadyIncludesAncestors =
+      classDecl->isGenericContext() &&
+      !classType.getASTType()->getRecursiveProperties().hasUnboundGeneric();
+  if (!alreadyIncludesAncestors) {
+    if (SILType superclassType = classType.getSuperclass())
+      collectAllStoredPropertyTypes(IGM, superclassType, fieldTypes);
+  }
+  auto &classTI = IGM.getTypeInfo(classType).as<ClassTypeInfo>();
+  auto &classLayout = classTI.getClassLayout(IGM, classType,
+                                             /*forBackwardDeployment=*/false);
+  for (Field field : classLayout.AllStoredProperties) {
+    assert(field.isConcrete() && "Missing member on fixed size class");
+    fieldTypes.push_back(field.getType(IGM, classType).getObjectType());
+  }
+}
+
+std::optional<uint64_t> ClassLayout::computeTypedMallocTypeDescriptor(
+    IRGenModule &IGM, SILType selfType, bool isAllocation,
+    ArrayRef<SILType> tailElementTypes) const {
+  if (!IGM.isTypedAllocationAvailable())
+    return std::nullopt;
+  if (!isFixedSize()) {
+    return std::nullopt;
+  }
+  llvm::SmallVector<SILType> storageEntries;
+
+  auto header = HeapHeaderKind::None;
+  if (hasObjCImplementation()) {
+    header = HeapHeaderKind::ObjC;
+  } else if (!HeaderSize.isZero()) {
+    assert(HeaderSize == IGM.RefCountedStructSize &&
+           "Swift object with non-standard header size");
+    header = HeapHeaderKind::Swift;
+  }
+
+  collectAllStoredPropertyTypes(IGM, selfType, storageEntries);
+
+  if (tailElementTypes.empty())
+    return irgen::computeTypedMallocTypeDescriptor(IGM, header, storageEntries,
+                                                   isAllocation);
+
+  // The tail-allocated arrays follow the header. Their counts aren't known
+  // here, so describe them as one array of a union of their element types.
+  return irgen::computeTypedMallocTypeDescriptor(
+      IGM, header, storageEntries, isAllocation,
+      TypedMemoryCallsiteFlags::HeaderPrefixedArray, tailElementTypes);
 }

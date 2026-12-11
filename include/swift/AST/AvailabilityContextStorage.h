@@ -23,7 +23,7 @@
 
 namespace swift {
 
-class DeclAvailabilityConstraints;
+class DeclAvailabilityRestrictions;
 
 /// A wrapper for storing an `AvailabilityDomain` and its associated information
 /// in `AvailabilityContext::Storage`.
@@ -82,7 +82,7 @@ public:
                             const ASTContext &ctx);
 
   llvm::ArrayRef<DomainInfo> getDomainInfos() const {
-    return llvm::ArrayRef(getTrailingObjects<DomainInfo>(), domainInfoCount);
+    return getTrailingObjects(domainInfoCount);
   }
 
   llvm::SmallVector<DomainInfo, 4> copyDomainInfos() const {

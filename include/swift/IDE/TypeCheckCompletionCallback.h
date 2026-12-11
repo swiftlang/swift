@@ -20,7 +20,6 @@
 
 #include "swift/AST/Expr.h"
 #include "swift/AST/Type.h"
-#include "swift/Basic/LLVM.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -59,10 +58,6 @@ public:
   /// True if at least one solution was passed via the \c sawSolution
   /// callback.
   bool gotCallback() const { return GotCallback; }
-
-  /// Typecheck the code completion expression in its outermost expression
-  /// context, calling \c sawSolution for each solution formed.
-  virtual void fallbackTypeCheck(DeclContext *DC);
 };
 
 // MARK: - Utility functions for subclasses of TypeCheckCompletionCallback
@@ -90,19 +85,16 @@ struct WithSolutionSpecificVarTypesRAII {
 
   WithSolutionSpecificVarTypesRAII(
       llvm::SmallDenseMap<const VarDecl *, Type> SolutionSpecificVarTypes) {
-    for (auto SolutionVarType : SolutionSpecificVarTypes) {
-      if (SolutionVarType.first->hasInterfaceType()) {
-        RestoreVarTypes[SolutionVarType.first] =
-            SolutionVarType.first->getInterfaceType();
+    for (auto &[var, ty] : SolutionSpecificVarTypes) {
+      if (var->hasInterfaceType()) {
+        RestoreVarTypes[var] = var->getInterfaceType();
       } else {
-        RestoreVarTypes[SolutionVarType.first] = Type();
+        RestoreVarTypes[var] = Type();
       }
-      if (!SolutionVarType.second->hasArchetype()) {
-        setInterfaceType(const_cast<VarDecl *>(SolutionVarType.first),
-                         SolutionVarType.second);
+      if (!ty->hasArchetype()) {
+        setInterfaceType(const_cast<VarDecl *>(var), ty);
       } else {
-        setInterfaceType(const_cast<VarDecl *>(SolutionVarType.first),
-                         ErrorType::get(SolutionVarType.second));
+        setInterfaceType(const_cast<VarDecl *>(var), ErrorType::get(ty));
       }
     }
   }

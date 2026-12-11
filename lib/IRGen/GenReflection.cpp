@@ -15,7 +15,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/Decl.h"
-#include "swift/AST/DiagnosticsIRGen.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/IRGenOptions.h"
 #include "swift/AST/PrettyStackTrace.h"
@@ -24,6 +23,7 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Mangler.h"
 #include "swift/Basic/Platform.h"
+#include "swift/Demangling/Demangle.h"
 #include "swift/IRGen/Linking.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/RemoteInspection/MetadataSourceBuilder.h"
@@ -40,7 +40,6 @@
 #include "GenMeta.h"
 #include "GenProto.h"
 #include "GenType.h"
-#include "GenValueWitness.h"
 #include "IRGenDebugInfo.h"
 #include "IRGenFunction.h"
 #include "IRGenMangler.h"
@@ -177,17 +176,44 @@ public:
   }
 };
 
+/// Determine whether the given generic nominal that involves inverse
+/// requirements (e.g., Optional, Span) is always available for demangling
+/// purposes.
+static bool nominalIsAlwaysAvailableForDemangling(const NominalTypeDecl *nom) {
+  // Only consider standard library types for this.
+  if (!nom->getModuleContext()->isStdlibModule())
+    return false;
+
+  // A back-deployed type that this module emits its own copy of isn't known to
+  // the runtimes it is back-deployed to, so their demangler can't find it.
+  if (nom->isBackDeployedIntoClient())
+    return false;
+
+  // If there's an @_originallyDefined(in:) attribute, then the nominal is
+  // not always available for demangling.
+  for (auto attr: nom->getAttrs().getAttributes<OriginallyDefinedInAttr>()) {
+    if (!attr->isInvalid() && attr->isActivePlatform(nom->getASTContext()))
+      return false;
+  }
+
+  // Everything else is available.
+  return true;
+}
+
 std::optional<llvm::VersionTuple>
-getRuntimeVersionThatSupportsDemanglingType(CanType type) {
+getRuntimeVersionThatSupportsDemanglingType(CanType type,
+                                            CanGenericSignature genericSig) {
   enum VersionRequirement {
     None,
     Swift_5_2,
     Swift_5_5,
     Swift_6_0,
     Swift_6_1,
+    Swift_6_2,
+    Swift_6_6,
 
     // Short-circuit if we find this requirement.
-    Latest = Swift_6_1
+    Latest = Swift_6_6
   };
 
   VersionRequirement latestRequirement = None;
@@ -203,6 +229,16 @@ getRuntimeVersionThatSupportsDemanglingType(CanType type) {
     if (auto fn = dyn_cast<AnyFunctionType>(t)) {
       auto isolation = fn->getIsolation();
       auto sendingResult = fn->hasSendingResult();
+
+      // The Swift 6.6 runtime is the first version able to demangle function
+      // types with execution semantics.
+      if (fn->getExecutionSemantics())
+        return addRequirement(Swift_6_6);
+
+      // The mangling for nonisolated(nonsending) function types was introduced
+      // in Swift 6.2.
+      if (isolation.isNonisolatedNonsending())
+        return addRequirement(Swift_6_2);
 
       // The Swift 6.1 runtime fixes a bug preventing successful demangling
       // when @isolated(any) or global actor isolation is combined with a
@@ -242,20 +278,51 @@ getRuntimeVersionThatSupportsDemanglingType(CanType type) {
       // involving them.
     }
 
+    // Retroactive conformances are mangled after the generic arguments.
+    // Pack conformances need the Swift 6.0 runtime and conformances of
+    // opaque archetypes need the Swift 6.2 runtime to demangle them.
+    if (latestRequirement < Swift_6_2 &&
+        (t->hasPack() || t->hasOpaqueArchetype())) {
+      // Only opaque types and bound generic types have a list of
+      // conformances mangled after their generic arguments, where "HO" and
+      // "HX" can appear.
+      SubstitutionMap subs;
+      if (auto opaque = dyn_cast<OpaqueTypeArchetypeType>(t))
+        subs = opaque->getSubstitutions();
+      else if (t->isSpecialized())
+        subs = t->getContextSubstitutionMap();
+      if (llvm::any_of(subs.getConformances(),
+                       Mangle::ASTMangler::containsRetroactiveConformance)) {
+        // Check which of these the mangled name actually contains.
+        auto name = IRGenMangler(t->getASTContext())
+                        .mangleTypeWithoutPrefix(t, genericSig);
+        Demangle::Context ctx;
+        auto *root = ctx.demangleTypeAsNode(name);
+        ASSERT(root && "IRGen mangling should be demangleable");
+        auto contains = [&](Demangle::Node::Kind kind) {
+          return root->findByKind(kind, INT_MAX);
+        };
+        if (contains(Demangle::Node::Kind::DependentProtocolConformanceOpaque))
+          return addRequirement(Swift_6_2);
+        if (contains(Demangle::Node::Kind::PackProtocolConformance))
+          return addRequirement(Swift_6_0);
+      }
+    }
+
     /// Any nominal type that has an inverse requirement in its generic
     /// signature uses NoncopyableGenerics. Since inverses are mangled into
     /// symbols, a Swift 6.0+ runtime is generally needed to demangle them.
     ///
-    /// We make an exception for types in the stdlib, like Optional, since the
-    /// runtime should still be able to demangle them, based on the availability
-    /// of the type.
-    if (auto nominalTy = dyn_cast<NominalOrBoundGenericNominalType>(t)) {
+    /// We make an exception for some types in the stdlib, like Optional, since
+    /// the runtime should still be able to demangle them, based on the
+    /// availability of the type.
+    if (auto nominalTy = dyn_cast<NominalType>(t)) {
       auto *nom = nominalTy->getDecl();
       if (auto sig = nom->getGenericSignature()) {
         SmallVector<InverseRequirement, 2> inverses;
         SmallVector<Requirement, 2> reqs;
         sig->getRequirementsWithInverses(reqs, inverses);
-        if (!inverses.empty() && !nom->getModuleContext()->isStdlibModule()) {
+        if (!inverses.empty() && !nominalIsAlwaysAvailableForDemangling(nom)) {
           return addRequirement(Swift_6_0);
         }
       }
@@ -271,6 +338,8 @@ getRuntimeVersionThatSupportsDemanglingType(CanType type) {
   });
 
   switch (latestRequirement) {
+  case Swift_6_6: return llvm::VersionTuple(6, 6);
+  case Swift_6_2: return llvm::VersionTuple(6, 2);
   case Swift_6_1: return llvm::VersionTuple(6, 1);
   case Swift_6_0: return llvm::VersionTuple(6, 0);
   case Swift_5_5: return llvm::VersionTuple(5, 5);
@@ -289,13 +358,12 @@ getRuntimeVersionThatSupportsDemanglingType(CanType type) {
 // where completing the metadata during demangling might cause cyclic
 // dependencies.
 static std::pair<llvm::Constant *, unsigned>
-getTypeRefByFunction(IRGenModule &IGM,
-                     CanGenericSignature sig,
-                     CanType t) {
+getTypeRefByFunction(IRGenModule &IGM, CanGenericSignature sig, CanType t,
+                     MangledTypeRefRole role) {
   IRGenMangler mangler(IGM.Context);
   std::string symbolName =
     mangler.mangleSymbolNameForMangledMetadataAccessorString(
-                                                   "get_type_metadata", sig, t);
+                                                   "get_type_metadata", sig, t, role);
   auto constant = IGM.getAddrOfStringForMetadataRef(symbolName, /*align*/2,
                                                     /*low bit*/false,
     [&](ConstantInitBuilder &B) {
@@ -323,12 +391,40 @@ getTypeRefByFunction(IRGenModule &IGM,
         auto bindingsBufPtr = IGF.collectParameters().claimNext();
 
         auto substT = genericEnv
-          ? genericEnv->mapTypeIntoContext(t)->getCanonicalType()
+          ? genericEnv->mapTypeIntoEnvironment(t)->getCanonicalType()
           : t;
 
-        // If a type is noncopyable, lie about the resolved type unless the
-        // runtime is sufficiently aware of noncopyable types.
-        if (substT->isNoncopyable()) {
+        // weak/unowned are storage qualifiers and have no type
+        // metadata of their own (only their referent does), and this
+        // getTypeRefByFunction fallback on older deployment targets
+        // (when the plain mangled string doesn't work, e.g.,
+        // ~Copyable types) would require type metadata, so it won't
+        // work (and will hit the abort in
+        // visitReferenceStorageType). Lie that the field is an empty
+        // tuple instead, as we do below for noncopyable types old
+        // runtimes can't understand.
+        if (isa<ReferenceStorageType>(substT)) {
+          auto phonyRet = IGF.emitTypeMetadataRef(IGM.Context.TheEmptyTupleType);
+          IGF.Builder.CreateRet(phonyRet);
+          goto done_building_function;
+        }
+
+        // If a type is noncopyable, lie about the resolved type to reflection
+        // APIs unless the runtime is sufficiently aware of noncopyable types.
+        bool shouldHideNoncopyableTypeFromOldRuntimes;
+        switch (role) {
+        case MangledTypeRefRole::Metadata:
+        case MangledTypeRefRole::DefaultAssociatedTypeWitness:
+        case MangledTypeRefRole::FlatUnique:
+          shouldHideNoncopyableTypeFromOldRuntimes = false;
+          break;
+        case MangledTypeRefRole::FieldMetadata:
+        case MangledTypeRefRole::Reflection:
+          shouldHideNoncopyableTypeFromOldRuntimes = true;
+          break;
+        }
+        if (shouldHideNoncopyableTypeFromOldRuntimes
+            && substT->isNoncopyable()) {
           // Darwin-based platforms have ABI stability, and we want binaries
           // that use noncopyable types nongenerically today to be forward
           // compatible with a future OS runtime that supports noncopyable
@@ -346,16 +442,14 @@ getTypeRefByFunction(IRGenModule &IGM,
             // This is weird. When building the stdlib, we don't have access to
             // the swift_runtimeSupportsNoncopyableTypes symbol in the Swift.o,
             // so we'll emit an adrp + ldr to resolve the GOT address. However,
-            // this symbol is defined as an abolsute in the runtime object files
-            // to address 0x0 right now and ld doesn't quite understand how to
-            // fixup this GOT address when merging the runtime and stdlib. Just
-            // unconditionally fail the branch.
-            //
+            // this symbol is defined as an absolute in the runtime object files
+            // and ld doesn't quite understand how to fixup this GOT address
+            // when merging the runtime and stdlib. Just hardcode the value.
             // Note: When the value of this symbol changes, this MUST be
             // updated.
             if (IGM.getSwiftModule()->isStdlibModule()) {
               runtimeSupportsNoncopyableTypesSymbol
-                  = llvm::ConstantInt::get(IGM.Int8Ty, 0);
+                  = llvm::ConstantInt::get(IGM.Int8Ty, 1);
             } else {
               runtimeSupportsNoncopyableTypesSymbol
                   = IGM.Module.getOrInsertGlobal(
@@ -407,7 +501,11 @@ getTypeRefByFunction(IRGenModule &IGM,
       // Form the mangled name with its relative reference.
       auto S = B.beginStruct();
       S.setPacked(true);
-      S.add(llvm::ConstantInt::get(IGM.Int8Ty, 255));
+      if (role == MangledTypeRefRole::DefaultAssociatedTypeWitness) {
+        S.add(llvm::ConstantInt::get(
+            IGM.Int8Ty,
+            ProtocolRequirementFlags::AssociatedTypeInProtocolContextByte));
+      }
       S.add(llvm::ConstantInt::get(IGM.Int8Ty, 9));
       S.addCompactFunctionReference(accessor);
 
@@ -420,11 +518,12 @@ getTypeRefByFunction(IRGenModule &IGM,
 }
 
 bool swift::irgen::mangledNameIsUnknownToDeployTarget(IRGenModule &IGM,
-                                                      CanType type) {
+                                                      CanType type,
+                                                      CanGenericSignature sig) {
   if (auto runtimeCompatVersion = getSwiftRuntimeCompatibilityVersionForTarget(
           IGM.Context.LangOpts.Target)) {
     if (auto minimumSupportedRuntimeVersion =
-            getRuntimeVersionThatSupportsDemanglingType(type)) {
+            getRuntimeVersionThatSupportsDemanglingType(type, sig)) {
       if (*runtimeCompatVersion < *minimumSupportedRuntimeVersion) {
         return true;
       }
@@ -445,49 +544,57 @@ getTypeRefImpl(IRGenModule &IGM,
     break;
     
   case MangledTypeRefRole::FieldMetadata: {
-    // We want to keep fields of noncopyable type from being exposed to
-    // in-process runtime reflection libraries in older Swift runtimes, since
-    // they more than likely assume they can copy field values, and the language
-    // support for noncopyable types as dynamic or generic types isn't yet
-    // implemented as of the writing of this comment. If the type is
-    // noncopyable, use a function to emit the type ref which will look for a
-    // signal from future runtimes whether they support noncopyable types before
-    // exposing their metadata to them.
-    Type contextualTy = type;
-    if (sig) {
-      contextualTy = sig.getGenericEnvironment()->mapTypeIntoContext(type);
+    // If the deployment target's runtime doesn't have the isCopyable guards
+    // for Mirror, we need to hide unconditionally noncopyable fields behind
+    // an accessor function that checks swift_runtimeSupportsNoncopyableTypes
+    // at runtime, to prevent old Mirror implementations from crashing when
+    // they try to copy noncopyable field values.
+    bool needsNoncopyableGuard = false;
+    auto reflectionSafety =
+        IGM.Context.getNoncopyableReflectionSafetyAvailability();
+    if (!AvailabilityRange::forDeploymentTarget(IGM.Context)
+             .isContainedIn(reflectionSafety)) {
+      needsNoncopyableGuard = true;
     }
 
-    bool isAlwaysNoncopyable = false;
-    if (contextualTy->isNoncopyable()) {
-      isAlwaysNoncopyable = true;
+    if (needsNoncopyableGuard) {
+      Type contextualTy = type;
+      if (sig) {
+        contextualTy =
+            sig.getGenericEnvironment()->mapTypeIntoEnvironment(type);
+      }
 
-      // If the contextual type has any archetypes in it, it's plausible that
-      // we could end up with a copyable type in some instances. Look for those
-      // so we can permit unsafe reflection of the field, by assuming it could
-      // be Copyable.
-      if (contextualTy->hasArchetype()) {
-        // If this is a nominal type, check whether it can ever be copyable.
-        if (auto nominal = contextualTy->getAnyNominal()) {
-          // If it's a nominal that can ever be Copyable _and_ it's defined in
-          // the stdlib, assume that we could end up with a Copyable type.
-          if (nominal->canBeCopyable()
-              && nominal->getModuleContext()->isStdlibModule())
+      bool isAlwaysNoncopyable = false;
+      if (contextualTy->isNoncopyable()) {
+        isAlwaysNoncopyable = true;
+
+        // If the contextual type has any archetypes in it, it's plausible that
+        // we could end up with a copyable type in some instances. Look for
+        // those so we can permit unsafe reflection of the field, by assuming it
+        // could be Copyable.
+        if (contextualTy->hasArchetype()) {
+          // If this is a nominal type, check whether it can ever be copyable.
+          if (auto nominal = contextualTy->getAnyNominal()) {
+            // If it's a nominal that can ever be Copyable _and_ it's defined in
+            // the stdlib, assume that we could end up with a Copyable type.
+            if (nominal->canBeCopyable()
+                && nominal->getModuleContext()->isStdlibModule())
+              isAlwaysNoncopyable = false;
+          } else {
+            // Assume that we could end up with a Copyable type somehow.
+            // This allows you to reflect a 'T: ~Copyable' stored in a type.
             isAlwaysNoncopyable = false;
-        } else {
-          // Assume that we could end up with a Copyable type somehow.
-          // This allows you to reflect a 'T: ~Copyable' stored in a type.
-          isAlwaysNoncopyable = false;
+          }
         }
       }
-    }
 
-    // The getTypeRefByFunction strategy will emit a forward-compatible runtime
-    // check to see if the runtime can safely reflect such fields. Otherwise,
-    // the field will be artificially hidden to reflectors.
-    if (isAlwaysNoncopyable) {
-      IGM.IRGen.noteUseOfTypeMetadata(type);
-      return getTypeRefByFunction(IGM, sig, type);
+      // The getTypeRefByFunction strategy will emit a forward-compatible
+      // runtime check to see if the runtime can safely reflect such fields.
+      // Otherwise, the field will be artificially hidden to reflectors.
+      if (isAlwaysNoncopyable) {
+        IGM.IRGen.noteUseOfTypeMetadata(type);
+        return getTypeRefByFunction(IGM, sig, type, role);
+      }
     }
   }
   LLVM_FALLTHROUGH;
@@ -498,12 +605,32 @@ getTypeRefImpl(IRGenModule &IGM,
     // ensuring that we can always reconstruct type metadata from a mangled name
     // in-process.
     IGM.IRGen.noteUseOfTypeMetadata(type);
-    
+
+    // ObjC lightweight-generic classes (e.g. NSArray<T>) have their type
+    // parameters erased at runtime. The mangled type metadata string
+    // embeds the class name textually and the runtime resolves it via
+    // objc_getClass(). Without a linker-visible reference, the linker may
+    // not extract the archive member defining the class when linking
+    // static archives without -ObjC. Emit a classref to force extraction.
+    if (IGM.ObjCInterop) {
+      type.visit([&](Type t) {
+        auto *nominal = t->getAnyNominal();
+        if (!nominal)
+          return;
+        auto *classDecl = dyn_cast<ClassDecl>(nominal);
+        if (!classDecl)
+          return;
+        if (!classDecl->isTypeErasedGenericClass())
+          return;
+        (void)IGM.getAddrOfObjCClassRef(classDecl);
+      });
+    }
+
     // If the minimum deployment target's runtime demangler wouldn't understand
     // this mangled name, then fall back to generating a "mangled name" with a
     // symbolic reference with a callback function.
-    if (mangledNameIsUnknownToDeployTarget(IGM, type)) {
-      return getTypeRefByFunction(IGM, sig, type);
+    if (mangledNameIsUnknownToDeployTarget(IGM, type, sig)) {
+      return getTypeRefByFunction(IGM, sig, type, role);
     }
 
     break;
@@ -541,8 +668,7 @@ std::pair<llvm::Constant *, unsigned>
 IRGenModule::getLoweredTypeRef(SILType loweredType,
                                CanGenericSignature genericSig,
                                MangledTypeRefRole role) {
-  auto substTy =
-    substOpaqueTypesWithUnderlyingTypes(loweredType, genericSig);
+  auto substTy = substOpaqueTypesWithUnderlyingTypes(loweredType);
   auto type = substTy.getASTType();
   return getTypeRefImpl(*this, type, genericSig, role);
 }
@@ -558,8 +684,8 @@ IRGenModule::emitWitnessTableRefString(CanType type,
                                       ProtocolConformanceRef conformance,
                                       GenericSignature origGenericSig,
                                       bool shouldSetLowBit) {
-  std::tie(type, conformance)
-    = substOpaqueTypesWithUnderlyingTypes(type, conformance);
+  type = substOpaqueTypesWithUnderlyingTypes(type);
+  conformance = substOpaqueTypesWithUnderlyingTypes(conformance);
   
   auto origType = type;
   auto genericSig = origGenericSig.getCanonicalSignature();
@@ -599,7 +725,7 @@ IRGenModule::emitWitnessTableRefString(CanType type,
                 Address(bindingsBufPtr, Int8Ty, getPointerAlignment()),
                 MetadataState::Complete, genericEnv->getForwardingSubstitutionMap());
 
-            type = genericEnv->mapTypeIntoContext(type)->getCanonicalType();
+            type = genericEnv->mapTypeIntoEnvironment(type)->getCanonicalType();
           }
           if (origType->hasTypeParameter()) {
             conformance = conformance.subst(
@@ -679,10 +805,14 @@ llvm::Constant *IRGenModule::getMangledAssociatedConformance(
   // Drill down to the i8* at the beginning of the constant.
   auto addr = llvm::ConstantExpr::getBitCast(var, Int8PtrTy);
 
-  // Set the low bit.
+  // Set the low bit. The GEP is inbounds (the string is at least two bytes
+  // long) so LLVM can see through it and recognize the relative references to
+  // this string as link-time constants; otherwise, on ELF, the referencing
+  // descriptors would be placed in a writable .rodata section.
   unsigned bit = ProtocolRequirementFlags::AssociatedTypeMangledNameBit;
   auto bitConstant = llvm::ConstantInt::get(IntPtrTy, bit);
-  addr = llvm::ConstantExpr::getGetElementPtr(Int8Ty, addr, bitConstant);
+  addr = llvm::ConstantExpr::getInBoundsGetElementPtr(Int8Ty, addr,
+                                                      bitConstant);
 
   // Update the entry.
   entry = {var, addr};
@@ -760,8 +890,7 @@ protected:
                       MangledTypeRefRole::Reflection) {
     if (auto proto = dyn_cast<ProtocolDecl>(nominal)) {
       IRGenMangler mangler(nominal->getASTContext());
-      SymbolicMangling mangledStr;
-      mangledStr.String = mangler.mangleBareProtocol(proto);
+      SymbolicMangling mangledStr = mangler.mangleBareProtocol(IGM, proto);
       auto mangledName =
         IGM.getAddrOfStringForTypeRef(mangledStr, role);
       B.addRelativeAddress(mangledName);
@@ -875,8 +1004,8 @@ public:
 private:
   const NominalTypeDecl *NTD;
 
-  void addField(reflection::FieldRecordFlags flags,
-                Type type, StringRef name) {
+  void addField(reflection::FieldRecordFlags flags, Type type,
+                std::optional<StringRef> name) {
     B.addInt32(flags.getRawValue());
 
     if (!type) {
@@ -899,8 +1028,8 @@ private:
       }
     }
 
-    if (IGM.IRGen.Opts.EnableReflectionNames) {
-      auto fieldName = IGM.getAddrOfFieldName(name);
+    if (IGM.IRGen.Opts.EnableReflectionNames && name) {
+      auto fieldName = IGM.getAddrOfFieldName(*name);
       B.addRelativeAddress(fieldName);
     } else {
       B.addInt32(0);
@@ -946,14 +1075,37 @@ private:
     B.addInt16(uint16_t(kind));
     B.addInt16(FieldRecordSize);
 
+    // A `@_rawLayout(like: T)` struct has no stored properties, so it would
+    // otherwise emit an empty field descriptor. Generic raw-layout types don't
+    // get an opaque builtin descriptor either (their size depends on the
+    // substituted generic arguments), so remote reflection has no way to
+    // recover their size and would report it as zero. Expose the "like" type
+    // as an artificial field so remote reflection can compute the layout by
+    // substituting the type's generic arguments. In-process reflection is
+    // unaffected: it derives the child count from the nominal type descriptor,
+    // which records no stored properties for a raw-layout type.
+    Type rawLayoutLikeType;
+    if (auto *SD = dyn_cast<StructDecl>(const_cast<NominalTypeDecl *>(NTD))) {
+      if (auto *attr = SD->getAttrs().getAttribute<RawLayoutAttr>()) {
+        if (auto likeType = attr->getResolvedScalarLikeType(SD))
+          rawLayoutLikeType = (*likeType)->mapTypeOutOfEnvironment();
+      }
+    }
+
     // Emit exportable fields, prefixed with a count
-    B.addInt32(countExportableFields(IGM, NTD));
+    B.addInt32(countExportableFields(IGM, NTD) + (rawLayoutLikeType ? 1 : 0));
 
     // Filter to select which fields we'll export FieldDescriptor for.
     forEachField(IGM, NTD, [&](Field field) {
       if (isExportableField(field))
         addField(field);
     });
+
+    if (rawLayoutLikeType) {
+      reflection::FieldRecordFlags flags;
+      flags.setIsArtificial();
+      addField(flags, rawLayoutLikeType, "_rawLayout");
+    }
   }
 
   void addField(const EnumDecl *enumDecl, const EnumElementDecl *decl,
@@ -962,11 +1114,13 @@ private:
     if (hasPayload && (decl->isIndirect() || enumDecl->isIndirect()))
       flags.setIsIndirectCase();
 
-    Type interfaceType = decl->isAvailableDuringLowering()
-                             ? decl->getPayloadInterfaceType()
-                             : nullptr;
-
-    addField(flags, interfaceType, decl->getBaseIdentifier().str());
+    // TODO: [availability] Unavailable elements should be skipped entirely.
+    if (decl->isAvailableDuringLowering()) {
+      addField(flags, decl->getPayloadInterfaceType(),
+               decl->getBaseIdentifier().str());
+    } else {
+      addField(flags, Type(), std::nullopt);
+    }
   }
 
   void layoutEnum() {
@@ -999,7 +1153,9 @@ private:
   void layoutProtocol() {
     auto PD = cast<ProtocolDecl>(NTD);
     FieldDescriptorKind Kind;
-    if (PD->isObjC())
+    if (PD->isCOMInterface())
+      Kind = FieldDescriptorKind::COMProtocol;
+    else if (PD->isObjC())
       Kind = FieldDescriptorKind::ObjCProtocol;
     else if (PD->requiresClass())
       Kind = FieldDescriptorKind::ClassProtocol;
@@ -1193,74 +1349,6 @@ void IRGenModule::emitBuiltinTypeMetadataRecord(CanType builtinType) {
   builder.emit();
 }
 
-class MultiPayloadEnumDescriptorBuilder : public ReflectionMetadataBuilder {
-  CanType type;
-  CanType typeInContext;
-  const FixedTypeInfo *ti;
-
-public:
-  MultiPayloadEnumDescriptorBuilder(IRGenModule &IGM,
-                                    const NominalTypeDecl *nominalDecl)
-    : ReflectionMetadataBuilder(IGM) {
-    type = nominalDecl->getDeclaredType()->getCanonicalType();
-    typeInContext = nominalDecl->getDeclaredTypeInContext()->getCanonicalType();
-    ti = &cast<FixedTypeInfo>(IGM.getTypeInfoForUnlowered(typeInContext));
-  }
-
-  void layout() override {
-    auto &strategy = getEnumImplStrategy(IGM, typeInContext);
-    bool isMPE = strategy.getElementsWithPayload().size() > 1;
-    assert(isMPE && "Cannot emit Multi-Payload Enum data for an enum that "
-                    "doesn't have multiple payloads");
-
-    const TypeInfo &TI = strategy.getTypeInfo();
-    auto fixedTI = dyn_cast<FixedTypeInfo>(&TI);
-    assert(fixedTI != nullptr &&
-           "MPE reflection records can only be emitted for fixed-layout enums");
-
-    auto spareBitsMaskInfo = strategy.calculateSpareBitsMask();
-
-    // Never write an MPE descriptor bigger than 16k
-    // The runtime will fall back on its own internal
-    // spare bits calculation for this (very rare) case.
-    if (!spareBitsMaskInfo)
-      return;
-
-    auto bits = spareBitsMaskInfo->bits;
-
-    addTypeRef(type, CanGenericSignature());
-
-    bool usesPayloadSpareBits = spareBitsMaskInfo->bytesInMask > 0;
-
-    // MPE record contents are a multiple of 32-bits
-    uint32_t contentsSizeInWords = 1; /* Size + flags is mandatory */
-    if (usesPayloadSpareBits) {
-      contentsSizeInWords += 1 /* SpareBits byte count */
-                             + spareBitsMaskInfo->wordsInMask();
-    }
-
-    uint32_t flags = usesPayloadSpareBits ? 1 : 0;
-
-    B.addInt32((contentsSizeInWords << 16) | flags);
-
-    if (usesPayloadSpareBits) {
-      B.addInt32((spareBitsMaskInfo->byteOffset << 16) |
-                 spareBitsMaskInfo->bytesInMask);
-      // TODO: Endianness??
-      for (unsigned i = 0; i < spareBitsMaskInfo->wordsInMask(); ++i) {
-        uint32_t nextWord = bits.extractBitsAsZExtValue(32, 0);
-        B.addInt32(nextWord);
-        bits.lshrInPlace(32);
-      }
-    }
-  }
-
-  llvm::GlobalVariable *emit() {
-    auto section = IGM.getMultiPayloadEnumDescriptorSectionName();
-    return ReflectionMetadataBuilder::emit(std::nullopt, section);
-  }
-};
-
 /// Builds a constant LLVM struct describing the layout of a fixed-size
 /// SIL @box. These look like closure contexts, but without any necessary
 /// bindings or metadata sources, and only a single captured value.
@@ -1434,7 +1522,7 @@ public:
 
         auto Source = SourceBuilder.createClosureBinding(i);
         auto BindingType = Bindings[i].getTypeParameter().subst(Subs);
-        auto InterfaceType = BindingType->mapTypeOutOfContext();
+        auto InterfaceType = BindingType->mapTypeOutOfEnvironment();
         SourceMap.emplace_back(Kind, InterfaceType->getCanonicalType(), Source);
         break;
       }
@@ -1453,7 +1541,7 @@ public:
             const irgen::MetadataSource &Source,
             const MetadataPath &Path) {
 
-      const reflection::MetadataSource *Root;
+      const reflection::MetadataSource *Root = nullptr;
       switch (Source.getKind()) {
       case irgen::MetadataSource::Kind::SelfMetadata:
       case irgen::MetadataSource::Kind::SelfWitnessTable:
@@ -1504,7 +1592,7 @@ public:
       auto Src = Path.getMetadataSource(SourceBuilder, Root);
 
       auto SubstType = Req.getTypeParameter().subst(Subs);
-      auto InterfaceType = SubstType->mapTypeOutOfContext();
+      auto InterfaceType = SubstType->mapTypeOutOfEnvironment();
       SourceMap.emplace_back(Kind, InterfaceType->getCanonicalType(), Src);
     });
 
@@ -1558,7 +1646,7 @@ public:
 
     // Now add typerefs of all of the captures.
     for (auto CaptureType : CaptureTypes) {
-      addLoweredTypeRef(CaptureType.mapTypeOutOfContext(), sig);
+      addLoweredTypeRef(CaptureType.mapTypeOutOfEnvironment(), sig);
     }
 
     // Add the pairs that make up the generic param -> metadata source map
@@ -1641,12 +1729,6 @@ const char *IRGenModule::getReflectionTypeRefSectionName() {
   return ReflectionTypeRefSection.c_str();
 }
 
-const char *IRGenModule::getMultiPayloadEnumDescriptorSectionName() {
-  if (MultiPayloadEnumDescriptorSection.empty())
-    MultiPayloadEnumDescriptorSection = getReflectionSectionName(*this, "mpenum", "mpen");
-  return MultiPayloadEnumDescriptorSection.c_str();
-}
-
 llvm::Constant *IRGenModule::getAddrOfFieldName(StringRef Name) {
   auto &entry = FieldNames[Name];
   if (entry.second)
@@ -1667,6 +1749,9 @@ llvm::Constant *IRGenModule::getAddrOfFieldName(StringRef Name) {
 llvm::Constant *
 IRGenModule::getAddrOfBoxDescriptor(SILType BoxedType,
                                     CanGenericSignature genericSig) {
+  if (BoxedType.hasLocalArchetype())
+    return llvm::Constant::getNullValue(CaptureDescriptorPtrTy);
+
   if (IRGen.Opts.ReflectionMetadata != ReflectionMetadataMode::Runtime)
     return llvm::Constant::getNullValue(CaptureDescriptorPtrTy);
 
@@ -1739,7 +1824,7 @@ llvm::ArrayRef<CanType> IRGenModule::getOrCreateSpecialStlibBuiltinTypes() {
     // extra inhabitants as these. But maybe it's best not to codify
     // that in the ABI anyway.
     CanType thinFunction =
-        CanFunctionType::get({}, Context.TheEmptyTupleType,
+        CanFunctionType::get({}, {}, Context.TheEmptyTupleType,
                              AnyFunctionType::ExtInfo().withRepresentation(
                                  FunctionTypeRepresentation::Thin));
     SpecialStdlibBuiltinTypes.push_back(thinFunction);
@@ -1778,7 +1863,6 @@ void IRGenModule::emitFieldDescriptor(const NominalTypeDecl *D) {
   auto T = D->getDeclaredTypeInContext()->getCanonicalType();
 
   bool needsOpaqueDescriptor = false;
-  bool needsMPEDescriptor = false;
   bool needsFieldDescriptor = true;
 
   if (isa<EnumDecl>(D)) {
@@ -1792,13 +1876,11 @@ void IRGenModule::emitFieldDescriptor(const NominalTypeDecl *D) {
     }
 
     // If this is a fixed-size multi-payload enum, we have to emit a descriptor
-    // with the size and alignment of the type and another with the spare bit
-    // mask data, because the reflection library cannot consistently derive this
-    // information at runtime.
+    // with the size and alignment of the type, because the reflection library
+    // cannot derive this information at runtime.
     if (strategy.getElementsWithPayload().size() > 1 &&
         !strategy.needsPayloadSizeInMetadata()) {
       needsOpaqueDescriptor = true;
-      needsMPEDescriptor = true;
     }
   }
 
@@ -1842,11 +1924,6 @@ void IRGenModule::emitFieldDescriptor(const NominalTypeDecl *D) {
     }
     
     FixedTypeMetadataBuilder builder(*this, D);
-    builder.emit();
-  }
-
-  if (needsMPEDescriptor) {
-    MultiPayloadEnumDescriptorBuilder builder(*this, D);
     builder.emit();
   }
 

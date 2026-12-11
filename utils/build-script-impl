@@ -49,6 +49,7 @@ KNOWN_SETTINGS=(
     verbose-build                                 ""                "print the commands executed during the build"
     check-args-only                               ""                "set to check all arguments are known. Exit with status 0 if success, non zero otherwise"
     only-execute                                  "all"             "Only execute the named action (see implementation)"
+    continue-on-test-failure                      ""                "continue building and testing remaining targets even if a test target fails"
     check-incremental-compilation                 "0"               "set to 1 to compile swift libraries multiple times to check if incremental compilation works"
     enable-array-cow-checks                       "0"               "set tp 1 compile the stdlib with Array COW checks enabled (only relevant for assert builds)"
 
@@ -76,6 +77,7 @@ KNOWN_SETTINGS=(
     workspace                                     "${HOME}/src"     "source directory containing llvm, clang, swift"
     dsymutil-jobs                                 "1"               "number of parallel invocations of dsymutil"
     extra-dsymutil-args                           ""                "additional arguments to pass to dsymutil"
+    env-supports-end-of-options                   ""                "set if env(1) recognizes '--' as an end-of-options marker; build-script probes for this and forwards the flag"
 
     ## Build Tools
     host-cc                                       ""                "the path to CC, the 'clang' compiler for the host platform. **This argument is required**"
@@ -104,10 +106,10 @@ KNOWN_SETTINGS=(
     darwin-deployment-version-ios                 "16.0"            "minimum deployment target version for iOS"
     darwin-deployment-version-osx                 "13.0"            "minimum deployment target version for OS X"
     darwin-deployment-version-tvos                "16.0"            "minimum deployment target version for tvOS"
-    darwin-deployment-version-watchos             "6.0"             "minimum deployment target version for watchOS"
+    darwin-deployment-version-watchos             "9.0"             "minimum deployment target version for watchOS"
     darwin-deployment-version-xros                "1.0"             "minimum deployment target version for xrOS"
     darwin-install-extract-symbols                ""                "whether to extract symbols with dsymutil during installations"
-    darwin-install-extract-symbols-use-just-built-dsymutil "1"       "whether we should extract symbols using the just built dsymutil"
+    darwin-install-extract-symbols-use-just-built-dsymutil ""       "whether we should extract symbols using the just built dsymutil"
     darwin-symroot-path-filters                   ""                "space-separated list of path patterns to consider for symbol generation"
     darwin-overlay-target                         ""                "single overlay target to build, dependencies are computed later"
     darwin-sdk-deployment-targets                 "xctest-ios-8.0"  "semicolon-separated list of triples like 'fookit-ios-9.0;barkit-watchos-9.0'"
@@ -190,14 +192,15 @@ KNOWN_SETTINGS=(
     lldb-assertions                               "1"               "build lldb with assertions enabled"
     lldb-extra-cmake-args                         ""                "extra command line args to pass to lldb cmake"
     lldb-test-cc                                  ""                "CC to use for building LLDB testsuite test inferiors.  Defaults to just-built, in-tree clang.  If set to 'host-toolchain', sets it to same as host-cc."
-    lldb-test-swift-compatibility                 ""                "specify additional Swift compilers to test lldb with"
     lldb-test-swift-only                          "0"               "when running lldb tests, only include Swift-specific tests"
     lldb-use-system-debugserver                   ""                "don't try to codesign debugserver, and use the system's debugserver instead"
     lldb-configure-tests                          "1"               "if set, will make sure we configure LLDB's test target without running the tests"
+    lldb-link-against-compiler-dylib-at-path      ""                "path to an existing Swift compiler dylib that LLDB links against. Swift is configured but not built"
 
     ## LLVM Options
     llvm-enable-lto                               ""                "Must be set to one of 'thin' or 'full'"
     llvm-enable-modules                           "0"               "enable building llvm using modules"
+    llvm-enable-index-store                       "1"               "enable '-index-store-path' when compiling LLVM/Clang and Swift host tools (gated on the host compiler accepting the flag)"
     llvm-install-components                       ""                "a semicolon-separated list of LLVM components to install"
     llvm-lit-args                                 ""                "If set, override the lit args passed to LLVM"
     enable-llvm-assertions                        "1"               "set to enable llvm assertions"
@@ -339,7 +342,9 @@ function call() {
     if [[ ! ${DRY_RUN} ]]; then
         { set -x; } 2>/dev/null
         "$@"
+        local exit_code=$?
         { set +x; } 2>/dev/null
+        return $exit_code
     fi
 }
 
@@ -806,6 +811,16 @@ function set_build_options_for_host() {
             ;;
     esac
 
+    # Forward -DLLVM_ENABLE_INDEX_STORE to both the LLVM and Swift host
+    # configures. HandleLLVMOptions.cmake (used by both) gates the actual
+    # -index-store-path append on a check_{c,cxx}_compiler_flag probe, so
+    # this is a no-op when the host compiler does not understand the flag.
+    llvm_cmake_options+=(
+        -DLLVM_ENABLE_INDEX_STORE:BOOL="$(true_false ${LLVM_ENABLE_INDEX_STORE})"
+    )
+    swift_cmake_options+=(
+        -DLLVM_ENABLE_INDEX_STORE:BOOL="$(true_false ${LLVM_ENABLE_INDEX_STORE})"
+    )
 
     # If we are asked to not generate test targets for LLVM and or Swift,
     # disable as many LLVM tools as we can. This improves compile time when
@@ -827,6 +842,12 @@ function set_build_options_for_host() {
     # and it must be the same for both LLVM and Swift
 
     if [[ "${SWIFT_HOST_TRIPLE}" ]] ; then
+        # Adding this until we can configure these corelibs repos with a CMake
+        # toolchain file
+        SWIFT_TARGET_CMAKE_OPTIONS+=(
+            -DCMAKE_Swift_COMPILER_TARGET:STRING="${SWIFT_HOST_TRIPLE}"
+        )
+
         llvm_cmake_options+=(
             -DLLVM_HOST_TRIPLE:STRING="${SWIFT_HOST_TRIPLE}"
         )
@@ -849,8 +870,17 @@ function set_build_options_for_host() {
     swift_cmake_options+=(
         -DLLVM_LIT_ARGS="${LLVM_LIT_ARGS} -j ${LIT_JOBS}"
     )
+
+    # The LLDB test suite is driven through the check-lldb targets, so its lit
+    # arguments have to be baked in here rather than passed at test time.
+    local lldb_lit_args="${LLVM_LIT_ARGS} -j ${LIT_JOBS}"
+    lldb_lit_args+=" --xunit-xml-output=$(lldb_test_results_directory ${host})/results.xml"
+    if test "${ENABLE_ASAN}" -o "$(echo ${LLDB_EXTRA_CMAKE_ARGS}|grep Address)"; then
+        # Limit the number of parallel tests
+        lldb_lit_args+=" -j $(sysctl hw.physicalcpu | awk -v N=${LIT_JOBS} '{ m = int($2/5); if (m < 1) m = 1; print (m < N) ? m : N }')"
+    fi
     lldb_cmake_options+=(
-        -DLLVM_LIT_ARGS="${LLVM_LIT_ARGS} -j ${LIT_JOBS}"
+        -DLLVM_LIT_ARGS="${lldb_lit_args}"
     )
 
     if [[ "${CLANG_PROFILE_INSTR_USE}" ]]; then
@@ -962,12 +992,52 @@ usage() {
     echo "  create an installable package operates on install-destdir as normal."
 }
 
+# Emit a JSON list describing every entry in KNOWN_SETTINGS.
+# Used by `build-script --dump-options` to expose the bash layer's flags
+# alongside the Python layer's flags.
+dump_options_json() {
+    local s
+    json_escape() {
+        s="$1"
+        s="${s//\\/\\\\}"
+        s="${s//\"/\\\"}"
+        s="${s//$'\n'/\\n}"
+        s="${s//$'\r'/\\r}"
+        s="${s//$'\t'/\\t}"
+        printf '%s' "$s"
+    }
+
+    printf '['
+    local first=1
+    for ((i = 0; i < ${#KNOWN_SETTINGS[@]}; i += 3)); do
+        if (( first )); then
+            first=0
+        else
+            printf ','
+        fi
+        local name="${KNOWN_SETTINGS[i]}"
+        local default_value="${KNOWN_SETTINGS[$((i+1))]}"
+        local desc="${KNOWN_SETTINGS[$((i+2))]}"
+        printf '{"name":"%s","option":"--%s","default":"%s","help":"%s"}' \
+            "$(json_escape "${name}")" \
+            "$(json_escape "${name}")" \
+            "$(json_escape "${default_value}")" \
+            "$(json_escape "${desc}")"
+    done
+    printf ']\n'
+}
+
 # Scan all command-line arguments
 while [[ "$1" ]] ; do
     case "$1" in
         -h | --help )
             usage
             exit
+            ;;
+
+        --dump-options )
+            dump_options_json
+            exit 0
             ;;
 
         --* )
@@ -1021,6 +1091,17 @@ if [[ "${SKIP_RECONFIGURE}" ]]; then
     RECONFIGURE=""
 fi
 
+# `env(1)` end-of-options terminator. macOS 26's env(1) is stricter about
+# option scanning past the program token, so callers must explicitly end
+# option scanning with `--` before the program. build-script probes whether
+# the local env(1) recognizes `--` and forwards
+# --env-supports-end-of-options when it does; otherwise this expands to
+# nothing so we don't break older env(1)s that would try to exec `--`.
+ENV_OPT_TERMINATOR=()
+if [[ "${ENV_SUPPORTS_END_OF_OPTIONS}" ]]; then
+    ENV_OPT_TERMINATOR=(--)
+fi
+
 # WORKSPACE, BUILD_DIR, and INSTALLABLE_PACKAGE must be absolute paths
 if ! [[ ${WORKSPACE} =~ ^/ ]] ; then
   echo "workspace must be an absolute path (was '${WORKSPACE}')"
@@ -1038,6 +1119,13 @@ fi
 # WORKSPACE must exist
 if [ ! -e "${WORKSPACE}" ] ; then
     echo "Workspace does not exist (tried ${WORKSPACE})"
+    exit 1
+fi
+
+# If LLDB is linking against a prebuilt Swift compiler dylib, it must exist.
+if [[ -n "${LLDB_LINK_AGAINST_COMPILER_DYLIB_AT_PATH}" && \
+      ! -e "${LLDB_LINK_AGAINST_COMPILER_DYLIB_AT_PATH}" ]] ; then
+    echo "error: --lldb-link-against-compiler-dylib-at-path: dylib does not exist (tried ${LLDB_LINK_AGAINST_COMPILER_DYLIB_AT_PATH})" 1>&2
     exit 1
 fi
 
@@ -1296,6 +1384,11 @@ function build_directory_bin() {
     product=$2
     root="$(build_directory ${host} ${product})"
     echo "${root}/bin"
+}
+
+function lldb_test_results_directory() {
+    host=$1
+    echo "$(build_directory ${host} lldb)/test-results"
 }
 
 function is_cmake_release_build_type() {
@@ -1986,13 +2079,6 @@ for host in "${ALL_HOSTS[@]}"; do
                     )
                 fi
 
-                if [[ "${SWIFT_STDLIB_CONCURRENCY_TRACING}" ]] ; then
-                    cmake_options=(
-                        "${cmake_options[@]}"
-                        -DSWIFT_STDLIB_CONCURRENCY_TRACING:BOOL=$(true_false "${SWIFT_STDLIB_CONCURRENCY_TRACING}")
-                    )
-                fi
-
                 if [[ "${SWIFT_STDLIB_USE_RELATIVE_PROTOCOL_WITNESS_TABLES}" ]] ; then
                     cmake_options=(
                         "${cmake_options[@]}"
@@ -2032,9 +2118,9 @@ for host in "${ALL_HOSTS[@]}"; do
                     fi
 
                     case $package in
-                        "" | pthreads | darwin | linux | win32 | c11 | none) ;;
+                        "" | pthreads | darwin | linux | win32 | c11 | none | embedded) ;;
                         *)
-                        echo "build-script: unknown threading package $package for sdk $sdk; must be one of 'pthreads', 'darwin', 'linux', 'win32', 'c11', 'none', or empty for sdk default"
+                        echo "build-script: unknown threading package $package for sdk $sdk; must be one of 'pthreads', 'darwin', 'linux', 'win32', 'c11', 'none', 'embedded', or empty for sdk default"
                         exit 1
                         ;;
                     esac
@@ -2120,6 +2206,33 @@ for host in "${ALL_HOSTS[@]}"; do
                     DOTEST_EXTRA="${DOTEST_EXTRA} -Xlinker -rpath -Xlinker ${FOUNDATION_BUILD_DIR}/lib"
                 fi
 
+                if [[ ! "${SKIP_BUILD_LIBXML2}" ]]; then
+                  # Note: This is wrong when cross-compiling. LLDB is part of
+                  # the toolchain while the built libxml2 is built for the
+                  # runtime environment for use in FoundationXML.
+                  # Build-Script does not separate the toolchain and runtime
+                  # build, so this is already broken.
+                  BASE_INSTALL_DIR="$(get_host_install_destdir ${host})"
+                  LIBXML2_HEADERS="${BASE_INSTALL_DIR}/usr/include/libxml2"
+                  LIBXML2_LIBRARY="${BASE_INSTALL_DIR}/usr/lib/libxml2.a"
+
+                  if [[ -z "${DRY_RUN}" && ! -d "${LIBXML2_HEADERS}" ]]; then
+                      echo "Error: '${LIBXML2_HEADERS}' does not exist" 1>&2
+                      exit 1
+                  fi
+
+                  if [[ -z "${DRY_RUN}" && ! -e "${LIBXML2_LIBRARY}" ]]; then
+                      echo "Error: '${LIBXML2_LIBRARY}' does not exist" 1>&2
+                      exit 1
+                  fi
+
+                  cmake_options+=(
+                    -DLIBXML2_INCLUDE_DIR:PATH="${LIBXML2_HEADERS}"
+                    -DLIBXML2_LIBRARY:PATH="${LIBXML2_LIBRARY}"
+                    -DLIBXML2_DEFINITIONS="-DLIBXML_STATIC"
+                  )
+                fi
+
                 # Watchpoint testing is currently disabled: see rdar://38566150.
                 LLDB_TEST_CATEGORIES="--skip-category=watchpoint"
 
@@ -2180,6 +2293,13 @@ for host in "${ALL_HOSTS[@]}"; do
                   cmake_options+=(
                     -DLLDB_USE_SYSTEM_DEBUGSERVER:BOOL="${LLDB_USE_SYSTEM_DEBUGSERVER}"
                   )
+                fi
+
+                if [[ -n "${LLDB_LINK_AGAINST_COMPILER_DYLIB_AT_PATH}" ]]; then
+                    cmake_options+=(
+                        -DLLDB_LINK_SWIFT_COMPILER_DYLIB:BOOL=ON
+                        -DLLDB_SWIFT_COMPILER_DYLIB_PATH:FILEPATH="${LLDB_LINK_AGAINST_COMPILER_DYLIB_AT_PATH}"
+                    )
                 fi
 
                 # Add the extra CMake args at the end so they can override
@@ -2307,6 +2427,8 @@ for host in "${ALL_HOSTS[@]}"; do
 
                     -Ddispatch_DIR=$(build_directory ${host} libdispatch)/cmake/modules
                     -DFoundation_DIR=$(build_directory ${host} foundation)/cmake/modules
+                    -DSwiftTesting_DIR=$(build_directory ${host} swifttesting)/cmake/modules
+                    -DSwiftTestingMacros_DIR=$(build_directory ${host} swifttestingmacros)/cmake/modules
                     -DLLVM_DIR=$(build_directory ${host} llvm)/lib/cmake/llvm
 
                     -DXCTEST_PATH_TO_LIBDISPATCH_SOURCE:PATH=${LIBDISPATCH_SOURCE_DIR}
@@ -2330,7 +2452,7 @@ for host in "${ALL_HOSTS[@]}"; do
                     continue
                 fi
 
-                if [[ "${CROSS_COMPILE_BUILD_SWIFT_TOOLS}" == "0" ]]; then
+                if [[ "$(true_false ${CROSS_COMPILE_BUILD_SWIFT_TOOLS})" == "FALSE" ]]; then
                     echo "Skipping building Foundation Macros for ${host}, because the host tools are not being built"
                     continue
                 fi
@@ -2520,11 +2642,13 @@ for host in "${ALL_HOSTS[@]}"; do
 
                     -DSwift_DIR="${SWIFT_BUILD_PATH}/lib/cmake/swift"
 
-                    -DENABLE_TESTING=YES
                     -DBUILD_SHARED_LIBS=$([[ ${product} == libdispatch_static ]] && echo "NO" || echo "YES")
                   )
                   if [[ $(is_cross_tools_host ${host}) ]] ; then
-                      cmake_options+=("${SWIFT_TARGET_CMAKE_OPTIONS[@]}")
+                      cmake_options+=(
+                          "${SWIFT_TARGET_CMAKE_OPTIONS[@]}"
+                          -DBUILD_TESTING=NO
+                      )
                   fi
                 ;;
                 esac
@@ -2560,7 +2684,17 @@ for host in "${ALL_HOSTS[@]}"; do
                 EXTRA_DISTCC_OPTIONS=("DISTCC_HOSTS=localhost,lzo,cpp")
             fi
             with_pushd "${build_dir}" \
-                call env "${EXTRA_DISTCC_OPTIONS[@]}" "${CMAKE}" "${cmake_options[@]}" "${EXTRA_CMAKE_OPTIONS[@]}" "${source_dir}"
+                call env "${EXTRA_DISTCC_OPTIONS[@]}" "${ENV_OPT_TERMINATOR[@]}" "${CMAKE}" "${cmake_options[@]}" "${EXTRA_CMAKE_OPTIONS[@]}" "${source_dir}"
+        fi
+
+        # When LLDB links against a prebuilt Swift compiler dylib, Swift is
+        # only configured (so that its generated headers and CMake package
+        # files exist) and is not built. The dylib's existence was validated
+        # at startup.
+        if [[ "${product}" == "swift" && \
+              -n "${LLDB_LINK_AGAINST_COMPILER_DYLIB_AT_PATH}" ]]; then
+            echo "NOTE: Swift is configured but not built because LLDB is linking against ${LLDB_LINK_AGAINST_COMPILER_DYLIB_AT_PATH}"
+            continue
         fi
 
         # Build.
@@ -2577,6 +2711,8 @@ tests_busted ()
 {
     echo "*** Failed while running tests for $1 $2"
 }
+
+all_failed_targets=()
 
 for host in "${ALL_HOSTS[@]}"; do
     # Skip this pass when the only action to execute can't match.
@@ -2650,54 +2786,22 @@ for host in "${ALL_HOSTS[@]}"; do
                     echo "--- Can't execute tests for ${host}, skipping... ---"
                     continue
                 fi
-                llvm_build_dir=$(build_directory ${host} llvm)
                 lldb_build_dir=$(build_directory ${host} lldb)
-                results_dir="${lldb_build_dir}/test-results"
 
-                call mkdir -p "${results_dir}"
-                LLVM_LIT_ARGS="${LLVM_LIT_ARGS} --xunit-xml-output=${results_dir}/results.xml"
+                # The check-lldb targets write their JUnit report here; lit does
+                # not create the directory itself.
+                call mkdir -p "$(lldb_test_results_directory ${host})"
 
-                if test "${ENABLE_ASAN}" -o "$(echo ${LLDB_EXTRA_CMAKE_ARGS}|grep Address)"; then
-                    # Limit the number of parallel tests
-                    LLVM_LIT_ARGS="${LLVM_LIT_ARGS} -j $(sysctl hw.physicalcpu | awk -v N=${LIT_JOBS} '{ print (N < int($2/1.5)) ? N : int($2/1.5) }')"
-                fi
-
-                FILTER_SWIFT_OPTION="--filter=[sS]wift"
-                FILTER_SWIFT_API_OPTION="--filter=lang/swift"
-                LLVM_LIT_FILTER_ARG=""
+                # check-lldb-swift is check-lldb restricted to --filter=[sS]wift.
                 if [[ "$(true_false ${LLDB_TEST_SWIFT_ONLY})" == "TRUE" ]]; then
-                    LLVM_LIT_FILTER_ARG="${FILTER_SWIFT_OPTION}"
+                    lldb_check_target="check-lldb-swift"
+                else
+                    lldb_check_target="check-lldb"
                 fi
 
-                echo "--- Running LLDB unit tests ---"
+                echo "--- Running LLDB tests ---"
                 with_pushd ${lldb_build_dir} \
-                    call ${NINJA_BIN} -j ${BUILD_JOBS} unittests/LLDBUnitTests
-                echo "--- Running LLDB tests (Swift Config: ClangImporter) ---"
-                with_pushd ${lldb_build_dir} \
-                    call ${NINJA_BIN} -j ${BUILD_JOBS} lldb-test-deps
-                with_pushd ${results_dir} \
-                    call "${llvm_build_dir}/bin/llvm-lit" \
-                         "${lldb_build_dir}/test" \
-                         ${LLVM_LIT_ARGS} ${LLVM_LIT_FILTER_ARG} \
-                         --param dotest-args="--setting symbols.use-swift-clangimporter=true"
-                echo "--- Rerun LLDB Swift API tests (Swift Config: DWARFImporter) ---"
-                with_pushd ${results_dir} \
-                    call "${llvm_build_dir}/bin/llvm-lit" \
-                         "${lldb_build_dir}/test" \
-                         ${LLVM_LIT_ARGS} ${FILTER_SWIFT_API_OPTION} \
-                         --param dotest-args="--setting symbols.use-swift-clangimporter=false"
-
-                if [[ -x "${LLDB_TEST_SWIFT_COMPATIBILITY}" ]] ; then
-                    echo "Running LLDB swift compatibility tests against" \
-                         "${LLDB_TEST_SWIFT_COMPATIBILITY}"
-                    DOTEST_ARGS="-G swift-history --swift-compiler \"${LLDB_TEST_SWIFT_COMPATIBILITY}\""
-                    with_pushd ${results_dir} \
-                       call "${llvm_build_dir}/bin/llvm-lit" \
-                            "${lldb_build_dir}/test" \
-                            ${LLVM_LIT_ARGS} \
-                            --param dotest-args="${DOTEST_ARGS}" \
-                            --filter=compat
-                fi
+                    call ${NINJA_BIN} -j ${BUILD_JOBS} ${lldb_check_target}
                 continue
                 ;;
             llbuild)
@@ -2759,7 +2863,7 @@ for host in "${ALL_HOSTS[@]}"; do
                   LIBDISPATCH_BUILD_DIR=$(build_directory ${host} ${product})
                   echo "--- Running tests for ${product} ---"
                   with_pushd "${LIBDISPATCH_BUILD_DIR}" \
-                      call env VERBOSE=1 make check
+                      call env VERBOSE=1 "${ENV_OPT_TERMINATOR[@]}" make check
                   echo "--- Finished tests for ${product} ---"
                   continue
                 ;;
@@ -2800,14 +2904,21 @@ for host in "${ALL_HOSTS[@]}"; do
         for target in "${results_targets[@]}"; do
             if [[ "${target}" != "" ]]; then
                 echo "--- ${target} ---"
-                trap "tests_busted ${product} '(${target})'" ERR
 
                 test_target="$target"
                 if [[ ${test_target} == check-swift* ]] && [[ "${TEST_PATHS}" ]]; then
                     test_target="${test_target}-custom"
                 fi
 
-                call "${build_cmd[@]}" ${test_target}
+                if [[ "${CONTINUE_ON_TEST_FAILURE}" ]]; then
+                    call "${build_cmd[@]}" ${test_target} || {
+                        tests_busted ${product} "(${target})"
+                        all_failed_targets+=("${target}")
+                    }
+                else
+                    trap "tests_busted ${product} '(${target})'" ERR
+                    call "${build_cmd[@]}" ${test_target}
+                fi
 
                 echo "-- ${target} finished --"
             fi
@@ -2818,6 +2929,16 @@ for host in "${ALL_HOSTS[@]}"; do
     done
 done
 # END OF TEST PHASE
+
+if [[ ${#all_failed_targets[@]} -gt 0 ]]; then
+    # Save failed test targets to a text file and exit with an error.
+    # The text file is later used by build-script to print test summaries.
+    for t in "${all_failed_targets[@]}"; do
+        printf "%s\n" "${t}" \
+            >> "${BUILD_DIR}/.swift-build-failed-test-targets"
+    done
+    exit 1
+fi
 
 
 LIPO_SRC_DIRS=()
@@ -2919,7 +3040,7 @@ for host in "${ALL_HOSTS[@]}"; do
                     continue
                 fi
 
-                if [[ "${CROSS_COMPILE_BUILD_SWIFT_TOOLS}" == "0" && "${product}" == "foundation_macros" ]]; then
+                if [[ "$(true_false ${CROSS_COMPILE_BUILD_SWIFT_TOOLS})" == "FALSE" && "${product}" == "foundation_macros" ]]; then
                     echo "Skipping installing Foundation Macros for ${host}, because the host tools are not being built"
                     continue
                 fi
@@ -2966,7 +3087,7 @@ for host in "${ALL_HOSTS[@]}"; do
         echo "--- Installing ${product} ---"
         build_dir=$(build_directory ${host} ${product})
 
-        call env DESTDIR="${host_install_destdir}" "${CMAKE_BUILD[@]}" "${build_dir}" -- ${INSTALL_TARGETS}
+        call env DESTDIR="${host_install_destdir}" "${ENV_OPT_TERMINATOR[@]}" "${CMAKE_BUILD[@]}" "${build_dir}" -- ${INSTALL_TARGETS}
     done
 done
 
@@ -3067,7 +3188,7 @@ for host in "${ALL_HOSTS[@]}"; do
             printJSONStartTimestamp dsymutil
             (cd "${host_symroot}" &&
              find ./"${CURRENT_PREFIX}" -perm -0111 -type f -not -name "*.a" -not -name "*.py" -print | \
-               xargs -t -n 1 -P ${DSYMUTIL_JOBS} ${dsymutil_path} ${EXTRA_DSYMUTIL_ARGS[@]})
+               xargs -t -n 1 -P ${DSYMUTIL_JOBS} ${dsymutil_path} --verify-dwarf=none ${EXTRA_DSYMUTIL_ARGS[@]})
             printJSONEndTimestamp dsymutil
 
             # Strip executables, shared libraries and static libraries in
@@ -3122,7 +3243,6 @@ function build_and_test_installable_package() {
           DARWIN_TOOLCHAIN_INFO_PLIST="${host_install_destdir}${TOOLCHAIN_PREFIX}/Info.plist"
           DARWIN_TOOLCHAIN_REPORT_URL="https://bugs.swift.org/"
           COMPATIBILITY_VERSION=2
-          COMPATIBILITY_VERSION_DISPLAY_STRING="Xcode 8.0"
           DARWIN_TOOLCHAIN_CREATED_DATE="$(date -u +'%a %b %d %T GMT %Y')"
           TOOLCHAIN_PLUGIN_PATH_DESCRIPTOR='$(TOOLCHAIN_DIR)/usr/lib/swift/host/plugins'
 
@@ -3138,11 +3258,13 @@ function build_and_test_installable_package() {
           call ${PLISTBUDDY_BIN} -c "Add ShortDisplayName string '${DARWIN_TOOLCHAIN_DISPLAY_NAME_SHORT}'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
           call ${PLISTBUDDY_BIN} -c "Add CreatedDate date '${DARWIN_TOOLCHAIN_CREATED_DATE}'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
           call ${PLISTBUDDY_BIN} -c "Add CompatibilityVersion integer ${COMPATIBILITY_VERSION}" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
-          call ${PLISTBUDDY_BIN} -c "Add CompatibilityVersionDisplayString string ${COMPATIBILITY_VERSION_DISPLAY_STRING}" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
           call ${PLISTBUDDY_BIN} -c "Add Version string '${DARWIN_TOOLCHAIN_VERSION}'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
           call ${PLISTBUDDY_BIN} -c "Add CFBundleIdentifier string '${DARWIN_TOOLCHAIN_BUNDLE_IDENTIFIER}'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
           call ${PLISTBUDDY_BIN} -c "Add ReportProblemURL string '${DARWIN_TOOLCHAIN_REPORT_URL}'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
           call ${PLISTBUDDY_BIN} -c "Add Aliases array" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
+
+          # Marker used to populate <allowed-os-versions> in the final toolchain .pkg distribution
+          call ${PLISTBUDDY_BIN} -c "Add MinimumSystemVersion string '${DARWIN_DEPLOYMENT_VERSION_OSX}'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
 
           aliases_count=0
           local IFS=","
@@ -3154,9 +3276,6 @@ function build_and_test_installable_package() {
           unset IFS
 
           call ${PLISTBUDDY_BIN} -c "Add OverrideBuildSettings dict" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
-          call ${PLISTBUDDY_BIN} -c "Add OverrideBuildSettings:ENABLE_BITCODE string 'NO'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
-          call ${PLISTBUDDY_BIN} -c "Add OverrideBuildSettings:SWIFT_DISABLE_REQUIRED_ARCLITE string 'YES'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
-          call ${PLISTBUDDY_BIN} -c "Add OverrideBuildSettings:SWIFT_LINK_OBJC_RUNTIME string 'YES'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
           call ${PLISTBUDDY_BIN} -c "Add OverrideBuildSettings:SWIFT_DEVELOPMENT_TOOLCHAIN string 'YES'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
           call ${PLISTBUDDY_BIN} -c "Add OverrideBuildSettings:SWIFT_USE_DEVELOPMENT_TOOLCHAIN_RUNTIME string '${SWIFT_USE_DEVELOPMENT_TOOLCHAIN_RUNTIME}'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
           call ${PLISTBUDDY_BIN} -c "Add OverrideBuildSettings:OTHER_SWIFT_FLAGS string '\$(inherited) -plugin-path ${TOOLCHAIN_PLUGIN_PATH_DESCRIPTOR}'" "${DARWIN_TOOLCHAIN_INFO_PLIST}"
@@ -3171,7 +3290,7 @@ function build_and_test_installable_package() {
             echo "-- Create Installer --"
             call "${SWIFT_SOURCE_DIR}/utils/toolchain-installer" "${host_install_destdir}${TOOLCHAIN_PREFIX}/" "${DARWIN_TOOLCHAIN_BUNDLE_IDENTIFIER}" \
                 "${DARWIN_TOOLCHAIN_INSTALLER_CERT}" "${DARWIN_TOOLCHAIN_INSTALLER_PACKAGE}" "${DARWIN_TOOLCHAIN_INSTALL_LOCATION}" \
-                "${DARWIN_TOOLCHAIN_VERSION}" "${SWIFT_SOURCE_DIR}/utils/darwin-installer-scripts"
+                "${DARWIN_TOOLCHAIN_VERSION}" "${SWIFT_SOURCE_DIR}/utils/darwin-installer-scripts" "${DARWIN_DEPLOYMENT_VERSION_OSX}"
           fi
 
           # host_install_destdir contains the toolchain prefix.
@@ -3180,7 +3299,7 @@ function build_and_test_installable_package() {
               call tar -c -z -f "${package_for_host}" "${TOOLCHAIN_PREFIX/#\/}"
         else
             # BSD tar doesn't support --owner/--group.
-            if [[ "$(uname -s)" == "Darwin" || "$(uname -s)" == "FreeBSD" ]] ; then
+            if [[ "$(uname -s)" == "Darwin" || "$(uname -s)" == "FreeBSD" || "$(uname -s)" == "OpenBSD" ]] ; then
                 with_pushd "${host_install_destdir}" \
                     tar -c -z -f "${package_for_host}" "${host_install_prefix/#\/}"
             else

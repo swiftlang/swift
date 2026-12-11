@@ -1,0 +1,96 @@
+// RUN: %target-sil-opt %s -existential-specializer -mandatory-performance-optimizations -sil-combine | %FileCheck %s
+// RUN: %target-sil-opt -enable-sil-verify-all %s -existential-specializer | %FileCheck %s --check-prefix=BORROW
+
+sil_stage canonical
+
+import Builtin
+import Swift
+import SwiftShims
+
+
+class C {}
+
+public protocol P {}
+
+public struct S : P {
+  var o: AnyObject
+}
+
+protocol ClassProto: AnyObject {
+  func doSomething()
+}
+
+class ConcreteClass: ClassProto {
+  func doSomething()
+}
+
+// Just check that we generate valid SIL
+// CHECK-LABEL: sil [signature_optimized_thunk] [heuristic_always_inline] [ossa] @doesnt_return :
+// CHECK:       } // end sil function 'doesnt_return'
+sil [ossa] @doesnt_return : $@convention(thin) (@in P, @inout P, @owned C) -> Never {
+bb0(%0 : $*P, %1 : $*P, %2 : @owned $C):
+  copy_addr %0 to [init] %1
+  destroy_addr %0
+  destroy_value [dead_end] %2
+  unreachable
+}
+
+// Just check that we generate valid SIL
+// CHECK-LABEL: sil [ossa] @specialize_no_return_function :
+// CHECK-LABEL: } // end sil function 'specialize_no_return_function'
+sil [ossa] @specialize_no_return_function : $@convention(thin) (@owned S, @inout P, @owned C) -> () {
+bb0(%0 : @owned $S, %1 : $*P, %2 : @owned $C):
+  %4 = alloc_stack $P
+  %5 = init_existential_addr %4, $S
+  store %0 to [init] %5
+  %7 = function_ref @doesnt_return : $@convention(thin) (@in P, @inout P, @owned C) -> Never
+  %8 = apply %7(%4, %1, %2) : $@convention(thin) (@in P, @inout P, @owned C) -> Never
+  dealloc_stack %4 : $*P
+  %10 = tuple ()
+  return %10 : $()
+}
+
+sil @ConcreteClass_doSomething_witness : $@convention(witness_method: ClassProto) (@guaranteed ConcreteClass) -> ()
+sil @useOptional : $@convention(thin) (@guaranteed Optional<any ClassProto>) -> ()
+
+// The existential argument is replaced by an `init_existential_ref` of the new
+// generic argument. Cloned `borrowed-from` instructions must refer to the new
+// function argument as enclosing value and not to the `init_existential_ref`.
+// BORROW-LABEL: sil shared [noinline] [ossa] @$s18test_borrowed_fromTf4en_n :
+// BORROW:       bb0(%0 : @guaranteed $τ_0_0, %1 : $Builtin.Int1):
+// BORROW:       bb3([[PHI:%.*]] : @guaranteed $Optional<any ClassProto>):
+// BORROW-NEXT:    borrowed [[PHI]] from (%0)
+// BORROW:       } // end sil function '$s18test_borrowed_fromTf4en_n'
+sil [ossa] [noinline] @test_borrowed_from : $@convention(thin) (@guaranteed any ClassProto, Builtin.Int1) -> () {
+bb0(%0 : @guaranteed $any ClassProto, %1 : $Builtin.Int1):
+  %2 = open_existential_ref %0 : $any ClassProto to $@opened(1, any ClassProto) Self
+  %f = witness_method $@opened(1, any ClassProto) Self, #ClassProto.doSomething, %2 : $@opened(1, any ClassProto) Self : $@convention(witness_method: ClassProto) <Self: ClassProto> (@guaranteed Self) -> ()
+  apply %f<@opened(1, any ClassProto) Self>(%2) : $@convention(witness_method: ClassProto) <Self: ClassProto> (@guaranteed Self) -> ()
+  cond_br %1, bb1, bb2
+bb1:
+  %3 = enum $Optional<any ClassProto>, #Optional.some!enumelt, %0
+  br bb3(%3)
+bb2:
+  %4 = enum $Optional<any ClassProto>, #Optional.none!enumelt
+  br bb3(%4)
+bb3(%5 : @guaranteed $Optional<any ClassProto>):
+  %6 = borrowed %5 from (%0)
+  %g = function_ref @useOptional : $@convention(thin) (@guaranteed Optional<any ClassProto>) -> ()
+  apply %g(%6) : $@convention(thin) (@guaranteed Optional<any ClassProto>) -> ()
+  %r = tuple ()
+  return %r
+}
+
+sil [ossa] @call_test_borrowed_from : $@convention(thin) (@guaranteed ConcreteClass, Builtin.Int1) -> () {
+bb0(%0 : @guaranteed $ConcreteClass, %1 : $Builtin.Int1):
+  %2 = init_existential_ref %0 : $ConcreteClass : $ConcreteClass, $any ClassProto
+  %f = function_ref @test_borrowed_from : $@convention(thin) (@guaranteed any ClassProto, Builtin.Int1) -> ()
+  apply %f(%2, %1) : $@convention(thin) (@guaranteed any ClassProto, Builtin.Int1) -> ()
+  %r = tuple ()
+  return %r
+}
+
+sil_witness_table S: P module test {}
+sil_witness_table ConcreteClass: ClassProto module test {
+  method #ClassProto.doSomething: <Self: ClassProto> (Self) -> () -> () : @ConcreteClass_doSomething_witness
+}

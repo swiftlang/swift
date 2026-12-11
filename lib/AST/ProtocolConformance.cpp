@@ -28,13 +28,15 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/PackConformance.h"
+#include "swift/AST/Type.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/Statistic.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/PrettyStackTrace.h"
-#include "llvm/Support/SaveAndRestore.h"
 
 #define DEBUG_TYPE "AST"
 
@@ -227,6 +229,13 @@ void NormalProtocolConformance::setSourceKindAndImplyingConformance(
   }
 }
 
+bool ProtocolConformance::isReparented() const {
+  if (auto *normal = dyn_cast<NormalProtocolConformance>(getRootConformance())) {
+    return normal->isReparented();
+  }
+  return false;
+}
+
 bool ProtocolConformance::isRetroactive() const {
   auto extensionModule = getDeclContext()->getParentModule();
   auto protocolModule = getProtocol()->getParentModule();
@@ -242,10 +251,22 @@ bool ProtocolConformance::isRetroactive() const {
   }
 
   auto conformingTypeDecl =
-      ConformingType->getNominalOrBoundGenericNominal();
+      ConformingType->getNominalDecl();
   if (conformingTypeDecl) {
     auto conformingTypeModule = conformingTypeDecl->getParentModule();
     if (isSameRetroactiveContext(extensionModule, conformingTypeModule)) {
+      return false;
+    }
+
+    auto *useSF = getDeclContext()->getOutermostParentSourceFile();
+    auto blessesSF = [&](auto &blessed) {
+      auto blessedFileID = SourceFile::FileIDStr::parse(blessed.first);
+      return blessedFileID && blessedFileID->matches(useSF);
+    };
+    auto *clangDecl = dyn_cast_or_null<clang::CXXRecordDecl>(
+        conformingTypeDecl->getClangDecl());
+    if (clangDecl &&
+        llvm::any_of(importer::getPrivateFileIDAttrs(clangDecl), blessesSF)) {
       return false;
     }
   }
@@ -399,6 +420,57 @@ bool NormalProtocolConformance::isSynthesizedNonUnique() const {
   return false;
 }
 
+std::optional<CodeGenerationModel>
+NormalProtocolConformance::getExplicitCodeGenerationModel() const {
+  // Inherit the code generation model from the declaring nominal type or
+  // extension. @export(interface) on either one implies the conformances
+  // defined directly on that declaration are also @export(interface).
+  if (auto *ext = dyn_cast<ExtensionDecl>(getDeclContext()))
+    return ext->getExplicitCodeGenerationModel();
+  if (auto *nominal = dyn_cast<NominalTypeDecl>(getDeclContext()))
+    return nominal->getExplicitCodeGenerationModel();
+  return std::nullopt;
+}
+
+std::optional<CodeGenerationModel>
+NormalProtocolConformance::getRequiredCodeGenerationModel() const {
+  auto dc = getDeclContext();
+  bool isEmbedded = dc->getASTContext().LangOpts.hasFeature(Feature::Embedded);
+
+  // A conformance in a generic context must be @export(implementation) in
+  // Embedded Swift.
+  if (isEmbedded && isEffectivelyGeneric())
+    return CodeGenerationModel::Implementation;
+
+  // Synthesized conformances are always @export(implementation).
+  if (isSynthesized())
+    return CodeGenerationModel::Implementation;
+
+  // Other conformances must be @export(interface) in non-Embedded Swift,
+  // because the witness table symbols must be unique.
+  if (!isEmbedded) {
+    return CodeGenerationModel::Interface;
+  }
+
+  return std::nullopt;
+}
+
+CodeGenerationModel
+NormalProtocolConformance::getEffectiveCodeGenerationModel() const {
+  if (auto required = getRequiredCodeGenerationModel())
+    return *required;
+
+  if (auto explicitModel = getExplicitCodeGenerationModel())
+    return *explicitModel;
+
+  // Otherwise, apply the module-level default.
+  return getDeclContext()->getParentModule()->codeGenerationModel();
+}
+
+bool NormalProtocolConformance::isEffectivelyGeneric() const {
+  return getDeclContext()->isEffectivelyGenericContext();
+}
+
 bool NormalProtocolConformance::isConformanceOfProtocol() const {
   return getDeclContext()->getSelfProtocolDecl() != nullptr;
 }
@@ -413,6 +485,27 @@ bool NormalProtocolConformance::isResilient() const {
     return false;
 
   return getDeclContext()->getParentModule()->isResilient();
+}
+
+bool NormalProtocolConformance::isOriginallyInSameModuleAsProtocol() const {
+  auto *nominal = getDeclContext()->getSelfNominalTypeDecl();
+  auto *protocol = getProtocol();
+  auto *conformanceModule = getDeclContext()->getParentModule();
+
+  StringRef nominalMovedFrom = nominal->getAlternateModuleName();
+  StringRef protocolMovedFrom = protocol->getAlternateModuleName();
+
+  // If neither was moved with @_originallyDefinedIn, compare their current
+  // modules directly and skip the string comparison.
+  if (nominalMovedFrom.empty() && protocolMovedFrom.empty())
+    return conformanceModule == protocol->getParentModule();
+
+  auto originalModule = [](StringRef movedFrom,
+                           ModuleDecl *currentModule) -> StringRef {
+    return movedFrom.empty() ? currentModule->getName().str() : movedFrom;
+  };
+  return originalModule(nominalMovedFrom, conformanceModule) ==
+         originalModule(protocolMovedFrom, protocol->getParentModule());
 }
 
 std::optional<ArrayRef<Requirement>>
@@ -1104,8 +1197,25 @@ ProtocolConformance::subst(InFlightSubstitution &IFS) const {
     auto kind = cast<BuiltinProtocolConformance>(this)
         ->getBuiltinConformanceKind();
 
+    // A missing conformance on a generic parameter might be satisfied by a
+    // more-concrete replacement. Ask the substitution for it.
+    if (kind == BuiltinConformanceKind::Missing &&
+        (origType->isTypeParameter() || origType->is<ArchetypeType>()) &&
+        !substType->isTypeParameter() &&
+        !substType->isTypeVariableOrMember()) {
+      if (auto found = IFS.lookupConformance(origType, getProtocol(),
+                                             /*level=*/0))
+        return found;
+    }
+
+    SmallVector<Requirement, 1> substCondReqs;
+    for (auto req : getConditionalRequirements()) {
+      substCondReqs.push_back(req.subst(IFS));
+    }
+
     auto *concrete = substType->getASTContext()
-        .getBuiltinConformance(substType, getProtocol(), kind);
+        .getBuiltinConformance(substType, getProtocol(), kind,
+                               substCondReqs);
     return ProtocolConformanceRef(concrete);
   }
 
@@ -1213,20 +1323,15 @@ void NominalTypeDecl::prepareConformanceTable() const {
     inverses.insert(InvertibleProtocolKind::Escapable);
 
   bool hasSuppressedConformances = false;
+  auto *classDecl = dyn_cast<ClassDecl>(this);
   for (auto ip : InvertibleProtocolSet::allKnown()) {
     if (!inverses.contains(ip) ||
-        (isa<ClassDecl>(this) &&
-         !ctx.LangOpts.hasFeature(Feature::MoveOnlyClasses))) {
+        (classDecl && !classDecl->canSuppressInvertible(ip))) {
       addSynthesized(ctx.getProtocol(getKnownProtocolKind(ip)));
     } else {
       hasSuppressedConformances = true;
     }
   }
-
-  // Non-copyable and non-escaping types do not implicitly conform to
-  // any other protocols.
-  if (hasSuppressedConformances)
-    return;
 
   // Don't do any more for synthesized FileUnits.
   if (file->getKind() == FileUnitKind::Synthesized)
@@ -1234,8 +1339,32 @@ void NominalTypeDecl::prepareConformanceTable() const {
 
   // Add protocols for any synthesized protocol attributes.
   for (auto attr : getAttrs().getAttributes<SynthesizedProtocolAttr>()) {
-    addSynthesized(attr->getProtocol());
+    if (attr->isSuppressed())
+      continue;
+
+    auto proto = attr->getProtocol();
+    // If the type is ~Copyable or ~Escapable, check that proto has the same
+    // suppressed conformances.
+    auto protoInverses = proto->getInverseRequirements();
+    bool canConformToProto =
+        llvm::all_of(inverses, [&](InvertibleProtocolKind ip) {
+          bool containsInverseReq =
+              llvm::any_of(protoInverses, [&](const InverseRequirement &ir) {
+                return ir.getKind() == ip;
+              });
+          ASSERT(containsInverseReq &&
+                 "this synthesized conformance is invalid");
+          return containsInverseReq;
+        });
+
+    if (canConformToProto)
+      addSynthesized(proto);
   }
+
+  // Non-copyable and non-escaping types do not implicitly conform to
+  // any other protocols.
+  if (hasSuppressedConformances)
+    return;
 
   // Add any implicit conformances.
   if (auto theEnum = dyn_cast<EnumDecl>(mutableThis)) {
@@ -1253,7 +1382,7 @@ void NominalTypeDecl::prepareConformanceTable() const {
     }
   }
 
-  // Actor classes conform to the actor protocol.
+  // Actor classes conform to the appropriate actor protocol.
   if (auto classDecl = dyn_cast<ClassDecl>(mutableThis)) {
     if (classDecl->isDistributedActor()) {
       addSynthesized(ctx.getProtocol(KnownProtocolKind::DistributedActor));
@@ -1354,7 +1483,6 @@ ArrayRef<ValueDecl *>
 NominalTypeDecl::getSatisfiedProtocolRequirementsForMember(
                                              const ValueDecl *member,
                                              bool sorted) const {
-  assert(member->getDeclContext()->getSelfNominalTypeDecl() == this);
   assert(!isa<ProtocolDecl>(this));
   prepareConformanceTable();
   return ConformanceTable->getSatisfiedProtocolRequirementsForMember(member,
@@ -1441,6 +1569,11 @@ static SmallVector<ProtocolConformance *, 2> findSynthesizedConformances(
       trySynthesize(getKnownProtocolKind(ip));
 
     trySynthesize(KnownProtocolKind::BitwiseCopyable);
+
+    if (nominal->getASTContext().LangOpts.EnableCOMInterop)
+      if (auto *classDecl = dyn_cast<ClassDecl>(nominal))
+        if (classDecl->isCOMImplementation())
+          trySynthesize(KnownProtocolKind::ISwiftObject);
   }
 
   /// Distributed actors can synthesize Encodable/Decodable, so look for those
@@ -1450,6 +1583,36 @@ static SmallVector<ProtocolConformance *, 2> findSynthesizedConformances(
   }
 
   return result;
+}
+
+// Some protocols have self conformances and/or reparented conformances.
+// ProtocolDecl's do not use the ConformanceTable. Instead, this function serves
+// to create all of the ProtocolConformance's for a protocol.
+static std::vector<ProtocolConformance *>
+createProtocolToProtocolConformances(ProtocolDecl *protocol) {
+  auto &ctx = protocol->getASTContext();
+  std::vector<ProtocolConformance *> conformances;
+
+  if (protocol->requiresSelfConformanceWitnessTable()) {
+    conformances.push_back(ctx.getSelfConformance(protocol));
+  }
+
+  for (auto &[newBase, ext, index] : protocol->getReparentingProtocols()) {
+    // We say that 'Self' is what conforms to the @reparented entry.
+    auto const &entry = ext->getInherited().getEntry(index);
+    assert(entry.isReparented());
+
+    auto loc = entry.getLoc();
+    if (!loc)
+      loc = ext->getLoc();
+
+    conformances.push_back(ctx.getNormalConformance(
+        ctx.TheSelfType, newBase, loc, entry.getTypeRepr(), /*dc=*/ext,
+        ProtocolConformanceState::Incomplete,
+        ProtocolConformanceFlags::Reparented));
+  }
+
+  return conformances;
 }
 
 std::vector<ProtocolConformance *>
@@ -1462,13 +1625,22 @@ LookupAllConformancesInContextRequest::evaluate(
     return { };
   }
 
-  // Protocols only have self-conformances.
+  // Protocols only have self-conformances or reparented conformances.
   if (auto protocol = dyn_cast<ProtocolDecl>(nominal)) {
-    if (protocol->requiresSelfConformanceWitnessTable()) {
-      return { protocol->getASTContext().getSelfConformance(protocol) };
+    auto &ctx = protocol->getASTContext();
+
+    // All extensions have the same conformances as the protocol itself;
+    // there are no conditionally inherited protocols or conditional
+    // protocol-to-protocol conformances.
+    //
+    // This short-cut avoids needless work searching extensions repeatedly,
+    // as protocols are not using the ConformanceTable for bookkeeping.
+    if (isa<ExtensionDecl>(IDC)) {
+      return evaluateOrDefault(
+          ctx.evaluator, LookupAllConformancesInContextRequest{protocol}, {});
     }
 
-    return { };
+    return createProtocolToProtocolConformances(protocol);
   }
 
   // Record all potential conformances.
@@ -1525,6 +1697,7 @@ IterableDeclContext::getLocalConformances(ConformanceLookupKind lookupKind)
          case ConformanceLookupKind::NonStructural:
            return true;
          }
+         llvm_unreachable("covered switch");
       });
 
   // If we want to add structural conformances, do so now.
@@ -1636,10 +1809,16 @@ ProtocolConformance *ProtocolConformance::getCanonicalConformance() {
     // Canonicalize the subject type of the builtin conformance.
     auto &Ctx = getType()->getASTContext();
     auto builtinConformance = cast<BuiltinProtocolConformance>(this);
+    SmallVector<Requirement, 1> condReqs;
+    for (auto req : builtinConformance->getConditionalRequirements()) {
+      condReqs.push_back(req.getCanonical());
+    }
+
     return Ctx.getBuiltinConformance(
       builtinConformance->getType()->getCanonicalType(),
       builtinConformance->getProtocol(),
-      builtinConformance->getBuiltinConformanceKind());
+      builtinConformance->getBuiltinConformanceKind(),
+      condReqs);
   }
 
   case ProtocolConformanceKind::Inherited: {
@@ -1667,10 +1846,35 @@ ProtocolConformance *ProtocolConformance::getCanonicalConformance() {
 }
 
 BuiltinProtocolConformance::BuiltinProtocolConformance(
-    Type conformingType, ProtocolDecl *protocol, BuiltinConformanceKind kind)
+    Type conformingType, ProtocolDecl *protocol, BuiltinConformanceKind kind,
+    ArrayRef<Requirement> condReqs)
     : RootProtocolConformance(ProtocolConformanceKind::Builtin, conformingType),
       protocol(protocol) {
   Bits.BuiltinProtocolConformance.Kind = unsigned(kind);
+  Bits.BuiltinProtocolConformance.NumConditionalRequirements = condReqs.size();
+  std::uninitialized_copy(condReqs.begin(), condReqs.end(), getTrailingObjects());
+}
+
+std::optional<COMIdentityRequirementKind>
+swift::classifyCOMIdentityRequirement(ValueDecl *requirement) {
+  AbstractStorageDecl *storage = dyn_cast<AbstractStorageDecl>(requirement);
+  if (auto *accessor = dyn_cast<AccessorDecl>(requirement))
+    storage = accessor->getStorage();
+
+  auto *property = dyn_cast_or_null<VarDecl>(storage);
+  auto *protocol =
+      property ? dyn_cast<ProtocolDecl>(property->getDeclContext()) : nullptr;
+  if (!protocol)
+    return std::nullopt;
+
+  auto &context = property->getASTContext();
+  if (protocol->isSpecificProtocol(KnownProtocolKind::COMInterface) &&
+      property->getBaseName() == context.Id_IID)
+    return COMIdentityRequirementKind::InterfaceID;
+  if (protocol->isSpecificProtocol(KnownProtocolKind::COMActivatable) &&
+      property->getBaseName() == context.Id_CLSID)
+    return COMIdentityRequirementKind::ActivationID;
+  return std::nullopt;
 }
 
 // See swift/Basic/Statistic.h for declaration: this enables tracing

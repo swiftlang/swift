@@ -14,27 +14,26 @@
 
 #include "ArgsToFrontendInputsConverter.h"
 #include "ArgsToFrontendOutputsConverter.h"
-#include "clang/Driver/Driver.h"
+#include "swift/AST/AttrKind.h"
 #include "swift/AST/DiagnosticsFrontend.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Platform.h"
 #include "swift/Frontend/Frontend.h"
-#include "swift/Option/Options.h"
 #include "swift/Option/SanitizerOptions.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/ParseVersion.h"
 #include "swift/Strings.h"
-#include "llvm/ADT/STLExtras.h"
-#include "llvm/TargetParser/Triple.h"
+#include "clang/Driver/Driver.h"
 #include "llvm/CAS/ObjectStore.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
 #include "llvm/Support/Compression.h"
-#include "llvm/Support/Process.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/LineIterator.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
+#include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/TargetParser/Triple.h"
 
 using namespace swift;
 using namespace llvm::opt;
@@ -96,6 +95,7 @@ bool ArgsToFrontendOptionsConverter::convert(
   Opts.IndexSystemModules |= Args.hasArg(OPT_index_system_modules);
   Opts.IndexIgnoreStdlib |= Args.hasArg(OPT_index_ignore_stdlib);
   Opts.IndexIncludeLocals |= Args.hasArg(OPT_index_include_locals);
+  Opts.IndexStoreCompress |= Args.hasArg(OPT_index_store_compress);
   Opts.SerializeDebugInfoSIL |=
       Args.hasArg(OPT_experimental_serialize_debug_info);
 
@@ -106,15 +106,19 @@ bool ArgsToFrontendOptionsConverter::convert(
 
   Opts.EnableTesting |= Args.hasArg(OPT_enable_testing);
   Opts.EnablePrivateImports |= Args.hasArg(OPT_enable_private_imports);
-  Opts.EnableLibraryEvolution |= Args.hasArg(OPT_enable_library_evolution);
-  Opts.FrontendParseableOutput |= Args.hasArg(OPT_frontend_parseable_output);
   Opts.ExplicitInterfaceBuild |= Args.hasArg(OPT_explicit_interface_module_build);
+
+  if (Args.hasArg(OPT_frontend_parseable_output))
+    Diags.diagnose(SourceLoc(), diag::warn_flag_deprecated,
+                   "-frontend-parseable-output");
 
   Opts.EmitClangHeaderWithNonModularIncludes |=
       Args.hasArg(OPT_emit_clang_header_nonmodular_includes);
 
-  // FIXME: Remove this flag
-  Opts.EnableLibraryEvolution |= Args.hasArg(OPT_enable_resilience);
+  Opts.GeneratedHeaderUnderlyingModuleIncludeBase =
+      Args.getLastArgValue(
+              OPT_generated_header_underlying_module_include_base)
+          .str();
 
   Opts.EnableImplicitDynamic |= Args.hasArg(OPT_enable_implicit_dynamic);
 
@@ -137,17 +141,6 @@ bool ArgsToFrontendOptionsConverter::convert(
     Opts.BadFileDescriptorRetryCount = limit;
   }
 
-  if (auto A = Args.getLastArg(OPT_user_module_version)) {
-    StringRef raw(A->getValue());
-    while(raw.count('.') > 3) {
-      raw = raw.rsplit('.').first;
-    }
-    if (Opts.UserModuleVersion.tryParse(raw)) {
-      Diags.diagnose(SourceLoc(), diag::error_invalid_arg_value,
-                     A->getAsString(Args), A->getValue());
-    }
-  }
-
   for (auto A : Args.getAllArgValues(options::OPT_allowable_client)) {
     Opts.AllowableClients.insert(StringRef(A).str());
   }
@@ -159,10 +152,18 @@ bool ArgsToFrontendOptionsConverter::convert(
   Opts.SerializeDependencyScannerCache |= Args.hasArg(OPT_serialize_dependency_scan_cache);
   Opts.ReuseDependencyScannerCache |= Args.hasArg(OPT_reuse_dependency_scan_cache);
   Opts.ValidatePriorDependencyScannerCache |= Args.hasArg(OPT_validate_prior_dependency_scan_cache);
-  Opts.EmitDependencyScannerCacheRemarks |= Args.hasArg(OPT_dependency_scan_cache_remarks);
+  Opts.EmitDependencyScannerRemarks |= Args.hasArg(OPT_dependency_scan_remarks);
+  Opts.EmitDependencyScannerCacheRemarks |=
+      Args.hasArg(OPT_dependency_scan_cache_remarks) ||
+      Opts.EmitDependencyScannerRemarks;
   Opts.ParallelDependencyScan = Args.hasFlag(OPT_parallel_scan,
                                              OPT_no_parallel_scan,
                                              true);
+  Opts.ShareClangCompilerInstance =
+      !Args.hasArg(OPT_no_clang_compiler_instance_sharing);
+  Opts.GenReproducer |= Args.hasArg(OPT_gen_reproducer);
+  Opts.GenReproducerDir = Args.getLastArgValue(OPT_gen_reproducer_dir);
+
   if (const Arg *A = Args.getLastArg(OPT_dependency_scan_cache_path)) {
     Opts.SerializedDependencyScannerCachePath = A->getValue();
   }
@@ -187,13 +188,21 @@ bool ArgsToFrontendOptionsConverter::convert(
   Opts.RemarkOnRebuildFromModuleInterface |=
     Args.hasArg(OPT_Rmodule_interface_rebuild);
 
-  Opts.DowngradeInterfaceVerificationError |=
-    Args.hasArg(OPT_downgrade_typecheck_interface_error);
+  if (const Arg *A =
+          Args.getLastArg(OPT_downgrade_typecheck_interface_error,
+                          OPT_no_downgrade_typecheck_interface_error)) {
+    Opts.DowngradeInterfaceVerificationError =
+        A->getOption().matches(OPT_downgrade_typecheck_interface_error);
+  }
   computePrintStatsOptions();
   computeDebugTimeOptions();
   computeTBDOptions();
 
-  Opts.DumpClangLookupTables |= Args.hasArg(OPT_dump_clang_lookup_tables);
+  Opts.CompilerDebuggingOpts.DumpAvailabilityScopes |=
+      Args.hasArg(OPT_dump_availability_scopes);
+
+  Opts.CompilerDebuggingOpts.DumpClangLookupTables |=
+      Args.hasArg(OPT_dump_clang_lookup_tables);
 
   Opts.CheckOnoneSupportCompleteness = Args.hasArg(OPT_check_onone_completeness);
 
@@ -204,6 +213,10 @@ bool ArgsToFrontendOptionsConverter::convert(
 
   if (Args.hasArg(OPT_print_target_info)) {
     Opts.PrintTargetInfo = true;
+  }
+
+  if (Args.hasArg(OPT_print_static_build_config)) {
+    Opts.PrintBuildConfig = true;
   }
 
   if (Args.hasArg(OPT_print_supported_features)) {
@@ -247,7 +260,7 @@ bool ArgsToFrontendOptionsConverter::convert(
   }
 
   std::optional<FrontendInputsAndOutputs> inputsAndOutputs =
-      ArgsToFrontendInputsConverter(Diags, Args).convert(buffers);
+      ArgsToFrontendInputsConverter(Diags, Args, FS).convert(buffers);
 
   // None here means error, not just "no inputs". Propagate unconditionally.
   if (!inputsAndOutputs)
@@ -308,6 +321,31 @@ bool ArgsToFrontendOptionsConverter::convert(
       computeMainAndSupplementaryOutputFilenames())
     return true;
 
+  if (auto A = Args.getLastArg(OPT_user_module_version)) {
+    StringRef raw(A->getValue());
+    if (auto version = VersionParser::parseUserModuleVersion(raw)) {
+      Opts.UserModuleVersion = *version;
+
+      // The driver passes -user-module-version to every frontend job, so only
+      // warn in the job that emits the module to avoid repeating diagnostics.
+      bool emitsModule = Opts.InputsAndOutputs.hasModuleOutputPath() &&
+                         !Opts.InputsAndOutputs.hasPrimaryInputs();
+      if (emitsModule && raw.count('.') >= 4 && !version->getSubbuild())
+        Diags.diagnose(
+            SourceLoc(),
+            diag::warning_user_module_version_fifth_component_ignored, raw,
+            /*limit*/ 1023);
+    } else {
+      Diags.diagnose(SourceLoc(), diag::error_invalid_arg_value,
+                     A->getAsString(Args), A->getValue());
+    }
+  }
+
+  Opts.EmitSymbolGraph |= Args.hasArg(OPT_emit_symbol_graph);
+  if (const Arg *A = Args.getLastArg(OPT_emit_symbol_graph_dir)) {
+    Opts.SymbolGraphOutputDir = A->getValue();
+  }
+
   if (checkUnusedSupplementaryOutputPaths())
     return true;
 
@@ -315,7 +353,9 @@ bool ArgsToFrontendOptionsConverter::convert(
     return true;
 
   Opts.DeterministicCheck |= Args.hasArg(OPT_enable_deterministic_check);
-  Opts.CacheReplayPrefixMap = Args.getAllArgValues(OPT_cache_replay_prefix_map);
+  for (const Arg *A : Args.filtered(OPT_cache_replay_prefix_map)) {
+    Opts.CacheReplayPrefixMap.push_back({A->getValue(0), A->getValue(1)});
+  }
 
   if (FrontendOptions::doesActionGenerateIR(Opts.RequestedAction)) {
     if (Args.hasArg(OPT_experimental_skip_non_inlinable_function_bodies) ||
@@ -362,14 +402,12 @@ bool ArgsToFrontendOptionsConverter::convert(
   if (!computeModuleAliases())
     return true;
 
-  if (const Arg *A = Args.getLastArg(OPT_access_notes_path))
-    Opts.AccessNotesPath = A->getValue();
-
   if (const Arg *A = Args.getLastArg(OPT_serialize_debugging_options,
                                      OPT_no_serialize_debugging_options)) {
     Opts.SerializeOptionsForDebugging =
         A->getOption().matches(OPT_serialize_debugging_options);
   }
+  Opts.PrefixMapSourceInfo = Args.hasArg(OPT_prefix_map_sourceinfo);
 
   Opts.DebugPrefixSerializedDebuggingOptions |=
       Args.hasArg(OPT_prefix_serialized_debugging_options);
@@ -392,6 +430,17 @@ bool ArgsToFrontendOptionsConverter::convert(
                       HasExposeAttrOrImplicitDeps)
             .Default(std::nullopt);
   }
+  if (const Arg *A = Args.getLastArg(OPT_emit_clang_header_min_access)) {
+    Opts.ClangHeaderMinAccess =
+        llvm::StringSwitch<std::optional<AccessLevel>>(A->getValue())
+            .Case("public", AccessLevel::Public)
+            .Case("package", AccessLevel::Package)
+            .Case("internal", AccessLevel::Internal)
+            .Default(std::nullopt);
+    if (!Opts.ClangHeaderMinAccess)
+      Diags.diagnose(SourceLoc(), diag::error_invalid_clang_header_access_level,
+                     A->getValue());
+  }
   for (const auto &arg :
        Args.getAllArgValues(options::OPT_clang_header_expose_module)) {
     auto splitArg = StringRef(arg).split('=');
@@ -410,12 +459,6 @@ bool ArgsToFrontendOptionsConverter::convert(
   computeImplicitImportModuleNames(OPT_import_module, /*isTestable=*/false);
   computeImplicitImportModuleNames(OPT_testable_import_module, /*isTestable=*/true);
   computeLLVMArgs();
-
-  Opts.EmitSymbolGraph |= Args.hasArg(OPT_emit_symbol_graph);
-
-  if (const Arg *A = Args.getLastArg(OPT_emit_symbol_graph_dir)) {
-    Opts.SymbolGraphOutputDir = A->getValue();
-  }
 
   Opts.SkipInheritedDocs = Args.hasArg(OPT_skip_inherited_docs);
   Opts.IncludeSPISymbolsInSymbolGraph = Args.hasArg(OPT_include_spi_symbols);
@@ -450,12 +493,14 @@ void ArgsToFrontendOptionsConverter::handleDebugCrashGroupArguments() {
       debugFailWithAssertion();
     } else if (Opt.matches(OPT_debug_crash_immediately)) {
       debugFailWithCrash();
-    } else if (Opt.matches(OPT_debug_assert_after_parse)) {
+    } else if (Opt.matches(OPT_debug_assert_after_type_checking) ||
+               Opt.matches(OPT_debug_assert_after_parse)) {
       // Set in FrontendOptions
-      Opts.CrashMode = FrontendOptions::DebugCrashMode::AssertAfterParse;
-    } else if (Opt.matches(OPT_debug_crash_after_parse)) {
+      Opts.CrashMode = FrontendOptions::DebugCrashMode::AssertAfterTypeChecking;
+    } else if (Opt.matches(OPT_debug_crash_after_type_checking) ||
+               Opt.matches(OPT_debug_crash_after_parse)) {
       // Set in FrontendOptions
-      Opts.CrashMode = FrontendOptions::DebugCrashMode::CrashAfterParse;
+      Opts.CrashMode = FrontendOptions::DebugCrashMode::CrashAfterTypeChecking;
     } else {
       llvm_unreachable("Unknown debug_crash_Group option!");
     }
@@ -465,10 +510,11 @@ void ArgsToFrontendOptionsConverter::handleDebugCrashGroupArguments() {
 void ArgsToFrontendOptionsConverter::computePrintStatsOptions() {
   using namespace options;
   Opts.PrintStats |= Args.hasArg(OPT_print_stats);
-  Opts.PrintClangStats |= Args.hasArg(OPT_print_clang_stats);
+  Opts.CompilerDebuggingOpts.PrintClangStats |=
+      Args.hasArg(OPT_print_clang_stats);
   Opts.PrintZeroStats |= Args.hasArg(OPT_print_zero_stats);
 #if defined(NDEBUG) && !LLVM_ENABLE_STATS
-  if (Opts.PrintStats || Opts.PrintClangStats)
+  if (Opts.PrintStats || Opts.CompilerDebuggingOpts.PrintClangStats)
     Diags.diagnose(SourceLoc(), diag::stats_disabled);
 #endif
 }
@@ -575,6 +621,7 @@ bool ArgsToFrontendOptionsConverter::computeAvailabilityDomains() {
 
   for (const Arg *A :
        Args.filtered_reverse(OPT_define_enabled_availability_domain,
+                             OPT_define_always_enabled_availability_domain,
                              OPT_define_disabled_availability_domain,
                              OPT_define_dynamic_availability_domain)) {
     std::string domain = A->getValue();
@@ -591,6 +638,8 @@ bool ArgsToFrontendOptionsConverter::computeAvailabilityDomains() {
     auto &option = A->getOption();
     if (option.matches(OPT_define_enabled_availability_domain))
       Opts.AvailabilityDomains.EnabledDomains.emplace_back(domain);
+    if (option.matches(OPT_define_always_enabled_availability_domain))
+      Opts.AvailabilityDomains.AlwaysEnabledDomains.emplace_back(domain);
     else if (option.matches(OPT_define_disabled_availability_domain))
       Opts.AvailabilityDomains.DisabledDomains.emplace_back(domain);
     else if (option.matches(OPT_define_dynamic_availability_domain))
@@ -633,6 +682,8 @@ ArgsToFrontendOptionsConverter::determineRequestedAction(const ArgList &args) {
     return FrontendOptions::ActionType::EmitSIL;
   if (Opt.matches(OPT_emit_silgen))
     return FrontendOptions::ActionType::EmitSILGen;
+  if (Opt.matches(OPT_emit_silgen_ossa))
+    return FrontendOptions::ActionType::EmitSILGenOSSA;
   if (Opt.matches(OPT_emit_lowered_sil))
     return FrontendOptions::ActionType::EmitLoweredSIL;
   if (Opt.matches(OPT_emit_sib))
@@ -659,8 +710,6 @@ ArgsToFrontendOptionsConverter::determineRequestedAction(const ArgList &args) {
     return FrontendOptions::ActionType::MergeModules;
   if (Opt.matches(OPT_dump_scope_maps))
     return FrontendOptions::ActionType::DumpScopeMaps;
-  if (Opt.matches(OPT_dump_availability_scopes))
-    return FrontendOptions::ActionType::DumpAvailabilityScopes;
   if (Opt.matches(OPT_dump_interface_hash))
     return FrontendOptions::ActionType::DumpInterfaceHash;
   if (Opt.matches(OPT_dump_type_info))
@@ -684,6 +733,8 @@ ArgsToFrontendOptionsConverter::determineRequestedAction(const ArgList &args) {
     return FrontendOptions::ActionType::TypecheckModuleFromInterface;
   if (Opt.matches(OPT_emit_supported_arguments))
     return FrontendOptions::ActionType::PrintArguments;
+  if (Opt.matches(OPT_emit_polyglot_ast))
+    return FrontendOptions::ActionType::EmitPolyglotAST;
   llvm_unreachable("Unhandled mode option");
 }
 
@@ -769,12 +820,16 @@ bool ArgsToFrontendOptionsConverter::computeFallbackModuleName() {
   }
   std::optional<std::vector<std::string>> outputFilenames =
       OutputFilesComputer::getOutputFilenamesFromCommandLineOrFilelist(
-          Args, Diags, options::OPT_o, options::OPT_output_filelist);
+          Args, Diags, options::OPT_o, options::OPT_output_filelist, FS);
 
+  auto isDirectory = [&](StringRef path) {
+    auto status = FS.status(path);
+    return status && status->isDirectory();
+  };
   std::string nameToStem =
       outputFilenames && outputFilenames->size() == 1 &&
               outputFilenames->front() != "-" &&
-              !llvm::sys::fs::is_directory(outputFilenames->front())
+              !isDirectory(outputFilenames->front())
           ? outputFilenames->front()
           : Opts.InputsAndOutputs.getFilenameOfFirstInput();
 
@@ -782,15 +837,33 @@ bool ArgsToFrontendOptionsConverter::computeFallbackModuleName() {
   return false;
 }
 
+std::optional<FrontendInputsAndOutputs>
+ArgsToFrontendOptionsConverter::computeInputsAndOutputs(
+    DiagnosticEngine &Diags, const llvm::opt::ArgList &Args,
+    llvm::vfs::FileSystem &FS) {
+  FrontendOptions Opts;
+  ArgsToFrontendOptionsConverter Converter(Diags, Args, Opts, FS);
+  auto InputsAndOutputs =
+      ArgsToFrontendInputsConverter(Diags, Args, FS).convert(nullptr);
+  if (!InputsAndOutputs)
+    return std::nullopt;
+  Opts.InputsAndOutputs = std::move(*InputsAndOutputs);
+  Opts.RequestedAction = determineRequestedAction(Args);
+  if (Converter.computeModuleName() ||
+      Converter.computeMainAndSupplementaryOutputFilenames())
+    return std::nullopt;
+  return std::move(Opts.InputsAndOutputs);
+}
+
 bool ArgsToFrontendOptionsConverter::
     computeMainAndSupplementaryOutputFilenames() {
   std::vector<std::string> mainOutputs;
   std::vector<std::string> mainOutputForIndexUnits;
   std::vector<SupplementaryOutputPaths> supplementaryOutputs;
-  const bool hadError = ArgsToFrontendOutputsConverter(
-                            Args, Opts.ModuleName, Opts.InputsAndOutputs, Diags)
-                            .convert(mainOutputs, mainOutputForIndexUnits,
-                                     supplementaryOutputs);
+  const bool hadError =
+      ArgsToFrontendOutputsConverter(Args, Opts.ModuleName,
+                                     Opts.InputsAndOutputs, Diags, FS)
+          .convert(mainOutputs, mainOutputForIndexUnits, supplementaryOutputs);
   if (hadError)
     return true;
   Opts.InputsAndOutputs.setMainAndSupplementaryOutputs(mainOutputs,
@@ -889,8 +962,12 @@ bool ArgsToFrontendOptionsConverter::checkUnusedSupplementaryOutputPaths()
     Diags.diagnose(SourceLoc(), diag::error_mode_cannot_emit_module_summary);
     return true;
   }
-  if (!FrontendOptions::canActionEmitModule(Opts.RequestedAction) &&
-      !Opts.SymbolGraphOutputDir.empty()) {
+  if (!Opts.SymbolGraphOutputDir.empty() &&
+      !FrontendOptions::doesActionTypeCheckWholeModule(Opts.RequestedAction) &&
+      // Dependency scanning forwards -emit-symbol-graph in the module build
+      // commands it produces, so it must be allowed to carry the flag even
+      // though it does not typecheck the whole module.
+      Opts.RequestedAction != FrontendOptions::ActionType::ScanDependencies) {
     Diags.diagnose(SourceLoc(), diag::error_mode_cannot_emit_symbol_graph);
     return true;
   }
@@ -904,18 +981,40 @@ static inline bool isPCHFilenameExtension(StringRef path) {
 
 void ArgsToFrontendOptionsConverter::computeImportObjCHeaderOptions() {
   using namespace options;
-  if (const Arg *A = Args.getLastArgNoClaim(OPT_import_objc_header)) {
-    // Legacy support for passing PCH file through `-import-objc-header`.
+  bool hadNormalBridgingHeader = false;
+  if (const Arg *A = Args.getLastArgNoClaim(
+          OPT_import_bridging_header,
+          OPT_internal_import_bridging_header)) {
+    // Legacy support for passing PCH file through `-import-bridging-header`.
     if (isPCHFilenameExtension(A->getValue()))
       Opts.ImplicitObjCPCHPath = A->getValue();
     else
       Opts.ImplicitObjCHeaderPath = A->getValue();
-    // If `-import-object-header` is used, it means the module has a direct
+    // If `-import-bridging-header` is used, it means the module has a direct
     // bridging header dependency and it can be serialized into binary module.
     Opts.ModuleHasBridgingHeader |= true;
+
+    Opts.ImportHeaderAsInternal =
+        A->getOption().getID() == OPT_internal_import_bridging_header;
+
+    hadNormalBridgingHeader = true;
   }
-  if (const Arg *A = Args.getLastArgNoClaim(OPT_import_pch))
+  if (const Arg *A = Args.getLastArgNoClaim(OPT_import_pch,
+                                            OPT_internal_import_pch)) {
     Opts.ImplicitObjCPCHPath = A->getValue();
+
+    bool importAsInternal = A->getOption().getID() == OPT_internal_import_pch;
+
+    /// Don't let the bridging-header and precompiled-header options differ in
+    /// whether they are treated as internal or public imports.
+    if (hadNormalBridgingHeader &&
+        importAsInternal != Opts.ImportHeaderAsInternal) {
+      Diags.diagnose(SourceLoc(),
+                     diag::bridging_header_and_pch_internal_mismatch);
+    }
+
+    Opts.ImportHeaderAsInternal = importAsInternal;
+  }
 }
 void ArgsToFrontendOptionsConverter::
 computeImplicitImportModuleNames(OptSpecifier id, bool isTestable) {

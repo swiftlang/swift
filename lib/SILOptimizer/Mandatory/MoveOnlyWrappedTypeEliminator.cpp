@@ -29,26 +29,19 @@
 
 #define DEBUG_TYPE "sil-move-only-type-eliminator"
 
-#include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/Types.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
 #include "swift/SIL/ApplySite.h"
-#include "swift/SIL/BasicBlockBits.h"
 #include "swift/SIL/DebugUtils.h"
-#include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILFunction.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILUndef.h"
 #include "swift/SIL/SILVisitor.h"
-#include "swift/SILOptimizer/Analysis/ClosureScope.h"
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Analysis/NonLocalAccessBlockAnalysis.h"
 #include "swift/SILOptimizer/Analysis/PostOrderAnalysis.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
-#include "swift/SILOptimizer/Utils/CanonicalizeOSSALifetime.h"
 
 using namespace swift;
 
@@ -134,7 +127,7 @@ struct SILMoveOnlyWrappedTypeEliminatorVisitor
     if (!li->getType().isTrivial(*li->getFunction()))
       return false;
     SILBuilderWithScope b(li);
-    auto newVal = b.emitLoadValueOperation(li->getLoc(), li->getOperand(),
+    auto newVal = b.emitLoadValueOperation(li->getLoc(), li->getAddress(),
                                            LoadOwnershipQualifier::Trivial);
     li->replaceAllUsesWith(newVal);
     return eraseFromParent(li);
@@ -205,41 +198,56 @@ struct SILMoveOnlyWrappedTypeEliminatorVisitor
 
 #define NO_UPDATE_NEEDED(CLS)                                                  \
   bool visit##CLS##Inst(CLS##Inst *inst) { return false; }
-  NO_UPDATE_NEEDED(AllocStack)
+  NO_UPDATE_NEEDED(AddressToPointer)
   NO_UPDATE_NEEDED(AllocBox)
-  NO_UPDATE_NEEDED(ProjectBox)
+  NO_UPDATE_NEEDED(AllocStack)
+  NO_UPDATE_NEEDED(AutoreleaseValue)
+  NO_UPDATE_NEEDED(BeginAccess)
+  NO_UPDATE_NEEDED(Branch)
+  NO_UPDATE_NEEDED(BridgeObjectToRef)
+  NO_UPDATE_NEEDED(Builtin)
+  NO_UPDATE_NEEDED(CheckedCastBranch)
+  NO_UPDATE_NEEDED(CheckedCastAddrBranch)
+  NO_UPDATE_NEEDED(ClassMethod)
+  NO_UPDATE_NEEDED(COMMethod)
+  NO_UPDATE_NEEDED(ConvertFunction)
+  NO_UPDATE_NEEDED(CopyAddr)
+  NO_UPDATE_NEEDED(DeallocBox)
+  NO_UPDATE_NEEDED(DeallocStack)
   NO_UPDATE_NEEDED(DebugValue)
+  NO_UPDATE_NEEDED(DestroyAddr)
+  NO_UPDATE_NEEDED(DestructureStruct)
+  NO_UPDATE_NEEDED(DestructureTuple)
+  NO_UPDATE_NEEDED(EndAccess)
+  NO_UPDATE_NEEDED(EndCOWMutationAddr)
+  NO_UPDATE_NEEDED(ExistentialMetatype)
+  NO_UPDATE_NEEDED(ExplicitCopyAddr)
+  NO_UPDATE_NEEDED(FixLifetime)
+  NO_UPDATE_NEEDED(IgnoredUse)
+  NO_UPDATE_NEEDED(MarkDependence)
+  NO_UPDATE_NEEDED(MarkDependenceAddr)
+  NO_UPDATE_NEEDED(ObjCMethod)
+  NO_UPDATE_NEEDED(Object)
+  NO_UPDATE_NEEDED(OpenExistentialAddr)
+  NO_UPDATE_NEEDED(OpenExistentialBox)
+  NO_UPDATE_NEEDED(OpenExistentialRef)
+  NO_UPDATE_NEEDED(OpenCOMExistential)
+  NO_UPDATE_NEEDED(ProjectBox)
+  NO_UPDATE_NEEDED(RefElementAddr)
+  NO_UPDATE_NEEDED(RefToBridgeObject)
+  NO_UPDATE_NEEDED(SelectEnum)
   NO_UPDATE_NEEDED(StructElementAddr)
   NO_UPDATE_NEEDED(TupleElementAddr)
   NO_UPDATE_NEEDED(UncheckedTakeEnumDataAddr)
-  NO_UPDATE_NEEDED(DestructureTuple)
-  NO_UPDATE_NEEDED(DestructureStruct)
-  NO_UPDATE_NEEDED(SelectEnum)
-  NO_UPDATE_NEEDED(MarkDependence)
-  NO_UPDATE_NEEDED(MarkDependenceAddr)
-  NO_UPDATE_NEEDED(DestroyAddr)
-  NO_UPDATE_NEEDED(DeallocStack)
-  NO_UPDATE_NEEDED(DeallocBox)
-  NO_UPDATE_NEEDED(Branch)
-  NO_UPDATE_NEEDED(ExplicitCopyAddr)
-  NO_UPDATE_NEEDED(CopyAddr)
-  NO_UPDATE_NEEDED(RefElementAddr)
-  NO_UPDATE_NEEDED(CheckedCastBranch)
-  NO_UPDATE_NEEDED(Object)
-  NO_UPDATE_NEEDED(OpenExistentialRef)
-  NO_UPDATE_NEEDED(OpenExistentialAddr)
-  NO_UPDATE_NEEDED(OpenExistentialBox)
-  NO_UPDATE_NEEDED(ConvertFunction)
-  NO_UPDATE_NEEDED(RefToBridgeObject)
-  NO_UPDATE_NEEDED(BridgeObjectToRef)
-  NO_UPDATE_NEEDED(BeginAccess)
-  NO_UPDATE_NEEDED(EndAccess)
-  NO_UPDATE_NEEDED(ClassMethod)
-  NO_UPDATE_NEEDED(FixLifetime)
-  NO_UPDATE_NEEDED(AddressToPointer)
-  NO_UPDATE_NEEDED(ExistentialMetatype)
-  NO_UPDATE_NEEDED(Builtin)
-  NO_UPDATE_NEEDED(IgnoredUse)
+  NO_UPDATE_NEEDED(UncheckedBorrowEnumDataAddr)
+  NO_UPDATE_NEEDED(UncheckedInPlaceEnumDataAddr)
+  NO_UPDATE_NEEDED(ValueMetatype)
+  NO_UPDATE_NEEDED(MakeBorrow)
+  NO_UPDATE_NEEDED(MakeAddrBorrow)
+  NO_UPDATE_NEEDED(InitBorrowAddr)
+  NO_UPDATE_NEEDED(DereferenceBorrow)
+  NO_UPDATE_NEEDED(DereferenceAddrBorrow)
+  NO_UPDATE_NEEDED(DereferenceBorrowAddr)
 #undef NO_UPDATE_NEEDED
 
   bool eliminateIdentityCast(SingleValueInstruction *svi) {
@@ -256,6 +264,7 @@ struct SILMoveOnlyWrappedTypeEliminatorVisitor
   }
   ELIMINATE_POTENTIAL_IDENTITY_CAST(Upcast)
   ELIMINATE_POTENTIAL_IDENTITY_CAST(UncheckedAddrCast)
+  ELIMINATE_POTENTIAL_IDENTITY_CAST(UncheckedRefCast)
   ELIMINATE_POTENTIAL_IDENTITY_CAST(UnconditionalCheckedCast)
 #undef ELIMINATE_POTENTIAL_IDENTITY_CAST
   // We handle apply sites by just inserting a convert_function that converts
@@ -276,9 +285,8 @@ struct SILMoveOnlyWrappedTypeEliminatorVisitor
     auto newOrigCalleeSILType =
         SILType::getPrimitiveObjectType(newOrigCalleeType);
     SILBuilderWithScope b(*ai);
-    auto *newCallee = b.createConvertFunction(
-        ai->getLoc(), ai.getCallee(), newOrigCalleeSILType,
-        false /*without actually escaping*/);
+    auto *newCallee = b.createConvertFunction(ai->getLoc(), ai.getCallee(),
+                                              newOrigCalleeSILType);
     ai.setCallee(newCallee);
 
     // Then fix up the subst function type.
@@ -309,27 +317,14 @@ namespace {
 
 struct SILMoveOnlyWrappedTypeEliminator {
   SILFunction *fn;
-  bool trivialOnly;
 
-  SILMoveOnlyWrappedTypeEliminator(SILFunction *fn, bool trivialOnly)
-      : fn(fn), trivialOnly(trivialOnly) {}
+  SILMoveOnlyWrappedTypeEliminator(SILFunction *fn)
+      : fn(fn) {}
 
   bool process();
 };
 
 } // namespace
-
-/// Returns true if this is a moveonlywrapped type whose underlying type is a
-/// trivial type /or/ if this is a boxed type of that sort.
-static bool isMoveOnlyWrappedTrivial(SILValue value) {
-  auto *fn = value->getFunction();
-  SILType type = value->getType();
-  if (type.removingMoveOnlyWrapper().isTrivial(fn))
-    return true;
-  if (type.isBoxedMoveOnlyWrappedType(fn))
-    return type.getSILBoxFieldType(fn).removingMoveOnlyWrapper().isTrivial(fn);
-  return false;
-}
 
 bool SILMoveOnlyWrappedTypeEliminator::process() {
   bool madeChange = false;
@@ -339,13 +334,8 @@ bool SILMoveOnlyWrappedTypeEliminator::process() {
   // For each value whose type is move-only wrapped:
   // - rewrite the value's type
   // - record its users for later visitation
-  auto visitValue = [&touchedInsts, fn = fn,
-                     trivialOnly = trivialOnly](SILValue value) -> bool {
+  auto visitValue = [&touchedInsts, fn = fn](SILValue value) -> bool {
     if (!value->getType().hasAnyMoveOnlyWrapping(fn))
-      return false;
-
-    // If we are looking at trivial only, skip non-trivial function args.
-    if (trivialOnly && !isMoveOnlyWrappedTrivial(value))
       return false;
 
     for (auto *use : value->getNonTypeDependentUses())
@@ -432,10 +422,8 @@ bool SILMoveOnlyWrappedTypeEliminator::process() {
 namespace {
 
 struct SILMoveOnlyWrappedTypeEliminatorPass : SILFunctionTransform {
-  bool trivialOnly;
-
-  SILMoveOnlyWrappedTypeEliminatorPass(bool trivialOnly)
-      : SILFunctionTransform(), trivialOnly(trivialOnly) {}
+  SILMoveOnlyWrappedTypeEliminatorPass()
+      : SILFunctionTransform() {}
 
   void run() override {
     auto *fn = getFunction();
@@ -445,10 +433,10 @@ struct SILMoveOnlyWrappedTypeEliminatorPass : SILFunctionTransform {
     if (getFunction()->wasDeserializedCanonical())
       return;
 
-    assert(fn->getModule().getStage() == SILStage::Raw &&
+    assert(fn->getModule().getStageFloor() == SILStage::Raw &&
            "Should only run on Raw SIL");
 
-    if (SILMoveOnlyWrappedTypeEliminator(getFunction(), trivialOnly)
+    if (SILMoveOnlyWrappedTypeEliminator(getFunction())
             .process()) {
       invalidateAnalysis(SILAnalysis::InvalidationKind::Instructions);
     }
@@ -457,10 +445,6 @@ struct SILMoveOnlyWrappedTypeEliminatorPass : SILFunctionTransform {
 
 } // anonymous namespace
 
-SILTransform *swift::createTrivialMoveOnlyTypeEliminator() {
-  return new SILMoveOnlyWrappedTypeEliminatorPass(true /*trivial only*/);
-}
-
 SILTransform *swift::createMoveOnlyTypeEliminator() {
-  return new SILMoveOnlyWrappedTypeEliminatorPass(false /*trivial only*/);
+  return new SILMoveOnlyWrappedTypeEliminatorPass();
 }

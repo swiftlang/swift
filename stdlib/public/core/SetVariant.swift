@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -111,7 +111,7 @@ extension Set._Variant {
   }
 #endif
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal var convertedToNative: _NativeSet<Element> {
 #if _runtime(_ObjC)
     guard isNative else {  return _NativeSet<Element>(asCocoa) }
@@ -380,10 +380,10 @@ extension Set._Variant {
 }
 
 extension Set._Variant {
-  @_alwaysEmitIntoClient
-  internal __consuming func filter(
-    _ isIncluded: (Element) throws -> Bool
-  ) rethrows -> _NativeSet<Element> {
+  @export(implementation)
+  internal consuming func filter<E: Error>(
+    _ isIncluded: (Element) throws(E) -> Bool
+  ) throws(E) -> _NativeSet<Element> {
 #if _runtime(_ObjC)
     guard isNative else {
       var result = _NativeSet<Element>()
@@ -400,7 +400,7 @@ extension Set._Variant {
     return try asNative.filter(isIncluded)
   }
 
-  @_alwaysEmitIntoClient
+  @export(implementation)
   internal __consuming func intersection(
     _ other: Set<Element>
   ) -> _NativeSet<Element> {
@@ -430,5 +430,21 @@ extension Set._Variant {
 #else
     return asNative.intersection(other._variant.asNative)
 #endif
+  }
+
+  @export(implementation)
+  @unsafe
+  internal mutating func formUnion(_ buffer: UnsafeBufferPointer<Element>) {
+#if _runtime(_ObjC)
+    guard isNative else {
+      // `insert` only migrates to native storage when needed.
+      for index in 0..<buffer.count {
+        _ = insert(unsafe buffer[index])
+      }
+      return
+    }
+#endif
+    let isUnique = isUniquelyReferenced()
+    unsafe asNative.formUnion(buffer, isUnique: isUnique)
   }
 }

@@ -11,20 +11,16 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/IDE/CursorInfo.h"
-#include "ExprContextAnalysis.h"
+#include "ReadyForTypeCheckingCallback.h"
 #include "swift/AST/ASTDemangler.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/USRGeneration.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/IDE/SelectedOverloadInfo.h"
 #include "swift/IDE/TypeCheckCompletionCallback.h"
 #include "swift/Parse/IDEInspectionCallbacks.h"
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/IDETypeChecking.h"
-#include "clang/AST/Attr.h"
-#include "clang/AST/Decl.h"
-#include "clang/Basic/Module.h"
 
 using namespace swift;
 using namespace swift::constraints;
@@ -324,7 +320,7 @@ private:
       return;
     }
     Type SolutionInterfaceTy =
-        S.simplifyType(S.getType(DeclToResolve))->mapTypeOutOfContext();
+        S.simplifyType(S.getType(DeclToResolve))->mapTypeOutOfEnvironment();
 
     addResult({/*BaseType=*/nullptr, /*IsDynamicRef=*/false, DeclToResolve,
                SolutionInterfaceTy});
@@ -345,7 +341,7 @@ private:
     auto BaseLocator =
         CS.getConstraintLocator(Locator, ConstraintLocator::MemberRefBase);
     if (auto BaseExpr =
-            simplifyLocatorToAnchor(BaseLocator).dyn_cast<Expr *>()) {
+            dyn_cast_if_present<Expr *>(simplifyLocatorToAnchor(BaseLocator))) {
       IsDynamicRef =
           ide::isDynamicRef(BaseExpr, OverloadInfo.getValue(),
                             [&S](Expr *E) { return S.getResolvedType(E); });
@@ -374,14 +370,14 @@ public:
 
 // MARK: - CursorInfoDoneParsingCallback
 
-class CursorInfoDoneParsingCallback : public DoneParsingCallback {
+class CursorInfoDoneParsingCallback : public ReadyForTypeCheckingCallback {
   CursorInfoConsumer &Consumer;
   SourceLoc RequestedLoc;
 
 public:
   CursorInfoDoneParsingCallback(Parser &P, CursorInfoConsumer &Consumer,
                                 SourceLoc RequestedLoc)
-      : DoneParsingCallback(), Consumer(Consumer), RequestedLoc(RequestedLoc) {}
+      : Consumer(Consumer), RequestedLoc(RequestedLoc) {}
 
 private:
   /// Shared core of `getExprResult` and `getDeclResult`.
@@ -406,7 +402,7 @@ private:
       return {};
     }
 
-    if (Node.is<Expr *>()) {
+    if (isa<Expr *>(Node)) {
       // If we are performing cursor info on an expression, type check the
       // referenced decls so that all their parent closures are type-checked
       // (see comment in typeCheckDeclAndParentClosures).
@@ -489,7 +485,7 @@ public:
                      SrcFile, Finder);
   }
 
-  void doneParsing(SourceFile *SrcFile) override {
+  void readyForTypeChecking(SourceFile *SrcFile) override {
     if (!SrcFile) {
       return;
     }

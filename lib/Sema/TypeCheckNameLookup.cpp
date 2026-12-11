@@ -22,7 +22,7 @@
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/ExistentialLayout.h"
 #include "swift/AST/ImportCache.h"
-#include "swift/AST/Initializer.h"
+#include "swift/AST/LookupKinds.h"
 #include "swift/AST/NameLookup.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/ProtocolConformance.h"
@@ -33,34 +33,14 @@
 
 using namespace swift;
 
-void swift::simple_display(llvm::raw_ostream &out, NameLookupOptions options) {
-  using Flag = std::pair<NameLookupFlags, StringRef>;
-  Flag possibleFlags[] = {
-      {NameLookupFlags::IgnoreAccessControl, "IgnoreAccessControl"},
-      {NameLookupFlags::IncludeOuterResults, "IncludeOuterResults"},
-      {NameLookupFlags::IncludeUsableFromInline, "IncludeUsableFromInline"},
-      {NameLookupFlags::ExcludeMacroExpansions, "ExcludeMacroExpansions"},
-      {NameLookupFlags::IgnoreMissingImports, "IgnoreMissingImports"},
-      {NameLookupFlags::ABIProviding, "ABIProviding"},
-  };
-
-  auto flagsToPrint = llvm::make_filter_range(
-      possibleFlags, [&](Flag flag) { return options.contains(flag.first); });
-
-  out << "{ ";
-  interleave(
-      flagsToPrint, [&](Flag flag) { out << flag.second; },
-      [&] { out << ", "; });
-  out << " }";
-}
-
 namespace {
   /// Builder that helps construct a lookup result from the raw lookup
   /// data.
   class LookupResultBuilder {
     LookupResult &Result;
     DeclContext *DC;
-    NameLookupOptions Options;
+    Identifier ModuleSelector;
+    NLOptions Options;
 
     /// The vector of found declarations.
     SmallVector<ValueDecl *, 4> FoundDecls;
@@ -72,16 +52,22 @@ namespace {
 
   public:
     LookupResultBuilder(LookupResult &result, DeclContext *dc,
-                        NameLookupOptions options)
-      : Result(result), DC(dc), Options(options) {
+                        Identifier moduleSelector, NLOptions options)
+      : Result(result), DC(dc), ModuleSelector(moduleSelector), Options(options)
+    {
       if (dc->getASTContext().isAccessControlDisabled())
-        Options |= NameLookupFlags::IgnoreAccessControl;
+        Options |= NLFlags::IgnoreAccessControl;
     }
 
     ~LookupResultBuilder() {
       // Remove any overridden declarations from the found-declarations set.
       removeOverriddenDecls(FoundDecls);
       removeOverriddenDecls(FoundOuterDecls);
+
+      // Remove any declarations excluded by the module selector from the
+      // found-declarations set.
+      removeOutOfModuleDecls(FoundDecls, ModuleSelector, DC);
+      removeOutOfModuleDecls(FoundOuterDecls, ModuleSelector, DC);
 
       // Remove any shadowed declarations from the found-declarations set.
       removeShadowedDecls(FoundDecls, DC);
@@ -133,7 +119,6 @@ namespace {
 
       auto addResult = [&](ValueDecl *result) {
         if (Known.insert({{result, baseDC}, false}).second) {
-          // HERE, need to look up base decl
           Result.add(LookupResultEntry(baseDC, baseDecl, result), isOuter);
           if (isOuter)
             FoundOuterDecls.push_back(result);
@@ -167,7 +152,8 @@ namespace {
       // pull out the superclass instead, and use that below.
       if (foundInType->isExistentialType()) {
         auto layout = foundInType->getExistentialLayout();
-        if (auto superclass = layout.getSuperclass()) {
+        // FIXME: This is broken, see the comment on that getter method.
+        if (auto superclass = layout.getExplicitSuperclassOrProtocolSuperclass()) {
           conformingType = superclass;
         } else {
           // Non-subclass existential: don't need to look for further
@@ -198,56 +184,55 @@ namespace {
       }
 
       // Dig out the witness.
-      ValueDecl *witness = nullptr;
       auto concrete = conformance.getConcrete();
       if (auto assocType = dyn_cast<AssociatedTypeDecl>(found)) {
-        witness = concrete->getTypeWitnessAndDecl(assocType).getWitnessDecl();
+        auto *witness = concrete->getTypeWitnessAndDecl(assocType)
+            .getWitnessDecl();
+        ASSERT(witness != assocType);
+        if (witness)
+          addResult(witness);
       } else if (found->isProtocolRequirement()) {
-        witness = concrete->getWitnessDecl(found);
+        auto *witness = concrete->getWitnessDecl(found);
 
         // It is possible that a requirement is visible to us, but
         // not the witness. In this case, just return the requirement;
         // we will perform virtual dispatch on the concrete type.
         if (witness &&
-            !Options.contains(NameLookupFlags::IgnoreAccessControl) &&
+            !Options.contains(NLFlags::IgnoreAccessControl) &&
             !witness->isAccessibleFrom(DC)) {
           addResult(found);
           return;
         }
+
+        // If we have an imported conformance or the witness could
+        // not be deserialized, getWitnessDecl() will just return
+        // the requirement, so just drop the lookup result here.
+        if (witness && witness != found)
+          addResult(witness);
       } else if (isa<NominalTypeDecl>(found)) {
         // Declaring nested types inside other types is currently
         // not supported by lookup would still return such members
         // so we have to account for that here as well.
         addResult(found);
-        return;
       }
-
-      // FIXME: the "isa<ProtocolDecl>()" check will be wrong for
-      // default implementations in protocols.
-      //
-      // If we have an imported conformance or the witness could
-      // not be deserialized, getWitnessDecl() will just return
-      // the requirement, so just drop the lookup result here.
-      if (witness && !isa<ProtocolDecl>(witness->getDeclContext()))
-        addResult(witness);
     }
   };
 } // end anonymous namespace
 
 static UnqualifiedLookupOptions
-convertToUnqualifiedLookupOptions(NameLookupOptions options) {
+convertToUnqualifiedLookupOptions(NLOptions options) {
   UnqualifiedLookupOptions newOptions = UnqualifiedLookupFlags::AllowProtocolMembers;
-  if (options.contains(NameLookupFlags::IgnoreAccessControl))
+  if (options.contains(NLFlags::IgnoreAccessControl))
     newOptions |= UnqualifiedLookupFlags::IgnoreAccessControl;
-  if (options.contains(NameLookupFlags::IncludeOuterResults))
+  if (options.contains(NLFlags::IncludeOuterResults))
     newOptions |= UnqualifiedLookupFlags::IncludeOuterResults;
-  if (options.contains(NameLookupFlags::IncludeUsableFromInline))
+  if (options.contains(NLFlags::IncludeUsableFromInline))
     newOptions |= UnqualifiedLookupFlags::IncludeUsableFromInline;
-  if (options.contains(NameLookupFlags::ExcludeMacroExpansions))
+  if (options.contains(NLFlags::ExcludeMacroExpansions))
     newOptions |= UnqualifiedLookupFlags::ExcludeMacroExpansions;
-  if (options.contains(NameLookupFlags::IgnoreMissingImports))
+  if (options.contains(NLFlags::IgnoreMissingImports))
     newOptions |= UnqualifiedLookupFlags::IgnoreMissingImports;
-  if (options.contains(NameLookupFlags::ABIProviding))
+  if (options.contains(NLFlags::ABIProviding))
     newOptions |= UnqualifiedLookupFlags::ABIProviding;
 
   return newOptions;
@@ -276,9 +261,10 @@ static void synthesizeCodingKeysIfNeededForUnqualifiedLookup(ASTContext &ctx,
   }
 }
 
-LookupResult TypeChecker::lookupUnqualified(DeclContext *dc, DeclNameRef name,
-                                            SourceLoc loc,
-                                            NameLookupOptions options) {
+LookupResult
+TypeChecker::lookupUnqualified(DeclContext *dc, DeclNameRef name, SourceLoc loc,
+                               NLOptions options,
+                               llvm::function_ref<bool(ValueDecl *)> filter) {
   auto &ctx = dc->getASTContext();
 
   // HACK: Synthesize CodingKeys if needed.
@@ -290,9 +276,15 @@ LookupResult TypeChecker::lookupUnqualified(DeclContext *dc, DeclNameRef name,
                                   UnqualifiedLookupRequest{descriptor}, {});
 
   LookupResult result;
-  LookupResultBuilder builder(result, dc, options);
+  // Disable module selector filtering--UnqualifiedLookupRequest should have
+  // done it.
+  LookupResultBuilder builder(result, dc, /*moduleSelector=*/Identifier(),
+                              options);
   for (auto idx : indices(lookup.allResults())) {
     const auto &found = lookup[idx];
+    if (filter && !filter(found.getValueDecl()))
+      continue;
+
     // Determine which type we looked through to find this result.
     Type foundInType;
 
@@ -307,7 +299,7 @@ LookupResult TypeChecker::lookupUnqualified(DeclContext *dc, DeclNameRef name,
         }
         assert(typeDC->isTypeContext());
       }
-      foundInType = dc->mapTypeIntoContext(
+      foundInType = dc->mapTypeIntoEnvironment(
         typeDC->getDeclaredInterfaceType());
       assert(foundInType && "bogus base declaration?");
     }
@@ -322,7 +314,7 @@ LookupResult TypeChecker::lookupUnqualified(DeclContext *dc, DeclNameRef name,
 LookupResult
 TypeChecker::lookupUnqualifiedType(DeclContext *dc, DeclNameRef name,
                                    SourceLoc loc,
-                                   NameLookupOptions options) {
+                                   NLOptions options) {
   auto &ctx = dc->getASTContext();
 
   auto ulOptions = convertToUnqualifiedLookupOptions(options) |
@@ -362,26 +354,20 @@ TypeChecker::lookupUnqualifiedType(DeclContext *dc, DeclNameRef name,
 LookupResult TypeChecker::lookupMember(DeclContext *dc,
                                        Type type, DeclNameRef name,
                                        SourceLoc loc,
-                                       NameLookupOptions options) {
+                                       NLOptions options) {
   assert(type->mayHaveMembers());
 
   LookupResult result;
-  NLOptions subOptions = (NL_QualifiedDefault | NL_ProtocolMembers);
-  if (options.contains(NameLookupFlags::IgnoreAccessControl))
-    subOptions |= NL_IgnoreAccessControl;
-  if (options.contains(NameLookupFlags::IgnoreMissingImports))
-    subOptions |= NL_IgnoreMissingImports;
-  if (options.contains(NameLookupFlags::ABIProviding))
-    subOptions |= NL_ABIProviding;
+  NLOptions subOptions = options | NLFlags::QualifiedDefault | NLFlags::ProtocolMembers;
 
   // We handle our own overriding/shadowing filtering.
-  subOptions &= ~NL_RemoveOverridden;
-  subOptions &= ~NL_RemoveNonVisible;
+  subOptions -= NLFlags::RemoveOverridden;
+  subOptions -= NLFlags::RemoveNonVisible;
 
   // Make sure we've resolved implicit members, if we need them.
   namelookup::installSemanticMembersIfNeeded(type, name);
 
-  LookupResultBuilder builder(result, dc, options);
+  LookupResultBuilder builder(result, dc, name.getModuleSelector(), options);
   SmallVector<ValueDecl *, 4> lookupResults;
   dc->lookupQualified(type, name, loc, subOptions, lookupResults);
 
@@ -426,7 +412,7 @@ TypeChecker::isUnsupportedMemberTypeAccess(Type type, TypeDecl *typeDecl,
     // Non-generic type aliases can only be accessed if the
     // underlying type is not dependent.
     if (auto *aliasDecl = dyn_cast<TypeAliasDecl>(typeDecl)) {
-      if (!aliasDecl->isGeneric() &&
+      if (!aliasDecl->hasGenericParamList() &&
           aliasDecl->getUnderlyingType()->hasTypeParameter() &&
           !doesTypeAliasFullyConstrainAllOuterGenericParams(aliasDecl)) {
         return UnsupportedMemberTypeAccessKind::TypeAliasOfUnboundGeneric;
@@ -460,21 +446,14 @@ TypeChecker::isUnsupportedMemberTypeAccess(Type type, TypeDecl *typeDecl,
 LookupTypeResult TypeChecker::lookupMemberType(DeclContext *dc,
                                                Type type, DeclNameRef name,
                                                SourceLoc loc,
-                                               NameLookupOptions options) {
+                                               NLOptions options) {
   LookupTypeResult result;
 
   // Look for members with the given name.
   SmallVector<ValueDecl *, 4> decls;
-  NLOptions subOptions = (NL_QualifiedDefault | NL_OnlyTypes | NL_ProtocolMembers);
-
-  if (options.contains(NameLookupFlags::IgnoreAccessControl))
-    subOptions |= NL_IgnoreAccessControl;
-  if (options.contains(NameLookupFlags::IgnoreMissingImports))
-    subOptions |= NL_IgnoreMissingImports;
-  if (options.contains(NameLookupFlags::IncludeUsableFromInline))
-    subOptions |= NL_IncludeUsableFromInline;
-  if (options.contains(NameLookupFlags::ABIProviding))
-    subOptions |= NL_ABIProviding;
+  NLOptions subOptions = options | NLFlags::QualifiedDefault
+                                 | NLFlags::OnlyTypes
+                                 | NLFlags::ProtocolMembers;
 
   // Make sure we've resolved implicit members, if we need them.
   namelookup::installSemanticMembersIfNeeded(type, name);
@@ -553,11 +532,13 @@ LookupTypeResult TypeChecker::lookupMemberType(DeclContext *dc,
       auto *concrete = conformance.getConcrete();
       auto *normal = concrete->getRootNormalConformance();
 
-      // This is the only case where NormalProtocolConformance::
-      // getTypeWitnessAndDecl() returns a null type.
-      if (dc->getASTContext().evaluator.hasActiveRequest(
-            ResolveTypeWitnessesRequest{normal})) {
-        continue;
+      if (!concrete->hasTypeWitness(assocType)) {
+        // This is the only case where NormalProtocolConformance::
+        // getTypeWitnessAndDecl() returns a null type.
+        if (dc->getASTContext().evaluator.hasActiveRequest(
+              ResolveTypeWitnessesRequest{normal})) {
+          continue;
+        }
       }
 
       auto *typeDecl =
@@ -634,7 +615,7 @@ static bool isPlausibleTypo(DeclRefKind refKind, DeclNameRef typedName,
 
 void TypeChecker::performTypoCorrection(DeclContext *DC, DeclRefKind refKind,
                                         Type baseTypeOrNull,
-                                        NameLookupOptions lookupOptions,
+                                        NLOptions lookupOptions,
                                         TypoCorrectionResults &corrections,
                                         GenericSignature genericSig,
                                         unsigned maxResults) {
@@ -657,6 +638,15 @@ void TypeChecker::performTypoCorrection(DeclContext *DC, DeclRefKind refKind,
     // Never match an operator with an identifier or vice-versa; this is
     // not a plausible typo.
     if (!isPlausibleTypo(refKind, corrections.WrittenName, decl))
+      return;
+
+    // Metatype extension members are not visible on conforming types.
+    if (decl->getDeclContext()->isMetatypeExtension() && baseTypeOrNull &&
+        !baseTypeOrNull->isExistentialType())
+      return;
+
+    // Never correct 'self', we have specialized diagnostics for it.
+    if (corrections.WrittenName.isSimpleName(Ctx.Id_self))
       return;
 
     const auto candidateName = decl->getName();
@@ -867,6 +857,15 @@ public:
     if (existing != infos.end())
       return existing->getSecond();
 
+    auto info = computeFixItInfo(mod, sf.getMaxAccessLevelUsingImport(mod));
+    infos[mod] = info;
+    return info;
+  }
+
+  /// Computes the fix-it for an import of \p mod that is at least as
+  /// permissive as \p requiredAccessLevel.
+  MissingImportFixItInfo computeFixItInfo(ModuleDecl *mod,
+                                          AccessLevel requiredAccessLevel) {
     MissingImportFixItInfo info;
     info.moduleToImport = mod;
 
@@ -893,20 +892,18 @@ public:
     // Add an appropriate access level as long as it would not conflict with
     // existing imports that lack access levels.
     auto accessLevelForImport = [&]() -> std::optional<AccessLevel> {
-      auto maxAccessLevel = sf.getMaxAccessLevelUsingImport(mod);
       if (internalImportsByDefaultEnabled) {
-        if (!foundImport && maxAccessLevel <= AccessLevel::Internal)
+        if (!foundImport && requiredAccessLevel <= AccessLevel::Internal)
           return std::nullopt;
       }
 
       if (foundImport && !anyImportHasAccessLevel)
         return std::nullopt;
 
-      return maxAccessLevel;
+      return requiredAccessLevel;
     };
 
     info.accessLevel = accessLevelForImport();
-    infos[mod] = info;
     return info;
   }
 
@@ -924,20 +921,23 @@ public:
   }
 };
 
-static void
-diagnoseMissingImportsForMember(const ValueDecl *decl,
-                                SmallVectorImpl<ModuleDecl *> &modulesToImport,
-                                SourceFile *sf, SourceLoc loc) {
+static void diagnoseMissingImportsForMember(
+    const ValueDecl *decl, SmallVectorImpl<ModuleDecl *> &modulesToImport,
+    SourceFile *sf, SourceLoc loc, DiagnosticBehavior limit) {
   auto &ctx = sf->getASTContext();
   auto count = modulesToImport.size();
   ASSERT(count > 0);
 
   if (count > 1) {
-    ctx.Diags.diagnose(loc, diag::member_from_missing_imports_2_or_more, decl,
-                       bool(count > 2), modulesToImport[0], modulesToImport[1]);
+    ctx.Diags
+        .diagnose(loc, diag::member_from_missing_imports_2_or_more, decl,
+                  bool(count > 2), modulesToImport[0], modulesToImport[1])
+        .limitBehavior(limit);
   } else {
-    ctx.Diags.diagnose(loc, diag::member_from_missing_import, decl,
-                       modulesToImport.front());
+    ctx.Diags
+        .diagnose(loc, diag::member_from_missing_import, decl,
+                  modulesToImport.front())
+        .limitBehavior(limit);
   }
 }
 
@@ -967,8 +967,11 @@ static void appendMissingImportFixIt(llvm::SmallString<64> &importText,
     importText += " ";
   }
 
+  // onlyIfImported below matches how modules are printed in
+  // `formatDiagnosticArgument`.
+  auto *mod = fixItInfo.moduleToImport;
   importText += "import ";
-  importText += fixItInfo.moduleToImport->getName().str();
+  importText += mod->getPublicModuleName(/*onlyIfImported*/ true).str();
   importText += "\n";
 }
 
@@ -981,9 +984,26 @@ static void emitMissingImportNoteAndFixIt(
       .fixItInsert(loc, importText);
 }
 
+void swift::noteAddImportOfModule(SourceFile &sf, ModuleDecl *mod,
+                                  AccessLevel requiredAccessLevel) {
+  auto &ctx = sf.getASTContext();
+  SourceLoc bestLoc = ctx.Diags.getBestAddImportFixItLoc(&sf);
+  if (bestLoc.isInvalid())
+    return;
+
+  // An implementation-only import, required for consistency with the imports
+  // in other files, would not make the module a dependency for clients.
+  MissingImportFixItCache fixItCache(sf);
+  auto fixItInfo = fixItCache.computeFixItInfo(mod, requiredAccessLevel);
+  if (fixItInfo.flags.contains(ImportFlags::ImplementationOnly))
+    return;
+
+  emitMissingImportNoteAndFixIt(bestLoc, fixItInfo, ctx);
+}
+
 static void
 diagnoseAndFixMissingImportForMember(const ValueDecl *decl, SourceFile *sf,
-                                     SourceLoc loc,
+                                     SourceLoc loc, DiagnosticBehavior limit,
                                      MissingImportFixItCache &fixItCache) {
 
   auto modulesAndFixits =
@@ -994,7 +1014,7 @@ diagnoseAndFixMissingImportForMember(const ValueDecl *decl, SourceFile *sf,
   if (modulesToImport.empty())
     return;
 
-  diagnoseMissingImportsForMember(decl, modulesToImport, sf, loc);
+  diagnoseMissingImportsForMember(decl, modulesToImport, sf, loc, limit);
 
   auto &ctx = sf->getASTContext();
   SourceLoc bestLoc = ctx.Diags.getBestAddImportFixItLoc(sf);
@@ -1006,45 +1026,70 @@ diagnoseAndFixMissingImportForMember(const ValueDecl *decl, SourceFile *sf,
   }
 }
 
-bool swift::maybeDiagnoseMissingImportForMember(const ValueDecl *decl,
-                                                const DeclContext *dc,
-                                                SourceLoc loc) {
-  if (dc->isDeclImported(decl))
-    return false;
-
-  auto definingModule = decl->getModuleContextForNameLookup();
-  if (dc->getASTContext().LangOpts.EnableCXXInterop) {
-    // With Cxx interop enabled, there are some declarations that always belong
-    // to the Clang header import module which should always be implicitly
-    // visible. However, that module is not implicitly imported in source files
-    // so we need to special case it here and avoid diagnosing.
-    if (definingModule->isClangHeaderImportModule())
-      return false;
-  }
-
+bool swift::shouldDiagnoseMissingImportForMember(const ValueDecl *decl,
+                                                 const DeclContext *dc) {
+  // Only diagnose references in source files.
   auto sf = dc->getParentSourceFile();
   if (!sf)
     return false;
 
   auto &ctx = dc->getASTContext();
+  if (!ctx.LangOpts.hasFeature(Feature::MemberImportVisibility,
+                               /*allowMigration=*/true))
+    return false;
 
-  // In lazy typechecking mode just emit the diagnostic immediately without a
-  // fix-it since there won't be an opportunity to emit delayed diagnostics.
+  // Only diagnose members.
+  if (!decl->getDeclContext()->isTypeContext())
+    return false;
+
+  // Only diagnose declarations that haven't been imported.
+  if (dc->isDeclImported(decl))
+    return false;
+
+  auto definingModule = decl->getModuleContextForNameLookup();
+  if (ctx.LangOpts.EnableCXXInterop) {
+    // With Cxx interop enabled, there are some declarations that always belong
+    // to the Clang header import module which should always be implicitly
+    // visible. However, that module is not implicitly imported in source files
+    // so we need to special case it here and avoid diagnosing.
+    if (definingModule->isClangBridgingHeaderImportModule())
+      return false;
+  }
+
   if (ctx.TypeCheckerOpts.EnableLazyTypecheck) {
     // Lazy type-checking and migration for MemberImportVisibility are
     // completely incompatible, so just skip the diagnostic entirely.
     if (ctx.LangOpts.isMigratingToFeature(Feature::MemberImportVisibility))
       return false;
+  }
+
+  return true;
+}
+
+bool swift::maybeDiagnoseMissingImportForMember(const ValueDecl *decl,
+                                                const DeclContext *dc,
+                                                SourceLoc loc,
+                                                DiagnosticBehavior limit) {
+  if (!shouldDiagnoseMissingImportForMember(decl, dc))
+    return false;
+
+  auto &ctx = dc->getASTContext();
+  auto sf = dc->getParentSourceFile();
+
+  // In lazy typechecking mode just emit the diagnostic immediately without a
+  // fix-it since there won't be an opportunity to emit delayed diagnostics.
+  if (ctx.TypeCheckerOpts.EnableLazyTypecheck) {
+    auto definingModule = decl->getModuleContextForNameLookup();
 
     auto modulesToImport = missingImportsForDefiningModule(definingModule, *sf);
     if (modulesToImport.empty())
       return false;
 
-    diagnoseMissingImportsForMember(decl, modulesToImport, sf, loc);
+    diagnoseMissingImportsForMember(decl, modulesToImport, sf, loc, limit);
     return true;
   }
 
-  sf->addDelayedMissingImportForMemberDiagnostic(decl, loc);
+  sf->addDelayedMissingImportForMemberDiagnostic(decl, loc, limit);
   return false;
 }
 
@@ -1103,7 +1148,8 @@ void migrateToMemberImportVisibility(SourceFile &sf) {
       if (locs == delayedDiags.end())
         continue;
 
-      for (auto loc : locs->second) {
+      for (auto locAndLimit : locs->second) {
+        auto loc = locAndLimit.first;
         ctx.Diags.diagnose(loc, diag::decl_from_module_used_here, decl, mod);
       }
     }
@@ -1122,9 +1168,123 @@ void swift::diagnoseMissingImports(SourceFile &sf) {
   auto fixItCache = MissingImportFixItCache(sf);
 
   for (auto declAndLocs : delayedDiags) {
-    for (auto loc : declAndLocs.second) {
-      diagnoseAndFixMissingImportForMember(declAndLocs.first, &sf, loc,
+    for (auto locAndLimit : declAndLocs.second) {
+      auto [loc, limit] = locAndLimit;
+      diagnoseAndFixMissingImportForMember(declAndLocs.first, &sf, loc, limit,
                                            fixItCache);
     }
   }
+}
+
+ModuleSelectorCorrection::
+ModuleSelectorCorrection(const LookupResult &candidates) {
+  // Produce a list of *unique* module selector diagnostics so we don't
+  // emit a bunch of duplicates.
+  for (auto result : candidates) {
+    ValueDecl * decl = result.getValueDecl();
+
+    CandidateKind kind;
+    if (!result.getDeclContext()) {
+      if (decl->getDeclContext()->isLocalContext())
+        kind = CandidateKind::Local;
+      else
+        kind = CandidateKind::ContextFree;
+    } else {
+      if (result.getDeclContext()->isTypeContext())
+        kind = CandidateKind::MemberViaContext;
+      else // found through result.getDeclContext()'s implicit `self`
+        kind = CandidateKind::MemberViaSelf;
+    }
+
+    auto owningModule = decl->getModuleContextForNameLookup();
+    candidateModules.insert(
+      { owningModule->getNameForModuleSelector(), kind });
+  }
+}
+
+ModuleSelectorCorrection::
+ModuleSelectorCorrection(const LookupTypeResult &candidates) {
+  // Produce a list of *unique* module selector diagnostics so we don't
+  // emit a bunch of duplicates.
+  for (auto result : candidates) {
+    auto owningModule = result.Member->getModuleContextForNameLookup();
+    candidateModules.insert(
+      { owningModule->getNameForModuleSelector(), CandidateKind::ContextFree });
+  }
+}
+
+ModuleSelectorCorrection::
+ModuleSelectorCorrection(const SmallVectorImpl<ValueDecl *> &candidates) {
+  for (auto result : candidates) {
+    auto owningModule = result->getModuleContextForNameLookup();
+    candidateModules.insert(
+      { owningModule->getName(), CandidateKind::ContextFree });
+  }
+}
+
+ModuleSelectorCorrection::
+ModuleSelectorCorrection(const SmallVectorImpl<constraints::OverloadChoice> &candidates) {
+  for (auto result : candidates) {
+    auto owningModule = result.getDecl()->getModuleContextForNameLookup();
+    candidateModules.insert(
+      { owningModule->getNameForModuleSelector(), CandidateKind::ContextFree });
+  }
+}
+
+bool ModuleSelectorCorrection::diagnose(ASTContext &ctx,
+                                        DeclNameLoc nameLoc,
+                                        DeclNameRef originalName) const {
+  if (candidateModules.empty())
+    return false;
+
+  ctx.Diags.diagnose(nameLoc, diag::wrong_module_selector,
+                     originalName.getFullName(),
+                     originalName.getModuleSelector());
+
+  SourceLoc moduleSelectorLoc = nameLoc.getModuleSelectorLoc();
+
+  for (auto pair : candidateModules) {
+    Identifier moduleName = pair.first;
+    switch (pair.second) {
+    case CandidateKind::ContextFree:
+      ctx.Diags.diagnose(moduleSelectorLoc, diag::note_change_module_selector,
+                         moduleName)
+          .fixItReplace(moduleSelectorLoc, moduleName.str());
+      break;
+
+    case CandidateKind::MemberViaSelf: {
+      SmallString<64> replacement("self.");
+      if (moduleName != originalName.getModuleSelector()) {
+        // The module selector specified the wrong module; replace it.
+        replacement += moduleName.str();
+
+        ctx.Diags.diagnose(moduleSelectorLoc, diag::note_change_module_selector,
+                           moduleName)
+            .fixItReplace(moduleSelectorLoc, replacement);
+      } else {
+        // The module selector specified the right module, but we need to
+        // make the `self.` explicit.
+        ctx.Diags.diagnose(moduleSelectorLoc,
+                           diag::note_add_explicit_self_with_module_selector)
+            .fixItInsert(moduleSelectorLoc, replacement);
+      }
+      break;
+    }
+    case CandidateKind::MemberViaContext:
+      // FIXME: If we had more info here, we could construct a reference
+      //        to the outer type in question.
+      ctx.Diags.diagnose(moduleSelectorLoc,
+                         diag::note_remove_module_selector_outer_type)
+          .fixItRemoveChars(moduleSelectorLoc, nameLoc.getBaseNameLoc());
+      break;
+
+    case CandidateKind::Local:
+      ctx.Diags.diagnose(moduleSelectorLoc,
+                         diag::note_remove_module_selector_local_decl)
+          .fixItRemoveChars(moduleSelectorLoc, nameLoc.getBaseNameLoc());
+      break;
+    }
+  }
+
+  return true;
 }

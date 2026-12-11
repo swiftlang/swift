@@ -50,8 +50,8 @@
 // Swift compiler.
 //
 // OPTIONAL_LANGUAGE_FEATURE is the same as LANGUAGE_FEATURE, but describes
-// accepted features that can be enabled independently of language version and
-// are not scheduled to be enabled in some specific language version. Examples
+// accepted features that can be enabled independently of language mode and
+// are not scheduled to be enabled in some specific language mode. Examples
 // of optional language features include strict memory safety checking (SE-0458)
 // and Embedded Swift.
 //===----------------------------------------------------------------------===//
@@ -82,11 +82,11 @@
       defined(UPCOMING_FEATURE)
 #    error ambiguous defines when including Features.def
 #  elif defined(SUPPRESSIBLE_LANGUAGE_FEATURE)
-#    define SUPPRESSIBLE_UPCOMING_FEATURE(FeatureName, SENumber, Version) \
+#    define SUPPRESSIBLE_UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode) \
        SUPPRESSIBLE_LANGUAGE_FEATURE(FeatureName, SENumber, #FeatureName)
 #  else
-#    define SUPPRESSIBLE_UPCOMING_FEATURE(FeatureName, SENumber, Version) \
-       UPCOMING_FEATURE(FeatureName, SENumber, Version)
+#    define SUPPRESSIBLE_UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode) \
+       UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)
 #  endif
 #endif
 
@@ -136,10 +136,10 @@
 // feature is disabled.
 #ifndef MIGRATABLE_UPCOMING_FEATURE
   #if defined(UPCOMING_FEATURE)
-    #define MIGRATABLE_UPCOMING_FEATURE(FeatureName, SENumber, Version)         \
-      UPCOMING_FEATURE(FeatureName, SENumber, Version)
+    #define MIGRATABLE_UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)   \
+      UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)
   #else
-    #define MIGRATABLE_UPCOMING_FEATURE(FeatureName, SENumber, Version)         \
+    #define MIGRATABLE_UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)   \
       LANGUAGE_FEATURE(FeatureName, SENumber, #FeatureName)
   #endif
 #endif
@@ -161,7 +161,7 @@
 #endif
 
 #ifndef UPCOMING_FEATURE
-  #define UPCOMING_FEATURE(FeatureName, SENumber, Version)                     \
+  #define UPCOMING_FEATURE(FeatureName, SENumber, LanguageMode)                \
     LANGUAGE_FEATURE(FeatureName, SENumber, #FeatureName)
 #endif
 
@@ -212,6 +212,7 @@ BASELINE_LANGUAGE_FEATURE(BuiltinStackAlloc, 0, "Builtin.stackAlloc")
 BASELINE_LANGUAGE_FEATURE(BuiltinUnprotectedStackAlloc, 0, "Builtin.unprotectedStackAlloc")
 BASELINE_LANGUAGE_FEATURE(BuiltinTaskRunInline, 0, "Builtin.taskRunInline")
 BASELINE_LANGUAGE_FEATURE(BuiltinUnprotectedAddressOf, 0, "Builtin.unprotectedAddressOf")
+BASELINE_LANGUAGE_FEATURE(BuiltinUnprotectedGepProjection, 0, "Builtin.unprotectedGepProjection")
 BASELINE_LANGUAGE_FEATURE(NewCxxMethodSafetyHeuristics, 0, "Only import C++ methods that return pointers (projections) on owned types as unsafe")
 BASELINE_LANGUAGE_FEATURE(SpecializeAttributeWithAvailability, 0, "@_specialize attribute with availability")
 BASELINE_LANGUAGE_FEATURE(BuiltinAssumeAlignment, 0, "Builtin.assumeAlignment")
@@ -246,65 +247,123 @@ BASELINE_LANGUAGE_FEATURE(BitwiseCopyable, 426, "BitwiseCopyable protocol")
 BASELINE_LANGUAGE_FEATURE(NoncopyableGenerics, 427, "Noncopyable generics")
 BASELINE_LANGUAGE_FEATURE(NoncopyableGenerics2, 427, "Noncopyable generics alias")
 BASELINE_LANGUAGE_FEATURE(ConformanceSuppression, 426, "Suppressible inferred conformances")
-SUPPRESSIBLE_LANGUAGE_FEATURE(BitwiseCopyable2, 426, "BitwiseCopyable feature")
+BASELINE_LANGUAGE_FEATURE(BitwiseCopyable2, 426, "BitwiseCopyable feature")
 BASELINE_LANGUAGE_FEATURE(BodyMacros, 415, "Function body macros")
-SUPPRESSIBLE_LANGUAGE_FEATURE(SendingArgsAndResults, 430, "Sending arg and results")
+LANGUAGE_FEATURE(SendingArgsAndResults, 430, "Sending arg and results")
 BASELINE_LANGUAGE_FEATURE(BorrowingSwitch, 432, "Noncopyable type pattern matching")
-CONDITIONALLY_SUPPRESSIBLE_LANGUAGE_FEATURE(IsolatedAny, 431, "@isolated(any) function types")
+BASELINE_LANGUAGE_FEATURE(IsolatedAny, 431, "@isolated(any) function types")
 LANGUAGE_FEATURE(IsolatedAny2, 431, "@isolated(any) function types")
 LANGUAGE_FEATURE(ObjCImplementation, 436, "@objc @implementation extensions")
-LANGUAGE_FEATURE(NonescapableTypes, 446, "Nonescapable types")
-LANGUAGE_FEATURE(BuiltinEmplaceTypedThrows, 0, "Builtin.emplace typed throws")
-SUPPRESSIBLE_LANGUAGE_FEATURE(MemorySafetyAttributes, 458, "@unsafe attribute")
-LANGUAGE_FEATURE(ValueGenerics, 452, "Value generics feature (integer generics)")
+BASELINE_LANGUAGE_FEATURE(NonescapableTypes, 446, "Nonescapable types")
+BASELINE_LANGUAGE_FEATURE(BuiltinEmplaceTypedThrows, 0, "Builtin.emplace typed throws")
+BASELINE_LANGUAGE_FEATURE(BuiltinApplyIsolatedUnchecked, 0, "Builtin.applyActorIsolatedUnchecked and Builtin.applyGlobalActorIsolatedUnchecked")
+BASELINE_LANGUAGE_FEATURE(MemorySafetyAttributes, 458, "@unsafe attribute")
+BASELINE_LANGUAGE_FEATURE(ValueGenerics, 452, "Value generics feature (integer generics)")
 LANGUAGE_FEATURE(RawIdentifiers, 451, "Raw identifiers")
 LANGUAGE_FEATURE(SendableCompletionHandlers, 463, "Objective-C completion handler parameters are imported as @Sendable")
 LANGUAGE_FEATURE(AsyncExecutionBehaviorAttributes, 0, "@concurrent and nonisolated(nonsending)")
 LANGUAGE_FEATURE(IsolatedConformances, 407, "Global-actor isolated conformances")
-LANGUAGE_FEATURE(ValueGenericsNameLookup, 452, "Value generics appearing as static members for namelookup")
+BASELINE_LANGUAGE_FEATURE(ValueGenericsNameLookup, 452, "Value generics appearing as static members for namelookup")
 LANGUAGE_FEATURE(GeneralizedIsSameMetaTypeBuiltin, 465, "Builtin.is_same_metatype with support for noncopyable/nonescapable types")
-SUPPRESSIBLE_LANGUAGE_FEATURE(ABIAttributeSE0479, 479, "@abi attribute on functions, initializers, properties, and subscripts")
+BASELINE_LANGUAGE_FEATURE(ABIAttributeSE0479, 479, "@abi attribute on functions, initializers, properties, and subscripts")
 LANGUAGE_FEATURE(AlwaysInheritActorContext, 472, "@_inheritActorContext(always)")
 LANGUAGE_FEATURE(BuiltinSelect, 0, "Builtin.select")
 LANGUAGE_FEATURE(BuiltinInterleave, 0, "Builtin.interleave and Builtin.deinterleave")
 LANGUAGE_FEATURE(BuiltinVectorsExternC, 0, "Extern C support for Builtin vector types")
-LANGUAGE_FEATURE(AddressOfProperty, 0, "Builtin.unprotectedAddressOf properties")
+LANGUAGE_FEATURE(AddressOfProperty2, 0, "Builtin.unprotectedAddressOf properties")
 LANGUAGE_FEATURE(NonescapableAccessorOnTrivial, 0, "Support UnsafeMutablePointer.mutableSpan")
+BASELINE_LANGUAGE_FEATURE(LayoutPrespecialization, 0, "Layout pre-specialization")
+BASELINE_LANGUAGE_FEATURE(IsolatedDeinit, 371, "isolated deinit")
+LANGUAGE_FEATURE(InlineArrayTypeSugar, 483, "Type sugar for InlineArray")
+LANGUAGE_FEATURE(LifetimeDependenceMutableAccessors, 0, "Support mutable accessors returning ~Escapable results")
+LANGUAGE_FEATURE(InoutLifetimeDependence, 0, "Support @_lifetime(&)")
+SUPPRESSIBLE_LANGUAGE_FEATURE(NonexhaustiveAttribute, 487, "Nonexhaustive Enums")
+LANGUAGE_FEATURE(ModuleSelector, 491, "Module selectors (`Module::name` syntax)")
+LANGUAGE_FEATURE(SymbolLinkageMarkers, 492, "Section placement control (`@section`, `@used`, `objectFormat`)")
+LANGUAGE_FEATURE(BuiltinConcurrencyStackNesting, 0, "Concurrency Stack Nesting Builtins")
+LANGUAGE_FEATURE(BuiltinTaskCancellationShield, 504, "Task Cancellation Shield Builtins")
+LANGUAGE_FEATURE(BuiltinTaskCancellationScope, 0, "Task Cancellation Scope Builtins")
+LANGUAGE_FEATURE(BuiltinTaskDeadline, 526, "Task Deadline Builtins")
+LANGUAGE_FEATURE(BuiltinCancellationHandlerWithReason, 526, "Cancellation Handler With Reason Builtins")
+LANGUAGE_FEATURE(ClosureLifetimes, 0, "Support @_lifetime on function types")
+BASELINE_LANGUAGE_FEATURE(ExcludePrivateFromMemberwiseInit, 502, "Exclude private initialized properties from memberwise init")
+LANGUAGE_FEATURE(BuiltinMarkDependence, 0, "markDependence Builtin")
+LANGUAGE_FEATURE(BuiltinGepProjection, 0, "gepProjection Builtin")
+LANGUAGE_FEATURE(BuiltinDereferenceable, 0, "Builtin.dereferenceable")
+LANGUAGE_FEATURE(BuiltinAddTaskLocalValue, 0, "addTaskLocalValue and removeTaskLocalValue builtins")
+LANGUAGE_FEATURE(BuiltinContinuationNonCopyableSuccess, 0, "Builtin.{resume,withUnsafe}*Continuation* relaxed to allow Success: ~Copyable")
+LANGUAGE_FEATURE(BuiltinSplitContinuations, 564, "Split continuation builtins")
+SUPPRESSIBLE_LANGUAGE_FEATURE(TildeSendable, 518, "~Sendable for explicitly marking non-Sendable types")
+/// Allow the kind of an OS version query function in the
+/// `availability.osversion` semantics attribute.
+SUPPRESSIBLE_LANGUAGE_FEATURE(AvailabilityOSVersionQueryKind, 0, "Kind of OS version query function in @_semantics attribute")
 
-// Swift 6
-UPCOMING_FEATURE(ConciseMagicFile, 274, 6)
-UPCOMING_FEATURE(ForwardTrailingClosures, 286, 6)
-UPCOMING_FEATURE(StrictConcurrency, 0337, 6)
-UPCOMING_FEATURE(BareSlashRegexLiterals, 354, 6)
-UPCOMING_FEATURE(DeprecateApplicationMain, 383, 6)
-UPCOMING_FEATURE(ImportObjcForwardDeclarations, 384, 6)
-UPCOMING_FEATURE(DisableOutwardActorInference, 401, 6)
-UPCOMING_FEATURE(IsolatedDefaultValues, 411, 6)
-UPCOMING_FEATURE(GlobalConcurrency, 412, 6)
-UPCOMING_FEATURE(InferSendableFromCaptures, 418, 6)
-UPCOMING_FEATURE(ImplicitOpenExistentials, 352, 6)
-UPCOMING_FEATURE(RegionBasedIsolation, 414, 6)
-UPCOMING_FEATURE(DynamicActorIsolation, 423, 6)
-UPCOMING_FEATURE(NonfrozenEnumExhaustivity, 192, 6)
-UPCOMING_FEATURE(GlobalActorIsolatedTypesUsability, 0434, 6)
+LANGUAGE_FEATURE(SuppressedAssociatedTypesWithDefaults, 503, "Associated types that are ~Copyable and ~Escapable")
+LANGUAGE_FEATURE(SourceWarningControl, 522, "Source-level warning control with @diagnose")
+LANGUAGE_FEATURE(BorrowInout, 519, "Ref and MutableRef")
+LANGUAGE_FEATURE(BuiltinAllocRawTyped, 0, "Builtin.allocRawTyped/deallocRawTyped")
+LANGUAGE_FEATURE(BuiltinTypedAllocationID, 0, "Builtin.typedAllocationID")
+LANGUAGE_FEATURE(SubscriptParametersWithOwnership, 562, "Ownership of subscript parameters")
 
-// Swift 7
-MIGRATABLE_UPCOMING_FEATURE(ExistentialAny, 335, 7)
-UPCOMING_FEATURE(InternalImportsByDefault, 409, 7)
-MIGRATABLE_UPCOMING_FEATURE(MemberImportVisibility, 444, 7)
-MIGRATABLE_UPCOMING_FEATURE(InferIsolatedConformances, 470, 7)
-MIGRATABLE_UPCOMING_FEATURE(NonisolatedNonsendingByDefault, 461, 7)
+// The stdlib's CChar32 is a typealias for UInt32 rather than Unicode.Scalar.
+// Compilers without this feature ship a CxxStdlib overlay that requires
+// CChar32 == Unicode.Scalar, so the stdlib interface prints the old typealias
+// for them.
+SUPPRESSIBLE_LANGUAGE_FEATURE(CChar32IsUInt32, 0, "CChar32 is UInt32")
 
-// Optional language features / modes
+// TEMPORARY: Never use this, because it is only meant to allow us to model
+// suppression of @c in Swift interfaces as a temporary measure.
+SUPPRESSIBLE_LANGUAGE_FEATURE(CAttribute, 495, "@c attribute")
+
+BASELINE_LANGUAGE_FEATURE(AnyAppleOSAvailability, 0, "Support `anyAppleOS` availability")
+
+//===----------------------------------------------------------------------===//
+// MARK: - Swift 6 features
+//===----------------------------------------------------------------------===//
+
+UPCOMING_FEATURE(ConciseMagicFile, 274, LanguageMode::v6)
+UPCOMING_FEATURE(ForwardTrailingClosures, 286, LanguageMode::v6)
+UPCOMING_FEATURE(StrictConcurrency, 0337, LanguageMode::v6)
+UPCOMING_FEATURE(BareSlashRegexLiterals, 354, LanguageMode::v6)
+UPCOMING_FEATURE(DeprecateApplicationMain, 383, LanguageMode::v6)
+UPCOMING_FEATURE(ImportObjcForwardDeclarations, 384, LanguageMode::v6)
+UPCOMING_FEATURE(DisableOutwardActorInference, 401, LanguageMode::v6)
+UPCOMING_FEATURE(IsolatedDefaultValues, 411, LanguageMode::v6)
+UPCOMING_FEATURE(GlobalConcurrency, 412, LanguageMode::v6)
+UPCOMING_FEATURE(InferSendableFromCaptures, 418, LanguageMode::v6)
+UPCOMING_FEATURE(ImplicitOpenExistentials, 352, LanguageMode::v6)
+UPCOMING_FEATURE(RegionBasedIsolation, 414, LanguageMode::v6)
+UPCOMING_FEATURE(DynamicActorIsolation, 423, LanguageMode::v6)
+UPCOMING_FEATURE(NonfrozenEnumExhaustivity, 192, LanguageMode::v6)
+UPCOMING_FEATURE(GlobalActorIsolatedTypesUsability, 0434, LanguageMode::v6)
+
+//===----------------------------------------------------------------------===//
+// MARK: - Future Swift features
+//===----------------------------------------------------------------------===//
+
+MIGRATABLE_UPCOMING_FEATURE(ExistentialAny, 335, LanguageMode::future)
+UPCOMING_FEATURE(InternalImportsByDefault, 409, LanguageMode::future)
+MIGRATABLE_UPCOMING_FEATURE(MemberImportVisibility, 444, LanguageMode::future)
+MIGRATABLE_UPCOMING_FEATURE(InferIsolatedConformances, 470, LanguageMode::future)
+MIGRATABLE_UPCOMING_FEATURE(NonisolatedNonsendingByDefault, 461, LanguageMode::future)
+UPCOMING_FEATURE(ImmutableWeakCaptures, 481, LanguageMode::future)
+UPCOMING_FEATURE(ObjCAsyncBridgeImmediateTask, 0, LanguageMode::future)
+
+//===----------------------------------------------------------------------===//
+// MARK: - Optional features
+//===----------------------------------------------------------------------===//
 
 /// Diagnose uses of language constructs and APIs that can violate memory
 /// safety.
 MIGRATABLE_OPTIONAL_LANGUAGE_FEATURE(StrictMemorySafety, 458, "Strict memory safety")
 
-// Experimental features
+OPTIONAL_LANGUAGE_FEATURE(LibraryEvolution, 0, "Library evolution")
+
+//===----------------------------------------------------------------------===//
+// MARK: - Experimental features
+//===----------------------------------------------------------------------===//
 
 EXPERIMENTAL_FEATURE(StaticAssert, false)
-EXPERIMENTAL_FEATURE(NamedOpaqueTypes, false)
 EXPERIMENTAL_FEATURE(FlowSensitiveConcurrencyCaptures, false)
 EXPERIMENTAL_FEATURE(CodeItemMacros, false)
 EXPERIMENTAL_FEATURE(PreambleMacros, false)
@@ -313,9 +372,6 @@ EXPERIMENTAL_FEATURE(TupleConformances, false)
 EXPERIMENTAL_FEATURE(FullTypedThrows, false)
 EXPERIMENTAL_FEATURE(SameElementRequirements, false)
 EXPERIMENTAL_FEATURE(KeyPathWithMethodMembers, false)
-
-// Whether to enable @_used and @_section attributes
-EXPERIMENTAL_FEATURE(SymbolLinkageMarkers, true)
 
 // Whether to compile scripts lazily in immediate mode
 EXPERIMENTAL_FEATURE(LazyImmediate, false)
@@ -331,9 +387,15 @@ EXPERIMENTAL_FEATURE(MoveOnlyTuples, true)
 EXPERIMENTAL_FEATURE(MoveOnlyPartialReinitialization, true)
 EXPERIMENTAL_FEATURE(ConsumeSelfInDeinit, true)
 
-EXPERIMENTAL_FEATURE(LayoutPrespecialization, true)
+// Whether `as?`/`as!`/`is` are permitted from a noncopyable existential
+// value to a concrete type.
+EXPERIMENTAL_FEATURE(NoncopyableCasting, false)
 
 EXPERIMENTAL_FEATURE(AccessLevelOnImport, true)
+
+/// Disable the special behavior of of explicit 'nonisolated' vs. being
+/// implicitly nonisolated.
+EXPERIMENTAL_FEATURE(NoExplicitNonIsolated, true)
 
 /// Enables a module to allow non resilient access from other
 /// modules within a package if built from source.
@@ -407,6 +469,9 @@ EXPERIMENTAL_FEATURE(ThenStatements, false)
 /// Enable 'do' expressions.
 EXPERIMENTAL_FEATURE(DoExpressions, false)
 
+/// Enable 'for' expressions.
+EXPERIMENTAL_FEATURE(ForExpressions, false)
+
 /// Enable implicitly treating the last expression in a function, closure,
 /// and 'if'/'switch' expression as the result.
 EXPERIMENTAL_FEATURE(ImplicitLastExprResults, false)
@@ -420,7 +485,7 @@ EXPERIMENTAL_FEATURE(Embedded, true)
 /// Enables importing the Volatile module
 EXPERIMENTAL_FEATURE(Volatile, true)
 
-// Enables ~Copyable and ~Escapable annotations on associatedtype declarations.
+// LEGACY: Enables ~Copyable and ~Escapable annotations on associatedtype declarations.
 EXPERIMENTAL_FEATURE(SuppressedAssociatedTypes, true)
 
 /// Allow destructuring stored `let` bindings in structs.
@@ -429,18 +494,16 @@ EXPERIMENTAL_FEATURE(StructLetDestructuring, true)
 /// Enable returning non-escapable types from functions.
 EXPERIMENTAL_FEATURE(LifetimeDependence, true)
 
-/// Enable inout lifetime dependence - @lifetime(&arg)
-EXPERIMENTAL_FEATURE(InoutLifetimeDependence, true)
-EXPERIMENTAL_FEATURE(LifetimeDependenceMutableAccessors, true)
-
 /// Enable the `@_staticExclusiveOnly` attribute.
 EXPERIMENTAL_FEATURE(StaticExclusiveOnly, true)
 
+/// Enable the ManualOwnership diagnostic groups:
+///   * -Wwarning SemanticCopies
+///   * -Wwarning DynamicExclusivity
+EXPERIMENTAL_FEATURE(ManualOwnership, true)
+
 /// Enable the @extractConstantsFromMembers attribute.
 EXPERIMENTAL_FEATURE(ExtractConstantsFromMembers, false)
-
-// Group Main Actor Isolation Errors by Scope
-EXPERIMENTAL_FEATURE(GroupActorErrors, true)
 
 // Enable explicit isolation of closures.
 EXPERIMENTAL_FEATURE(ClosureIsolation, true)
@@ -450,9 +513,6 @@ EXPERIMENTAL_FEATURE(ClosureIsolation, true)
 // staging purposes.
 EXPERIMENTAL_FEATURE(ObjCImplementationWithResilientStorage, true)
 
-// Enable @implementation on @_cdecl functions.
-EXPERIMENTAL_FEATURE(CImplementation, true)
-
 // Enable @sensitive attribute.
 EXPERIMENTAL_FEATURE(Sensitive, true)
 
@@ -461,17 +521,38 @@ EXPERIMENTAL_FEATURE(DebugDescriptionMacro, true)
 
 EXPERIMENTAL_FEATURE(ReinitializeConsumeInMultiBlockDefer, false)
 
-EXPERIMENTAL_FEATURE(SE427NoInferenceOnExtension, true)
-
-
 EXPERIMENTAL_FEATURE(Extern, true)
 
 // Enable trailing comma for comma-separated lists.
 EXPERIMENTAL_FEATURE(TrailingComma, false)
 
-// Import bounds safety and lifetime attributes from interop headers to
-// generate Swift wrappers with safe pointer types.
+// Enable legacy wrappers that treat __lifetimebound parameters as implicitly
+//  __noescape. Kept around to avoid breaking early adopters, but will not be
+// stabilized.
 EXPERIMENTAL_FEATURE(SafeInteropWrappers, true)
+
+// Opts into the stabilized behavior where `__counted_by`/`__sized_by` on a
+// `_Nullable` C pointer produces a non-Optional Span/UnsafeBufferPointer
+// wrapper (with a runtime check that null only occurs when the count is 0).
+// When this feature is disabled the wrapper instead propagates the Optional,
+// matching the original SafeInteropWrappers source contract that some
+// projects have already adopted. `__counted_by_or_null` /
+// `__sized_by_or_null` always propagate Optional regardless of this flag.
+// This has no effect without SafeInteropWrappers enabled, as the enabled
+// behavior is already standard in the stabilized version.
+EXPERIMENTAL_FEATURE(SafeInteropWrappersNullAsEmptySpan, true)
+
+// Enable @c @implementation on Swift functions that use safe types to
+// implement a C-declared function with __counted_by/__sized_by/noescape
+// annotations. The compiler synthesizes an @_AddSafeFFImplPeer peer macro
+// invocation to generate the unsafe C-callable bridge.
+//
+// Known limitation: this lowering is currently unsound, because C cannot
+// guarantee the exclusivity that `[Mutable]Span` requires of its storage, so a
+// caller may legally alias a buffer that the safe implementation assumes is
+// exclusively borrowed. Parameters should eventually map to `Span<Cell>`
+// variants instead. Source-breaking changes are expected.
+EXPERIMENTAL_FEATURE(SafeForeignFunctionImpl, true)
 
 /// Ignore resilience errors due to C++ types.
 EXPERIMENTAL_FEATURE(AssumeResilientCxxTypes, true)
@@ -479,18 +560,48 @@ EXPERIMENTAL_FEATURE(AssumeResilientCxxTypes, true)
 /// Import inherited non-public members when importing C++ classes.
 EXPERIMENTAL_FEATURE(ImportNonPublicCxxMembers, true)
 
-/// Synthesize static factory methods for C++ foreign reference types and import
-/// them as Swift initializers.
-EXPERIMENTAL_FEATURE(SuppressCXXForeignReferenceTypeInitializers, true)
+/// Do not import non-field C++ record members until requested from Swift.
+LANGUAGE_FEATURE(ImportCxxMembersLazily, 0, "import C++ members lazily")
 
-// Isolated deinit
-SUPPRESSIBLE_LANGUAGE_FEATURE(IsolatedDeinit, 371, "isolated deinit")
+/// Import a C++ foreign reference type's primary FRT base as a Swift
+/// superclass.
+LANGUAGE_FEATURE(ForeignReferenceTypeInheritance, 0, "foreign reference type inheritance hierarchy")
 
-/// modify/read single-yield coroutines
+/// Enable @cxx @implementation for implementing C++ functions in Swift.
+EXPERIMENTAL_FEATURE(CxxImplementation, true)
+
+/// Expose noncopyable Swift structs and enums to C++ as move-only C++ classes.
+EXPERIMENTAL_FEATURE(GenerateBindingsForNoncopyableTypesInCXX, true)
+
+/// Allow a Swift class to subclass a C++ foreign reference type.
+EXPERIMENTAL_FEATURE(ForeignReferenceTypeSubclassing, true)
+
+/// Enable C++ existential wrappers for Swift protocol types.
+EXPERIMENTAL_FEATURE(CxxExistentialInterop, false)
+
+/// Emit all initializers of imported Clang modules, as Clang does with
+/// -fmodules, including strong external variable definitions.
+EXPERIMENTAL_FEATURE(EmitAllClangModuleInitializers, true)
+
+/// `yielding borrow`/`yielding mutate` single-yield coroutine accessors
+// TODO: When this is turned on by default, take care of:
+// * "TODO" around line 8100 of lib/Parse/ParseDecl.cpp
+//   (Don't diagnose bare "read"/"modify" in accessors in source files.)
 SUPPRESSIBLE_EXPERIMENTAL_FEATURE(CoroutineAccessors, true)
 
-/// modify/read single-yield coroutines always execute code post-yield code
+/// `yielding borrow` and `yielding mutate` coroutine
+/// accessors always execute the second half of the
+/// coroutine, even after a thrown error.  This flag
+/// used to disable running the second half after an
+/// error, but no longer has any effect.
 EXPERIMENTAL_FEATURE(CoroutineAccessorsUnwindOnCallerError, false)
+
+/// normal coroutines (as functions)
+EXPERIMENTAL_FEATURE(CoroutineFunctions, false)
+
+/// Single-yield functions, declared with `-> yield T`, `-> yield borrow T`
+/// or `-> yield inout T`.
+EXPERIMENTAL_FEATURE(SingleYieldFunctions, false)
 
 EXPERIMENTAL_FEATURE(AddressableParameters, true)
 SUPPRESSIBLE_EXPERIMENTAL_FEATURE(AddressableTypes, true)
@@ -501,14 +612,15 @@ EXPERIMENTAL_FEATURE(CustomAvailability, true)
 /// Syntax sugar features for concurrency.
 EXPERIMENTAL_FEATURE(ConcurrencySyntaxSugar, true)
 
-/// Enable syntax sugar type '[3 of Int]' for Inline Array
-EXPERIMENTAL_FEATURE(InlineArrayTypeSugar, false)
-
 /// Allow declaration of compile-time values
 EXPERIMENTAL_FEATURE(CompileTimeValues, true)
 
-/// Allow declaration of compile-time values
+/// Allow declaration of compile-time values bypassing
+/// syntactic legality checking
 EXPERIMENTAL_FEATURE(CompileTimeValuesPreview, false)
+
+/// Allow use of literal expressions as literals
+EXPERIMENTAL_FEATURE(LiteralExpressions, true)
 
 /// Allow function body macros applied to closures.
 EXPERIMENTAL_FEATURE(ClosureBodyMacro, true)
@@ -516,25 +628,143 @@ EXPERIMENTAL_FEATURE(ClosureBodyMacro, true)
 /// Allow declarations of Swift runtime symbols using @_silgen_name.
 EXPERIMENTAL_FEATURE(AllowRuntimeSymbolDeclarations, true)
 
-/// Allow use of `@cdecl`
-EXPERIMENTAL_FEATURE(CDecl, false)
-
-/// Allow use of `@extensible` on public enums
-SUPPRESSIBLE_EXPERIMENTAL_FEATURE(ExtensibleAttribute, false)
-
-/// Allow use of `Module::name` syntax
-EXPERIMENTAL_FEATURE(ModuleSelector, false)
-
-/// Allow use of `using` declaration that control default isolation
-/// in a file scope.
-EXPERIMENTAL_FEATURE(DefaultIsolationPerFile, false)
-
 /// Enable @_lifetime attribute
 SUPPRESSIBLE_EXPERIMENTAL_FEATURE(Lifetimes, true)
 
-/// Disable @MainActor inference when the primary definition of a type conforms
-/// to SendableMetatype (or Sendable).
-EXPERIMENTAL_FEATURE(SendableProhibitsMainActorInference, true)
+/// Enable @_preInverseGenerics(except:) attribute
+SUPPRESSIBLE_EXPERIMENTAL_FEATURE(PreInverseGenericsExcept, true)
+
+/// Deprecates the compatibility memberwise initializer introduced by SE-0502,
+/// and removes it in the next major language mode.
+EXPERIMENTAL_FEATURE(DeprecateCompatMemberwiseInit, false)
+
+/// Allow macro based aliases to be imported into Swift
+EXPERIMENTAL_FEATURE(ImportMacroAliases, true)
+
+/// Enable borrow/mutate accessors
+LANGUAGE_FEATURE(BorrowAndMutateAccessors, 507, "borrow and mutate accessors")
+
+/// Enable borrowing for-in loops
+LANGUAGE_FEATURE(BorrowingForLoop, 0, "borrowing for-in loops")
+
+/// Allow use of @inline(always) attribute
+SUPPRESSIBLE_LANGUAGE_FEATURE(InlineAlways, 496, "@inline(always) attribute")
+
+/// Allow use of the @unsafe(always) attribute
+SUPPRESSIBLE_EXPERIMENTAL_FEATURE(AlwaysUnsafeAttribute, false)
+
+/// The Deinitable invertible protocol, which Copyable inherits
+SUPPRESSIBLE_LANGUAGE_FEATURE(DeinitableProtocol, 0, "Deinitable protocol")
+
+/// Allow use of 'Swift' (Swift runtime version) in @available attributes
+EXPERIMENTAL_FEATURE(SwiftRuntimeAvailability, true)
+
+/// 'Swift' availability is always standalone, even when targeting platforms
+/// that have a built-in Swift runtime. Implies 'SwiftRuntimeAvailability'.
+EXPERIMENTAL_FEATURE(StandaloneSwiftAvailability, true)
+
+/// Allow enabling dynamic exclusivity in Embedded Swift.
+EXPERIMENTAL_FEATURE(EmbeddedDynamicExclusivity, true)
+
+/// Emit typed allocation calls in Embedded Swift.
+EXPERIMENTAL_FEATURE(TypedAllocation, true)
+
+/// Check @_implementationOnly imports in non-library-evolution mode.
+EXPERIMENTAL_FEATURE(CheckImplementationOnly, true)
+
+/// Extends CheckImplementationOnly with an extra check at serialization to
+/// report references to implementation-only imported modules.
+EXPERIMENTAL_FEATURE(CheckImplementationOnlyStrict, false)
+
+/// Serialize abstract layout information for hidden types (@_implementationOnly, or
+/// from -internal-import-bridging-header) that contribute to module ABI. The goal
+// is to make leaking such types into module ABI safe, even without library evolution.
+EXPERIMENTAL_FEATURE(SerializeAbstractTypeLayoutForHiddenTypes, true)
+
+/// Check that use sites have the required @_spi import for operators.
+EXPERIMENTAL_FEATURE(EnforceSPIOperatorGroup, true)
+
+/// Allows an existing protocol to refine a new one, without ABI break.
+EXPERIMENTAL_FEATURE(Reparenting, true)
+
+/// Allows a `get` returning a noncopyable type have owned semantics in opaque interfaces.
+EXPERIMENTAL_FEATURE(UnderscoreOwned, true)
+
+/// Allow access to the Iterable protocols/types outside the stdlib.
+LANGUAGE_FEATURE(BorrowingSequence, 516, "Iterable protocol")
+
+/// Turns some source breaking access control warnings into errors.
+EXPERIMENTAL_FEATURE(StrictAccessControl, true)
+
+/// Allow use of macros to derive various conformances
+EXPERIMENTAL_FEATURE(DeriveConformancesViaMacros, true)
+
+/// Allow `@once` and `@callable(once)` function types.
+EXPERIMENTAL_FEATURE(OnceFunctions, false)
+
+/// Allow structs, enums, and generic parameters to suppress `Deinitable`, for
+/// testing the compiler's support for `~Deinitable` types.
+EXPERIMENTAL_FEATURE(NondeinitableTypes, false)
+
+/// Allow `self` to be mutated or consumed inside of non-`Copyable` type `deinit`s.
+EXPERIMENTAL_FEATURE(MutateAndConsumeInDeinit, true)
+
+/// Import C++ methods that are hard to use correctly under their original name
+/// as '@unsafe(always)', instead of renaming them to '__<name>Unsafe'.
+LANGUAGE_FEATURE(ImportUnsafeCxxMethodsAsAlwaysUnsafe, 0,
+                 "import unsafe C++ methods as '@unsafe(always)'")
+
+/// Handle lookup for llvm intrinsics like aarch64.neon.smull and .sqxtn
+LANGUAGE_FEATURE(BuiltinExtendVectorLanes, 0, "Support for accessing LLVM Builtins that widen or narrow vector lanes")
+
+/// Emit `resignRemoteID` calls in remote distributed actor deinits.
+LANGUAGE_FEATURE(DistributedActorResignRemoteID, 548, "resignRemoteID for remote distributed actor references")
+
+/// Enable @_target, a per-function target-features/CPU override.
+EXPERIMENTAL_FEATURE(TargetAttribute, true)
+
+/// Enable @_tailAllocated, which describes the tail-allocated elements of a
+/// class so that typed deallocation in Embedded Swift can pass the size and
+/// type ID of the allocation.
+EXPERIMENTAL_FEATURE(TailAllocatedAttribute, true)
+
+/// Enable type-based scope restrictions on ~Escapable types.
+EXPERIMENTAL_FEATURE(ScopeRestrictions, false)
+
+/// Builtins for relaxed floating-point operations.
+LANGUAGE_FEATURE(BuiltinRelaxedFP, 0, "Support for Builtin.F[Add,Sub,Mul]Relaxed")
+
+/// Enable usage of `Cell` and `MutableCell` when importing C APIs as Ref/Span.
+EXPERIMENTAL_FEATURE(Cells, true)
+
+/// Extend `@specialized` for `@specialized(exported: true, ...)`.
+EXPERIMENTAL_FEATURE(ExtendedSpecializedAttribute, false)
+
+
+/// Builtin.createSynchronousDiscardingTask
+LANGUAGE_FEATURE(BuiltinCreateSynchronousDiscardingTask, 0, "Builtin.createSynchronousDiscardingTask")
+
+/// Allow `@backDeployed(before:)` on `@frozen` structs and enums.
+SUPPRESSIBLE_EXPERIMENTAL_FEATURE(BackDeployFrozenValueTypes, true)
+
+/// Import C arrays using newer types like InlineArray. This flag has no effect
+/// if the minimum deployment target is not high enough to guarantee InlineArray
+/// will be available.
+EXPERIMENTAL_FEATURE(ModernImportedCArrays, true)
+
+/// Import C arrays using newer types like InlineArray. This flag limits the
+/// availability of affected declarations and is not expected to be incorporated
+/// into a future language version.
+EXPERIMENTAL_FEATURE(ModernImportedCArraysOnly, true)
+
+/// Enables the new move checker (LifetimeResolution) in SIL. Equivalent to
+/// passing `-enable-lifetime-resolution`.
+EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(NewMoveChecker, true)
+
+/// Allow pointers to C arrays (an InlineArray, or the homogeneous tuple it
+/// imports as in the legacy projection) in the signatures of `@objc` and `@c`
+/// declarations.
+EXPERIMENTAL_FEATURE(ObjCAttrAllowsCArrays, true)
 
 #undef EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE
 #undef EXPERIMENTAL_FEATURE

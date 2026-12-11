@@ -14,11 +14,16 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "BitPatternBuilder.h"
 #include "FixedTypeInfo.h"
 #include "GenType.h"
 #include "IRGenModule.h"
 #include "LoadableTypeInfo.h"
 #include "NonFixedTypeInfo.h"
+#include "swift/AST/DiagnosticsIRGen.h"
+#include "llvm/Support/MathExtras.h"
+
+#include <limits>
 
 using namespace swift;
 using namespace irgen;
@@ -180,6 +185,14 @@ public:
                           Element.destroy(IGF, elt[0], eltTy, isOutlined);
                         }, {address});
   }
+
+  void collectMetadataForOutlining(OutliningMetadataCollector &collector,
+                                   SILType T) const override {
+    auto &IGM = collector.IGF.IGM;
+    auto elementTy = getElementSILType(IGM, T);
+    IGM.getTypeInfo(elementTy).collectMetadataForOutlining(collector,
+                                                           elementTy);
+  }
 };
 
 template<typename BaseTypeInfo>
@@ -240,9 +253,15 @@ protected:
     
     // Take spare bits from the first element only.
     SpareBitVector result = elementTI.getSpareBits();
+
     // We can use the padding to the next element as spare bits too.
-    result.appendSetBits(getArraySize(arraySize, elementTI).getValueInBits()
-                           - result.size());
+    auto padding = elementTI.getFixedStride() - elementTI.getFixedSize();
+    result.appendSetBits(padding.getValueInBits());
+
+    // spare bits of any other elements should not be considered
+    result.appendClearBits(
+        getArraySize(arraySize - 1, elementTI).getValueInBits());
+
     return result;
   }
   
@@ -310,8 +329,15 @@ public:
   APInt getFixedExtraInhabitantMask(IRGenModule &IGM) const override {
     if (ArraySize == 0)
       return APInt::getAllOnes(0);
-    APInt elementMask = Element.getFixedExtraInhabitantMask(IGM);
-    return elementMask.zext(this->getFixedSize().getValueInBits());
+    unsigned bits = this->getFixedSize().getValueInBits();
+    auto elementMask = Element.getFixedExtraInhabitantMask(IGM);
+    // An element without extra inhabitants can return a one-bit zero mask.
+    if (elementMask.isZero())
+      return APInt::getZero(bits);
+    BitPatternBuilder mask(IGM.Triple.isLittleEndian());
+    mask.append(std::move(elementMask));
+    mask.padWithClearBitsTo(bits);
+    return mask.build().value();
   }
 
   /// Create a constant of the given bit width holding one of the extra
@@ -321,15 +347,19 @@ public:
   APInt getFixedExtraInhabitantValue(IRGenModule &IGM,
                                      unsigned bits,
                                      unsigned index) const override {
-    return Element.getFixedExtraInhabitantValue(IGM, bits, index);
+    BitPatternBuilder value(IGM.Triple.isLittleEndian());
+    value.append(Element.getFixedExtraInhabitantValue(
+        IGM, Element.getFixedSize().getValueInBits(), index));
+    value.padWithClearBitsTo(bits);
+    return value.build().value();
   }
     
   llvm::Value *getExtraInhabitantIndex(IRGenFunction &IGF,
                                        Address src, SILType T,
                                        bool isOutlined) const override {
     if (ArraySize == 0)
-      return llvm::ConstantInt::get(IGF.IGM.Int32Ty, -1);
-      
+      return llvm::ConstantInt::getAllOnesValue(IGF.IGM.Int32Ty);
+
     auto firstElementAddr
       = IGF.Builder.CreateElementBitCast(src, Element.getStorageType());
 
@@ -367,6 +397,18 @@ public:
                        elementTI.isFixedSize(ResilienceExpansion::Minimal),
                        elementTI.isABIAccessible())
   {
+  }
+
+  void printForAbstractTypeLayoutInfo(
+      IRGenModule &IGM, llvm::raw_ostream &OS,
+      unsigned indentation) const override {
+    printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+  }
+
+  std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+  createSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &) const override {
+    unsupportedSerializableHiddenTypeInfoRepresentation();
   }
   
   unsigned getExplosionSize() const override {
@@ -496,6 +538,19 @@ public:
                        elementTI.isABIAccessible())
   {
   }
+
+
+  void printForAbstractTypeLayoutInfo(
+      IRGenModule &IGM, llvm::raw_ostream &OS,
+      unsigned indentation) const override {
+    printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+  }
+
+  std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+  createSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &) const override {
+    unsupportedSerializableHiddenTypeInfoRepresentation();
+  }
 };
 
 // NOTE: This does not simply use WitnessSizedTypeInfo in order to avoid
@@ -507,6 +562,21 @@ class NonFixedArrayTypeInfo final
                              TypeInfo> {
   using super = ArrayTypeInfoBase<IndirectTypeInfo<NonFixedArrayTypeInfo, TypeInfo>,
                                   TypeInfo>;
+
+public:
+  void printForAbstractTypeLayoutInfo(
+      IRGenModule &IGM, llvm::raw_ostream &OS,
+      unsigned indentation) const override {
+    printForAbstractTypeLayoutInfoBase(IGM, OS, indentation, this);
+  }
+
+  std::unique_ptr<SerializableHiddenTypeInfoRepresentation>
+  createSerializableHiddenTypeInfoRepresentation(
+      IRGenModule &) const override {
+    unsupportedSerializableHiddenTypeInfoRepresentation();
+  }
+
+private:
   
   llvm::Value *getArraySize(IRGenFunction &IGF, SILType T) const override {
     if (auto fixedSize = getFixedArraySize(T)) {
@@ -567,6 +637,16 @@ public:
     return Element.getIsBitwiseTakable(IGF,
                                        getElementSILType(IGF.IGM, T));
   }
+  llvm::Value *getIsBitwiseBorrowable(IRGenFunction &IGF,
+                                      SILType T) const override {
+    return Element.getIsBitwiseBorrowable(IGF,
+                                          getElementSILType(IGF.IGM, T));
+  }
+  llvm::Value *getIsAddressableForDependencies(IRGenFunction &IGF,
+                                      SILType T) const override {
+    return Element.getIsAddressableForDependencies(IGF,
+                                          getElementSILType(IGF.IGM, T));
+  }
   llvm::Value *isDynamicallyPackedInline(IRGenFunction &IGF,
                                          SILType T) const override {
     auto startBB = IGF.Builder.GetInsertBlock();
@@ -624,10 +704,11 @@ public:
     return nullptr;
   }
 
-  StackAddress allocateStack(IRGenFunction &IGF, SILType T,
-                             const llvm::Twine &name) const override {
+  StackAddress
+  allocateStack(IRGenFunction &IGF, SILType T, const llvm::Twine &name,
+                StackAllocationIsNested_t isNested) const override {
     // Allocate memory on the stack.
-    auto alloca = IGF.emitDynamicAlloca(T, name);
+    auto alloca = IGF.emitDynamicStackAllocation(T, isNested, name);
     IGF.Builder.CreateLifetimeStart(alloca.getAddressPointer());
     return alloca.withAddress(getAddressForPointer(alloca.getAddressPointer()));
   }
@@ -635,7 +716,7 @@ public:
   void deallocateStack(IRGenFunction &IGF, StackAddress stackAddress,
                        SILType T) const override {
     IGF.Builder.CreateLifetimeEnd(stackAddress.getAddress().getAddress());
-    IGF.emitDeallocateDynamicAlloca(stackAddress);
+    IGF.emitDynamicStackDeallocation(stackAddress);
   }
 
   void destroyStack(IRGenFunction &IGF, StackAddress stackAddress, SILType T,
@@ -701,13 +782,31 @@ TypeConverter::convertBuiltinFixedArrayType(BuiltinFixedArrayType *T) {
   if (!fixedSize.has_value() || !elementTI.isFixedSize()) {
     return new NonFixedArrayTypeInfo(IGM.OpaqueTy, elementTI);
   }
-  
+
+  // A fixed-layout type's storage size is recorded in a 32-bit field, so a
+  // fixed-size array whose total byte size does not fit in 32 bits cannot be
+  // represented. In addition, the size in bits must fit for the type's spare
+  // bit mask or a truncated spare bit mask would be created in
+  // getArraySpareBits, called from the LoadableArrayTypeInfo/FixedArrayTypeInfo
+  // ctors below.
+  auto &fixedElementTI = cast<FixedTypeInfo>(elementTI);
+  uint64_t stride = fixedElementTI.getFixedStride().getValue();
+  // SaturatingMultiply clamps to UINT64_MAX on overflow, so an overflowing
+  // product is still caught by the bound check below.
+  uint64_t totalSize = llvm::SaturatingMultiply(*fixedSize, stride);
+  if (totalSize > std::numeric_limits<uint32_t>::max() / 8) {
+    IGM.Context.Diags.diagnose(SourceLoc(), diag::spare_bits_type_too_large,
+                               true, CanType(T));
+    // Fall back to an empty type info so that IRGen can continue far enough to
+    // finish diagnosing; the error prevents any object file from being emitted.
+    return &getEmptyTypeInfo();
+  }
+
   if (*fixedSize <= BuiltinFixedArrayType::MaximumLoadableSize) {
     if (auto *loadableTI = dyn_cast<LoadableTypeInfo>(&elementTI)) {
       return new LoadableArrayTypeInfo(fixedSize.value(), *loadableTI);
     }
   }
-  
-  return new FixedArrayTypeInfo(fixedSize.value(),
-                                *cast<FixedTypeInfo>(&elementTI));
+
+  return new FixedArrayTypeInfo(fixedSize.value(), fixedElementTI);
 }

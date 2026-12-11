@@ -13,8 +13,6 @@
 #define DEBUG_TYPE "sil-access-utils"
 
 #include "swift/SIL/MemAccessUtils.h"
-#include "swift/Basic/Assertions.h"
-#include "swift/Basic/GraphNodeWorklist.h"
 #include "swift/SIL/Consumption.h"
 #include "swift/SIL/DynamicCasts.h"
 #include "swift/SIL/NodeDatastructures.h"
@@ -22,6 +20,7 @@
 #include "swift/SIL/SILBridging.h"
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILModule.h"
+#include "swift/SIL/SILGenUtils.h"
 #include "swift/SIL/SILUndef.h"
 #include "swift/SIL/Test.h"
 #include "llvm/Support/Debug.h"
@@ -415,12 +414,12 @@ static FunctionTest GetAccessBaseTest("get_access_base",
 static bool isLetForBase(SILValue base) {
   // Is this an address of a "let" class member?
   if (auto *rea = dyn_cast<RefElementAddrInst>(base))
-    return rea->getField()->isLet();
+    return rea->getField()->isImmutable();
 
   // Is this an address of a global "let"?
   if (auto *gai = dyn_cast<GlobalAddrInst>(base)) {
     auto *globalDecl = gai->getReferencedGlobal()->getDecl();
-    return globalDecl && globalDecl->isLet();
+    return globalDecl && globalDecl->isImmutable();
   }
   return false;
 }
@@ -431,65 +430,6 @@ bool swift::isLetAddress(SILValue address) {
     return false;
 
   return isLetForBase(base);
-}
-
-//===----------------------------------------------------------------------===//
-//                      MARK: Deinitialization barriers.
-//===----------------------------------------------------------------------===//
-
-bool swift::mayAccessPointer(SILInstruction *instruction) {
-  assert(!FullApplySite::isa(instruction) && !isa<EndApplyInst>(instruction) &&
-         !isa<AbortApplyInst>(instruction));
-  if (!instruction->mayReadOrWriteMemory())
-    return false;
-  if (isa<BuiltinInst>(instruction)) {
-    // Consider all builtins that read/write memory to access pointers.
-    return true;
-  }
-  bool retval = false;
-  visitAccessedAddress(instruction, [&retval](Operand *operand) {
-    auto accessStorage = AccessStorage::compute(operand->get());
-    auto kind = accessStorage.getKind();
-    if (kind == AccessRepresentation::Kind::Unidentified ||
-        kind == AccessRepresentation::Kind::Global)
-      retval = true;
-  });
-  return retval;
-}
-
-bool swift::mayLoadWeakOrUnowned(SILInstruction *instruction) {
-  assert(!FullApplySite::isa(instruction) && !isa<EndApplyInst>(instruction) &&
-         !isa<AbortApplyInst>(instruction));
-  if (isa<BuiltinInst>(instruction)) {
-    return instruction->mayReadOrWriteMemory();
-  }
-  return isa<LoadWeakInst>(instruction) 
-      || isa<LoadUnownedInst>(instruction) 
-      || isa<StrongCopyUnownedValueInst>(instruction)
-      || isa<StrongCopyUnmanagedValueInst>(instruction);
-}
-
-/// Conservatively, whether this instruction could involve a synchronization
-/// point like a memory barrier, lock or syscall.
-bool swift::maySynchronize(SILInstruction *instruction) {
-  assert(!FullApplySite::isa(instruction) && !isa<EndApplyInst>(instruction) &&
-         !isa<AbortApplyInst>(instruction));
-  if (isa<BuiltinInst>(instruction)) {
-    return instruction->mayReadOrWriteMemory();
-  }
-  return isa<HopToExecutorInst>(instruction);
-}
-
-bool swift::mayBeDeinitBarrierNotConsideringSideEffects(SILInstruction *instruction) {
-  if (FullApplySite::isa(instruction) || isa<EndApplyInst>(instruction) ||
-      isa<AbortApplyInst>(instruction)) {
-    return true;
-  }
-  bool retval = mayAccessPointer(instruction)
-             || mayLoadWeakOrUnowned(instruction)
-             || maySynchronize(instruction);
-  assert(!retval || !isa<BranchInst>(instruction) && "br as deinit barrier!?");
-  return retval;
 }
 
 //===----------------------------------------------------------------------===//
@@ -512,6 +452,8 @@ const char *AccessRepresentation::getKindName(AccessStorage::Kind k) {
     return "Argument";
   case Yield:
     return "Yield";
+  case BorrowMutateAccessor:
+    return "BorrowMutateAccessor";
   case Global:
     return "Global";
   case Class:
@@ -543,6 +485,9 @@ AccessRepresentation::AccessRepresentation(SILValue base, Kind kind) : value() {
   case Yield:
     assert(isa<BeginApplyInst>(
              cast<MultipleValueInstructionResult>(base)->getParent()));
+    break;
+  case BorrowMutateAccessor:
+    assert(isa<ApplyInst>(base));
     break;
   case Unidentified:
     break;
@@ -620,6 +565,7 @@ void AccessRepresentation::print(raw_ostream &os) const {
   case Stack:
   case Nested:
   case Yield:
+  case BorrowMutateAccessor:
   case Unidentified:
   case Tail:
     os << value;
@@ -657,6 +603,7 @@ getReferenceFromBase(SILValue base, AccessRepresentation::Kind kind) {
   case AccessBase::Stack:
   case AccessBase::Nested:
   case AccessBase::Yield:
+  case AccessBase::BorrowMutateAccessor:
   case AccessBase::Unidentified:
   case AccessBase::Argument:
   case AccessBase::Global:
@@ -669,6 +616,7 @@ getReferenceFromBase(SILValue base, AccessRepresentation::Kind kind) {
   case AccessBase::Class:
     return cast<RefElementAddrInst>(base)->getOperand();
   }
+  llvm_unreachable("covered switch");
 }
 
 SILValue AccessBase::getReference() const {
@@ -710,6 +658,9 @@ getNonRefNonGlobalDecl(SILValue base, AccessRepresentation::Kind kind) {
     return cast<SILFunctionArgument>(base)->getDecl();
 
   case AccessBase::Yield:
+    return nullptr;
+
+  case AccessBase::BorrowMutateAccessor:
     return nullptr;
 
   case AccessBase::Nested:
@@ -757,13 +708,16 @@ bool AccessBase::hasLocalOwnershipLifetime() const {
     // storage as yielded values from a different scope, so there is no need to
     // consider their local scope during substitution.
     return false;
+  case AccessBase::BorrowMutateAccessor:
+    return false;
   case AccessBase::Box:
   case AccessBase::Class:
   case AccessBase::Tail:
     return getReference()->getOwnershipKind() != OwnershipKind::None;
   case AccessBase::Nested:
     llvm_unreachable("unexpected storage");
-  };
+  }
+  llvm_unreachable("covered switch");
 }
 
 void AccessBase::print(raw_ostream &os) const {
@@ -829,6 +783,23 @@ bool swift::isIdentityAndOwnershipPreservingRefCast(
   }
 }
 
+// Like isIdentityPreservingRefCast, but doesn't look through
+// unconditional_checked_cast. Used to find the reference root of class, tail
+// and box access storage.
+//
+// Class properties are identified by their field index. If the root were found
+// by looking through checked casts, properties of unrelated (e.g. sibling)
+// classes with the same field index would be treated as identical storage:
+//
+//   %a = unconditional_checked_cast %0 to A
+//   %x = ref_element_addr %a, #A.x   // field index 0
+//   %b = unconditional_checked_cast %0 to B
+//   %y = ref_element_addr %b, #B.y   // field index 0
+static bool isAccessStorageRefCast(SingleValueInstruction *svi) {
+  return isIdentityPreservingRefCast(svi) &&
+         !isa<UnconditionalCheckedCastInst>(svi);
+}
+
 namespace {
 
 // Essentially RC identity where the starting point is already a reference.
@@ -846,8 +817,19 @@ protected:
   // Return an invalid value for a phi with no resolved inputs.
   SILValue recursiveFindRoot(SILValue ref) {
     while (auto *svi = dyn_cast<SingleValueInstruction>(ref)) {
+      // A `load_borrow` with a value hint is guaranteed to load the hinted value.
+      if (auto *lbi = dyn_cast<LoadBorrowInst>(svi)) {
+        if (!lbi->hasValueHint())
+          break;
+        ref = lbi->getValueHint();
+        continue;
+      }
+      if (isa<UncheckedOwnershipInst>(svi)) {
+        ref = svi->getOperand(0);
+        continue;
+      }
       // If preserveOwnership is true, stop at the first owned root
-      if (!isIdentityPreservingRefCast(svi)) {
+      if (!isAccessStorageRefCast(svi)) {
         break;
       }
       ref = svi->getOperand(0);
@@ -924,6 +906,7 @@ void swift::findGuaranteedReferenceRoots(SILValue referenceValue,
       // regardless of whether they were already visited.
       continue;
     }
+
     // Found a potential root.
     if (lookThroughNestedBorrows) {
       if (auto *bbi = dyn_cast<BeginBorrowInst>(value)) {
@@ -935,6 +918,17 @@ void swift::findGuaranteedReferenceRoots(SILValue referenceValue,
         }
         // The borrowee isn't guaranteed or we aren't looking through nested
         // borrows. Fall through to add the begin_borrow to roots.
+      }
+      // The result of a borrow accessor is a nested borrow of a @guaranteed
+      // self.
+      if (auto *apply = dyn_cast<ApplyInst>(value)) {
+        auto *selfOperand =
+            apply->getSelfObjectOfGuaranteedBorrowAccessorResult();
+        if (selfOperand && selfOperand->get()->getOwnershipKind() ==
+                               OwnershipKind::Guaranteed) {
+          worklist.pushIfNotVisited(selfOperand->get());
+          continue;
+        }
       }
     }
     roots.push_back(value);
@@ -988,7 +982,7 @@ AccessStorage::AccessStorage(SILValue base, Kind kind)
     // Box access is a "let" if it's root is from a "let" VarDecl.
     if (getKind() == AccessBase::Box) {
       if (auto *decl = dyn_cast_or_null<VarDecl>(getDecl())) {
-        setLetAccess(decl->isLet());
+        setLetAccess(decl->isImmutable());
       }
     }
     return;
@@ -1003,7 +997,7 @@ AccessStorage::AccessStorage(SILValue base, Kind kind)
   }
   value = base;
   if (auto *decl = dyn_cast_or_null<VarDecl>(getDecl())) {
-    setLetAccess(decl->isLet());
+    setLetAccess(decl->isImmutable());
   }
 }
 
@@ -1038,7 +1032,7 @@ const ValueDecl *AccessStorage::getDecl() const {
     // base, we can only make a best effort to extract it from the object type,
     // which might not even be a class in the case of bridge objects.
     if (ClassDecl *classDecl =
-        getObject()->getType().getClassOrBoundGenericClass()) {
+        getObject()->getType().getClassDecl()) {
       return getIndexedField(classDecl, getPropertyIndex());
     }
     return nullptr;
@@ -1405,7 +1399,7 @@ public:
       // projection with no effect on the access path.
       assert(isa<OpenExistentialAddrInst>(projectedAddr) ||
              isa<InitEnumDataAddrInst>(projectedAddr) ||
-             isa<UncheckedTakeEnumDataAddrInst>(projectedAddr)
+             isa<UncheckedEnumDataAddrInstBase>(projectedAddr)
              // project_box is not normally an access projection but we treat it
              // as such when it operates on unchecked_take_enum_data_addr.
              || isa<ProjectBoxInst>(projectedAddr)
@@ -1455,7 +1449,7 @@ bool swift::visitProductLeafAccessPathNodes(
         auto *elementNode = node->getChild(index);
         worklist.push_back({silType.getTupleElementType(index), elementNode});
       }
-    } else if (auto *decl = silType.getStructOrBoundGenericStruct()) {
+    } else if (auto *decl = silType.getStructDecl()) {
       if (decl->isResilient(tec.getContext()->getParentModule(),
                             tec.getResilienceExpansion())) {
         visitor(AccessPath::PathNode(node), silType);
@@ -1889,7 +1883,7 @@ AccessPathDefUseTraversal::UseKind
 AccessPathDefUseTraversal::visitSingleValueUser(SingleValueInstruction *svi,
                                                 DFSEntry dfs) {
   if (dfs.isRef()) {
-    if (isIdentityPreservingRefCast(svi)) {
+    if (isAccessStorageRefCast(svi)) {
       pushUsers(svi, dfs);
       return IgnoredUse;
     }
@@ -1986,6 +1980,8 @@ AccessPathDefUseTraversal::visitSingleValueUser(SingleValueInstruction *svi,
   // also report them as uses.
   case SILInstructionKind::OpenExistentialAddrInst:
   case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
+  case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
+  case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
     pushUsers(svi, dfs);
     return LeafUse;
 
@@ -2008,7 +2004,7 @@ AccessPathDefUseTraversal::visitSingleValueUser(SingleValueInstruction *svi,
     // for load+project_box.
     if (svi->getType().is<SILBoxType>()) {
       Operand *addrOper = &cast<LoadInst>(svi)->getOperandRef();
-      assert(isa<UncheckedTakeEnumDataAddrInst>(addrOper->get()));
+      assert(isa<UncheckedEnumDataAddrInstBase>(addrOper->get()));
       // Push the project_box uses
       for (auto *use : svi->getUses()) {
         if (auto *projectBox = dyn_cast<ProjectBoxInst>(use->getUser())) {
@@ -2038,6 +2034,7 @@ bool AccessPathDefUseTraversal::visitUser(DFSEntry dfs) {
   if (isa<EndBorrowInst>(use->getUser())) {
     return true;
   }
+
   // We weren't able to "see through" any more address conversions; so
   // record this as a use.
 
@@ -2182,7 +2179,20 @@ visitApplyOperand(Operand *use, UniqueStorageUseVisitor &visitor,
     }
     return true;
   }
-  return (visitor.*visit)(use);
+
+  // Like a load_borrow, a borrow accessor borrows the memory location of an
+  // @in_guaranteed self over the scope of its result, including the scopes of
+  // its reborrows.
+  if (auto *applyInst = dyn_cast<ApplyInst>(user)) {
+    if (use == applyInst->getSelfAddressOfGuaranteedBorrowAccessorResult()) {
+      return BorrowedValue(applyInst).visitTransitiveLifetimeEndingUses(
+          [&](Operand *endUse) { return (visitor.*visit)(endUse); });
+    }
+  }
+
+  if (!(visitor.*visit)(use))
+    return false;
+  return true;
 }
 
 bool GatherUniqueStorageUses::visitUse(Operand *use, AccessUseType useTy) {
@@ -2193,6 +2203,12 @@ bool GatherUniqueStorageUses::visitUse(Operand *use, AccessUseType useTy) {
   // TODO: handle non-escaping partial-applies just like a full apply. The
   // address uses are the points where the partial apply is invoked.
   if (FullApplySite apply = FullApplySite::isa(user)) {
+    // The uses of the address result of an accessor with an address self may
+    // access the storage, but they are not visited.
+    if (apply.getSubstCalleeConv().hasAddressResult() &&
+        apply.hasSelfArgument() && use == &apply.getSelfArgumentOperand()) {
+      return visitor.visitUnknownUse(use);
+    }
     switch (apply.getArgumentConvention(*use)) {
     case SILArgumentConvention::Indirect_Inout:
     case SILArgumentConvention::Indirect_InoutAliasable:
@@ -2301,6 +2317,9 @@ bool swift::memInstMustInitialize(Operand *memOper) {
   case SILInstructionKind::InjectEnumAddrInst:
     return true;
 
+  case SILInstructionKind::InitBorrowAddrInst:
+    return cast<InitBorrowAddrInst>(memInst)->getDest() == address;
+
   case SILInstructionKind::BeginApplyInst:
   case SILInstructionKind::TryApplyInst:
   case SILInstructionKind::ApplyInst: {
@@ -2358,6 +2377,8 @@ swift::getSingleInitAllocStackUse(AllocStackInst *asi,
       // Break!
       if (use->get() == uccai->getDest())
         break;
+      if (uccai->isCopy())
+        continue;
       // Ok, we are the Src and are performing a take. Treat it as a destroy!
       if (destroyingUses)
         destroyingUses->push_back(use);
@@ -2383,9 +2404,7 @@ swift::getSingleInitAllocStackUse(AllocStackInst *asi,
         destroyingUses->push_back(use);
       continue;
     case SILInstructionKind::DebugValueInst:
-      if (cast<DebugValueInst>(user)->hasAddrVal())
-        continue;
-      break;
+      continue;
     case SILInstructionKind::DeallocStackInst:
     case SILInstructionKind::LoadBorrowInst:
       continue;
@@ -2469,6 +2488,12 @@ void swift::checkSwitchEnumBlockArg(SILPhiArgument *arg) {
   }
 }
 
+bool swift::isPossibleUnsafeAccessInvalidStorage(SILValue address,
+                                                 SILFunction *F) {
+  auto storage = AccessStorage::compute(address);
+  return storage && !isPossibleFormalAccessStorage(storage, F);
+}
+
 bool swift::isPossibleFormalAccessStorage(const AccessStorage &storage,
                                           SILFunction *F) {
   switch (storage.getKind()) {
@@ -2490,6 +2515,9 @@ bool swift::isPossibleFormalAccessStorage(const AccessStorage &storage,
 
   case AccessStorage::Yield:
     // Yields are accessed by the caller.
+    return false;
+  case AccessStorage::BorrowMutateAccessor:
+    // Accessor results are accessed within the access of the accessor's self.
     return false;
   case AccessStorage::Argument:
     // Function arguments are accessed by the caller.
@@ -2559,15 +2587,11 @@ static void visitApplyAccesses(ApplySite apply,
       visitor(&oper);
       continue;
     }
-    auto fnType = oper.get()->getType().getAs<SILFunctionType>();
-    if (!fnType || !fnType->isNoEscape())
-      continue;
-
-    // When @noescape function closures are passed as arguments, their
+    // When non-escaping function closures are passed as arguments, their
     // arguments are considered accessed at the call site.
     TinyPtrVector<PartialApplyInst *> partialApplies;
-    findClosuresForFunctionValue(oper.get(), partialApplies);
-    // Recursively visit @noescape function closure arguments.
+    findNonEscapingClosuresForFunctionValue(oper.get(), partialApplies);
+    // Recursively visit non-escaping function closure arguments.
     for (auto *PAI : partialApplies)
       visitApplyAccesses(PAI, visitor);
   }
@@ -2597,7 +2621,17 @@ static void visitBuiltinAddress(BuiltinInst *builtin,
       visitor(&builtin->getAllOperands()[0]);
       return;
 
+    // The await of a split continuation writes the value or the error into
+    // its second or third operand.
+    case BuiltinValueKind::GetSplitContinuationAddr:
+      visitor(&builtin->getAllOperands()[1]);
+      visitor(&builtin->getAllOperands()[2]);
+      return;
+
     // These consume values out of their second operand.
+    case BuiltinValueKind::InitializeContinuationResult:
+    case BuiltinValueKind::InitializeContinuationError:
+    case BuiltinValueKind::InitializeContinuationUnboxedError:
     case BuiltinValueKind::ResumeNonThrowingContinuationReturning:
     case BuiltinValueKind::ResumeThrowingContinuationReturning:
     case BuiltinValueKind::ResumeThrowingContinuationThrowing:
@@ -2616,6 +2650,10 @@ static void visitBuiltinAddress(BuiltinInst *builtin,
     case BuiltinValueKind::CondFailMessage:
     case BuiltinValueKind::AllocRaw:
     case BuiltinValueKind::DeallocRaw:
+    case BuiltinValueKind::AllocRawTyped:
+    case BuiltinValueKind::DeallocRawTyped:
+    case BuiltinValueKind::AllocErrorBoxTyped:
+    case BuiltinValueKind::DeallocErrorBoxTyped:
     case BuiltinValueKind::StackAlloc:
     case BuiltinValueKind::UnprotectedStackAlloc:
     case BuiltinValueKind::AllocVector:
@@ -2629,18 +2667,17 @@ static void visitBuiltinAddress(BuiltinInst *builtin,
     case BuiltinValueKind::DestroyArray:
     case BuiltinValueKind::PoundAssert:
     case BuiltinValueKind::TSanInoutAccess:
-    case BuiltinValueKind::CancelAsyncTask:
     case BuiltinValueKind::CreateAsyncTask:
     case BuiltinValueKind::AutoDiffCreateLinearMapContextWithType:
     case BuiltinValueKind::AutoDiffAllocateSubcontextWithType:
     case BuiltinValueKind::InitializeDefaultActor:
     case BuiltinValueKind::InitializeDistributedRemoteActor:
     case BuiltinValueKind::InitializeNonDefaultDistributedActor:
+    case BuiltinValueKind::InitializeForeignReferenceSubclassVTables:
     case BuiltinValueKind::DestroyDefaultActor:
     case BuiltinValueKind::GetCurrentExecutor:
-    case BuiltinValueKind::StartAsyncLet:
     case BuiltinValueKind::StartAsyncLetWithLocalBuffer:
-    case BuiltinValueKind::EndAsyncLet:
+    case BuiltinValueKind::FinishAsyncLet:
     case BuiltinValueKind::EndAsyncLetLifetime:
     case BuiltinValueKind::CreateTaskGroup:
     case BuiltinValueKind::CreateTaskGroupWithFlags:
@@ -2656,7 +2693,7 @@ static void visitBuiltinAddress(BuiltinInst *builtin,
       // SIL address.
       // visitor(&builtin->getAllOperands()[0]);
       return;
-      
+
     // zeroInitializer with an address operand zeroes the address.
     case BuiltinValueKind::ZeroInitializer:
     case BuiltinValueKind::PrepareInitialization:
@@ -2737,7 +2774,6 @@ void swift::visitAccessedAddress(SILInstruction *I,
     llvm_unreachable("unexpected memory access.");
 
   case SILInstructionKind::AssignInst:
-  case SILInstructionKind::AssignByWrapperInst:
   case SILInstructionKind::AssignOrInitInst:
     visitor(&I->getAllOperands()[AssignInst::Dest]);
     return;
@@ -2762,6 +2798,18 @@ void swift::visitAccessedAddress(SILInstruction *I,
     visitor(&I->getAllOperands()[MarkUnresolvedMoveAddrInst::Dest]);
     return;
 
+  case SILInstructionKind::InitBorrowAddrInst:
+    visitor(&I->getAllOperands()[InitBorrowAddrInst::Referent]);
+    visitor(&I->getAllOperands()[InitBorrowAddrInst::Dest]);
+    return;
+
+  case SILInstructionKind::MakeAddrBorrowInst:
+  case SILInstructionKind::DereferenceAddrBorrowInst:
+  case SILInstructionKind::DereferenceBorrowAddrInst:
+    visitor(&I->getAllOperands()[0]);
+    return;
+
+
 #define NEVER_OR_SOMETIMES_LOADABLE_CHECKED_REF_STORAGE(Name, ...) \
   case SILInstructionKind::Store##Name##Inst:
 #include "swift/AST/ReferenceStorage.def"
@@ -2785,6 +2833,8 @@ void swift::visitAccessedAddress(SILInstruction *I,
   case SILInstructionKind::OpenExistentialAddrInst:
   case SILInstructionKind::SwitchEnumAddrInst:
   case SILInstructionKind::UncheckedTakeEnumDataAddrInst:
+  case SILInstructionKind::UncheckedBorrowEnumDataAddrInst:
+  case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst:
   case SILInstructionKind::UnconditionalCheckedCastInst:
   case SILInstructionKind::PackElementGetInst: {
     // Assuming all the above have only a single address operand.
@@ -2795,6 +2845,32 @@ void swift::visitAccessedAddress(SILInstruction *I,
     if (singleOperand->get()->getType().isAddress())
       visitor(singleOperand);
     return;
+  }
+  case SILInstructionKind::EndBorrowInst: {
+    auto *ebi = cast<EndBorrowInst>(I);
+    SmallVector<SILValue, 4> roots;
+    findGuaranteedReferenceRoots(ebi->getOperand(),
+                                 /*lookThroughNestedBorrows=*/true, roots);
+    for (auto root : roots) {
+      if (auto *lbi = dyn_cast<LoadBorrowInst>(root)) {
+        visitor(&lbi->getOperandRef(0));
+        return;
+      }
+      if (auto *sbi = dyn_cast<StoreBorrowInst>(root)) {
+        visitor(&sbi->getOperandRef(StoreInst::Dest));
+        return;
+      }
+      // Like a load_borrow, a borrow accessor result borrows the memory
+      // location of an @in_guaranteed self.
+      if (auto *apply = dyn_cast<ApplyInst>(root)) {
+        if (auto *selfOperand =
+                apply->getSelfAddressOfGuaranteedBorrowAccessorResult()) {
+          visitor(selfOperand);
+          return;
+        }
+      }
+    }
+    break;
   }
   // Non-access cases: these are marked with memory side effects, but, by
   // themselves, do not access formal memory.
@@ -2813,6 +2889,7 @@ void swift::visitAccessedAddress(SILInstruction *I,
   case SILInstructionKind::BeginCOWMutationInst:
   case SILInstructionKind::EndCOWMutationInst:
   case SILInstructionKind::EndCOWMutationAddrInst:
+  case SILInstructionKind::EndFormalScopeInst:
   case SILInstructionKind::BeginUnpairedAccessInst:
   case SILInstructionKind::BindMemoryInst:
   case SILInstructionKind::RebindMemoryInst:
@@ -2828,7 +2905,6 @@ void swift::visitAccessedAddress(SILInstruction *I,
   case SILInstructionKind::DropDeinitInst:
   case SILInstructionKind::EndAccessInst:
   case SILInstructionKind::EndApplyInst:
-  case SILInstructionKind::EndBorrowInst:
   case SILInstructionKind::EndUnpairedAccessInst:
   case SILInstructionKind::EndLifetimeInst:
   case SILInstructionKind::ExistentialMetatypeInst:

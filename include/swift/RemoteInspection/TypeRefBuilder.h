@@ -63,16 +63,21 @@ public:
 
   size_t size() const { return Size; }
 
-  bool containsRemoteAddress(uint64_t remoteAddr, uint64_t size) const {
-    return Start.getAddressData() <= remoteAddr &&
-           remoteAddr + size <= Start.getAddressData() + Size;
+  bool containsRemoteAddress(remote::RemoteAddress remoteAddr,
+                             uint64_t size) const {
+    if (Start.getRemoteAddress().getAddressSpace() !=
+        remoteAddr.getAddressSpace())
+      return false;
+
+    return Start.getRemoteAddress() <= remoteAddr &&
+           remoteAddr + size <= Start.getRemoteAddress() + Size;
   }
 
   template <typename U>
-  RemoteRef<U> getRemoteRef(uint64_t remoteAddr) const {
+  RemoteRef<U> getRemoteRef(remote::RemoteAddress remoteAddr) const {
     assert(containsRemoteAddress(remoteAddr, sizeof(U)));
     auto localAddr = (uint64_t)(uintptr_t)Start.getLocalBuffer() +
-                     (remoteAddr - Start.getAddressData());
+                     (remoteAddr - Start.getRemoteAddress());
 
     return RemoteRef<U>(remoteAddr, (const U *)localAddr);
   }
@@ -100,6 +105,12 @@ public:
                                 std::string Name)
       : OriginalSize(Size), Cur(Cur), Size(Size), Name(Name) {
     if (Size != 0) {
+      if (Size < Self::getMinimumRecordSize()) {
+        // The section is too small to contain even a record header. Treat the
+        // section as empty.
+        this->Size = 0;
+        return;
+      }
       auto NextRecord = this->operator*();
       if (!NextRecord) {
         // NULL record pointer, don't attempt to proceed. Setting size to 0 will
@@ -108,13 +119,22 @@ public:
         return;
       }
       auto NextSize = Self::getCurrentRecordSize(NextRecord);
-      if (NextSize > Size) {
+      if (!NextSize) {
+        std::cerr << "!!! Reflection record has an invalid record stride\n"
+                  << std::endl;
+        std::cerr << "Section Type: " << Name << std::endl;
+        // Set this iterator equal to the end. This section is effectively
+        // empty.
+        this->Size = 0;
+        return;
+      }
+      if (*NextSize > Size) {
         std::cerr
             << "!!! Reflection section too small to contain first record\n"
             << std::endl;
         std::cerr << "Section Type: " << Name << std::endl;
         std::cerr << "Section size: " << Size
-                  << ", size of first record: " << NextSize << std::endl;
+                  << ", size of first record: " << *NextSize << std::endl;
         // Set this iterator equal to the end. This section is effectively
         // empty.
         this->Size = 0;
@@ -124,20 +144,46 @@ public:
 
   RemoteRef<Descriptor> operator*() const {
     assert(Size > 0);
-    return RemoteRef<Descriptor>(Cur.getAddressData(),
+    return RemoteRef<Descriptor>(Cur.getRemoteAddress(),
                                  (const Descriptor *)Cur.getLocalBuffer());
   }
 
   Self &operator++() {
     auto CurRecord = this->operator*();
     auto CurSize = Self::getCurrentRecordSize(CurRecord);
-    Cur = Cur.atByteOffset(CurSize);
-    Size -= CurSize;
+    if (!CurSize || *CurSize > Size) {
+      // Every record is validated before it becomes the current one, so this
+      // should not happen. Check anyway: advancing by an unvalidated size would
+      // move Cur outside the section and underflow Size.
+      assert(false && "iterating an unvalidated reflection record size");
+      std::cerr << "!!! Reflection record has an invalid record stride\n"
+                << std::endl;
+      std::cerr << "Section Type: " << Name << std::endl;
+      Size = 0;
+      return asImpl();
+    }
+    Cur = Cur.atByteOffset(*CurSize);
+    Size -= *CurSize;
 
     if (Size > 0) {
+      if (Size < Self::getMinimumRecordSize()) {
+        // The trailing bytes are too small to contain even a record header, so
+        // end iteration here.
+        Size = 0;
+        return asImpl();
+      }
       auto NextRecord = this->operator*();
       auto NextSize = Self::getCurrentRecordSize(NextRecord);
-      if (NextSize > Size) {
+      if (!NextSize) {
+        std::cerr << "!!! Reflection record has an invalid record stride\n"
+                  << std::endl;
+        std::cerr << "Section Type: " << Name << std::endl;
+        std::cerr << "Offset in section: " << (OriginalSize - Size)
+                  << std::endl;
+        Size = 0;
+        return asImpl();
+      }
+      if (*NextSize > Size) {
         int offset = (int)(OriginalSize - Size);
         std::cerr << "!!! Reflection section too small to contain next record\n"
                   << std::endl;
@@ -145,7 +191,7 @@ public:
         std::cerr << "Remaining section size: " << Size
                   << ", total section size: " << OriginalSize
                   << ", offset in section: " << offset
-                  << ", size of next record: " << NextSize << std::endl;
+                  << ", size of next record: " << *NextSize << std::endl;
         const uint8_t *p =
             reinterpret_cast<const uint8_t *>(Cur.getLocalBuffer());
         std::cerr << "Last bytes of previous record: ";
@@ -174,6 +220,13 @@ public:
   }
 
   bool operator!=(const Self &other) const { return !(*this == other); }
+
+  // The minimum number of bytes that must remain in the section for the record
+  // header to be safely read by getCurrentRecordSize() and operator*(). The
+  // default is the full descriptor size; iterators whose descriptor ends in a
+  // flexible array member (so its sizeof is smaller than its readable header)
+  // override this.
+  static uint64_t getMinimumRecordSize() { return sizeof(Descriptor); }
 };
 
 class FieldDescriptorIterator
@@ -183,8 +236,14 @@ public:
   FieldDescriptorIterator(RemoteRef<void> Cur, uint64_t Size)
       : ReflectionSectionIteratorBase(Cur, Size, "FieldDescriptor") {}
 
-  static uint64_t getCurrentRecordSize(RemoteRef<FieldDescriptor> FR) {
-    return sizeof(FieldDescriptor) + FR->NumFields * FR->FieldRecordSize;
+  static std::optional<uint64_t>
+  getCurrentRecordSize(RemoteRef<FieldDescriptor> FR) {
+    // We only ever emit FieldRecordSize equal to sizeof(FieldRecord). If it's
+    // anything else, consider it to be bad data and ignore it.
+    if (FR->FieldRecordSize != sizeof(FieldRecord))
+      return std::nullopt;
+    return sizeof(FieldDescriptor) +
+           (uint64_t)FR->NumFields * (uint64_t)FR->FieldRecordSize;
   }
 };
 using FieldSection = ReflectionSection<FieldDescriptorIterator>;
@@ -196,10 +255,16 @@ public:
   AssociatedTypeIterator(RemoteRef<void> Cur, uint64_t Size)
       : ReflectionSectionIteratorBase(Cur, Size, "AssociatedType") {}
 
-  static uint64_t
+  static std::optional<uint64_t>
   getCurrentRecordSize(RemoteRef<AssociatedTypeDescriptor> ATR) {
+    // We only ever emit AssociatedTypeRecordSize equal to
+    // sizeof(AssociatedTypeRecord). If it's anything else, consider it to be
+    // bad data and ignore it.
+    if (ATR->AssociatedTypeRecordSize != sizeof(AssociatedTypeRecord))
+      return std::nullopt;
     return sizeof(AssociatedTypeDescriptor) +
-           ATR->NumAssociatedTypes * ATR->AssociatedTypeRecordSize;
+           (uint64_t)ATR->NumAssociatedTypes *
+               (uint64_t)ATR->AssociatedTypeRecordSize;
   }
 };
 using AssociatedTypeSection = ReflectionSection<AssociatedTypeIterator>;
@@ -211,7 +276,8 @@ public:
   BuiltinTypeDescriptorIterator(RemoteRef<void> Cur, uint64_t Size)
       : ReflectionSectionIteratorBase(Cur, Size, "BuiltinTypeDescriptor") {}
 
-  static uint64_t getCurrentRecordSize(RemoteRef<BuiltinTypeDescriptor> ATR) {
+  static std::optional<uint64_t>
+  getCurrentRecordSize(RemoteRef<BuiltinTypeDescriptor> ATR) {
     return sizeof(BuiltinTypeDescriptor);
   }
 };
@@ -224,28 +290,15 @@ public:
   CaptureDescriptorIterator(RemoteRef<void> Cur, uint64_t Size)
       : ReflectionSectionIteratorBase(Cur, Size, "CaptureDescriptor") {}
 
-  static uint64_t getCurrentRecordSize(RemoteRef<CaptureDescriptor> CR) {
+  static std::optional<uint64_t>
+  getCurrentRecordSize(RemoteRef<CaptureDescriptor> CR) {
+    // Use 64-bit arithmetic to avoid overflowing with extremely large values.
     return sizeof(CaptureDescriptor) +
-           CR->NumCaptureTypes * sizeof(CaptureTypeRecord) +
-           CR->NumMetadataSources * sizeof(MetadataSourceRecord);
+           (uint64_t)CR->NumCaptureTypes * sizeof(CaptureTypeRecord) +
+           (uint64_t)CR->NumMetadataSources * sizeof(MetadataSourceRecord);
   }
 };
 using CaptureSection = ReflectionSection<CaptureDescriptorIterator>;
-
-class MultiPayloadEnumDescriptorIterator
-    : public ReflectionSectionIteratorBase<MultiPayloadEnumDescriptorIterator,
-                                           MultiPayloadEnumDescriptor> {
-public:
-  MultiPayloadEnumDescriptorIterator(RemoteRef<void> Cur, uint64_t Size)
-      : ReflectionSectionIteratorBase(Cur, Size, "MultiPayloadEnum") {}
-
-  static uint64_t
-  getCurrentRecordSize(RemoteRef<MultiPayloadEnumDescriptor> MPER) {
-    return MPER->getSizeInBytes();
-  }
-};
-using MultiPayloadEnumSection =
-    ReflectionSection<MultiPayloadEnumDescriptorIterator>;
 
 using GenericSection = ReflectionSection<const void *>;
 
@@ -257,7 +310,6 @@ struct ReflectionInfo {
   GenericSection TypeReference;
   GenericSection ReflectionString;
   GenericSection Conformance;
-  MultiPayloadEnumSection MultiPayloadEnum;
   llvm::SmallVector<llvm::StringRef, 1> PotentialModuleNames;
 };
 
@@ -277,13 +329,15 @@ struct FieldTypeInfo {
   const TypeRef *TR;
   bool Indirect;
   bool Generic;
+  bool Artificial;
 
   FieldTypeInfo()
-      : Name(""), Value(0), TR(nullptr), Indirect(false), Generic(false) {}
+      : Name(""), Value(0), TR(nullptr), Indirect(false), Generic(false),
+        Artificial(false) {}
   FieldTypeInfo(const std::string &Name, int Value, const TypeRef *TR,
-                bool Indirect, bool Generic)
-      : Name(Name), Value(Value), TR(TR), Indirect(Indirect), Generic(Generic) {
-  }
+                bool Indirect, bool Generic, bool Artificial = false)
+      : Name(Name), Value(Value), TR(TR), Indirect(Indirect), Generic(Generic),
+        Artificial(Artificial) {}
 
   static FieldTypeInfo forEmptyCase(std::string Name, int Value) {
     return FieldTypeInfo(Name, Value, nullptr, false, false);
@@ -401,11 +455,11 @@ public:
   TypeRefBuilder(const TypeRefBuilder &other) = delete;
   TypeRefBuilder &operator=(const TypeRefBuilder &other) = delete;
 
-  Mangle::ManglingFlavor getManglingFlavor() {
-    return Mangle::ManglingFlavor::Default;
-  }
+  Mangle::ManglingFlavor getManglingFlavor() { return Flavor; }
 
 private:
+  Mangle::ManglingFlavor Flavor;
+
   Demangle::Demangler Dem;
 
   /// Makes sure dynamically allocated TypeRefs stick around for the life of
@@ -492,31 +546,30 @@ public:
     }
 
     std::unique_ptr<FieldDescriptorBase>
-    getFieldDescriptor(const TypeRef *TR) override;
+    getFieldDescriptor(const TypeRef *TR,
+                       Mangle::ManglingFlavor Flavor) override;
 
     std::unique_ptr<BuiltinTypeDescriptorBase>
-    getBuiltinTypeDescriptor(const TypeRef *TR) override;
+    getBuiltinTypeDescriptor(const TypeRef *TR,
+                             Mangle::ManglingFlavor Flavor) override;
 
     /// Get the raw capture descriptor for a remote capture descriptor
     /// address.
-    RemoteRef<CaptureDescriptor> getCaptureDescriptor(uint64_t RemoteAddress);
+    RemoteRef<CaptureDescriptor>
+    getCaptureDescriptor(remote::RemoteAddress RemoteAddress);
 
     /// Get the unsubstituted capture types for a closure context.
     ClosureContextInfo getClosureContextInfo(RemoteRef<CaptureDescriptor> CD);
-
-    /// Get the multipayload enum projection information for a given TR
-    std::unique_ptr<MultiPayloadEnumDescriptorBase>
-    getMultiPayloadEnumDescriptor(const TypeRef *TR) override;
 
     const TypeRef *lookupTypeWitness(const std::string &MangledTypeName,
                                      const std::string &Member,
                                      StringRef Protocol);
 
-    RemoteRef<char> readTypeRef(uint64_t remoteAddr);
+    RemoteRef<char> readTypeRef(remote::RemoteAddress remoteAddr);
 
     template <typename Record, typename Field>
     RemoteRef<char> readTypeRef(RemoteRef<Record> record, const Field &field) {
-      uint64_t remoteAddr = record.resolveRelativeFieldData(field);
+      remote::RemoteAddress remoteAddr = record.resolveRelativeFieldData(field);
 
       return readTypeRef(remoteAddr);
     }
@@ -530,8 +583,6 @@ public:
     /// Load unsubstituted field types for a nominal type.
     RemoteRef<FieldDescriptor> getFieldTypeInfo(const TypeRef *TR);
 
-    RemoteRef<MultiPayloadEnumDescriptor> getMultiPayloadEnumInfo(const TypeRef *TR);
-
     void populateFieldTypeInfoCacheWithReflectionAtIndex(size_t Index);
 
     std::optional<RemoteRef<FieldDescriptor>>
@@ -544,7 +595,8 @@ public:
                                StringRef searchName);
 
     std::optional<std::reference_wrapper<const ReflectionInfo>>
-    findReflectionInfoWithTypeRefContainingAddress(uint64_t remoteAddr);
+    findReflectionInfoWithTypeRefContainingAddress(
+        remote::RemoteAddress remoteAddr);
 
     std::vector<ReflectionInfo> ReflectionInfos;
 
@@ -555,8 +607,7 @@ public:
     llvm::DenseSet<size_t> ProcessedReflectionInfoIndexes;
 
     /// Cache for capture descriptor lookups.
-    std::unordered_map<uint64_t /* remote address*/,
-                       RemoteRef<CaptureDescriptor>>
+    std::unordered_map<remote::RemoteAddress, RemoteRef<CaptureDescriptor>>
         CaptureDescriptorsByAddress;
     uint32_t CaptureDescriptorsByAddressLastReflectionInfoCache = 0;
 
@@ -565,7 +616,7 @@ public:
         FieldTypeInfoCache;
 
     /// Cache for normalized reflection name lookups.
-    std::unordered_map<uint64_t /* remote address */,
+    std::unordered_map<remote::RemoteAddress /* remote address */,
                        std::optional<std::string>>
         NormalizedReflectionNameCache;
 
@@ -591,10 +642,12 @@ public:
     /// an external file.
     remote::ExternalTypeRefCache *ExternalTypeRefCache = nullptr;
 
+    /// Ensure all field descriptors are in the FieldTypeInfoCache.
+    void ensureAllFieldDescriptorsCached();
+
   public:
     ///
-    /// Dumping typerefs, field declarations, builtin types, captures,
-    /// multi-payload enums
+    /// Dumping typerefs, field declarations, builtin types, captures
     ///
     void dumpTypeRef(RemoteRef<char> MangledName, std::ostream &stream,
                      bool printTypeName = false);
@@ -603,7 +656,6 @@ public:
     void dumpFieldSection(std::ostream &stream);
     void dumpBuiltinTypeSection(std::ostream &stream);
     void dumpCaptureSection(std::ostream &stream);
-    void dumpMultiPayloadEnumSection(std::ostream &stream);
 
     template <template <typename Runtime> class ObjCInteropKind,
               unsigned PointerSize>
@@ -740,20 +792,18 @@ public:
     ConformanceCollectionResult collectAllConformances() {
       ConformanceCollectionResult result;
 
-      // The Fields section has gathered info on types that includes their
-      // mangled names. Use that to build a dictionary from a type's demangled
-      // name to its mangled name
+      ensureAllFieldDescriptorsCached();
+
+      Demangler dem;
+      // Build the demangled to mangled name map from the FieldTypeInfoCache.
       std::unordered_map<std::string, std::string> typeNameToManglingMap;
-      for (const auto &section : ReflectionInfos) {
-        for (auto descriptor : section.Field) {
-          TypeRefBuilder::ScopedNodeFactoryCheckpoint checkpoint(&Builder);
-          auto TypeRef = readTypeRef(descriptor, descriptor->MangledTypeName);
-          auto OptionalMangledTypeName = normalizeReflectionName(TypeRef);
-          auto TypeName = nodeToString(Builder.demangleTypeRef(TypeRef));
-          if (OptionalMangledTypeName.has_value()) {
-            typeNameToManglingMap[TypeName] = OptionalMangledTypeName.value();
-          }
-        }
+      for (const auto &entry : FieldTypeInfoCache) {
+        const std::string &mangledName = entry.first;
+        RemoteRef<FieldDescriptor> descriptor = entry.second;
+
+        auto node = dem.demangleType(mangledName);
+        auto demangledName = nodeToString(node);
+        typeNameToManglingMap[demangledName] = mangledName;
       }
 
       // Collect all conformances and aggregate them per-conforming-type.
@@ -763,7 +813,8 @@ public:
                                                           PointerSize>
           conformanceReader(
               Builder.OpaqueByteReader, Builder.OpaqueStringReader,
-              Builder.OpaquePointerReader, Builder.OpaqueDynamicSymbolResolver);
+              Builder.OpaquePointerReader, Builder.OpaqueDynamicSymbolResolver,
+              Builder.getManglingFlavor());
       for (const auto &section : ReflectionInfos) {
         auto ConformanceBegin = section.Conformance.startAddress();
         auto ConformanceEnd = section.Conformance.endAddress();
@@ -844,10 +895,6 @@ public:
       stream << "CONFORMANCES:\n";
       stream << "=============\n";
       dumpConformanceSection<ObjCInteropKind, PointerSize>(stream);
-      stream << "\n";
-      stream << "MULTI-PAYLOAD ENUM DESCRIPTORS:\n";
-      stream << "===============================\n";
-      dumpMultiPayloadEnumSection(stream);
       stream << "\n";
     }
   };
@@ -947,6 +994,14 @@ public:
     return IntegerTypeRef::create(*this, value);
   }
 
+  // TypeRefs model generic values as distinct IntegerTypeRefs, so a value
+  // argument is never misinterpreted as a type; the demangler's value/type
+  // consistency check is unnecessary here.
+  llvm::SmallVector<bool, 8>
+  getValueGenericParameterFlags(const BuiltTypeDecl &, unsigned numArgs) {
+    return {};
+  }
+
   const TypeRef *createNegativeIntegerType(intptr_t value) {
     return IntegerTypeRef::create(*this, value);
   }
@@ -954,6 +1009,10 @@ public:
   const TypeRef *createBuiltinFixedArrayType(const TypeRef *size,
                                              const TypeRef *element) {
     return BuiltinFixedArrayTypeRef::create(*this, size, element);
+  }
+
+  const TypeRef *createBuiltinBorrowType(const TypeRef *referent) {
+    return BuiltinBorrowTypeRef::create(*this, referent);
   }
 
   // Construct a bound generic type ref along with the parent type info
@@ -1097,6 +1156,24 @@ public:
     return createBoundGenericType(builtTypeDecl, args);
   }
 
+  const TypeRef *resolveUnderlyingOpaqueType(
+      remote::RemoteAddress descriptorAddr, unsigned ordinal,
+      llvm::ArrayRef<llvm::ArrayRef<const TypeRef *>> genericArgs) {
+    auto underlyingTy = OpaqueUnderlyingTypeReader(descriptorAddr, ordinal);
+    if (!underlyingTy)
+      return nullptr;
+
+    GenericArgumentMap subs;
+    for (unsigned d = 0, de = genericArgs.size(); d < de; ++d) {
+      auto argsForDepth = genericArgs[d];
+      for (unsigned i = 0, ie = argsForDepth.size(); i < ie; ++i) {
+        subs.insert({{d, i}, argsForDepth[i]});
+      }
+    }
+
+    return underlyingTy->subst(*this, subs);
+  }
+
   const TypeRef *
   resolveOpaqueType(NodePointer opaqueDescriptor,
                     llvm::ArrayRef<llvm::ArrayRef<const TypeRef *>> genericArgs,
@@ -1104,30 +1181,32 @@ public:
     // TODO: Produce a type ref for the opaque type if the underlying type isn't
     // available.
 
-    // Try to resolve to the underlying type, if we can.
+    // If we have a symbolic reference, extract the address use that
+    // to resolve the underlying type.
     if (opaqueDescriptor->getKind() ==
         Node::Kind::OpaqueTypeDescriptorSymbolicReference) {
-      auto underlyingTy =
-          OpaqueUnderlyingTypeReader(opaqueDescriptor->getIndex(), ordinal);
-
-      if (!underlyingTy)
-        return nullptr;
-
-      GenericArgumentMap subs;
-      for (unsigned d = 0, de = genericArgs.size(); d < de; ++d) {
-        auto argsForDepth = genericArgs[d];
-        for (unsigned i = 0, ie = argsForDepth.size(); i < ie; ++i) {
-          subs.insert({{d, i}, argsForDepth[i]});
-        }
-      }
-
-      return underlyingTy->subst(*this, subs);
+      auto [address, space] = opaqueDescriptor->getRemoteAddress();
+      return resolveUnderlyingOpaqueType(remote::RemoteAddress(address, space),
+                                         ordinal, genericArgs);
     }
 
-    auto mangling = mangleNode(opaqueDescriptor, SymbolicResolver(), Dem,
-                               getManglingFlavor());
+    // Otherwise, ask the memory reader for the address of the opaque type's
+    // descriptor's symbol. If the memory reader can provide it, use the
+    // symbol's address to resolve the underlying type.
+    auto *descriptorNode = Dem.createNode(Node::Kind::OpaqueTypeDescriptor);
+    descriptorNode->addChild(opaqueDescriptor, Dem);
+    auto *globalNode = Dem.createNode(Node::Kind::Global);
+    globalNode->addChild(descriptorNode, Dem);
+    auto mangling =
+        mangleNode(globalNode, SymbolicResolver(), Dem, getManglingFlavor());
     if (!mangling.isSuccess())
       return nullptr;
+
+    if (auto addr = OpaqueSymbolAddressReader(mangling.result().str())) {
+      if (auto *underlying =
+              resolveUnderlyingOpaqueType(addr, ordinal, genericArgs))
+        return underlying;
+    }
 
     // Otherwise, build a type ref that represents the opaque type.
     return OpaqueArchetypeTypeRef::create(*this, mangling.result(),
@@ -1195,16 +1274,17 @@ public:
     ExtendedFunctionTypeFlags extFuncFlags;
     switch (flags.getRepresentation()) {
     case Demangle::ImplFunctionRepresentation::Thick:
-    case Demangle::ImplFunctionRepresentation::Closure:
       funcFlags = funcFlags.withConvention(FunctionMetadataConvention::Swift);
       break;
     case Demangle::ImplFunctionRepresentation::Thin:
     case Demangle::ImplFunctionRepresentation::Method:
     case Demangle::ImplFunctionRepresentation::ObjCMethod:
     case Demangle::ImplFunctionRepresentation::WitnessMethod:
+    case Demangle::ImplFunctionRepresentation::Closure:
       funcFlags = funcFlags.withConvention(FunctionMetadataConvention::Thin);
       break;
     case Demangle::ImplFunctionRepresentation::CFunctionPointer:
+    case Demangle::ImplFunctionRepresentation::COMMethod:
       funcFlags = funcFlags.withConvention(
           FunctionMetadataConvention::CFunctionPointer);
       break;
@@ -1283,8 +1363,28 @@ public:
   const TypeRef *
   createSymbolicExtendedExistentialType(NodePointer shapeNode,
                                         llvm::ArrayRef<const TypeRef *> args) {
-    // Can't handle this here.
-    return nullptr;
+    // Non-unique shape symbols start with an offset to a cache variable, right
+    // before the shape. Metadata pointers point directly to the shape, but when
+    // reading from a shape symbol, this needs to be corrected.
+    uint32_t offset = 0;
+    if (shapeNode->getKind() ==
+        Node::Kind::NonUniqueExtendedExistentialTypeShapeSymbolicReference)
+      offset = sizeof(uint32_t);
+    auto [address, space] = shapeNode->getRemoteAddress();
+    remote::RemoteAddress shape(address, space);
+    shape += offset;
+
+    return OpaqueShapeReader(
+        shape,
+        [&](unsigned shapeArgumentCount)
+            -> std::optional<std::vector<const TypeRef *>> {
+          if (args.size() != shapeArgumentCount)
+            return std::nullopt;
+          if (llvm::any_of(
+                  args, [](const TypeRef *arg) { return !arg->isConcrete(); }))
+            return std::nullopt;
+          return args;
+        });
   }
 
   const ExistentialMetatypeTypeRef *createExistentialMetatypeType(
@@ -1312,8 +1412,7 @@ public:
 
   const DependentMemberTypeRef *
   createDependentMemberType(const std::string &member, const TypeRef *base) {
-    // Should not have unresolved dependent member types here.
-    return nullptr;
+    return DependentMemberTypeRef::create(*this, member, base, "");
   }
 
   const DependentMemberTypeRef *
@@ -1450,14 +1549,17 @@ public:
 
   // Only for testing. A TypeRefBuilder built this way will not be able to
   // decode records in remote memory.
-  explicit TypeRefBuilder(ForTesting_t) : TC(*this), RDF(*this, nullptr) {}
+  explicit TypeRefBuilder(
+      ForTesting_t,
+      Mangle::ManglingFlavor flavor = Mangle::ManglingFlavor::Default)
+      : Flavor(flavor), TC(*this), RDF(*this, nullptr) {}
 
 private:
   /// Indexes of Reflection Infos we've already processed.
   llvm::DenseSet<size_t> ProcessedReflectionInfoIndexes;
 
 public:
-  RemoteRef<char> readTypeRef(uint64_t remoteAddr) {
+  RemoteRef<char> readTypeRef(remote::RemoteAddress remoteAddr) {
     return RDF.readTypeRef(remoteAddr);
   }
   template <typename Record, typename Field>
@@ -1471,7 +1573,7 @@ public:
 private:
   using RefDemangler = std::function<Demangle::Node *(RemoteRef<char>, bool)>;
   using UnderlyingTypeReader =
-      std::function<const TypeRef *(uint64_t, unsigned)>;
+      std::function<const TypeRef *(remote::RemoteAddress, unsigned)>;
   using ByteReader = std::function<remote::MemoryReader::ReadBytesResult(
       remote::RemoteAddress, unsigned)>;
   using StringReader =
@@ -1479,11 +1581,20 @@ private:
   using PointerReader =
       std::function<std::optional<remote::RemoteAbsolutePointer>(
           remote::RemoteAddress, unsigned)>;
+  using ShapeReader = std::function<const TypeRef *(
+      remote::RemoteAbsolutePointer,
+      std::function<std::optional<std::vector<const TypeRef *>>(unsigned)>)>;
+
+  using PointerSymbolResolver =
+      std::function<std::optional<remote::RemoteAbsolutePointer>(
+          remote::RemoteAddress)>;
   using DynamicSymbolResolver =
       std::function<std::optional<remote::RemoteAbsolutePointer>(
           remote::RemoteAddress)>;
   using IntVariableReader =
       std::function<std::optional<uint64_t>(std::string, unsigned)>;
+  using SymbolAddressReader =
+      std::function<remote::RemoteAddress(const std::string &)>;
 
   /// The external type descriptor finder injected into this TypeRefBuilder, for
   /// lookup of descriptors outside of metadata.
@@ -1507,28 +1618,38 @@ private:
   RefDemangler TypeRefDemangler;
   UnderlyingTypeReader OpaqueUnderlyingTypeReader;
 
+  /// Reason the most recent TypeRefDemangler run produced a null node.
+  remote::DemangleFailureReason LastTypeRefDemangleFailure =
+      remote::DemangleFailureReason::None;
+
   // Opaque fields captured from the MetadataReader's MemoryReader
   ByteReader OpaqueByteReader;
   StringReader OpaqueStringReader;
   PointerReader OpaquePointerReader;
+  ShapeReader OpaqueShapeReader;
+  PointerSymbolResolver OpaquePointerSymbolResolver;
   DynamicSymbolResolver OpaqueDynamicSymbolResolver;
   IntVariableReader OpaqueIntVariableReader;
+  SymbolAddressReader OpaqueSymbolAddressReader;
 
 public:
   template <typename Runtime>
   TypeRefBuilder(remote::MetadataReader<Runtime, TypeRefBuilder> &reader,
                  remote::ExternalTypeRefCache *externalCache = nullptr,
-                 DescriptorFinder *externalDescriptorFinder = nullptr)
-      : TC(*this), EDF(externalDescriptorFinder), RDF(*this, externalCache),
+                 DescriptorFinder *externalDescriptorFinder = nullptr,
+                 Mangle::ManglingFlavor flavor = Mangle::ManglingFlavor::Default)
+      : Flavor(flavor), TC(*this), EDF(externalDescriptorFinder),
+        RDF(*this, externalCache),
         PointerSize(sizeof(typename Runtime::StoredPointer)),
         TypeRefDemangler([this, &reader](RemoteRef<char> string,
                                          bool useOpaqueTypeSymbolicReferences)
                              -> Demangle::Node * {
           return reader.demangle(string, remote::MangledNameKind::Type, Dem,
-                                 useOpaqueTypeSymbolicReferences);
+                                 useOpaqueTypeSymbolicReferences,
+                                 &LastTypeRefDemangleFailure);
         }),
         OpaqueUnderlyingTypeReader(
-            [&reader](uint64_t descriptorAddr,
+            [&reader](remote::RemoteAddress descriptorAddr,
                       unsigned ordinal) -> const TypeRef * {
               return reader
                   .readUnderlyingTypeForOpaqueTypeDescriptor(descriptorAddr,
@@ -1548,6 +1669,18 @@ public:
             [&reader](remote::RemoteAddress address, unsigned size)
                 -> std::optional<remote::RemoteAbsolutePointer> {
               return reader.Reader->readPointer(address, size);
+            }),
+        OpaqueShapeReader(
+            [&reader](remote::RemoteAbsolutePointer pointer,
+                      std::function<std::optional<std::vector<const TypeRef *>>(
+                          unsigned)>
+                          getArgs) -> const TypeRef * {
+              return reader.readTypeFromShape(pointer, getArgs);
+            }),
+        OpaquePointerSymbolResolver(
+            [&reader](remote::RemoteAddress address)
+                -> std::optional<remote::RemoteAbsolutePointer> {
+              return reader.Reader->resolvePointerAsSymbol(address);
             }),
         OpaqueDynamicSymbolResolver(
             [&reader](remote::RemoteAddress address)
@@ -1584,11 +1717,23 @@ public:
             }
           }
           return result;
-        }) {}
+        }),
+        OpaqueSymbolAddressReader(
+            [&reader](const std::string &symbol) -> remote::RemoteAddress {
+              if (auto R = reader.Reader)
+                return R->getSymbolAddress(symbol);
+              return remote::RemoteAddress();
+            }) {}
 
   Demangle::Node *demangleTypeRef(RemoteRef<char> string,
                                   bool useOpaqueTypeSymbolicReferences = true) {
     return TypeRefDemangler(string, useOpaqueTypeSymbolicReferences);
+  }
+
+  /// Reason the most recent demangleTypeRef() produced a null node (or None).
+  /// Valid only immediately after that call.
+  remote::DemangleFailureReason getLastDemangleFailure() const {
+    return LastTypeRefDemangleFailure;
   }
 
   TypeConverter &getTypeConverter() { return TC; }
@@ -1616,7 +1761,8 @@ public:
 
   /// Get the raw capture descriptor for a remote capture descriptor
   /// address.
-  RemoteRef<CaptureDescriptor> getCaptureDescriptor(uint64_t RemoteAddress) {
+  RemoteRef<CaptureDescriptor>
+  getCaptureDescriptor(remote::RemoteAddress RemoteAddress) {
     return RDF.getCaptureDescriptor(RemoteAddress);
   }
 
@@ -1625,16 +1771,9 @@ public:
     return RDF.getClosureContextInfo(CD);
   }
 
-  /// Get the multipayload enum projection information for a given TR
-  std::unique_ptr<MultiPayloadEnumDescriptorBase>
-  getMultiPayloadEnumDescriptor(const TypeRef *TR);
-
 private:
   /// Get the primitive type lowering for a builtin type.
   RemoteRef<BuiltinTypeDescriptor> getBuiltinTypeInfo(const TypeRef *TR);
-
-  RemoteRef<MultiPayloadEnumDescriptor>
-  getMultiPayloadEnumInfo(const TypeRef *TR);
 
   std::optional<uint64_t> multiPayloadEnumPointerMask;
 
@@ -1665,6 +1804,7 @@ public:
     }
     return multiPayloadEnumPointerMask.value();
   }
+
   FieldTypeCollectionResult
   collectFieldTypes(std::optional<std::string> forMangledTypeName) {
     return RDF.collectFieldTypes(forMangledTypeName);
@@ -1697,8 +1837,12 @@ public:
         auto opaqueTypeChildDemangleTree = childDemangleTree->getFirstChild();
         if (opaqueTypeChildDemangleTree->getKind() ==
             Node::Kind::OpaqueTypeDescriptorSymbolicReference) {
+          // FIXME: Node should carry a data structure that can fit a remote
+          // address. For now assume that this is a process address.
+          auto [address, space] =
+              opaqueTypeChildDemangleTree->getRemoteAddress();
           extractOpaqueTypeProtocolRequirements<ObjCInteropKind, PointerSize>(
-              opaqueTypeChildDemangleTree->getIndex(),
+              remote::RemoteAddress(address, space),
               opaqueTypeConformanceRequirements, sameTypeRequirements);
         }
       }
@@ -1708,7 +1852,7 @@ public:
 private:
   struct ContextNameInfo {
     std::string name;
-    uintptr_t descriptorAddress;
+    remote::RemoteAddress descriptorAddress;
     bool isAnonymous;
 
     ~ContextNameInfo() {}
@@ -1731,10 +1875,10 @@ private:
           OpaqueDynamicSymbolResolver(dynamicSymbolResolver) {}
 
     std::optional<std::string> readProtocolNameFromProtocolDescriptor(
-        uintptr_t protocolDescriptorAddress) {
+        remote::RemoteAddress protocolDescriptorAddress) {
       std::string protocolName;
       auto protocolDescriptorBytes = OpaqueByteReader(
-          remote::RemoteAddress(protocolDescriptorAddress),
+          protocolDescriptorAddress,
           sizeof(ExternalProtocolDescriptor<ObjCInteropKind, PointerSize>));
       if (!protocolDescriptorBytes.get()) {
         Error = "Error reading protocol descriptor.";
@@ -1747,11 +1891,11 @@ private:
 
       // Compute the address of the protocol descriptor's name field and read
       // the offset
-      auto protocolNameOffsetAddress = detail::applyRelativeOffset(
-          (const char *)protocolDescriptorAddress,
-          (int32_t)protocolDescriptor->getNameOffset());
-      auto protocolNameOffsetBytes = OpaqueByteReader(
-          remote::RemoteAddress(protocolNameOffsetAddress), sizeof(uint32_t));
+      auto protocolNameOffsetAddress =
+          protocolDescriptorAddress.applyRelativeOffset(
+              (int32_t)protocolDescriptor->getNameOffset());
+      auto protocolNameOffsetBytes =
+          OpaqueByteReader(protocolNameOffsetAddress, sizeof(uint32_t));
       if (!protocolNameOffsetBytes.get()) {
         Error = "Failed to read type name offset in a protocol descriptor.";
         return std::nullopt;
@@ -1760,74 +1904,71 @@ private:
 
       // Using the offset above, compute the address of the name field itsel
       // and read it.
-      auto protocolNameAddress =
-          detail::applyRelativeOffset((const char *)protocolNameOffsetAddress,
-                                      (int32_t)*protocolNameOffset);
-      OpaqueStringReader(remote::RemoteAddress(protocolNameAddress),
-                         protocolName);
+      auto protocolNameAddress = protocolNameOffsetAddress.applyRelativeOffset(
+          (int32_t)*protocolNameOffset);
+      OpaqueStringReader(protocolNameAddress, protocolName);
       return protocolName;
     }
 
     std::optional<std::string> readTypeNameFromTypeDescriptor(
         const ExternalTypeContextDescriptor<ObjCInteropKind, PointerSize>
             *typeDescriptor,
-        uintptr_t typeDescriptorAddress) {
-      auto typeNameOffsetAddress =
-          detail::applyRelativeOffset((const char *)typeDescriptorAddress,
-                                      (int32_t)typeDescriptor->getNameOffset());
-      auto typeNameOffsetBytes = OpaqueByteReader(
-          remote::RemoteAddress(typeNameOffsetAddress), sizeof(uint32_t));
+        remote::RemoteAddress typeDescriptorAddress) {
+      auto typeNameOffsetAddress = typeDescriptorAddress.applyRelativeOffset(
+          (int32_t)typeDescriptor->getNameOffset());
+      auto typeNameOffsetBytes =
+          OpaqueByteReader(typeNameOffsetAddress, sizeof(uint32_t));
       if (!typeNameOffsetBytes.get()) {
         Error = "Failed to read type name offset in a type descriptor.";
         return std::nullopt;
       }
       auto typeNameOffset = (const uint32_t *)typeNameOffsetBytes.get();
-      auto typeNameAddress = detail::applyRelativeOffset(
-          (const char *)typeNameOffsetAddress, (int32_t)*typeNameOffset);
+      auto typeNameAddress =
+          typeNameOffsetAddress.applyRelativeOffset((int32_t)*typeNameOffset);
       std::string typeName;
-      OpaqueStringReader(remote::RemoteAddress(typeNameAddress), typeName);
+      OpaqueStringReader(typeNameAddress, typeName);
       return typeName;
     }
 
     std::optional<std::string> readModuleNameFromModuleDescriptor(
         const ExternalModuleContextDescriptor<ObjCInteropKind, PointerSize>
             *moduleDescriptor,
-        uintptr_t moduleDescriptorAddress) {
-      auto parentNameOffsetAddress = detail::applyRelativeOffset(
-          (const char *)moduleDescriptorAddress,
-          (int32_t)moduleDescriptor->getNameOffset());
-      auto parentNameOffsetBytes = OpaqueByteReader(
-          remote::RemoteAddress(parentNameOffsetAddress), sizeof(uint32_t));
+        remote::RemoteAddress moduleDescriptorAddress) {
+      auto parentNameOffsetAddress =
+          moduleDescriptorAddress.applyRelativeOffset(
+              (int32_t)moduleDescriptor->getNameOffset());
+      auto parentNameOffsetBytes =
+          OpaqueByteReader(parentNameOffsetAddress, sizeof(uint32_t));
       if (!parentNameOffsetBytes.get()) {
         Error = "Failed to read parent name offset in a module descriptor.";
         return std::nullopt;
       }
       auto parentNameOffset = (const uint32_t *)parentNameOffsetBytes.get();
-      auto parentNameAddress = detail::applyRelativeOffset(
-          (const char *)parentNameOffsetAddress, (int32_t)*parentNameOffset);
+      auto parentNameAddress = parentNameOffsetAddress.applyRelativeOffset(
+          (int32_t)*parentNameOffset);
       std::string parentName;
-      OpaqueStringReader(remote::RemoteAddress(parentNameAddress), parentName);
+      OpaqueStringReader(parentNameAddress, parentName);
       return parentName;
     }
 
     std::optional<std::string> readAnonymousNameFromAnonymousDescriptor(
         const ExternalAnonymousContextDescriptor<ObjCInteropKind, PointerSize>
             *anonymousDescriptor,
-        uintptr_t anonymousDescriptorAddress) {
+        remote::RemoteAddress anonymousDescriptorAddress) {
       if (!anonymousDescriptor->hasMangledName()) {
         std::stringstream stream;
-        stream << "(unknown context at $" << std::hex
-               << anonymousDescriptorAddress << ")";
+        stream << "(unknown context at $"
+               << anonymousDescriptorAddress.getDescription() << ")";
         return stream.str();
       }
       return std::nullopt;
     }
 
     std::optional<std::string>
-    readFullyQualifiedTypeName(uintptr_t typeDescriptorTarget) {
+    readFullyQualifiedTypeName(remote::RemoteAddress typeDescriptorTarget) {
       std::string typeName;
       auto contextTypeDescriptorBytes = OpaqueByteReader(
-          remote::RemoteAddress(typeDescriptorTarget),
+          typeDescriptorTarget,
           sizeof(ExternalContextDescriptor<ObjCInteropKind, PointerSize>));
       if (!contextTypeDescriptorBytes.get()) {
         Error = "Failed to read context descriptor.";
@@ -1861,16 +2002,15 @@ private:
       return constructFullyQualifiedNameFromContextChain(contextNameChain);
     }
 
-    std::optional<std::string>
-    readFullyQualifiedProtocolName(uintptr_t protocolDescriptorTarget) {
+    std::optional<std::string> readFullyQualifiedProtocolName(
+        remote::RemoteAddress protocolDescriptorTarget) {
       std::optional<std::string> protocolName;
       // Set low bit indicates that this is an indirect
       // reference
       if (protocolDescriptorTarget & 0x1) {
         auto adjustedProtocolDescriptorTarget = protocolDescriptorTarget & ~0x1;
-        if (auto symbol = OpaquePointerReader(
-                remote::RemoteAddress(adjustedProtocolDescriptorTarget),
-                PointerSize)) {
+        if (auto symbol = OpaquePointerReader(adjustedProtocolDescriptorTarget,
+                                              PointerSize)) {
           if (!symbol->getSymbol().empty() && symbol->getOffset() == 0) {
             Demangle::Context Ctx;
             auto demangledRoot =
@@ -1882,8 +2022,7 @@ private:
                 nodeToString(demangledRoot->getChild(0)->getChild(0));
           } else {
             // This is an absolute address of a protocol descriptor
-            auto protocolDescriptorAddress =
-                (uintptr_t)symbol->getResolvedAddress().getAddressData();
+            auto protocolDescriptorAddress = symbol->getResolvedAddress();
             protocolName = readFullyQualifiedProtocolNameFromProtocolDescriptor(
                 protocolDescriptorAddress);
           }
@@ -1903,13 +2042,15 @@ private:
   private:
     std::optional<std::string>
     readFullyQualifiedProtocolNameFromProtocolDescriptor(
-        uintptr_t protocolDescriptorAddress) {
+        remote::RemoteAddress protocolDescriptorAddress) {
       std::optional<std::string> protocolName =
           readProtocolNameFromProtocolDescriptor(protocolDescriptorAddress);
+      if (!protocolName.has_value())
+        return std::nullopt;
 
       // Read the protocol conformance descriptor itself
       auto protocolContextDescriptorBytes = OpaqueByteReader(
-          remote::RemoteAddress(protocolDescriptorAddress),
+          protocolDescriptorAddress,
           sizeof(ExternalContextDescriptor<ObjCInteropKind, PointerSize>));
       if (!protocolContextDescriptorBytes.get()) {
         return std::nullopt;
@@ -1927,23 +2068,26 @@ private:
       return constructFullyQualifiedNameFromContextChain(contextNameChain);
     }
 
-    uintptr_t getParentDescriptorAddress(
-        uintptr_t contextDescriptorAddress,
+    std::optional<remote::RemoteAddress> getParentDescriptorAddress(
+        remote::RemoteAddress contextDescriptorAddress,
         const ExternalContextDescriptor<ObjCInteropKind, PointerSize>
             *contextDescriptor) {
-      auto parentOffsetAddress = detail::applyRelativeOffset(
-          (const char *)contextDescriptorAddress,
+      auto parentOffsetAddress = contextDescriptorAddress.applyRelativeOffset(
           (int32_t)contextDescriptor->getParentOffset());
-      auto parentOfsetBytes = OpaqueByteReader(
-          remote::RemoteAddress(parentOffsetAddress), sizeof(uint32_t));
-      auto parentFieldOffset = (const int32_t *)parentOfsetBytes.get();
-      auto parentTargetAddress = detail::applyRelativeOffset(
-          (const char *)parentOffsetAddress, *parentFieldOffset);
+      auto parentOffsetBytes =
+          OpaqueByteReader(parentOffsetAddress, sizeof(uint32_t));
+      if (!parentOffsetBytes.get()) {
+        Error = "Failed to read parent offset in a context descriptor.";
+        return std::nullopt;
+      }
+      auto parentFieldOffset = (const int32_t *)parentOffsetBytes.get();
+      auto parentTargetAddress =
+          parentOffsetAddress.applyRelativeOffset(*parentFieldOffset);
       return parentTargetAddress;
     }
 
     std::optional<ContextNameInfo>
-    getContextName(uintptr_t contextDescriptorAddress,
+    getContextName(remote::RemoteAddress contextDescriptorAddress,
                    const ExternalContextDescriptor<ObjCInteropKind, PointerSize>
                        *contextDescriptor) {
       if (auto moduleDescriptor = dyn_cast<
@@ -1989,18 +2133,28 @@ private:
     }
 
     void getParentContextChain(
-        uintptr_t contextDescriptorAddress,
+        remote::RemoteAddress contextDescriptorAddress,
         const ExternalContextDescriptor<ObjCInteropKind, PointerSize>
             *contextDescriptor,
-        std::vector<ContextNameInfo> &chain) {
-      const auto parentDescriptorAddress = getParentDescriptorAddress(
+        std::vector<ContextNameInfo> &chain,
+        int recursion_limit = remote::defaultTypeRecursionLimit) {
+      if (recursion_limit <= 0) {
+        Error = "Parent context chain is too deep.";
+        return;
+      }
+
+      const auto optionalParentDescriptorAddress = getParentDescriptorAddress(
           contextDescriptorAddress, contextDescriptor);
+      if (!optionalParentDescriptorAddress.has_value())
+        return;
+      const auto parentDescriptorAddress =
+          optionalParentDescriptorAddress.value();
 
       auto addParentNameAndRecurse =
-          [&](uintptr_t parentContextDescriptorAddress,
+          [&](remote::RemoteAddress parentContextDescriptorAddress,
               std::vector<ContextNameInfo> &chain) -> void {
         auto parentContextDescriptorBytes = OpaqueByteReader(
-            remote::RemoteAddress(parentContextDescriptorAddress),
+            parentContextDescriptorAddress,
             sizeof(ExternalContextDescriptor<ObjCInteropKind, PointerSize>));
         if (!parentContextDescriptorBytes.get()) {
           Error = "Failed to read context descriptor.";
@@ -2017,23 +2171,30 @@ private:
         chain.push_back(parentNameInfo.value());
         if (!isModuleDescriptor(parentDescriptor)) {
           getParentContextChain(parentContextDescriptorAddress,
-                                parentDescriptor, chain);
+                                parentDescriptor, chain, recursion_limit - 1);
         }
       };
 
       // Set low bit indicates that this is an indirect reference
       if (parentDescriptorAddress & 0x1) {
         auto adjustedParentTargetAddress = parentDescriptorAddress & ~0x1;
-        if (auto symbol = OpaquePointerReader(
-                remote::RemoteAddress(adjustedParentTargetAddress),
-                PointerSize)) {
+        if (auto symbol =
+                OpaquePointerReader(adjustedParentTargetAddress, PointerSize)) {
           if (!symbol->getSymbol().empty() && symbol->getOffset() == 0) {
             Demangle::Context Ctx;
             auto demangledRoot =
                 Ctx.demangleSymbolAsNode(symbol->getSymbol().str());
-            assert(demangledRoot->getKind() == Node::Kind::Global);
-            std::string nodeName =
-                nodeToString(demangledRoot->getChild(0)->getChild(0));
+            if (!demangledRoot ||
+                demangledRoot->getKind() != Node::Kind::Global) {
+              Error = "Failed to demangle indirect parent context symbol.";
+              return;
+            }
+            auto globalChild = demangledRoot->getChild(0);
+            if (!globalChild || globalChild->getNumChildren() < 1) {
+              Error = "Failed to demangle indirect parent context symbol.";
+              return;
+            }
+            std::string nodeName = nodeToString(globalChild->getChild(0));
             chain.push_back(
                 ContextNameInfo{nodeName, adjustedParentTargetAddress, false});
           } else {
@@ -2072,8 +2233,9 @@ private:
             lastContext ? false : contextNameChain[i + 1].isAnonymous;
         if (nextContextIsAnonymous && !currentContextIsAnonymous) {
           std::stringstream stream;
-          stream << "(" << contextNameInfo.name << " in $" << std::hex
-                 << contextNameChain[i + 1].descriptorAddress << ")";
+          stream << "(" << contextNameInfo.name << " in $"
+                 << contextNameChain[i + 1].descriptorAddress.getDescription()
+                 << ")";
           reversedQualifiedTypeNameMembers.push_back(stream.str());
           skipNext = true;
         } else if (nextContextIsAnonymous && currentContextIsAnonymous) {
@@ -2104,11 +2266,11 @@ private:
   template <template <typename Runtime> class ObjCInteropKind,
             unsigned PointerSize>
   void extractOpaqueTypeProtocolRequirements(
-      uintptr_t opaqueTypeDescriptorAddress,
+      remote::RemoteAddress opaqueTypeDescriptorAddress,
       std::vector<std::string> &protocolRequirements,
       std::vector<TypeAliasInfo> &sameTypeRequirements) {
     auto opaqueTypeDescriptorBytes = OpaqueByteReader(
-        remote::RemoteAddress(opaqueTypeDescriptorAddress),
+        opaqueTypeDescriptorAddress,
         sizeof(ExternalOpaqueTypeDescriptor<ObjCInteropKind, PointerSize>));
     if (!opaqueTypeDescriptorBytes.get()) {
       return;
@@ -2125,17 +2287,18 @@ private:
     // Given that at a given offset from the opaque type descriptor base there
     // is an offset to a TypeRef string, read it.
     auto readRequirementTypeRefAddress =
-        [&](uintptr_t offsetFromOpaqueDescBase,
-            uintptr_t requirementAddress) -> uintptr_t {
+        [&](uintptr_t offsetFromOpaqueDescBase, uintptr_t requirementAddress)
+        -> std::optional<remote::RemoteAddress> {
       std::string typeRefString = "";
       auto fieldOffsetOffset = requirementAddress + offsetFromOpaqueDescBase -
                                (uintptr_t)opaqueTypeDescriptor;
       auto fieldOffsetAddress = opaqueTypeDescriptorAddress + fieldOffsetOffset;
-      auto fieldOffsetBytes = OpaqueByteReader(
-          remote::RemoteAddress(fieldOffsetAddress), sizeof(uint32_t));
+      auto fieldOffsetBytes =
+          OpaqueByteReader(fieldOffsetAddress, sizeof(uint32_t));
+      if (!fieldOffsetBytes.get())
+        return std::nullopt;
       auto fieldOffset = (const int32_t *)fieldOffsetBytes.get();
-      auto fieldAddress = detail::applyRelativeOffset(
-          (const char *)fieldOffsetAddress, *fieldOffset);
+      auto fieldAddress = fieldOffsetAddress.applyRelativeOffset(*fieldOffset);
       return fieldAddress;
     };
 
@@ -2153,9 +2316,9 @@ private:
 
         // Compute the address of the protocol descriptor by following the
         // offset
-        auto protocolDescriptorAddress = detail::applyRelativeOffset(
-            (const char *)protocolDescriptorOffsetAddress,
-            protocolDescriptorOffsetValue);
+        auto protocolDescriptorAddress =
+            protocolDescriptorOffsetAddress.applyRelativeOffset(
+                protocolDescriptorOffsetValue);
 
         auto nameReader =
             QualifiedContextNameReader<ObjCInteropKind, PointerSize>(
@@ -2164,19 +2327,25 @@ private:
         auto conformanceRequirementProtocolName =
             nameReader.readFullyQualifiedProtocolName(
                 protocolDescriptorAddress);
+        if (!conformanceRequirementProtocolName.has_value())
+          continue;
         protocolRequirements.push_back(*conformanceRequirementProtocolName);
       }
       if (req.getKind() == GenericRequirementKind::SameType) {
         // Read Param Name
         auto paramAddress = readRequirementTypeRefAddress(req.getParamOffset(),
                                                           (uintptr_t)(&req));
-        std::string demangledParamName =
-            nodeToString(demangleTypeRef(RDF.readTypeRef(paramAddress)));
+        if (!paramAddress.has_value())
+          continue;
+        std::string demangledParamName = nodeToString(
+            demangleTypeRef(RDF.readTypeRef(paramAddress.value())));
 
         // Read the substituted Type Name
         auto typeAddress = readRequirementTypeRefAddress(
             req.getSameTypeNameOffset(), (uintptr_t)(&req));
-        auto typeTypeRef = RDF.readTypeRef(typeAddress);
+        if (!typeAddress.has_value())
+          continue;
+        auto typeTypeRef = RDF.readTypeRef(typeAddress.value());
         std::string demangledTypeName =
             nodeToString(demangleTypeRef(typeTypeRef));
         std::string mangledTypeName;
@@ -2204,23 +2373,27 @@ private:
     std::string Error;
     PointerReader OpaquePointerReader;
     ByteReader OpaqueByteReader;
+    StringReader OpaqueStringReader;
     DynamicSymbolResolver OpaqueDynamicSymbolResolver;
     QualifiedContextNameReader<ObjCInteropKind, PointerSize> NameReader;
+    Mangle::ManglingFlavor Flavor;
 
     ProtocolConformanceDescriptorReader(
         ByteReader byteReader, StringReader stringReader,
         PointerReader pointerReader,
-        DynamicSymbolResolver dynamicSymbolResolver)
+        DynamicSymbolResolver dynamicSymbolResolver,
+        Mangle::ManglingFlavor flavor)
         : Error(""), OpaquePointerReader(pointerReader),
-          OpaqueByteReader(byteReader),
+          OpaqueByteReader(byteReader), OpaqueStringReader(stringReader),
           OpaqueDynamicSymbolResolver(dynamicSymbolResolver),
           NameReader(byteReader, stringReader, pointerReader,
-                     dynamicSymbolResolver) {}
+                     dynamicSymbolResolver),
+          Flavor(flavor) {}
 
     /// Extract conforming type's name from a Conformance Descriptor
     /// Returns a pair of (mangledTypeName, fullyQualifiedTypeName)
     std::optional<std::pair<std::string, std::string>> getConformingTypeName(
-        const uintptr_t conformanceDescriptorAddress,
+        const remote::RemoteAddress conformanceDescriptorAddress,
         const ExternalProtocolConformanceDescriptor<
             ObjCInteropKind, PointerSize> &conformanceDescriptor) {
       std::string typeName;
@@ -2230,7 +2403,29 @@ private:
       // return class name
       if (conformanceDescriptor.getTypeKind() ==
           TypeReferenceKind::DirectObjCClassName) {
-        auto className = conformanceDescriptor.getDirectObjCClassName();
+        // The class name is a RelativeDirectPointer stored in the descriptor's
+        // TypeRef field. We only hold a local copy of the descriptor, so we
+        // must not resolve that relative pointer in place (getDirectObjCClassName
+        // would resolve the stored offset against our local buffer and read out
+        // of bounds). Instead re-derive the field's remote address and issue a
+        // bounded read, the same way the type-descriptor kinds below do.
+        auto nameFieldAddress = conformanceDescriptorAddress.applyRelativeOffset(
+            (int32_t)conformanceDescriptor.getTypeRefDescriptorOffset());
+        auto nameOffsetBytes =
+            OpaqueByteReader(nameFieldAddress, sizeof(int32_t));
+        if (!nameOffsetBytes.get()) {
+          Error = "Failed to read direct ObjC class name field in conformance "
+                  "descriptor.";
+          return std::nullopt;
+        }
+        auto nameOffset = (const int32_t *)nameOffsetBytes.get();
+        auto nameAddress = nameFieldAddress.applyRelativeOffset(*nameOffset);
+        std::string className;
+        if (!OpaqueStringReader(nameAddress, className)) {
+          Error = "Failed to read direct ObjC class name in conformance "
+                  "descriptor.";
+          return std::nullopt;
+        }
         typeName = MANGLING_MODULE_OBJC.str() + std::string(".") + className;
         return std::make_pair(mangledTypeName, typeName);
       }
@@ -2242,12 +2437,11 @@ private:
       //    descriptor
       //    - Address of the type descriptor is found at the (2) offset from the
       //      conformance descriptor address
-      auto contextDescriptorFieldAddress = detail::applyRelativeOffset(
-          (const char *)conformanceDescriptorAddress,
-          (int32_t)conformanceDescriptor.getTypeRefDescriptorOffset());
+      auto contextDescriptorFieldAddress =
+          conformanceDescriptorAddress.applyRelativeOffset(
+              (int32_t)conformanceDescriptor.getTypeRefDescriptorOffset());
       auto contextDescriptorOffsetBytes =
-          OpaqueByteReader(remote::RemoteAddress(contextDescriptorFieldAddress),
-                           sizeof(uint32_t));
+          OpaqueByteReader(contextDescriptorFieldAddress, sizeof(uint32_t));
       if (!contextDescriptorOffsetBytes.get()) {
         Error =
             "Failed to read type descriptor field in conformance descriptor.";
@@ -2257,27 +2451,41 @@ private:
           (const int32_t *)contextDescriptorOffsetBytes.get();
 
       // Read the type descriptor itself using the address computed above
-      auto contextTypeDescriptorAddress = detail::applyRelativeOffset(
-          (const char *)contextDescriptorFieldAddress,
-          *contextDescriptorOffset);
+      auto contextTypeDescriptorAddress =
+          contextDescriptorFieldAddress.applyRelativeOffset(
+              *contextDescriptorOffset);
 
       // Instead of a type descriptor this may just be a reference to an
       // external, check that first
-      if (auto symbol = OpaqueDynamicSymbolResolver(
-              remote::RemoteAddress(contextTypeDescriptorAddress))) {
+      if (auto symbol =
+              OpaqueDynamicSymbolResolver(contextTypeDescriptorAddress)) {
         if (!symbol->getSymbol().empty() && symbol->getOffset() == 0) {
           Demangle::Context Ctx;
           auto demangledRoot =
               Ctx.demangleSymbolAsNode(symbol->getSymbol().str());
-          assert(demangledRoot->getKind() == Node::Kind::Global);
+          // The symbol name comes from the inspected image and may not
+          // demangle to the expected shape. Guard every dereference rather
+          // than relying on the asserts, which are compiled out in release
+          // builds.
+          if (!demangledRoot || demangledRoot->getKind() != Node::Kind::Global)
+            return std::nullopt;
           auto nomTypeDescriptorRoot = demangledRoot->getChild(0);
-          assert(nomTypeDescriptorRoot->getKind() ==
-                 Node::Kind::NominalTypeDescriptor);
+          // A module's copy of a back-deployed type's descriptor is prefixed
+          // with a marker node.
+          if (nomTypeDescriptorRoot &&
+              nomTypeDescriptorRoot->getKind() ==
+                  Node::Kind::BackDeploymentCopy)
+            nomTypeDescriptorRoot = demangledRoot->getChild(1);
+          if (!nomTypeDescriptorRoot || nomTypeDescriptorRoot->getKind() !=
+                                            Node::Kind::NominalTypeDescriptor)
+            return std::nullopt;
           auto typeRoot = nomTypeDescriptorRoot->getChild(0);
+          if (!typeRoot)
+            return std::nullopt;
           typeName = nodeToString(typeRoot);
 
           auto typeMangling =
-              Demangle::mangleNode(typeRoot, Mangle::ManglingFlavor::Default);
+              Demangle::mangleNode(typeRoot, Flavor);
           if (!typeMangling.isSuccess())
             mangledTypeName = "";
           else
@@ -2287,8 +2495,7 @@ private:
         } else if (symbol->getResolvedAddress()) {
           // If symbol is empty and has an offset, this is the resolved remote
           // address
-          contextTypeDescriptorAddress =
-              symbol->getResolvedAddress().getAddressData();
+          contextTypeDescriptorAddress = symbol->getResolvedAddress();
         }
       }
 
@@ -2302,17 +2509,17 @@ private:
 
     /// Extract protocol name from a Conformance Descriptor
     std::optional<std::string> getConformanceProtocolName(
-        const uintptr_t conformanceDescriptorAddress,
+        const remote::RemoteAddress conformanceDescriptorAddress,
         const ExternalProtocolConformanceDescriptor<
             ObjCInteropKind, PointerSize> &conformanceDescriptor) {
       std::optional<std::string> protocolName;
-      auto protocolDescriptorFieldAddress = detail::applyRelativeOffset(
-          (const char *)conformanceDescriptorAddress,
-          (int32_t)conformanceDescriptor.getProtocolDescriptorOffset());
+      auto protocolDescriptorFieldAddress =
+          conformanceDescriptorAddress.applyRelativeOffset(
 
-      auto protocolDescriptorOffsetBytes = OpaqueByteReader(
-          remote::RemoteAddress(protocolDescriptorFieldAddress),
-          sizeof(uint32_t));
+              (int32_t)conformanceDescriptor.getProtocolDescriptorOffset());
+
+      auto protocolDescriptorOffsetBytes =
+          OpaqueByteReader(protocolDescriptorFieldAddress, sizeof(uint32_t));
       if (!protocolDescriptorOffsetBytes.get()) {
         Error = "Error reading protocol descriptor field in conformance "
                 "descriptor.";
@@ -2321,9 +2528,9 @@ private:
       auto protocolDescriptorOffset =
           (const uint32_t *)protocolDescriptorOffsetBytes.get();
 
-      auto protocolDescriptorTarget = detail::applyRelativeOffset(
-          (const char *)protocolDescriptorFieldAddress,
-          (int32_t)*protocolDescriptorOffset);
+      auto protocolDescriptorTarget =
+          protocolDescriptorFieldAddress.applyRelativeOffset(
+              (int32_t)*protocolDescriptorOffset);
 
       return NameReader.readFullyQualifiedProtocolName(
           protocolDescriptorTarget);
@@ -2340,11 +2547,11 @@ private:
                *)conformanceRecordRef.getLocalBuffer();
       // Read the Protocol Conformance Descriptor by getting its address from
       // the conformance record.
-      auto conformanceDescriptorAddress = (uintptr_t)CD->getRelative(
-          (void *)conformanceRecordRef.getAddressData());
+      auto conformanceDescriptorAddress =
+          conformanceRecordRef.getRemoteAddress().getRelative(CD);
 
       auto descriptorBytes = OpaqueByteReader(
-          remote::RemoteAddress(conformanceDescriptorAddress),
+          conformanceDescriptorAddress,
           sizeof(ExternalProtocolConformanceDescriptor<ObjCInteropKind,
                                                        PointerSize>));
       if (!descriptorBytes.get()) {

@@ -19,7 +19,6 @@
 
 #include "ManagedValue.h"
 #include "SILGenFunction.h"
-#include "swift/Basic/Assertions.h"
 using namespace swift;
 using namespace Lowering;
 
@@ -50,12 +49,13 @@ ManagedValue ManagedValue::forForwardedRValue(SILGenFunction &SGF,
   case OwnershipKind::Unowned:
     return ManagedValue::forUnmanaged(value);
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Emit a copy of this value with independent ownership.
 ManagedValue ManagedValue::copy(SILGenFunction &SGF, SILLocation loc) const {
   auto &lowering = SGF.getTypeLowering(getType());
-  if (lowering.isTrivial())
+  if (lowering.isTrivial(&SGF.F))
     return *this;
 
   if (getType().isObject()) {
@@ -71,8 +71,8 @@ ManagedValue ManagedValue::copy(SILGenFunction &SGF, SILLocation loc) const {
 // WARNING: Callers of this API should manage the cleanup of this value!
 SILValue ManagedValue::unmanagedCopy(SILGenFunction &SGF,
                                          SILLocation loc) const {
-  auto &lowering = SGF.getTypeLowering(getType());
-  if (lowering.isTrivial())
+  auto props = SGF.getTypeProperties(getType());
+  if (props.isTrivial())
     return getValue();
 
   if (getType().isObject()) {
@@ -90,8 +90,8 @@ ManagedValue ManagedValue::formalAccessCopy(SILGenFunction &SGF,
                                             SILLocation loc) {
   assert(SGF.isInFormalEvaluationScope() &&
          "Can only perform a formal access copy in a formal evaluation scope");
-  auto &lowering = SGF.getTypeLowering(getType());
-  if (lowering.isTrivial())
+  auto props = SGF.getTypeProperties(getType());
+  if (props.isTrivial())
     return *this;
 
   if (getType().isObject()) {
@@ -108,7 +108,9 @@ ManagedValue ManagedValue::formalAccessCopy(SILGenFunction &SGF,
 void ManagedValue::copyInto(SILGenFunction &SGF, SILLocation loc,
                             SILValue dest) {
   auto &lowering = SGF.getTypeLowering(getType());
-  if (lowering.isAddressOnly() && SGF.silConv.useLoweredAddresses()) {
+  // FIXME: Drop the address check once parameters containing packs are opaque
+  // values.
+  if (getType().isAddress() || !lowering.isLoadableOrOpaque(SGF.F)) {
     SGF.B.createCopyAddr(loc, getValue(), dest, IsNotTake, IsInitialization);
     return;
   }
@@ -219,8 +221,8 @@ ManagedValue ManagedValue::materialize(SILGenFunction &SGF,
     return ManagedValue::forOwnedAddressRValue(
         temporary, SGF.enterDestroyCleanup(temporary));
   }
-  auto &lowering = SGF.getTypeLowering(getType());
-  if (lowering.isAddressOnly()) {
+  auto props = SGF.getTypeProperties(getType());
+  if (props.isAddressOnly()) {
     assert(!SGF.silConv.useLoweredAddresses());
     auto copy = SGF.B.createCopyValue(loc, getValue());
     SGF.B.emitStoreValueOperation(loc, copy, temporary,
@@ -239,7 +241,7 @@ ManagedValue ManagedValue::formallyMaterialize(SILGenFunction &SGF,
                                                SILLocation loc) const {
   auto temporary = SGF.emitTemporaryAllocation(loc, getType());
   bool hadCleanup = hasCleanup();
-  auto &lowering = SGF.getTypeLowering(getType());
+  auto props = SGF.getTypeProperties(getType());
 
   if (hadCleanup) {
     SGF.B.emitStoreValueOperation(loc, forward(SGF), temporary,
@@ -248,7 +250,7 @@ ManagedValue ManagedValue::formallyMaterialize(SILGenFunction &SGF,
     return ManagedValue::forOwnedAddressRValue(
         temporary, SGF.enterDestroyCleanup(temporary));
   }
-  if (lowering.isAddressOnly()) {
+  if (props.isAddressOnly()) {
     assert(!SGF.silConv.useLoweredAddresses());
     auto copy = SGF.B.createCopyValue(loc, getValue());
     SGF.B.emitStoreValueOperation(loc, copy, temporary,
@@ -256,9 +258,12 @@ ManagedValue ManagedValue::formallyMaterialize(SILGenFunction &SGF,
     return ManagedValue::forOwnedAddressRValue(
         temporary, SGF.enterDestroyCleanup(temporary));
   }
-  auto object = SGF.emitFormalEvaluationManagedBeginBorrow(loc, getValue());
-  return SGF.emitFormalEvaluationManagedStoreBorrow(loc, object.getValue(),
-                                                    temporary);
+  // As in materialize(), a value without ownership is stored trivially rather
+  // than borrowed.
+  SILValue object = getValue();
+  if (object->getOwnershipKind() != OwnershipKind::None)
+    object = SGF.emitFormalEvaluationManagedBeginBorrow(loc, object).getValue();
+  return SGF.emitFormalEvaluationManagedStoreBorrow(loc, object, temporary);
 }
 
 void ManagedValue::print(raw_ostream &os) const {

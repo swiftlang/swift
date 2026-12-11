@@ -16,6 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/LifetimeAnnotation.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #ifndef SWIFT_SIL_LIFETIME_H
 #define SWIFT_SIL_LIFETIME_H
@@ -26,7 +27,7 @@ namespace swift {
 /// aggressively its destroys may be hoisted.
 ///
 /// By default, types have lifetimes inferred from their structure, see
-/// TypeLowering::RecursiveProperties::isLexical.  It can be overridden both on
+/// SILTypeProperties::isLexical.  It can be overridden both on
 /// the type level and the value level via attributes.
 struct Lifetime {
   enum Storage : uint8_t {
@@ -63,6 +64,7 @@ struct Lifetime {
     case LifetimeAnnotation::Lexical:
       return Lifetime::Lexical;
     }
+    llvm_unreachable("covered switch");
   }
 };
 

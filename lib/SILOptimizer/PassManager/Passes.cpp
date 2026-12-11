@@ -30,36 +30,62 @@
 #include "swift/SILOptimizer/OptimizerBridging.h"
 #include "swift/SILOptimizer/PassManager/PassManager.h"
 #include "swift/SILOptimizer/PassManager/Transforms.h"
-#include "swift/SILOptimizer/Utils/InstOptUtils.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/StringSwitch.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
-#include "llvm/Support/ErrorOr.h"
-#include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/YAMLParser.h"
 
 using namespace swift;
 
-bool swift::runSILDiagnosticPasses(SILModule &Module) {
+void swift::runSILGenPasses(SILModule &Module, bool VerifySILGen) {
   auto &opts = Module.getOptions();
 
   // Verify the module, if required.
-  // OSSA lifetimes are incomplete until the SILGenCleanup pass runs.
-  if (opts.VerifyAll)
+  // OSSA lifetimes are incomplete until after the SILGenCleanup pass runs.
+  if (opts.VerifyAll || VerifySILGen)
     Module.verifyIncompleteOSSA();
 
   // If we parsed a .sil file that is already in canonical form, don't rerun
-  // the diagnostic passes.
-  if (Module.getStage() != SILStage::Raw)
-    return false;
+  // the SILGen passes.
+  // TODO: would be nice if we had a "SILGen stage".
+  if (Module.hasCommittedCanonical())
+    return;
+
+  // SILGen sets needBreakInfiniteLoops / needCompleteLifetimes on functions
+  // whose blocks it erases (e.g. via eraseBlock under ownership). SILGenCleanup,
+  // the first function pass below, breaks infinite loops and completes lifetimes
+  // unconditionally, so reset these flags up front to satisfy the function pass
+  // manager's pre-condition that they are clear before any function pass runs.
+  for (auto &function : Module) {
+    function.setNeedBreakInfiniteLoops(false);
+    function.setNeedCompleteLifetimes(false);
+  }
 
   executePassPipelinePlan(&Module,
                           SILPassPipelinePlan::getSILGenPassPipeline(opts),
                           /*isMandatory*/ true);
 
-  if (opts.VerifyAll && opts.OSSAVerifyComplete)
-    Module.verifyOwnership();
+  // Check linear OSSA lifetimes.
+  if (opts.VerifyAll || VerifySILGen) {
+    SILPassManager pm(&Module, /*isMandatory=*/true, /*IRMod=*/nullptr);
+    pm.runMandatoryModuleVerification();
+  }
+}
+
+bool swift::runSILDiagnosticPasses(SILModule &Module, bool RunSILGenPasses) {
+  // Callers may need us to run the pre-requisite SILGenPassPipeline first.
+  if (RunSILGenPasses)
+    runSILGenPasses(Module);
+
+  auto &opts = Module.getOptions();
+
+  // Ensure we're starting with something verified.
+  if (opts.VerifyAll)
+    Module.verify();
+
+  // If we parsed a .sil file that is already in canonical form, don't rerun
+  // the diagnostic passes.
+  if (Module.hasCommittedCanonical())
+    return false;
 
   executePassPipelinePlan(&Module,
                           SILPassPipelinePlan::getDiagnosticPassPipeline(opts),
@@ -70,8 +96,11 @@ bool swift::runSILDiagnosticPasses(SILModule &Module) {
   if (opts.DebugSerialization)
     return Ctx.hadError();
 
-  // Generate diagnostics.
-  Module.setStage(SILStage::Canonical);
+  // Generate diagnostics. Committing the floor also advances every function
+  // that cleared the mandatory pipeline. This is the only commit point in the
+  // mandatory pipeline: the pipeline interleaves module passes, so no earlier
+  // point observes a function having cleared every mandatory pass.
+  Module.commitStage(SILStage::Canonical);
 
   // Verify the module, if required.
   if (opts.VerifyAll)
@@ -220,7 +249,7 @@ void swift::runSILLoweringPasses(SILModule &Module) {
                           SILPassPipelinePlan::getLoweringPassPipeline(opts),
                           /*isMandatory*/ true);
 
-  Module.setStage(SILStage::Lowered);
+  Module.commitStage(SILStage::Lowered);
 }
 
 /// Registered briged pass run functions.

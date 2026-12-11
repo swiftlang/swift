@@ -20,6 +20,7 @@
 #include "swift/AST/AnyFunctionRef.h"
 #include "swift/AST/Type.h"
 #include "swift/AST/Types.h"
+#include "swift/AST/CatchNode.h"
 #include "swift/Sema/Constraint.h"
 #include "llvm/ADT/ilist.h"
 #include <vector>
@@ -36,7 +37,10 @@ class TypeVariableType;
 namespace constraints {
 
 class Constraint;
+enum ScoreKind : unsigned int;
 struct SyntacticElementTargetKey;
+
+class ConflictedType;
 
 namespace inference {
 struct PotentialBinding;
@@ -95,7 +99,7 @@ public:
 
       struct {
         TypeVariableType *TypeVar;
-        TypeVariableType *OtherTypeVar;
+        Type OtherType;
         Constraint *Constraint;
       } BindingRelation;
 
@@ -145,7 +149,19 @@ public:
         /// of a PotentialBinding.
         Type BindingType;
         PointerUnion<Constraint *, ConstraintLocator *> BindingSource;
+        TypeVariableType *Originator;
       } Binding;
+
+      struct {
+        TypeVariableType *TypeVar;
+        ConflictedType *ConflictType;
+      } Conflict;
+
+      struct {
+        Constraint *Disjunction;
+        FunctionType *ArgFuncType;
+        uint64_t GenerationNumber;
+      } Disjunction;
 
       ConstraintFix *TheFix;
       ConstraintLocator *TheLocator;
@@ -175,9 +191,12 @@ public:
 #define SCORE_CHANGE(Name) static Change Name(ScoreKind kind, unsigned value);
 #define GRAPH_NODE_CHANGE(Name) static Change Name(TypeVariableType *typeVar, \
                                                    Constraint *constraint);
-#define BINDING_RELATION_CHANGE(Name) static Change Name(TypeVariableType *typeVar, \
-                                                         TypeVariableType *otherTypeVar, \
-                                                         Constraint *constraint);
+#define BINDING_VAR_RELATION_CHANGE(Name)                                      \
+  static Change Name(TypeVariableType *typeVar,                                \
+                     TypeVariableType *otherTypeVar, Constraint *constraint);
+#define BINDING_TYPE_RELATION_CHANGE(Name)                                     \
+  static Change Name(TypeVariableType *typeVar,                                \
+                     Type otherType, Constraint *constraint);
 #include "swift/Sema/CSTrail.def"
 
     /// Create a change that added a type variable.
@@ -253,10 +272,24 @@ public:
     static Change RetiredConstraint(llvm::ilist<Constraint>::iterator where,
                                     Constraint *constraint);
 
+    /// Create a change that added a binding to a type variable's potential
+    /// bindings. This could be caused by direct or transitive inference.
+    static Change AddedBinding(TypeVariableType *typeVar,
+                               inference::PotentialBinding binding);
+
     /// Create a change that removed a binding from a type variable's potential
     /// bindings.
     static Change RetractedBinding(TypeVariableType *typeVar,
                                    inference::PotentialBinding binding);
+
+    /// Create a change that adds a conflict for a type variable
+    static Change AddedConflict(TypeVariableType *typeVar,
+                                ConflictedType *conflict);
+
+    /// Create a change that disjunction pruning was performed.
+    static Change PrunedDisjunction(Constraint *disjunction,
+                                    FunctionType *argFuncType,
+                                    uint64_t resultGenerationNumber);
 
     /// Undo this change, reverting the constraint graph to the state it
     /// had prior to this change.
@@ -278,7 +311,19 @@ public:
   SolverTrail(const SolverTrail &) = delete;
   SolverTrail &operator=(const SolverTrail &) = delete;
 
-  bool isUndoActive() const { return UndoActive; }
+  bool isClosed() const {
+    return Closed;
+  }
+
+  void close() {
+    ASSERT(!Closed);
+    Closed = true;
+  }
+
+  void open() {
+    ASSERT(Closed);
+    Closed = false;
+  }
 
   void recordChange(Change change);
 
@@ -304,7 +349,11 @@ private:
 
   uint64_t Profile[unsigned(ChangeKind::Last) + 1];
 
-  bool UndoActive = false;
+  /// If true, new changes cannot be recorded, either because we're inside undo(),
+  /// or we've finished solving, but we're still inspecting the solver state for
+  /// diagnostics in salvage().
+  bool Closed = false;
+
   unsigned Total = 0;
   unsigned Max = 0;
 };

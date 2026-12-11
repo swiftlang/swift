@@ -15,6 +15,7 @@
 
 #include "swift-c/DependencyScan/DependencyScan.h"
 #include "swift/AST/DiagnosticEngine.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Chrono.h"
 #include "llvm/Support/ErrorOr.h"
@@ -23,6 +24,7 @@
 namespace llvm {
 class StringSaver;
 namespace cas {
+class ActionCache;
 class ObjectStore;
 } // namespace cas
 namespace vfs {
@@ -43,7 +45,7 @@ using ModuleDependencyIDSet =
 class SwiftDependencyScanningService;
 
 namespace dependencies {
-class DependencyScanDiagnosticCollector;
+struct ScanQueryContext;
 
 using CompilerArgInstanceCacheMap =
     llvm::StringMap<std::tuple<std::unique_ptr<CompilerInstance>,
@@ -62,48 +64,60 @@ bool prescanDependencies(CompilerInstance &instance);
 /// Scans the dependencies of the main module of \c instance.
 llvm::ErrorOr<swiftscan_dependency_graph_t>
 performModuleScan(SwiftDependencyScanningService &service,
-                  CompilerInstance &instance,
                   ModuleDependenciesCache &cache,
-                  DependencyScanDiagnosticCollector *diagnostics = nullptr);
+                  ScanQueryContext &queryContext);
 
 /// Scans the main module of \c instance for all direct module imports
 llvm::ErrorOr<swiftscan_import_set_t>
 performModulePrescan(SwiftDependencyScanningService &service,
-                     CompilerInstance &instance,
                      ModuleDependenciesCache &cache,
-                     DependencyScanDiagnosticCollector *diagnostics = nullptr);
+                     ScanQueryContext &queryContext);
+
 
 namespace incremental {
 /// For the given module dependency graph captured in the 'cache',
 /// validate whether each dependency node is up-to-date w.r.t. serialization
 /// time-stamp. i.e. if any of the input files of a module dependency are newer
-/// than the serialized dependency graph, it is considered invalidated and must
-/// be re-scanned.
+/// than the serialized dependency graph, or have been added or moved, it is
+/// considered invalidated and must be re-scanned.
 void validateInterModuleDependenciesCache(
     const ModuleDependencyID &rootModuleID, ModuleDependenciesCache &cache,
     std::shared_ptr<llvm::cas::ObjectStore> cas,
+    std::shared_ptr<llvm::cas::ActionCache> actionCache,
     const llvm::sys::TimePoint<> &cacheTimeStamp, llvm::vfs::FileSystem &fs,
-    DiagnosticEngine &diags, bool emitRemarks = false);
+    DiagnosticEngine &diags,
+    llvm::function_ref<bool(StringRef)> isDirectoryInvalidated,
+    const llvm::StringMap<std::string> &clangModuleMapFiles,
+    bool emitRemarks = false);
 
 /// Perform a postorder DFS to locate modules whose build recipe is out-of-date
 /// with respect to their inputs. Upon encountering such a module, add it to the
 /// set of invalidated modules, along with the path from the root to this
 /// module.
-void outOfDateModuleScan(const ModuleDependencyID &sourceModuleID,
-                         const ModuleDependenciesCache &cache,
-                         std::shared_ptr<llvm::cas::ObjectStore> cas,
-                         const llvm::sys::TimePoint<> &cacheTimeStamp,
-                         llvm::vfs::FileSystem &fs, DiagnosticEngine &diags,
-                         bool emitRemarks, ModuleDependencyIDSet &visited,
-                         ModuleDependencyIDSet &modulesRequiringRescan);
+void outOfDateModuleScan(
+    const ModuleDependencyID &sourceModuleID,
+    const ModuleDependenciesCache &cache,
+    std::shared_ptr<llvm::cas::ObjectStore> cas,
+    std::shared_ptr<llvm::cas::ActionCache> actionCache,
+    const llvm::sys::TimePoint<> &cacheTimeStamp, llvm::vfs::FileSystem &fs,
+    DiagnosticEngine &diags,
+    llvm::function_ref<bool(StringRef)> isDirectoryInvalidated,
+    const llvm::StringMap<std::string> &clangModuleMapFiles, bool emitRemarks,
+    ModuleDependencyIDSet &visited,
+    ModuleDependencyIDSet &modulesRequiringRescan);
 
-/// Validate whether all inputs of a given module dependency
-/// are older than the cache serialization time.
+/// Validate whether all inputs of a given module dependency:
+/// 1. are older than the cache serialization time
+/// 2. have none of its directory dependencies invalidated
+/// 3. resolve to the same module map path
 bool verifyModuleDependencyUpToDate(
     const ModuleDependencyID &moduleID, const ModuleDependenciesCache &cache,
     std::shared_ptr<llvm::cas::ObjectStore> cas,
+    std::shared_ptr<llvm::cas::ActionCache> actionCache,
     const llvm::sys::TimePoint<> &cacheTimeStamp, llvm::vfs::FileSystem &fs,
-    DiagnosticEngine &diags, bool emitRemarks);
+    DiagnosticEngine &diags,
+    llvm::function_ref<bool(StringRef)> isDirectoryInvalidated,
+    const llvm::StringMap<std::string> &clangModuleMapFiles, bool emitRemarks);
 } // end namespace incremental
 } // end namespace dependencies
 } // end namespace swift

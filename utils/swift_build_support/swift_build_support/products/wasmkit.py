@@ -11,7 +11,6 @@
 # ----------------------------------------------------------------------------
 
 import os
-import shutil
 
 from . import product
 from . import swiftpm
@@ -47,8 +46,7 @@ class WasmKit(product.Product):
         return False
 
     def should_install(self, host_target):
-        # Currently, it's only used for testing stdlib.
-        return True
+        return self.args.install_wasmkit
 
     def install(self, host_target):
         """
@@ -57,29 +55,44 @@ class WasmKit(product.Product):
         install_destdir = self.host_install_destdir(host_target)
         build_toolchain_path = install_destdir + self.args.install_prefix + '/bin'
         bin_path = run_swift_build(host_target, self, 'wasmkit-cli', set_installation_rpath=True)
-        shutil.copy(bin_path, build_toolchain_path + '/wasmkit')
+        shell.copy(bin_path, build_toolchain_path + '/wasmkit')
 
     def build(self, host_target):
         bin_path = run_swift_build(host_target, self, 'wasmkit-cli')
-        print("Built wasmkit-cli at: " + bin_path)
+        print("Built wasmkit-cli at: " + bin_path, flush=True)
         # Copy the built binary to ./bin
         dest_bin_path = self.__class__.cli_file_path(self.build_dir)
-        print("Copying wasmkit-cli to: " + dest_bin_path)
-        os.makedirs(os.path.dirname(dest_bin_path), exist_ok=True)
-        shutil.copy(bin_path, dest_bin_path)
+        print("Copying wasmkit-cli to: " + dest_bin_path, flush=True)
+        shell.makedirs(os.path.dirname(dest_bin_path), exist_ok=True)
+        shell.copy(bin_path, dest_bin_path)
 
     @classmethod
     def cli_file_path(cls, build_dir):
-        return os.path.join(build_dir, 'bin', 'wasmkit-cli')
+        return os.path.join(build_dir, 'bin', 'wasmkit')
 
 
 def run_swift_build(host_target, product, swiftpm_package_product_name, set_installation_rpath=False):
-    # Building with the freshly-built SwiftPM
     swift_build = os.path.join(product.install_toolchain_path(host_target), "bin", "swift-build")
+
+    if not os.path.exists(swift_build) or product.args.build_runtime_with_host_compiler:
+        print(
+            f"WARNING: build-script's {os.path.basename(__file__)} is running local development code path, "
+            "don't use these build artifacts for deployment!"
+        )
+        swift_build = product.toolchain.swift_build
 
     if host_target.startswith('macos'):
         # Universal binary on macOS
-        platform_args = ['--arch', 'x86_64', '--arch', 'arm64']
+        tool_archs = [
+            host.split('-')[1]
+            for host in [host_target] + [
+                cross_compile_host for cross_compile_host in product.args.cross_compile_hosts
+                if cross_compile_host.startswith("macos")
+            ]
+        ]
+        platform_args = []
+        for arch in tool_archs:
+            platform_args += ['--arch', arch]
     elif set_installation_rpath:
         # Library rpath for swift, dispatch, Foundation, etc. when installing
         build_os = host_target.split('-')[0]
@@ -96,6 +109,8 @@ def run_swift_build(host_target, product, swiftpm_package_product_name, set_inst
         '--package-path', os.path.join(product.source_dir),
         '--build-path', product.build_dir,
         '--configuration', 'release',
+        '-j', str(product.args.build_jobs),
+        '--traits', 'default,WasmDebuggingSupport',
     ] + platform_args
 
     if product.args.verbose_build:
@@ -106,6 +121,9 @@ def run_swift_build(host_target, product, swiftpm_package_product_name, set_inst
 
     shell.call(build_args, env=env)
 
-    bin_dir_path = shell.capture(
-        build_args + ['--show-bin-path'], dry_run=False, echo=False).rstrip()
+    if shell.dry_run:
+        bin_dir_path = product.build_dir
+    else:
+        bin_dir_path = shell.capture(
+            build_args + ['--show-bin-path'], dry_run=False, echo=False).rstrip()
     return os.path.join(bin_dir_path, swiftpm_package_product_name)

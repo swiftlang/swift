@@ -1,0 +1,1066 @@
+// RUN: %target-sil-opt -enable-sil-verify-all -copy-sinking %s | %FileCheck %s
+
+sil_stage canonical
+
+import Builtin
+import Swift
+
+
+class C {}
+
+class SubKlass : C {}
+
+// CHECK-LABEL: sil [ossa] @sink_over_enum :
+// CHECK:         switch_enum %0
+// CHECK:       bb2([[P:%.*]] : @guaranteed $C):
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[P]]
+// CHECK-NEXT:    return [[C]]
+// CHECK:       } // end sil function 'sink_over_enum'
+sil [ossa] @sink_over_enum : $@convention(thin) (@guaranteed Optional<C>) -> @owned C {
+bb0(%0 : @guaranteed $Optional<C>):
+  %2 = copy_value %0
+  switch_enum %2, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  %4 = integer_literal $Builtin.Int1, -1
+  cond_fail %4, "Unexpectedly found nil while unwrapping an Optional value"
+  unreachable
+
+bb2(%7 : @owned $C):
+  return %7
+}
+
+// CHECK-LABEL: sil [ossa] @sink_over_checked_cast :
+// CHECK:         checked_cast_br C in %0 to SubKlass, bb1, bb2
+// CHECK:       bb1([[S:%.*]] : @guaranteed $SubKlass):
+// CHECK-NEXT:    [[C1:%.*]] = copy_value [[S]]
+// CHECK-NEXT:    enum $Optional<SubKlass>, #Optional.some!enumelt, [[C1]]
+// CHECK:       bb2([[B:%.*]] : @guaranteed $C):
+// CHECK-NEXT:    [[C2:%.*]] = copy_value [[B]]
+// CHECK-NEXT:    destroy_value [[C2]]
+// CHECK:       } // end sil function 'sink_over_checked_cast'
+sil [ossa] @sink_over_checked_cast : $@convention(thin) (@guaranteed C) -> @owned Optional<SubKlass> {
+bb0(%0 : @guaranteed $C):
+  %2 = copy_value %0
+  checked_cast_br C in %2 to SubKlass, bb1, bb2
+
+bb1(%4 : @owned $SubKlass):
+  %5 = enum $Optional<SubKlass>, #Optional.some!enumelt, %4
+  br bb3(%5)
+
+
+bb2(%7 : @owned $C):
+  destroy_value %7
+  %9 = enum $Optional<SubKlass>, #Optional.none!enumelt
+  br bb3(%9)
+
+bb3(%11 : @owned $Optional<SubKlass>):
+  return %11
+}
+
+// CHECK-LABEL: sil [ossa] @sink_over_phi :
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3(%0)
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3(%0)
+// CHECK:       bb3([[P:%.*]] : @guaranteed $C):
+// CHECK-NEXT:    [[BF:%.*]] = borrowed [[P]] from (%0)
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[BF]]
+// CHECK-NEXT:    return [[C]]
+// CHECK:       } // end sil function 'sink_over_phi'
+sil [ossa] @sink_over_phi : $@convention(thin) (@guaranteed C) -> @owned C {
+bb0(%0 : @guaranteed $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = copy_value %0
+  br bb3(%2)
+
+bb2:
+  %4 = copy_value %0
+  br bb3(%4)
+
+
+bb3(%6 : @owned $C):
+  return %6
+}
+
+// CHECK-LABEL: sil [ossa] @sink_copies_of_owned_phi :
+// CHECK:       bb1:
+// CHECK-NEXT:    destroy_value %1
+// CHECK-NEXT:    br bb3(%0)
+// CHECK:       bb2:
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    br bb3(%1)
+// CHECK:       bb3([[P:%.*]] : @owned $C):
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[P]]
+// CHECK-NEXT:    destroy_value [[P]]
+// CHECK-NEXT:    return [[C]]
+// CHECK:       } // end sil function 'sink_copies_of_owned_phi'
+sil [ossa] @sink_copies_of_owned_phi : $@convention(thin) (@owned C, @owned C) -> @owned C {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1
+  %3 = copy_value %0
+  br bb3(%0, %3)
+
+bb2:
+  destroy_value %0
+  %6 = copy_value %1
+  br bb3(%1, %6)
+
+bb3(%8 : @owned $C, %9 : @owned $C):
+  destroy_value %8
+  return %9
+}
+
+// The copied-from values are guaranteed, therefore the copies are already sunk by
+// `trySinkCopiesOverPhi` and the phi becomes guaranteed.
+//
+// CHECK-LABEL: sil [ossa] @sink_copies_of_guaranteed_phi :
+// CHECK:       bb1:
+// CHECK-NEXT:    br bb3(%0, %0)
+// CHECK:       bb2:
+// CHECK-NEXT:    br bb3(%1, %1)
+// CHECK:       bb3({{%.*}} : @guaranteed $C, [[P:%.*]] : @guaranteed $C):
+// CHECK-NEXT:    [[BF:%.*]] = borrowed [[P]] from (%1, %0)
+// CHECK-NEXT:    borrowed {{%.*}} from (%1, %0)
+// CHECK-NEXT:    fix_lifetime
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[BF]]
+// CHECK-NEXT:    return [[C]]
+// CHECK:       } // end sil function 'sink_copies_of_guaranteed_phi'
+sil [ossa] @sink_copies_of_guaranteed_phi : $@convention(thin) (@guaranteed C, @guaranteed C) -> @owned C {
+bb0(%0 : @guaranteed $C, %1 : @guaranteed $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = copy_value %0
+  br bb3(%0, %2)
+
+bb2:
+  %4 = copy_value %1
+  br bb3(%1, %4)
+
+bb3(%6 : @guaranteed $C, %7 : @owned $C):
+  %8 = borrowed %6 from (%1, %0)
+  fix_lifetime %8
+  return %7
+}
+
+// Same as above, but the copied-from phi is a re-borrow. The sunk copy must be inserted
+// after the `borrowed` instruction of the new guaranteed phi.
+//
+// CHECK-LABEL: sil [ossa] @sink_copies_of_reborrow_phi :
+// CHECK:       bb1:
+// CHECK-NEXT:    [[B1:%.*]] = begin_borrow %0
+// CHECK-NEXT:    br bb3([[B1]], [[B1]])
+// CHECK:       bb2:
+// CHECK-NEXT:    [[B2:%.*]] = begin_borrow %0
+// CHECK-NEXT:    br bb3([[B2]], [[B2]])
+// CHECK:       bb3([[RB:%.*]] : @reborrow $C, [[P:%.*]] : @guaranteed $C):
+// CHECK-NEXT:    [[BF:%.*]] = borrowed [[P]] from ([[RB]])
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[BF]]
+// CHECK-NEXT:    [[BFRB:%.*]] = borrowed [[RB]] from (%0)
+// CHECK-NEXT:    end_borrow [[BFRB]]
+// CHECK:         return [[C]]
+// CHECK:       } // end sil function 'sink_copies_of_reborrow_phi'
+sil [ossa] @sink_copies_of_reborrow_phi : $@convention(thin) (@owned C) -> @owned C {
+bb0(%0 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = begin_borrow %0
+  %3 = copy_value %2
+  br bb3(%2, %3)
+
+bb2:
+  %5 = begin_borrow %0
+  %6 = copy_value %5
+  br bb3(%5, %6)
+
+bb3(%8 : @reborrow $C, %9 : @owned $C):
+  %10 = borrowed %8 from (%0)
+  end_borrow %10
+  destroy_value %0
+  return %9
+}
+
+// In bb2 the copy is not a copy of the value which is passed to the other phi on _that_ edge.
+//
+// CHECK-LABEL: sil [ossa] @dont_sink_copies_of_phi_wrong_source :
+// CHECK:       bb3({{%.*}} : @owned $C, {{%.*}} : @owned $C):
+// CHECK:       } // end sil function 'dont_sink_copies_of_phi_wrong_source'
+sil [ossa] @dont_sink_copies_of_phi_wrong_source : $@convention(thin) (@owned C, @owned C) -> @owned C {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1
+  %3 = copy_value %0
+  br bb3(%0, %3)
+
+bb2:
+  %5 = copy_value %0
+  destroy_value %0
+  br bb3(%1, %5)
+
+bb3(%8 : @owned $C, %9 : @owned $C):
+  destroy_value %8
+  return %9
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_copies_of_phi_no_single_copy_use :
+// CHECK:       bb3({{%.*}} : @owned $C, {{%.*}} : @owned $C):
+// CHECK:       } // end sil function 'dont_sink_copies_of_phi_no_single_copy_use'
+sil [ossa] @dont_sink_copies_of_phi_no_single_copy_use : $@convention(thin) (@owned C, @owned C) -> @owned C {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1
+  %3 = copy_value %0
+  fix_lifetime %3
+  br bb3(%0, %3)
+
+bb2:
+  destroy_value %0
+  %6 = copy_value %1
+  br bb3(%1, %6)
+
+bb3(%8 : @owned $C, %9 : @owned $C):
+  destroy_value %8
+  return %9
+}
+
+// In bb2 the incoming value is not a copy at all.
+//
+// CHECK-LABEL: sil [ossa] @dont_sink_copies_of_phi_not_a_copy :
+// CHECK:       bb3({{%.*}} : @owned $C, {{%.*}} : @owned $C):
+// CHECK:       } // end sil function 'dont_sink_copies_of_phi_not_a_copy'
+sil [ossa] @dont_sink_copies_of_phi_not_a_copy : $@convention(thin) (@owned C, @owned C) -> @owned C {
+bb0(%0 : @owned $C, %1 : @owned $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  destroy_value %1
+  %3 = copy_value %0
+  br bb3(%0, %3)
+
+bb2:
+  br bb3(%0, %1)
+
+bb3(%8 : @owned $C, %9 : @owned $C):
+  destroy_value %8
+  return %9
+}
+
+// CHECK-LABEL: sil [ossa] @sink_load_over_enum :
+// CHECK:         %1 = load_borrow %0
+// CHECK-NEXT:    switch_enum %1
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow %1
+// CHECK:       bb2([[P:%.*]] : @guaranteed $C):
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[P]]
+// CHECK-NEXT:    end_borrow %1
+// CHECK-NEXT:    return [[C]]
+// CHECK:       } // end sil function 'sink_load_over_enum'
+sil [ossa] @sink_load_over_enum : $@convention(thin) (@inout Optional<C>) -> @owned C {
+bb0(%0 : $*Optional<C>):
+  %2 = load [copy] %0
+  switch_enum %2, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  %4 = integer_literal $Builtin.Int1, -1
+  cond_fail %4, "Unexpectedly found nil while unwrapping an Optional value"
+  unreachable
+
+bb2(%7 : @owned $C):
+  return %7
+}
+
+// CHECK-LABEL: sil [ossa] @sink_load_over_enum_modified_address :
+// CHECK:         %1 = load [copy] %0
+// CHECK:       bb2([[P:%.*]] : @owned $C):
+// CHECK-NEXT:    return [[P]]
+// CHECK:       } // end sil function 'sink_load_over_enum_modified_address'
+sil [ossa] @sink_load_over_enum_modified_address : $@convention(thin) (@inout Optional<C>) -> @owned C {
+bb0(%0 : $*Optional<C>):
+  %2 = load [copy] %0
+  %3 = apply undef(%0) : $@convention(thin) (@inout Optional<C>) -> ()
+  switch_enum %2, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  %4 = integer_literal $Builtin.Int1, -1
+  cond_fail %4, "Unexpectedly found nil while unwrapping an Optional value"
+  unreachable
+
+bb2(%7 : @owned $C):
+  return %7
+}
+
+// CHECK-LABEL: sil [ossa] @sink_over_enum_extend_scope :
+// CHECK:         %1 = begin_borrow %0
+// CHECK-NEXT:    switch_enum %1
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow %1
+// CHECK:       bb2([[P:%.*]] : @guaranteed $C):
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[P]]
+// CHECK-NEXT:    end_borrow %1
+// CHECK:       } // end sil function 'sink_over_enum_extend_scope'
+sil [ossa] @sink_over_enum_extend_scope : $@convention(thin) (@owned Optional<C>) -> @owned C {
+bb0(%0 : @owned $Optional<C>):
+  %1 = begin_borrow %0
+  %2 = copy_value %1
+  end_borrow %1
+  switch_enum %2, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  destroy_value [dead_end] %0
+  %4 = integer_literal $Builtin.Int1, -1
+  cond_fail %4, "Unexpectedly found nil while unwrapping an Optional value"
+  unreachable
+
+bb2(%7 : @owned $C):
+  destroy_value %0
+  return %7
+}
+
+// CHECK-LABEL: sil [ossa] @sink_over_phi_wrong_liverange :
+// CHECK:       bb1:
+// CHECK-NEXT:    copy_value
+// CHECK:       bb2:
+// CHECK-NEXT:    copy_value
+// CHECK:       } // end sil function 'sink_over_phi_wrong_liverange'
+sil [ossa] @sink_over_phi_wrong_liverange : $@convention(thin) (@owned C) -> @owned C {
+bb0(%0 : @owned $C):
+  %1 = begin_borrow %0
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = copy_value %1
+  end_borrow %1
+  br bb3(%2)
+
+bb2:
+  %4 = copy_value %1
+  end_borrow %1
+  br bb3(%4)
+
+
+bb3(%6 : @owned $C):
+  destroy_value %0
+  return %6
+}
+
+// CHECK-LABEL: sil [ossa] @sink_over_enum_no_single_copy_use :
+// CHECK:         copy_value
+// CHECK:         switch_enum
+// CHECK:       } // end sil function 'sink_over_enum_no_single_copy_use'
+sil [ossa] @sink_over_enum_no_single_copy_use : $@convention(thin) (@guaranteed Optional<C>) -> @owned C {
+bb0(%0 : @guaranteed $Optional<C>):
+  %2 = copy_value %0
+  fix_lifetime %2
+  switch_enum %2, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  %4 = integer_literal $Builtin.Int1, -1
+  cond_fail %4, "Unexpectedly found nil while unwrapping an Optional value"
+  unreachable
+
+bb2(%7 : @owned $C):
+  return %7
+}
+
+// CHECK-LABEL: sil [ossa] @sink_over_phi_no_single_copy_use :
+// CHECK:       bb1:
+// CHECK-NEXT:    copy_value
+// CHECK:       bb2:
+// CHECK-NEXT:    copy_value
+// CHECK:       } // end sil function 'sink_over_phi_no_single_copy_use'
+sil [ossa] @sink_over_phi_no_single_copy_use : $@convention(thin) (@guaranteed C) -> @owned C {
+bb0(%0 : @guaranteed $C):
+  cond_br undef, bb1, bb2
+
+bb1:
+  %2 = copy_value %0
+  fix_lifetime %2
+  br bb3(%2)
+
+bb2:
+  %4 = copy_value %0
+  br bb3(%4)
+
+
+bb3(%6 : @owned $C):
+  return %6
+}
+
+// CHECK-LABEL: sil [ossa] @cast_does_not_preserve_ownership :
+// CHECK:         %1 = copy_value %0
+// CHECK-NEXT:    checked_cast_br AnyObject in %1 to C
+// CHECK:       } // end sil function 'cast_does_not_preserve_ownership'
+sil [ossa] @cast_does_not_preserve_ownership : $@convention(thin) (@guaranteed AnyObject) -> @owned C {
+bb0(%0 : @guaranteed $AnyObject):
+  %1 = copy_value %0
+  checked_cast_br AnyObject in %1 to C, bb1, bb2
+
+bb1(%3 : @owned $C):
+  br bb3(%3)
+
+
+bb2(%5 : @owned $AnyObject):
+  destroy_value %5
+  unreachable
+
+bb3(%8 : @owned $C):
+  return %8
+}
+
+// CHECK-LABEL: sil [ossa] @sink_load_over_enum_within_access_scope :
+// CHECK:         [[A:%.*]] = begin_access [read] [static] %0
+// CHECK-NEXT:    [[L:%.*]] = load_borrow [[A]]
+// CHECK-NEXT:    switch_enum [[L]]
+// CHECK:       } // end sil function 'sink_load_over_enum_within_access_scope'
+sil [ossa] @sink_load_over_enum_within_access_scope : $@convention(thin) (@inout Optional<C>) -> @owned C {
+bb0(%0 : $*Optional<C>):
+  %1 = begin_access [read] [static] %0
+  %2 = load [copy] %1
+  switch_enum %2, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  end_access %1
+  %4 = integer_literal $Builtin.Int1, -1
+  cond_fail %4, "Unexpectedly found nil while unwrapping an Optional value"
+  unreachable
+
+bb2(%7 : @owned $C):
+  end_access %1
+  return %7
+}
+
+// A load_borrow would outlive the access scope it loads from.
+// CHECK-LABEL: sil [ossa] @sink_load_over_enum_after_access_scope :
+// CHECK:         [[A:%.*]] = begin_access [read] [static] %0
+// CHECK-NEXT:    [[L:%.*]] = load [copy] [[A]]
+// CHECK-NEXT:    end_access [[A]]
+// CHECK:       bb2([[P:%.*]] : @owned $C):
+// CHECK-NEXT:    return [[P]]
+// CHECK:       } // end sil function 'sink_load_over_enum_after_access_scope'
+sil [ossa] @sink_load_over_enum_after_access_scope : $@convention(thin) (@inout Optional<C>) -> @owned C {
+bb0(%0 : $*Optional<C>):
+  %1 = begin_access [read] [static] %0
+  %2 = load [copy] %1
+  end_access %1
+  switch_enum %2, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  %4 = integer_literal $Builtin.Int1, -1
+  cond_fail %4, "Unexpectedly found nil while unwrapping an Optional value"
+  unreachable
+
+bb2(%7 : @owned $C):
+  return %7
+}
+
+// The access scope must be found through a mark_dependence.
+// CHECK-LABEL: sil [ossa] @sink_load_through_mark_dependence_after_access_scope :
+// CHECK:         [[A:%.*]] = begin_access [read] [static] %0
+// CHECK-NEXT:    [[MD:%.*]] = mark_dependence [nonescaping] [[A]]
+// CHECK-NEXT:    load [copy] [[MD]]
+// CHECK-NEXT:    end_access [[A]]
+// CHECK:       } // end sil function 'sink_load_through_mark_dependence_after_access_scope'
+sil [ossa] @sink_load_through_mark_dependence_after_access_scope : $@convention(thin) (@inout Optional<C>, @guaranteed C) -> @owned C {
+bb0(%0 : $*Optional<C>, %1 : @guaranteed $C):
+  %2 = begin_access [read] [static] %0
+  %3 = mark_dependence [nonescaping] %2 on %1
+  %4 = load [copy] %3
+  end_access %2
+  switch_enum %4, case #Optional.some!enumelt: bb2, case #Optional.none!enumelt: bb1
+
+bb1:
+  %7 = integer_literal $Builtin.Int1, -1
+  cond_fail %7, "Unexpectedly found nil while unwrapping an Optional value"
+  unreachable
+
+bb2(%10 : @owned $C):
+  return %10
+}
+
+// CHECK-LABEL: sil [ossa] @sink_to_use_in_block_owned :
+// CHECK:         %1 = alloc_stack $C
+// CHECK-NEXT:    %2 = copy_value %0
+// CHECK-NEXT:    store %2 to [init] %1
+// CHECK:       } // end sil function 'sink_to_use_in_block_owned'
+sil [ossa] @sink_to_use_in_block_owned : $@convention(thin) (@owned C) -> () {
+bb0(%0 : @owned $C):
+  %1 = copy_value %0
+  %2 = alloc_stack $C
+  store %1 to [init] %2
+  destroy_addr %2
+  dealloc_stack %2
+  destroy_value %0
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @sink_to_use_in_block_guaranteed :
+// CHECK:         %1 = alloc_stack $C
+// CHECK-NEXT:    %2 = copy_value %0
+// CHECK-NEXT:    store %2 to [init] %1
+// CHECK:       } // end sil function 'sink_to_use_in_block_guaranteed'
+sil [ossa] @sink_to_use_in_block_guaranteed : $@convention(thin) (@guaranteed C) -> () {
+bb0(%0 : @guaranteed $C):
+  %1 = copy_value %0
+  %2 = alloc_stack $C
+  store %1 to [init] %2
+  destroy_addr %2
+  dealloc_stack %2
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_over_destroy_of_source :
+// CHECK:         %1 = copy_value %0
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    return %1
+// CHECK:       } // end sil function 'dont_sink_over_destroy_of_source'
+sil [ossa] @dont_sink_over_destroy_of_source : $@convention(thin) (@owned C) -> @owned C {
+bb0(%0 : @owned $C):
+  %1 = copy_value %0
+  destroy_value %0
+  return %1
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_over_end_borrow :
+// CHECK:         %2 = copy_value %1
+// CHECK-NEXT:    end_borrow %1
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    return %2
+// CHECK:       } // end sil function 'dont_sink_over_end_borrow'
+sil [ossa] @dont_sink_over_end_borrow : $@convention(thin) (@owned C) -> @owned C {
+bb0(%0 : @owned $C):
+  %1 = begin_borrow %0
+  %2 = copy_value %1
+  end_borrow %1
+  destroy_value %0
+  return %2
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_to_use_in_other_block :
+// CHECK:       bb0(%0 : @guaranteed $C):
+// CHECK-NEXT:    %1 = copy_value %0
+// CHECK-NEXT:    br bb1
+// CHECK:       } // end sil function 'dont_sink_to_use_in_other_block'
+sil [ossa] @dont_sink_to_use_in_other_block : $@convention(thin) (@guaranteed C) -> @owned C {
+bb0(%0 : @guaranteed $C):
+  %1 = copy_value %0
+  br bb1
+
+bb1:
+  return %1
+}
+
+sil @use_c : $@convention(thin) (@guaranteed C) -> ()
+
+// CHECK-LABEL: sil [ossa] @sink_copy_into_successor :
+// CHECK:       bb0(%0 : @guaranteed $C, %1 : $Builtin.Int1):
+// CHECK-NEXT:    debug_value %0
+// CHECK-NEXT:    cond_br %1, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    enum $Optional<C>, #Optional.none!enumelt
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    [[C:%.*]] = copy_value %0
+// CHECK-NEXT:    enum $Optional<C>, #Optional.some!enumelt, [[C]]
+// CHECK:       } // end sil function 'sink_copy_into_successor'
+sil [ossa] @sink_copy_into_successor : $@convention(thin) (@guaranteed C, Builtin.Int1) -> @owned Optional<C> {
+bb0(%0 : @guaranteed $C, %1 : $Builtin.Int1):
+  %2 = copy_value %0
+  debug_value %2, let, name "x"
+  cond_br %1, bb1, bb2
+
+bb1:
+  destroy_value %2
+  %4 = enum $Optional<C>, #Optional.none!enumelt
+  br bb3(%4)
+
+bb2:
+  %6 = enum $Optional<C>, #Optional.some!enumelt, %2
+  br bb3(%6)
+
+bb3(%8 : @owned $Optional<C>):
+  return %8
+}
+
+// CHECK-LABEL: sil [ossa] @sink_load_copy_into_successor :
+// CHECK:       bb0(%0 : $*C, %1 : $Builtin.Int1):
+// CHECK-NEXT:    [[L:%.*]] = load_borrow %0
+// CHECK-NEXT:    debug_value [[L]]
+// CHECK-NEXT:    cond_br %1, bb1, bb2
+// CHECK:       bb1:
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK-NEXT:    br bb3
+// CHECK:       bb2:
+// CHECK-NEXT:    [[C:%.*]] = copy_value [[L]]
+// CHECK-NEXT:    end_borrow [[L]]
+// CHECK-NEXT:    alloc_ref
+// CHECK-NEXT:    store %{{[0-9]+}} to [assign] %0
+// CHECK:         apply %{{[0-9]+}}([[C]])
+// CHECK-NEXT:    destroy_value [[C]]
+// CHECK:       bb3:
+// CHECK-NEXT:    br bb4
+// CHECK:       } // end sil function 'sink_load_copy_into_successor'
+sil [ossa] @sink_load_copy_into_successor : $@convention(thin) (@inout C, Builtin.Int1) -> () {
+bb0(%0 : $*C, %1 : $Builtin.Int1):
+  %2 = load [copy] %0
+  debug_value %2, let, name "x"
+  cond_br %1, bb1, bb2
+
+bb1:
+  br bb3
+
+bb2:
+  %5 = alloc_ref $C
+  store %5 to [assign] %0
+  %f = function_ref @use_c : $@convention(thin) (@guaranteed C) -> ()
+  %7 = apply %f(%2) : $@convention(thin) (@guaranteed C) -> ()
+  destroy_value %2
+  br bb4
+
+bb3:
+  destroy_value %2
+  br bb4
+
+bb4:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_load_copy_if_memory_is_written :
+// CHECK:         load [copy] %0
+// CHECK:       } // end sil function 'dont_sink_load_copy_if_memory_is_written'
+sil [ossa] @dont_sink_load_copy_if_memory_is_written : $@convention(thin) (@inout C, @owned C, Builtin.Int1) -> @owned Optional<C> {
+bb0(%0 : $*C, %1 : @owned $C, %2 : $Builtin.Int1):
+  %3 = load [copy] %0
+  store %1 to [assign] %0
+  cond_br %2, bb1, bb2
+
+bb1:
+  destroy_value %3
+  %4 = enum $Optional<C>, #Optional.none!enumelt
+  br bb3(%4)
+
+bb2:
+  %6 = enum $Optional<C>, #Optional.some!enumelt, %3
+  br bb3(%6)
+
+bb3(%8 : @owned $Optional<C>):
+  return %8
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_load_copy_if_terminator_writes_memory :
+// CHECK:         load [copy] %0
+// CHECK-NEXT:    try_apply
+// CHECK:       } // end sil function 'dont_sink_load_copy_if_terminator_writes_memory'
+sil [ossa] @dont_sink_load_copy_if_terminator_writes_memory : $@convention(thin) (@inout C, @guaranteed @noescape @callee_guaranteed (@inout C) -> @error any Error) -> @error any Error {
+bb0(%0 : $*C, %1 : @guaranteed $@noescape @callee_guaranteed (@inout C) -> @error any Error):
+  %2 = load [copy] %0
+  try_apply %1(%0) : $@noescape @callee_guaranteed (@inout C) -> @error any Error, normal bb1, error bb2
+
+bb1(%4 : $()):
+  destroy_value %2
+  %6 = tuple ()
+  return %6
+
+bb2(%8 : @owned $any Error):
+  store %2 to [assign] %0
+  throw %8
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_copy_if_used_after_merge :
+// CHECK:       bb0(%0 : @guaranteed $C, %1 : $Builtin.Int1):
+// CHECK-NEXT:    copy_value %0
+// CHECK-NEXT:    cond_br %1, bb1, bb2
+// CHECK:       } // end sil function 'dont_sink_copy_if_used_after_merge'
+sil [ossa] @dont_sink_copy_if_used_after_merge : $@convention(thin) (@guaranteed C, Builtin.Int1) -> @owned C {
+bb0(%0 : @guaranteed $C, %1 : $Builtin.Int1):
+  %2 = copy_value %0
+  cond_br %1, bb1, bb2
+
+bb1:
+  br bb3
+
+bb2:
+  br bb3
+
+bb3:
+  return %2
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_copy_if_used_in_both_successors :
+// CHECK:       bb0(%0 : @guaranteed $C, %1 : $Builtin.Int1):
+// CHECK-NEXT:    copy_value %0
+// CHECK-NEXT:    cond_br %1, bb1, bb2
+// CHECK:       } // end sil function 'dont_sink_copy_if_used_in_both_successors'
+sil [ossa] @dont_sink_copy_if_used_in_both_successors : $@convention(thin) (@guaranteed C, Builtin.Int1) -> @owned C {
+bb0(%0 : @guaranteed $C, %1 : $Builtin.Int1):
+  %2 = copy_value %0
+  cond_br %1, bb1, bb2
+
+bb1:
+  br bb3(%2)
+
+bb2:
+  br bb3(%2)
+
+bb3(%5 : @owned $C):
+  return %5
+}
+
+// CHECK-LABEL: sil [ossa] @dont_sink_copy_of_owned_value :
+// CHECK:       bb0(%0 : @owned $C, %1 : $Builtin.Int1):
+// CHECK-NEXT:    copy_value %0
+// CHECK-NEXT:    destroy_value %0
+// CHECK-NEXT:    cond_br %1, bb1, bb2
+// CHECK:       } // end sil function 'dont_sink_copy_of_owned_value'
+sil [ossa] @dont_sink_copy_of_owned_value : $@convention(thin) (@owned C, Builtin.Int1) -> @owned Optional<C> {
+bb0(%0 : @owned $C, %1 : $Builtin.Int1):
+  %2 = copy_value %0
+  destroy_value %0
+  cond_br %1, bb1, bb2
+
+bb1:
+  destroy_value %2
+  %4 = enum $Optional<C>, #Optional.none!enumelt
+  br bb3(%4)
+
+bb2:
+  %6 = enum $Optional<C>, #Optional.some!enumelt, %2
+  br bb3(%6)
+
+bb3(%8 : @owned $Optional<C>):
+  return %8
+}
+
+// CHECK-LABEL: sil [ossa] @remove_copy_of_owned_cast_operand :
+// CHECK:       bb0(%0 : @owned $AnyObject):
+// CHECK-NEXT:    checked_cast_br AnyObject in %0 to C, bb1, bb2
+// CHECK:       bb1([[S:%.*]] : @owned $C):
+// CHECK-NEXT:    destroy_value [[S]]
+// CHECK:       bb2([[F:%.*]] : @owned $AnyObject):
+// CHECK-NEXT:    checked_cast_br AnyObject in [[F]] to SubKlass, bb3, bb4
+// CHECK:       bb3([[S2:%.*]] : @owned $SubKlass):
+// CHECK-NEXT:    destroy_value [[S2]]
+// CHECK:       bb4([[F2:%.*]] : @owned $AnyObject):
+// CHECK-NEXT:    destroy_value [[F2]]
+// CHECK:       } // end sil function 'remove_copy_of_owned_cast_operand'
+sil [ossa] @remove_copy_of_owned_cast_operand : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  %1 = copy_value %0
+  checked_cast_br AnyObject in %1 to C, bb1, bb2
+
+bb1(%3 : @owned $C):
+  destroy_value %0
+  destroy_value %3
+  br bb5
+
+bb2(%5 : @owned $AnyObject):
+  destroy_value %5
+  %6 = copy_value %0
+  checked_cast_br AnyObject in %6 to SubKlass, bb3, bb4
+
+bb3(%8 : @owned $SubKlass):
+  destroy_value %0
+  destroy_value %8
+  br bb5
+
+bb4(%10 : @owned $AnyObject):
+  destroy_value %10
+  destroy_value %0
+  br bb5
+
+bb5:
+  %r = tuple ()
+  return %r
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_cast_operand_used_in_success_block :
+// CHECK:         copy_value %0
+// CHECK-NEXT:    checked_cast_br AnyObject in %1 to C, bb1, bb2
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_cast_operand_used_in_success_block'
+sil [ossa] @dont_remove_copy_of_owned_cast_operand_used_in_success_block : $@convention(thin) (@owned AnyObject) -> @owned AnyObject {
+bb0(%0 : @owned $AnyObject):
+  %1 = copy_value %0
+  checked_cast_br AnyObject in %1 to C, bb1, bb2
+
+bb1(%3 : @owned $C):
+  destroy_value %3
+  br bb3(%0)
+
+bb2(%5 : @owned $AnyObject):
+  destroy_value %5
+  br bb3(%0)
+
+bb3(%7 : @owned $AnyObject):
+  return %7
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_cast_operand_in_loop :
+// CHECK:         copy_value %0
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_cast_operand_in_loop'
+sil [ossa] @dont_remove_copy_of_owned_cast_operand_in_loop : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  br bb1
+
+bb1:
+  %1 = copy_value %0
+  checked_cast_br AnyObject in %1 to C, bb2, bb3
+
+bb2(%3 : @owned $C):
+  destroy_value %0
+  destroy_value %3
+  %r = tuple ()
+  return %r
+
+bb3(%5 : @owned $AnyObject):
+  destroy_value %5
+  br bb1
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_cast_operand_used_in_merge_block :
+// CHECK:         copy_value %0
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_cast_operand_used_in_merge_block'
+sil [ossa] @dont_remove_copy_of_owned_cast_operand_used_in_merge_block : $@convention(thin) (@owned AnyObject, Builtin.Int1) -> () {
+bb0(%0 : @owned $AnyObject, %1 : $Builtin.Int1):
+  cond_br %1, bb1, bb4
+
+bb1:
+  %2 = copy_value %0
+  checked_cast_br AnyObject in %2 to C, bb2, bb3
+
+bb2(%4 : @owned $C):
+  destroy_value %0
+  destroy_value %4
+  br bb6
+
+bb3(%6 : @owned $AnyObject):
+  destroy_value %6
+  br bb5
+
+bb4:
+  br bb5
+
+bb5:
+  destroy_value %0
+  br bb6
+
+bb6:
+  %r = tuple ()
+  return %r
+}
+
+// The borrow scope %1 is still alive at the cast. After removing the copy, the cast would consume %0
+// while it is borrowed by %1.
+// This pattern is generated for
+//   switch c {
+//   case is SubKlass:
+//     guard let s = c as? SubKlass else { fatalError() }
+//     return s
+//   default:
+//     fatalError()
+//   }
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_cast_operand_borrowed_across_cast :
+// CHECK:       bb1({{%.*}} : @guaranteed $SubKlass):
+// CHECK-NEXT:    [[C:%.*]] = copy_value %0
+// CHECK-NEXT:    checked_cast_br C in [[C]] to SubKlass, bb2, bb3
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_cast_operand_borrowed_across_cast'
+sil [ossa] @dont_remove_copy_of_owned_cast_operand_borrowed_across_cast : $@convention(thin) (@owned C) -> @owned SubKlass {
+bb0(%0 : @owned $C):
+  %1 = begin_borrow %0
+  checked_cast_br C in %1 to SubKlass, bb1, bb5
+
+bb1(%3 : @guaranteed $SubKlass):
+  %4 = copy_value %0
+  checked_cast_br C in %4 to SubKlass, bb2, bb3
+
+bb2(%6 : @owned $SubKlass):
+  end_borrow %1
+  destroy_value %0
+  return %6
+
+bb3(%10 : @owned $C):
+  destroy_value %10
+  br bb4
+
+bb4:
+  end_borrow %1
+  destroy_value [dead_end] %0
+  unreachable
+
+bb5(%15 : @guaranteed $C):
+  end_borrow %1
+  destroy_value [dead_end] %0
+  unreachable
+}
+
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_cast_operand_borrowed_in_cast_block :
+// CHECK:         copy_value %0
+// CHECK-NEXT:    checked_cast_br AnyObject in {{%[0-9]+}} to C, bb1, bb2
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_cast_operand_borrowed_in_cast_block'
+sil [ossa] @dont_remove_copy_of_owned_cast_operand_borrowed_in_cast_block : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  %1 = begin_borrow %0
+  %2 = copy_value %0
+  checked_cast_br AnyObject in %2 to C, bb1, bb2
+
+bb1(%4 : @owned $C):
+  end_borrow %1
+  destroy_value %0
+  destroy_value %4
+  br bb3
+
+bb2(%8 : @owned $AnyObject):
+  destroy_value %8
+  end_borrow %1
+  destroy_value %0
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+sil @yield_object_field : $@yield_once @convention(thin) (@guaranteed AnyObject) -> @yields Builtin.Int64
+
+// The coroutine borrows %0 until the end_apply/abort_apply, across the cast.
+// CHECK-LABEL: sil [ossa] @dont_remove_copy_of_owned_cast_operand_in_coroutine_scope :
+// CHECK:         copy_value %0
+// CHECK-NEXT:    checked_cast_br AnyObject in {{%[0-9]+}} to C, bb1, bb2
+// CHECK:       } // end sil function 'dont_remove_copy_of_owned_cast_operand_in_coroutine_scope'
+sil [ossa] @dont_remove_copy_of_owned_cast_operand_in_coroutine_scope : $@convention(thin) (@owned AnyObject) -> Builtin.Int64 {
+bb0(%0 : @owned $AnyObject):
+  %1 = function_ref @yield_object_field : $@yield_once @convention(thin) (@guaranteed AnyObject) -> @yields Builtin.Int64
+  (%2, %3) = begin_apply %1(%0) : $@yield_once @convention(thin) (@guaranteed AnyObject) -> @yields Builtin.Int64
+  %4 = copy_value %0
+  checked_cast_br AnyObject in %4 to C, bb1, bb2
+
+bb1(%6 : @owned $C):
+  %7 = end_apply %3 as $()
+  destroy_value %0
+  destroy_value %6
+  br bb3
+
+bb2(%10 : @owned $AnyObject):
+  destroy_value %10
+  abort_apply %3
+  destroy_value %0
+  br bb3
+
+bb3:
+  return %2
+}
+
+// A borrow scope which ends before the copy doesn't prevent the optimization.
+// CHECK-LABEL: sil [ossa] @remove_copy_of_owned_cast_operand_borrowed_before_copy :
+// CHECK:       bb0(%0 : @owned $AnyObject):
+// CHECK-NEXT:    [[B:%.*]] = begin_borrow %0
+// CHECK-NEXT:    fix_lifetime [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    checked_cast_br AnyObject in %0 to C, bb1, bb2
+// CHECK:       bb1([[S:%.*]] : @owned $C):
+// CHECK-NEXT:    destroy_value [[S]]
+// CHECK:       bb2([[F:%.*]] : @owned $AnyObject):
+// CHECK-NEXT:    destroy_value [[F]]
+// CHECK:       } // end sil function 'remove_copy_of_owned_cast_operand_borrowed_before_copy'
+sil [ossa] @remove_copy_of_owned_cast_operand_borrowed_before_copy : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  %1 = begin_borrow %0
+  fix_lifetime %1
+  end_borrow %1
+  %4 = copy_value %0
+  checked_cast_br AnyObject in %4 to C, bb1, bb2
+
+bb1(%6 : @owned $C):
+  destroy_value %0
+  destroy_value %6
+  br bb3
+
+bb2(%9 : @owned $AnyObject):
+  destroy_value %9
+  destroy_value %0
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// A borrow scope which begins in the failure block is rewritten to borrow the failure argument.
+// CHECK-LABEL: sil [ossa] @remove_copy_of_owned_cast_operand_borrowed_in_failure_block :
+// CHECK:       bb0(%0 : @owned $AnyObject):
+// CHECK-NEXT:    checked_cast_br AnyObject in %0 to C, bb1, bb2
+// CHECK:       bb1([[S:%.*]] : @owned $C):
+// CHECK-NEXT:    destroy_value [[S]]
+// CHECK:       bb2([[F:%.*]] : @owned $AnyObject):
+// CHECK-NEXT:    [[B:%.*]] = begin_borrow [[F]]
+// CHECK-NEXT:    fix_lifetime [[B]]
+// CHECK-NEXT:    end_borrow [[B]]
+// CHECK-NEXT:    destroy_value [[F]]
+// CHECK:       } // end sil function 'remove_copy_of_owned_cast_operand_borrowed_in_failure_block'
+sil [ossa] @remove_copy_of_owned_cast_operand_borrowed_in_failure_block : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  %1 = copy_value %0
+  checked_cast_br AnyObject in %1 to C, bb1, bb2
+
+bb1(%3 : @owned $C):
+  destroy_value %0
+  destroy_value %3
+  br bb3
+
+bb2(%6 : @owned $AnyObject):
+  destroy_value %6
+  %8 = begin_borrow %0
+  fix_lifetime %8
+  end_borrow %8
+  destroy_value %0
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}
+
+// Debug uses don't prevent the optimization.
+// CHECK-LABEL: sil [ossa] @remove_copy_of_owned_cast_operand_with_debug_uses :
+// CHECK:       bb0(%0 : @owned $AnyObject):
+// CHECK-NEXT:    debug_value %0
+// CHECK-NEXT:    checked_cast_br AnyObject in %0 to C, bb1, bb2
+// CHECK:       bb1([[S:%.*]] : @owned $C):
+// CHECK-NEXT:    debug_value %0
+// CHECK-NEXT:    destroy_value [[S]]
+// CHECK:       bb2([[F:%.*]] : @owned $AnyObject):
+// CHECK-NEXT:    destroy_value [[F]]
+// CHECK:       } // end sil function 'remove_copy_of_owned_cast_operand_with_debug_uses'
+sil [ossa] @remove_copy_of_owned_cast_operand_with_debug_uses : $@convention(thin) (@owned AnyObject) -> () {
+bb0(%0 : @owned $AnyObject):
+  debug_value %0, let, name "x"
+  %2 = copy_value %0
+  checked_cast_br AnyObject in %2 to C, bb1, bb2
+
+bb1(%4 : @owned $C):
+  debug_value %0, let, name "x"
+  destroy_value %0
+  destroy_value %4
+  br bb3
+
+bb2(%8 : @owned $AnyObject):
+  destroy_value %8
+  destroy_value %0
+  br bb3
+
+bb3:
+  %r = tuple ()
+  return %r
+}

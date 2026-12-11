@@ -272,7 +272,7 @@ public:
 
       switch (ArgKinds[argIndex]) {
       case ArgStorageKind::None:
-        LLVM_BUILTIN_UNREACHABLE;
+        LLVM_BUILTIN_TRAP;
 
       // Stringize a string argument by just appending it.
       case ArgStorageKind::String:
@@ -288,7 +288,7 @@ public:
       case ArgStorageKind::Address: {
         result += '0';
         result += 'x';
-        uint64_t address = Args[argIndex].Address.getAddressData();
+        uint64_t address = Args[argIndex].Address.getRawAddress();
         unsigned max = ((address >> 32) != 0 ? 16 : 8);
         for (unsigned i = 0; i != max; ++i) {
           result += "0123456789abcdef"[(address >> (max - 1 - i) * 4) & 0xF];
@@ -296,7 +296,7 @@ public:
         continue;
       }
       }
-      LLVM_BUILTIN_UNREACHABLE;
+      LLVM_BUILTIN_TRAP;
     }
 
     // Append the rest of the string.

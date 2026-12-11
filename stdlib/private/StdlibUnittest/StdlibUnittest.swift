@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2014 - 2020 Apple Inc. and the Swift project authors
+// Copyright (c) 2014 - 2026 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -29,6 +29,8 @@ internal import Musl
 internal import Android
 #elseif os(WASI)
 internal import WASILibc
+#elseif os(Emscripten)
+internal import EmscriptenLibc
 #elseif os(Windows)
 internal import CRT
 internal import WinSDK
@@ -42,7 +44,7 @@ internal import ObjectiveC
 import _Concurrency
 #endif
 
-#if os(WASI)
+#if os(WASI) || os(Emscripten)
 let platformSupportsChildProcesses = false
 #else
 let platformSupportsChildProcesses = true
@@ -716,13 +718,22 @@ public func expectThrows<ErrorType: Error & Equatable>(
   file: String = #file, line: UInt = #line) {
   do {
     try test()
+    expectationFailure(
+      "expected error thrown, but succeeded", trace: message(),
+      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+    )
   } catch let error as ErrorType {
     if let expectedError = expectedError {
-      expectEqual(expectedError, error)
+      expectEqual(
+        expectedError, error, message(),
+        stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+      )
     }
   } catch {
-    expectationFailure("unexpected error thrown: \"\(error)\"", trace: message(),
-      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line))
+    expectationFailure(
+      "unexpected error thrown: \"\(error)\"", trace: message(),
+      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+    )
   }
 }
 
@@ -739,15 +750,34 @@ public func expectDoesNotThrow(_ test: () throws -> Void,
   }
 }
 
-public func expectNil<T>(_ value: T?,
+public func expectNil<T>(
+  _ value: T?,
   _ message: @autoclosure () -> String = "",
   stackTrace: SourceLocStack = SourceLocStack(),
   showFrame: Bool = true,
-  file: String = #file, line: UInt = #line) {
+  file: String = #file, line: UInt = #line
+) {
   if value != nil {
     expectationFailure(
-      "expected optional to be nil\nactual: \"\(value!)\"", trace: message(),
+      "expected optional to be nil\nactual: \"\(value!)\"",
+      trace: message(),
       stackTrace: stackTrace.pushIf(showFrame, file: file, line: line))
+  }
+}
+
+public func expectNil<T: ~Copyable & ~Escapable>(
+  _ value: borrowing T?,
+  _ message: @autoclosure () -> String = "",
+  stackTrace: SourceLocStack = SourceLocStack(),
+  showFrame: Bool = true,
+  file: String = #file, line: UInt = #line
+) {
+  if value != nil {
+    expectationFailure(
+      "expected optional to be nil",
+      trace: message(),
+      stackTrace: stackTrace.pushIf(showFrame, file: file, line: line)
+    )
   }
 }
 
@@ -776,6 +806,23 @@ public func expectCrashLater(withMessage message: String = "") {
   _seenExpectCrash.store(true)
 }
 
+/// Registers an expected crash, along with a message whose presense should
+/// only be expected in debug mode (debug-asserts configuration).
+///
+/// The configuration of interest is the configuration of the module calling
+/// this function, not the configuration of StdlibUnittest.
+///
+/// - Parameter message: A message expected from the crashing code, when
+///     built in debug mode.
+@export(implementation)
+public func expectCrashLater(withDebugMessage message: String) {
+  if _isDebugAssertConfiguration() {
+    expectCrashLater(withMessage: message)
+  } else {
+    expectCrashLater()
+  }
+}
+
 public func expectCrash(withMessage message: String = "", executing: () -> Void) -> Never {
   expectCrashLater(withMessage: message)
   executing()
@@ -784,6 +831,7 @@ public func expectCrash(withMessage message: String = "", executing: () -> Void)
 }
 
 func _defaultTestSuiteFailedCallback() {
+  fflush(nil)
   abort()
 }
 
@@ -794,6 +842,7 @@ public func _setTestSuiteFailedCallback(_ callback: @escaping () -> Void) {
 }
 
 func _defaultTrappingExpectationFailedCallback() {
+  fflush(nil)
   abort()
 }
 
@@ -1010,12 +1059,22 @@ class _ParentProcess {
 
   internal var _runTestsInProcess: Bool
   internal var _filter: String?
+  internal let _shardCount: Int?
+  internal let _shardIndex: Int
   internal var _args: [String]
 
-  init(runTestsInProcess: Bool, args: [String], filter: String?) {
+  init(
+    runTestsInProcess: Bool,
+    args: [String],
+    filter: String?,
+    shardCount: Int? = nil,
+    shardIndex: Int = 0
+  ) {
     self._runTestsInProcess = runTestsInProcess
     self._filter = filter
     self._args = args
+    self._shardCount = shardCount
+    self._shardIndex = shardIndex
   }
 
   func _spawnChild() {
@@ -1546,6 +1605,14 @@ class _ParentProcess {
 
             continue
           }
+          if let shardCount = _shardCount,
+             shardCount > 1,
+             (fullTestName.hashValue % shardCount).magnitude != _shardIndex {
+            // This is deterministic across test runs only if
+            // SWIFT_DETERMINISTIC_HASHING is set to 1, and
+            // our lit test harness does set it.
+            continue
+          }
 
           switch runOneTest(
             fullTestName: fullTestName,
@@ -1588,6 +1655,9 @@ class _ParentProcess {
         _testSuiteFailedCallback()
       } else {
         print("\(testSuite.name): All tests passed")
+        if testSuite._tests.isEmpty {
+          print("WARNING: SUITE '\(testSuite.name)' CONTAINED NO TESTS! NO TESTS WERE EXECUTED!")
+        }
       }
     }
     let (failed: failedOnShutdown, ()) = _shutdownChild()
@@ -1618,6 +1688,14 @@ class _ParentProcess {
           if let filter = _filter,
              findSubstring(fullTestName, filter) == nil {
 
+            continue
+          }
+          if let shardCount = _shardCount,
+             shardCount > 1,
+             (fullTestName.hashValue % shardCount).magnitude != _shardIndex {
+            // This is deterministic across test runs only if
+            // SWIFT_DETERMINISTIC_HASHING is set to 1, and
+            // our lit test harness does set it.
             continue
           }
 
@@ -1742,6 +1820,8 @@ public func runAllTests() {
   } else {
     var runTestsInProcess: Bool = !platformSupportsChildProcesses
     var filter: String?
+    var shardCount: Int?
+    var shardIndex: Int = 0
     var args = [String]()
     var i = 0
     i += 1 // Skip the name of the executable.
@@ -1757,6 +1837,16 @@ public func runAllTests() {
         i += 2
         continue
       }
+      if arg == "--stdlib-unittest-shard-count" {
+        shardCount = Int(CommandLine.arguments[i + 1])
+        i += 2
+        continue
+      }
+      if arg == "--stdlib-unittest-shard-index" {
+        shardIndex = Int(CommandLine.arguments[i + 1]) ?? 0
+        i += 2
+        continue
+      }
       if arg == "--help" {
         let message =
 "optional arguments:\n" +
@@ -1765,7 +1855,9 @@ public func runAllTests() {
 "                        Useful for running under a debugger.\n" +
 "--stdlib-unittest-filter FILTER-STRING\n" +
 "                        only run tests whose names contain FILTER-STRING as\n" +
-"                        a substring."
+"                        a substring.\n" +
+"--stdlib-unittest-shard-count N / --stdlib-unittest-shard-index I\n" +
+"                        run only the I-th of N disjoint shards of the tests.\n"
         print(message)
         return
       }
@@ -1777,7 +1869,9 @@ public func runAllTests() {
     }
 
     let parent = _ParentProcess(
-      runTestsInProcess: runTestsInProcess, args: args, filter: filter)
+      runTestsInProcess: runTestsInProcess, args: args, filter: filter,
+      shardCount: shardCount, shardIndex: shardIndex
+    )
     parent.run()
   }
 }
@@ -1812,6 +1906,8 @@ public func runAllTestsAsync() async {
   } else {
     var runTestsInProcess: Bool = !platformSupportsChildProcesses
     var filter: String?
+    var shardCount: Int?
+    var shardIndex: Int = 0
     var args = [String]()
     var i = 0
     i += 1 // Skip the name of the executable.
@@ -1827,6 +1923,16 @@ public func runAllTestsAsync() async {
         i += 2
         continue
       }
+      if arg == "--stdlib-unittest-shard-count" {
+        shardCount = Int(CommandLine.arguments[i + 1])
+        i += 2
+        continue
+      }
+      if arg == "--stdlib-unittest-shard-index" {
+        shardIndex = Int(CommandLine.arguments[i + 1]) ?? 0
+        i += 2
+        continue
+      }
       if arg == "--help" {
         let message =
 "optional arguments:\n" +
@@ -1835,7 +1941,9 @@ public func runAllTestsAsync() async {
 "                        Useful for running under a debugger.\n" +
 "--stdlib-unittest-filter FILTER-STRING\n" +
 "                        only run tests whose names contain FILTER-STRING as\n" +
-"                        a substring."
+"                        a substring.\n" +
+"--stdlib-unittest-shard-count N / --stdlib-unittest-shard-index I\n" +
+"                        run only the I-th of N disjoint shards of the tests.\n"
         print(message)
         return
       }
@@ -1847,7 +1955,8 @@ public func runAllTestsAsync() async {
     }
 
     let parent = _ParentProcess(
-      runTestsInProcess: runTestsInProcess, args: args, filter: filter)
+      runTestsInProcess: runTestsInProcess, args: args, filter: filter,
+      shardCount: shardCount, shardIndex: shardIndex)
     await parent.runAsync()
   }
 }
@@ -2115,8 +2224,14 @@ public final class TestSuite {
       return self
     }
 
-    public func require(_ stdlibVersion: StdLibVersion) -> _TestBuilder {
-      _data._skip.append(.minimumStdlib(stdlibVersion))
+    public func require(_ stdlibVersion: StdlibVersion) -> _TestBuilder {
+      require(TestRequirement.minimumStdlib(stdlibVersion))
+    }
+
+    public func require(
+      _ requirement: TestRequirement
+    ) -> _TestBuilder {
+      _data._skip.append(.missingRequirement(requirement))
       return self
     }
 
@@ -2126,8 +2241,13 @@ public final class TestSuite {
       return self
     }
 
-    public func crashOutputMatches(_ string: String) -> _TestBuilder {
-      _data._crashOutputMatches.append(string)
+    public func crashOutputMatches(
+      _ string: String,
+      when predicate: Bool = true
+    ) -> _TestBuilder {
+      if predicate {
+        _data._crashOutputMatches.append(string)
+      }
       return self
     }
 
@@ -2211,7 +2331,7 @@ func _getSystemVersionPlistProperty(_ propertyName: String) -> String? {
 #endif
 #endif
 
-public enum StdLibVersion: String {
+public enum StdlibVersion: String {
   case stdlib_5_7  = "5.7"
   case stdlib_5_8  = "5.8"
   case stdlib_5_9  = "5.9"
@@ -2219,7 +2339,10 @@ public enum StdLibVersion: String {
   case stdlib_6_0  = "6.0"
   case stdlib_6_1  = "6.1"
   case stdlib_6_2  = "6.2"
-  
+  case stdlib_6_3  = "6.3"
+  case stdlib_6_4  = "6.4"
+  case stdlib_6_5  = "6.5"
+
   var isAvailable: Bool {
     switch self {
     case .stdlib_5_7:
@@ -2236,6 +2359,38 @@ public enum StdLibVersion: String {
       return if #available(SwiftStdlib 6.1, *)  { true } else { false }
     case .stdlib_6_2:
       return if #available(SwiftStdlib 6.2, *)  { true } else { false }
+    case .stdlib_6_3:
+      return if #available(SwiftStdlib 6.3, *)  { true } else { false }
+    case .stdlib_6_4:
+      return if #available(SwiftStdlib 6.4, *)  { true } else { false }
+    case .stdlib_6_5:
+      return if #available(SwiftStdlib 6.5, *)  { true } else { false }
+    }
+  }
+}
+
+public enum TestRequirement: CustomStringConvertible {
+  case minimumStdlib(StdlibVersion)
+  case crashTesting
+
+  var isMissing: Bool {
+    switch self {
+    case .minimumStdlib(let version):
+      !version.isAvailable
+    case .crashTesting:
+      switch _getRunningOSVersion() {
+      case .wasi, .emscripten:
+        true
+      default:
+        false
+      }
+    }
+  }
+
+  public var description: String {
+    switch self {
+    case .crashTesting: "crash testing"
+    case .minimumStdlib(let version): "standard library version \(version)"
     }
   }
 }
@@ -2259,6 +2414,7 @@ public enum OSVersion : CustomStringConvertible {
   case windows
   case haiku
   case wasi
+  case emscripten
 
   public var description: String {
     switch self {
@@ -2298,6 +2454,8 @@ public enum OSVersion : CustomStringConvertible {
       return "Haiku"
     case .wasi:
       return "WASI"
+    case .emscripten:
+      return "Emscripten"
     }
   }
 }
@@ -2348,6 +2506,8 @@ func _getOSVersion() -> OSVersion {
   return .haiku
 #elseif os(WASI)
   return .wasi
+#elseif os(Emscripten)
+  return .emscripten
 #else
   let productVersion = _getSystemVersionPlistProperty("ProductVersion")!
   let (major, minor, bugFix) = _parseDottedVersionTriple(productVersion)
@@ -2449,11 +2609,15 @@ public enum TestRunPredicate : CustomStringConvertible {
 
   case wasiAny(reason: String)
 
+  case emscriptenAny(reason: String)
+
   case objCRuntime(/*reason:*/ String)
   case nativeRuntime(/*reason:*/ String)
 
-  case minimumStdlib(StdLibVersion)
-  
+  case minimumStdlib(StdlibVersion)
+
+  case missingRequirement(TestRequirement)
+
   public var description: String {
     switch self {
     case .custom(_, let reason):
@@ -2573,6 +2737,9 @@ public enum TestRunPredicate : CustomStringConvertible {
     case .wasiAny(reason: let reason):
       return "wasiAny(*, reason: \(reason))"
 
+    case .emscriptenAny(reason: let reason):
+      return "emscriptenAny(*, reason: \(reason))"
+
     case .objCRuntime(let reason):
       return "Objective-C runtime, reason: \(reason))"
     case .nativeRuntime(let reason):
@@ -2580,6 +2747,9 @@ public enum TestRunPredicate : CustomStringConvertible {
       
     case .minimumStdlib(let version):
       return "Requires Swift \(version.rawValue)'s standard library"
+
+    case .missingRequirement(let requirement):
+      return "Requires \(requirement)"
     }
   }
 
@@ -2963,6 +3133,14 @@ public enum TestRunPredicate : CustomStringConvertible {
         return false
       }
 
+    case .emscriptenAny:
+      switch _getRunningOSVersion() {
+      case .emscripten:
+        return true
+      default:
+        return false
+      }
+
     case .objCRuntime:
 #if _runtime(_ObjC)
       return true
@@ -2979,6 +3157,9 @@ public enum TestRunPredicate : CustomStringConvertible {
       
     case .minimumStdlib(let version):
       return !version.isAvailable
+
+    case .missingRequirement(let requirement):
+      return requirement.isMissing
     }
   }
 }

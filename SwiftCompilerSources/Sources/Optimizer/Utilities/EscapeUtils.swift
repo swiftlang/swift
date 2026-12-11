@@ -153,6 +153,11 @@ protocol EscapeVisitor {
   /// Called during the UseDef walk for each definition
   mutating func visitDef(def: Value, path: EscapePath) -> DefResult
 
+  /// Called during the DefUse walk for an `@in_guaranteed` address argument of an apply, which is
+  /// only captured by the apply's result. `.ignore` doesn't follow the result, which can read the
+  /// address but not write it.
+  mutating func visitBorrowedAddressableCapture(operand: Operand, path: EscapePath) -> UseResult
+
   /// If true, the traversals follow values with trivial types.
   var followTrivialTypes: Bool { get }
 
@@ -167,6 +172,10 @@ extension EscapeVisitor {
 
   mutating func visitDef(def: Value, path: EscapePath) -> DefResult {
     return .continueWalkUp
+  }
+
+  mutating func visitBorrowedAddressableCapture(operand: Operand, path: EscapePath) -> UseResult {
+    return .continueWalk
   }
 
   var followTrivialTypes: Bool { false }
@@ -274,6 +283,15 @@ struct EscapeUtilityTypes {
     func with(knownType: Type?) -> Self {
       return Self(projectionPath: self.projectionPath, followStores: self.followStores,
                   addressIsStored: self.addressIsStored, knownType: knownType)
+    }
+
+    func forPointerToAddress(_ pta: PointerToAddressInst) -> Self {
+      // When `originatingAddress` is nil, the pointer_to_address may reinterpret the type, the accumulated projection path is no longer meaningful.
+      // Use anyValueFields to be conservative.
+      if pta.originatingAddress == nil {
+        return self.with(projectionPath: SmallProjectionPath(.anyValueFields)).with(knownType: nil)
+      }
+      return self.with(knownType: nil)
     }
     
     func merge(with other: EscapePath) -> EscapePath {
@@ -387,9 +405,9 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
       if handleDestroy(of: operand.value, path: path) == .abortWalk {
         return .abortWalk
       }
-    case is ReturnInst:
+    case isReturnInstruction:
       return isEscaping
-    case is ApplyInst, is TryApplyInst, is BeginApplyInst:
+    case isFullApplySite:
       return walkDownCallee(argOp: operand, apply: instruction as! FullApplySite, path: path)
     case let pai as PartialApplyInst:
       // Check whether the partially applied argument can escape in the body.
@@ -403,7 +421,7 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
       // 2. something can escape in a destructor when the context is destroyed
       return walkDownUses(ofValue: pai, path: path.with(knownType: nil))
     case let pta as PointerToAddressInst:
-      return walkDownUses(ofAddress: pta, path: path.with(knownType: nil))
+      return walkDownUses(ofAddress: pta, path: path.forPointerToAddress(pta))
     case let cv as ConvertFunctionInst:
       return walkDownUses(ofValue: cv, path: path.with(knownType: nil))
     case let bi as BuiltinInst:
@@ -457,9 +475,11 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
       default:
         return isEscaping
       }
+    case let metatype as ExistentialMetatypeInst:
+      return metatype.mayHaveSideEffects ? isEscaping : .continueWalk
     case is StrongRetainInst, is RetainValueInst, is DebugValueInst, is ValueMetatypeInst,
       is InitExistentialMetatypeInst, is OpenExistentialMetatypeInst,
-      is ExistentialMetatypeInst, is DeallocRefInst, is FixLifetimeInst,
+      is DeallocRefInst, is FixLifetimeInst,
       is ClassifyBridgeObjectInst, is BridgeObjectToWordInst, is EndBorrowInst,
       is StrongRetainInst, is RetainValueInst,
       is ClassMethodInst, is SuperMethodInst, is ObjCMethodInst,
@@ -534,9 +554,9 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
       if handleDestroy(of: operand.value, path: path) == .abortWalk {
         return .abortWalk
       }
-    case is ReturnInst:
+    case isReturnInstruction:
       return isEscaping
-    case is ApplyInst, is TryApplyInst, is BeginApplyInst:
+    case isFullApplySite:
       return walkDownCallee(argOp: operand, apply: instruction as! FullApplySite, path: path)
     case let pai as PartialApplyInst:
       if walkDownCallee(argOp: operand, apply: pai, path: path.with(knownType: nil)) == .abortWalk {
@@ -563,6 +583,22 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
     case is DeallocStackInst, is InjectEnumAddrInst, is FixLifetimeInst, is EndBorrowInst, is EndAccessInst,
          is IsUniqueInst, is DebugValueInst:
       return .continueWalk
+    case let bi as BuiltinInst:
+      switch bi.id {
+      case .TSanInoutAccess, .PrepareInitialization, .ZeroInitializer:
+        return .continueWalk
+      case .AddressOfRawLayout:
+        for user in bi.users {
+          guard let pta = user as? PointerToAddressInst,
+                walkDownUses(ofAddress: pta, path: path.forPointerToAddress(pta)) == .continueWalk
+          else {
+            return isEscaping
+          }
+        }
+        return .continueWalk
+      default:
+        return isEscaping
+      }
     case let uac as UncheckedAddrCastInst:
       if uac.type != uac.fromAddress.type {
         // It's dangerous to continue walking over an `unchecked_addr_cast` which casts between two different types.
@@ -591,6 +627,13 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
   
   /// Check whether the value escapes through the deinitializer
   private func handleDestroy(of value: Value, path: Path) -> WalkResult {
+
+    if value.type.isMoveOnly {
+      // For simplicity we assume that a deinit of a non-copyable type can escape the destroyed value.
+      // It's not that important to handle destroys of non-copyable types because the DeinitDevirtualizer
+      // lowers such destroys anyway.
+      return isEscaping
+    }
 
     // Even if this is a destroy_value of a struct/tuple/enum, the called destructor(s) only take a
     // single class reference as parameter.
@@ -640,15 +683,29 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
     }
 
     // Indirect arguments cannot escape the function, but loaded values from such can.
-    if !followLoads(at: path) {
+    if argOp.value.type.isAddress && !followLoads(at: path) {
       if let beginApply = apply as? BeginApplyInst {
         // begin_apply can yield an address value.
         if !indirectResultEscapes(of: beginApply, path: path) {
           return .continueWalk
         }
-      } else if !apply.isAddressable(operand: argOp) {
-        // The result does not depend on the argument's address.
+      } else if !apply.mayEscapeAddress(of: argOp) &&
+                !hasAddressResult(apply) {
+        // No result or argument depends on the argument's address.
         return .continueWalk
+      } else if !hasAddressResult(apply),
+                onlyResultDependsOnAddress(of: apply, argOp: argOp) {
+        // The address is only captured by the result. Constructing a mutable address from an
+        // `@in_guaranteed` argument is undefined behavior (except for `@_rawLayout` types, which
+        // are excluded by `onlyResultDependsOnAddress`), so the result can only read it.
+        switch visitor.visitBorrowedAddressableCapture(operand: argOp, path: path) {
+        case .continueWalk:
+          break
+        case .ignore:
+          return .continueWalk
+        case .abort:
+          return .abortWalk
+        }
       }
     }
 
@@ -690,6 +747,39 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
     return .continueWalk
   }
 
+  private func hasAddressResult(_ apply: ApplySite) -> Bool {
+    guard let fas = apply as? FullApplySite else { return false }
+    let convention = fas.functionConvention
+    return convention.hasAddressResult
+  }
+
+  /// True if `argOp` is `@in_guaranteed` and only `apply`'s result depends on its address.
+  /// Checks the convention, because a `.scope` dependence can also be an inout dependence.
+  /// Returns false if the type may be or contain a `@_rawLayout` type (e.g. `Atomic`, `Mutex`),
+  /// because such storage can be mutated through a borrow via `Builtin.addressOfRawLayout`,
+  /// e.g. `InlineArray<N, Atomic<Int>>.span` followed by a `store` to an element.
+  /// `@_rawLayout` types are always non-copyable, so only non-copyable types need the check.
+  private func onlyResultDependsOnAddress(of apply: ApplySite, argOp: Operand) -> Bool {
+    let argType = argOp.value.type
+    guard apply.convention(of: argOp) == .indirectInGuaranteed,
+          !(argType.isMoveOnly && argType.isOrContainsRawLayout(in: apply.parentFunction)) else {
+      return false
+    }
+
+    for targetOperand in apply.argumentOperands {
+      guard !targetOperand.value.isEscapable else {
+        continue
+      }
+      if let dep = apply.parameterDependence(target: targetOperand, source: argOp), dep.isAddressable(for: argOp.value) {
+        return false
+      }
+    }
+    guard let resultDep = apply.resultDependence(on: argOp) else {
+      return false
+    }
+    return resultDep.isAddressable(for: argOp.value)
+  }
+
   private mutating func indirectResultEscapes(of beginApply: BeginApplyInst, path: Path) -> Bool {
     for result in beginApply.yieldedValues where result.type.isAddress {
       if walkDownUses(ofAddress: result, path: path) == .abortWalk {
@@ -725,7 +815,7 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
         }
       case .escapingToReturn(let toPath, let exclusive):
         if effect.matches(calleeArgIdx, argPath.projectionPath) {
-          guard let fas = apply as? FullApplySite, let result = fas.singleDirectResult else {
+          guard let fas = apply as? FullApplySite, let result = fas.singleDirectResult, result.type.isObject else {
             return isEscaping
           }
 
@@ -795,6 +885,7 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
       }
     case let ap as ApplyInst:
       return walkUpApplyResult(apply: ap, path: path.with(knownType: nil))
+    // TODO: replace with `case let load as LoadInstruction` once we have fast-casts on the host compiler
     case is LoadInst, is LoadWeakInst, is LoadUnownedInst, is LoadBorrowInst:
       if !followLoads(at: path) {
         // When walking up we shouldn't end up at a load where followLoads is false,
@@ -804,7 +895,7 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
         //   %a = pointer_to_address %l           // the up-walk starts at %a
         return isEscaping
       }
-      return walkUp(address: (def as! UnaryInstruction).operand.value,
+      return walkUp(address: (def as! LoadInstruction).address,
                     path: path.with(followStores: true).with(knownType: nil))
     case let atp as AddressToPointerInst:
       return walkUp(address: atp.address, path: path.with(knownType: nil))
@@ -844,8 +935,8 @@ fileprivate struct EscapeWalker<V: EscapeVisitor> : ValueDefUseWalker,
       } else {
         return isEscaping
       }
-    case is PointerToAddressInst:
-      return walkUp(value: (def as! SingleValueInstruction).operands[0].value, path: path.with(knownType: nil))
+    case let pta as PointerToAddressInst:
+      return walkUp(value: pta.operands[0].value, path: path.forPointerToAddress(pta))
     case let rta as RefTailAddrInst:
       return walkUp(value: rta.instance, path: path.push(.tailElements, index: 0).with(knownType: nil))
     case let rea as RefElementAddrInst:
@@ -971,6 +1062,32 @@ private extension SmallProjectionPath {
   }
 }
 
+private extension ApplySite {
+  /// Returns true if the address of the indirect argument `operand` may escape to the result or to
+  /// another (non-escapable) argument of the apply.
+  ///
+  /// This is the case if there is a scoped lifetime dependence on the argument, e.g.
+  ///
+  ///   @_lifetime(&value)
+  ///   init(single value: inout Element) {
+  ///     self = unsafe MutableSpan(_unsafeStart: UnsafeMutablePointer(Builtin.addressof(&value)), count: 1)
+  ///   }
+  ///
+  /// Even if the dependence is not marked as addressable, the callee can still escape the address
+  /// of the argument, e.g. by using unsafe pointers.
+  func mayEscapeAddress(of operand: Operand) -> Bool {
+    if let dep = resultDependence(on: operand), dep.isScoped {
+      return true
+    }
+    for targetOperand in argumentOperands where !targetOperand.value.isEscapable {
+      if let dep = parameterDependence(target: targetOperand, source: operand), dep.isScoped {
+        return true
+      }
+    }
+    return false
+  }
+}
+
 private extension PartialApplyInst {
   func capturesAddress(of operand: Operand) -> Bool {
     assert(operand.value.type.isAddress)
@@ -979,8 +1096,10 @@ private extension PartialApplyInst {
     }
     switch conv {
     case .indirectIn, .indirectInGuaranteed:
-      // A partial_apply copies the values from indirect-in arguments, but does not capture the address.
-      return false
+      // An escaping partial_apply copies the values from indirect-in arguments, but does not capture the
+      // address. In contrast, the context of an on-stack partial_apply does not own its captured values.
+      // It just captures the address and the closure reads from the address when it is called.
+      return isOnStack
     case .indirectInout, .indirectInoutAliasable, .packInout:
       return true
     case .directOwned, .directUnowned, .directGuaranteed, .packOwned, .packGuaranteed:
@@ -989,4 +1108,147 @@ private extension PartialApplyInst {
       fatalError("invalid convention for partial_apply")
     }
   }
+}
+
+//===--------------------------------------------------------------------===//
+//                              Tests
+//===--------------------------------------------------------------------===//
+
+let escapeInfoTest = FunctionTest("escape_info") {
+  function, arguments, context in
+
+  print("Escape information for \(function.name):")
+  
+  struct Visitor : EscapeVisitorWithResult {
+    var result: Set<String> =  Set()
+    
+    mutating func visitUse(operand: Operand, path: EscapePath) -> UseResult {
+      if operand.instruction is ReturnInstruction {
+        result.insert("return[\(path.projectionPath)]")
+        return .ignore
+      }
+      return .continueWalk
+    }
+    
+    mutating func visitDef(def: Value, path: EscapePath) -> DefResult {
+      guard let arg = def as? FunctionArgument else {
+        return .continueWalkUp
+      }
+      result.insert("arg\(arg.index)[\(path.projectionPath)]")
+      return .walkDown
+    }
+  }
+  
+  // Dump the EscapeInfo query results for all `alloc_ref` instructions in the function.
+  //
+  for inst in function.instructions {
+    if let allocRef = inst as? AllocRefInst {
+      
+      let resultStr: String
+      if let result = allocRef.visit(using: Visitor(), context) {
+        if result.isEmpty {
+          resultStr = " -    "
+        } else {
+          resultStr = Array(result).sorted().joined(separator: ",")
+        }
+      } else {
+        resultStr = "global"
+      }
+      print("\(resultStr): \(allocRef)")
+    }
+  }
+  print("End function \(function.name)\n")
+}
+
+let addressEscapeInfoTest = FunctionTest("address_escape_info") {
+  function, arguments, context in
+
+  // Dumps the EscapeInfo query results for addresses escaping to function calls.
+  // The `fix_lifetime` instruction is used as marker for addresses and values to query.
+
+  print("Address escape information for \(function.name):")
+
+  var valuesToCheck = [Value]()
+  var applies = [Instruction]()
+  
+  for inst in function.instructions {
+    switch inst {
+      case let fli as FixLifetimeInst:
+        valuesToCheck.append(fli.operand.value)
+      case is FullApplySite:
+        applies.append(inst)
+      default:
+        break
+    }
+  }
+  
+  struct Visitor : EscapeVisitor {
+    let apply: Instruction
+    mutating func visitUse(operand: Operand, path: EscapePath) -> UseResult {
+      let user = operand.instruction
+      if user == apply {
+        return .abort
+      }
+      if user is ReturnInstruction {
+        // Anything which is returned cannot escape to an instruction inside the function.
+        return .ignore
+      }
+      return .continueWalk
+    }
+
+    var followTrivialTypes: Bool { true }
+    var followLoads: Bool { false }
+  }
+
+  // test `isEscaping(addressesOf:)`
+  for value in valuesToCheck {
+    print("value:\(value)")
+    for apply in applies {
+      if value.allContainedAddresses.isEscaping(using: Visitor(apply: apply), context) {
+        print("  ==> \(apply)")
+      } else {
+        print("  -   \(apply)")
+      }
+    }
+  }
+  
+  // test `canReferenceSameField` for each pair of `fix_lifetime`.
+  if !valuesToCheck.isEmpty {
+    for lhsIdx in 0..<(valuesToCheck.count - 1) {
+      for rhsIdx in (lhsIdx + 1) ..< valuesToCheck.count {
+        print("pair \(lhsIdx) - \(rhsIdx)")
+        let lhs = valuesToCheck[lhsIdx]
+        let rhs = valuesToCheck[rhsIdx]
+        print(lhs)
+        print(rhs)
+
+        let projLhs = lhs.allContainedAddresses
+        let projRhs = rhs.allContainedAddresses
+        let mayAlias = projLhs.canAddressAlias(with: projRhs, context)
+        if mayAlias != projRhs.canAddressAlias(with: projLhs, context) {
+          fatalError("canAddressAlias(with:) must be symmetric")
+        }
+
+        let addrReachable: Bool
+        if lhs.type.isAddress && !rhs.type.isAddress {
+          let anythingReachableFromRhs = rhs.at(SmallProjectionPath(.anything))
+          addrReachable = projLhs.canAddressAlias(with: anythingReachableFromRhs, context)
+          if mayAlias && !addrReachable {
+            fatalError("mayAlias implies addrReachable")
+          }
+        } else {
+          addrReachable = false
+        }
+        if mayAlias {
+          print("may alias")
+        } else if addrReachable {
+          print("address reachable but no alias")
+        } else {
+          print("no alias")
+        }
+      }
+    }
+  }
+  
+  print("End function \(function.name)\n")
 }

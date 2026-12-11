@@ -62,6 +62,16 @@ internal typealias _CocoaString = AnyObject
   @objc(newTaggedNSStringWithASCIIBytes_:length_:)
   func createTaggedString(bytes: UnsafePointer<UInt8>,
                           count: Int) -> AnyObject?
+  
+  @objc(isNSString__)
+  func getIsNSString() -> Int8
+  
+  @objc(_isEqualToBytes:count:encoding:)
+  func isEqualToBytes(
+    _ bytes: UnsafeRawPointer,
+    count: Int,
+    encoding: UInt
+  ) -> Int8
 }
 
 /*
@@ -81,7 +91,7 @@ private func _objc(_ str: _CocoaString) -> _StringSelectorHolder {
 
 @_effects(releasenone)
 private func _copyNSString(_ str: _StringSelectorHolder) -> _CocoaString {
-  return str.copy(with: nil)
+  return unsafe str.copy(with: nil)
 }
 
 @usableFromInline // @testable
@@ -105,9 +115,40 @@ internal func _stdlib_binary_CFStringGetLength(
   return _NSStringLen(_objc(source))
 }
 
+@_effects(readonly) private func isNSStringImpl(
+  _ str: _StringSelectorHolder
+) -> Bool {
+  return str.getIsNSString() != 0
+}
+
 @_effects(readonly)
 internal func _isNSString(_ str:AnyObject) -> Bool {
-  return _swift_stdlib_isNSString(str) != 0
+  return isNSStringImpl(_objc(str))
+}
+
+@_effects(readonly)
+private func _NSStringIsEqualToBytesImpl(
+  _ str: _CocoaString,
+  _ bytes: UnsafeRawPointer,
+  _ count: Int,
+  _ encoding: UInt
+) -> Int8 {
+  return unsafe str.isEqualToBytes(bytes, count: count, encoding: encoding)
+}
+
+@_effects(readonly)
+internal func _NSStringIsEqualToBytes(
+  _ str: AnyObject,
+  bytes: UnsafeRawPointer,
+  count: Int,
+  encoding: UInt
+) -> Int8 {
+  return unsafe _NSStringIsEqualToBytesImpl(
+    _objc(str),
+    bytes,
+    count,
+    encoding
+  )
 }
 
 @_effects(readonly)
@@ -127,7 +168,7 @@ private func _stdlib_binary_createIndirectTaggedPointerNSString(
 internal func _stdlib_binary_CFStringGetCharactersPtr(
   _ source: _CocoaString
 ) -> UnsafeMutablePointer<UTF16.CodeUnit>? {
-  return _NSStringCharactersPtr(_objc(source))
+  return unsafe _NSStringCharactersPtr(_objc(source))
 }
 
 @_effects(releasenone)
@@ -171,23 +212,41 @@ internal func _cocoaStringSubscript(
 private func _NSStringCopyBytes(
   _ o: _StringSelectorHolder,
   encoding: UInt,
-  into bufPtr: UnsafeMutableRawBufferPointer
+  into bufPtr: UnsafeMutableRawBufferPointer,
+  options: UInt,
+  UTF16Range: Range<Int>? = nil,
+  remainingRange: UnsafeMutablePointer<_SwiftNSRange>? = nil
 ) -> Int? {
   let ptr = unsafe bufPtr.baseAddress._unsafelyUnwrappedUnchecked
-  let len = o.length
-  var remainingRange = _SwiftNSRange(location: 0, length: 0)
+  var tmpRemainingRange = _SwiftNSRange(location: 0, length: 0)
   var usedLen = 0
+  let range = if let UTF16Range {
+    _SwiftNSRange(location: UTF16Range.lowerBound, length: UTF16Range.count)
+  } else {
+    _SwiftNSRange(location: 0, length: o.length)
+  }
   let success = unsafe 0 != o.getBytes(
     ptr,
     maxLength: bufPtr.count,
     usedLength: &usedLen,
     encoding: encoding,
-    options: 0,
-    range: _SwiftNSRange(location: 0, length: len),
-    remaining: &remainingRange
+    options: options,
+    range: range,
+    remaining: &tmpRemainingRange
   )
-  if success && remainingRange.length == 0 {
-    return usedLen
+  if success {
+    if let remainingRange = unsafe remainingRange {
+      // Defensive: if getBytes claimed success but made no progress against a
+      // non-empty input range, treat as failure so chunked callers can't loop
+      // forever on a pathological NSString subclass.
+      if usedLen == 0 && tmpRemainingRange.length == range.length && range.length != 0 {
+        return nil
+      }
+      unsafe remainingRange.pointee = tmpRemainingRange
+      return usedLen
+    } else if tmpRemainingRange.length == 0 {
+      return usedLen
+    }
   }
   return nil
 }
@@ -195,25 +254,56 @@ private func _NSStringCopyBytes(
 @_effects(releasenone)
 internal func _cocoaStringCopyUTF8(
   _ target: _CocoaString,
-  into bufPtr: UnsafeMutableRawBufferPointer
+  into bufPtr: UnsafeMutableRawBufferPointer,
+  options: UInt = 0
 ) -> Int? {
   return unsafe _NSStringCopyBytes(
     _objc(target),
     encoding: _cocoaUTF8Encoding,
-    into: bufPtr
+    into: bufPtr,
+    options: options
   )
 }
 
 @_effects(releasenone)
 internal func _cocoaStringCopyASCII(
   _ target: _CocoaString,
-  into bufPtr: UnsafeMutableRawBufferPointer
+  into bufPtr: UnsafeMutableRawBufferPointer,
+  options: UInt = 0
 ) -> Int? {
   return unsafe _NSStringCopyBytes(
     _objc(target),
     encoding: _cocoaASCIIEncoding,
-    into: bufPtr
+    into: bufPtr,
+    options: options
   )
+}
+
+@_effects(releasenone)
+internal func _cocoaStringCopyBytes(
+  _ target: _CocoaString,
+  encoding: UInt,
+  into bufPtr: UnsafeMutableRawBufferPointer,
+  options: UInt = 0,
+  UTF16Range: Range<Int>,
+  remainingRange: inout Range<Int>
+) -> Int? {
+  var cocoaRemainingRange = _SwiftNSRange(location: 0, length: 0)
+  defer {
+    remainingRange = cocoaRemainingRange.location ..< cocoaRemainingRange.location + cocoaRemainingRange.length
+  }
+  return withUnsafeMutablePointer(
+    to: &cocoaRemainingRange
+  ) { remainingPtr in
+    return unsafe _NSStringCopyBytes(
+      _objc(target),
+      encoding: encoding,
+      into: bufPtr,
+      options: options,
+      UTF16Range: UTF16Range,
+      remainingRange: remainingPtr
+    )
+  }
 }
 
 @_effects(readonly)
@@ -284,7 +374,7 @@ internal func _cocoaHashASCIIBytes(
 internal func _cocoaCStringUsingEncodingTrampoline(
   _ string: _CocoaString, _ encoding: UInt
 ) -> UnsafePointer<UInt8>? {
-  return _swift_stdlib_NSStringCStringUsingEncodingTrampoline(string, encoding)
+  return unsafe _swift_stdlib_NSStringCStringUsingEncodingTrampoline(string, encoding)
 }
 
 @_effects(readonly)
@@ -310,11 +400,15 @@ internal func _cocoaGetCStringTrampoline(
 //
 
 private var kCFStringEncodingASCII: _swift_shims_CFStringEncoding {
-  @inline(__always) get { return 0x0600 }
+  @inline(__always) get { 0x0600 }
 }
 
 private var kCFStringEncodingUTF8: _swift_shims_CFStringEncoding {
-  @inline(__always) get { return 0x8000100 }
+  @inline(__always) get { 0x8000100 }
+}
+
+private var kCFStringEncodingUTF16: _swift_shims_CFStringEncoding {
+  @inline(__always) get { 0x0100 }
 }
 
 internal enum _KnownCocoaString {
@@ -380,7 +474,7 @@ private func _NSStringASCIIPointer(_ str: _StringSelectorHolder) -> UnsafePointe
 @_effects(readonly)
 private func _NSStringUTF8Pointer(_ str: _StringSelectorHolder) -> UnsafePointer<UInt8>? {
   //We don't have a way to ask for UTF8 here currently
-  return _NSStringASCIIPointer(str)
+  return unsafe _NSStringASCIIPointer(str)
 }
 
 @_effects(readonly)
@@ -405,20 +499,21 @@ private func _withCocoaASCIIPointer<R>(
       return nil // tagged pointer strings don't support _fastCStringContents
     }
     if let smol = _SmallString(taggedASCIICocoa: str) {
-      return unsafe _StringGuts(smol).withFastUTF8 {
+      return _StringGuts(smol).withFastUTF8 {
         unsafe work($0.baseAddress._unsafelyUnwrappedUnchecked)
       }
     }
   }
   #endif
   defer { _fixLifetime(str) }
-  if let ptr = _NSStringASCIIPointer(_objc(str)) {
+  if let ptr = unsafe _NSStringASCIIPointer(_objc(str)) {
     return unsafe work(ptr)
   }
   return nil
 }
 
-@_effects(readonly) // @opaque
+// Inline to make sure the optimizer can see through the closure
+@_effects(readonly) @inline(__always)
 private func _withCocoaUTF8Pointer<R>(
   _ str: _CocoaString,
   requireStableAddress: Bool,
@@ -430,20 +525,20 @@ private func _withCocoaUTF8Pointer<R>(
       return nil // tagged pointer strings don't support _fastCStringContents
     }
     if let smol = _SmallString(taggedCocoa: str) {
-      return unsafe _StringGuts(smol).withFastUTF8 {
+      return _StringGuts(smol).withFastUTF8 {
         unsafe work($0.baseAddress._unsafelyUnwrappedUnchecked)
       }
     }
   }
   #endif
   defer { _fixLifetime(str) }
-  if let ptr = _NSStringUTF8Pointer(_objc(str)) {
+  if let ptr = unsafe _NSStringUTF8Pointer(_objc(str)) {
     return unsafe work(ptr)
   }
   return nil
 }
 
-@_effects(readonly) // @opaque
+@_effects(readonly)
 internal func withCocoaASCIIPointer<R>(
   _ str: _CocoaString,
   work: (UnsafePointer<UInt8>) -> R?
@@ -451,7 +546,7 @@ internal func withCocoaASCIIPointer<R>(
   return unsafe _withCocoaASCIIPointer(str, requireStableAddress: false, work: work)
 }
 
-@_effects(readonly) // @opaque
+@_effects(readonly)
 internal func withCocoaUTF8Pointer<R>(
   _ str: _CocoaString,
   work: (UnsafePointer<UInt8>) -> R?
@@ -483,7 +578,7 @@ private enum CocoaStringPointer {
 private func _getCocoaStringPointer(
   _ cfImmutableValue: _CocoaString
 ) -> CocoaStringPointer {
-  if let ascii = stableCocoaASCIIPointer(cfImmutableValue) {
+  if let ascii = unsafe stableCocoaASCIIPointer(cfImmutableValue) {
     return unsafe .ascii(ascii)
   }
   // We could ask for UTF16 here via _stdlib_binary_CFStringGetCharactersPtr,
@@ -534,7 +629,7 @@ internal func _bridgeCocoaString(_ cocoaString: _CocoaString) -> _StringGuts {
 #endif
 
     let (fastUTF8, isASCII): (Bool, Bool)
-    switch _getCocoaStringPointer(immutableCopy) {
+    switch unsafe _getCocoaStringPointer(immutableCopy) {
     case .ascii(_): (fastUTF8, isASCII) = (true, true)
     case .utf8(_): (fastUTF8, isASCII) = (true, false)
     default:  (fastUTF8, isASCII) = (false, false)
@@ -614,31 +709,30 @@ extension String {
 
     _connectOrphanedFoundationSubclassesIfNeeded()
 
-    // Smol ASCII a) may bridge to tagged pointers, b) can't contain a BOM
-    if _guts.isSmallASCII {
-      let maybeTagged = _guts.asSmall.withUTF8 { bufPtr in
-        return unsafe _createCFString(
-          bufPtr.baseAddress._unsafelyUnwrappedUnchecked,
-          bufPtr.count,
-          kCFStringEncodingUTF8
-        )
-      }
-      if let tagged = maybeTagged { return tagged }
-    }
-
     if _guts.isSmall {
-        // We can't form a tagged pointer String, so grow to a non-small String,
+      return _guts.asSmall.withUTF8 { bufPtr in
+        // Smol ASCII a) may bridge to tagged pointers, b) can't contain a BOM
+        if _guts.isSmallASCII,
+           bufPtr.count <= 11, //tagged pointers can't fit >11 characters
+           let result = unsafe _createCFString(
+            bufPtr.baseAddress._unsafelyUnwrappedUnchecked,
+            bufPtr.count,
+            kCFStringEncodingUTF8
+           ) {
+          return result
+        }
+        // We can't form a tagged pointer String, so make a non-small String,
         // and bridge that instead. Also avoids CF deleting any BOM that may be
         // present
-        var copy = self
-        // TODO: small capacity minimum is lifted, just need to make native
-        copy._guts.grow(_SmallString.capacity + 1)
-        _internalInvariant(!copy._guts.isSmall)
-        return copy._bridgeToObjectiveCImpl()
+        return unsafe __StringStorage.create(
+          initializingFrom: bufPtr,
+          codeUnitCapacity: bufPtr.count,
+          isASCII: _guts.isSmallASCII)
+      }
     }
     if _guts._object.isImmortal && !_guts._object.largeFastIsConstantCocoa {
       if _guts.isASCII && _guts._object.isFastZeroTerminated {
-        let ptr = unsafe _guts._object.fastUTF8.baseAddress!
+        let ptr = unsafe _guts._object.fastUTF8.baseAddress._unsafelyUnwrappedUnchecked
         let count = _guts.count
         if let indirect = unsafe _stdlib_binary_createIndirectTaggedPointerNSString(
           ptr: ptr, count: count
@@ -662,25 +756,32 @@ extension String {
 // Note: This function is not intended to be called from Swift.  The
 // availability information here is perfunctory; this function isn't considered
 // part of the Stdlib's Swift ABI.
-@available(SwiftStdlib 5.2, *)
+@available(SwiftStdlib 6.4, *)
 @_cdecl("_SwiftCreateBridgedString")
 @usableFromInline
 internal func _SwiftCreateBridgedString_DoNotCall(
   bytes: UnsafePointer<UInt8>,
   length: Int,
   encoding: _swift_shims_CFStringEncoding
-) -> Unmanaged<AnyObject> {
+) -> Unmanaged<AnyObject>? {
   let bufPtr = unsafe UnsafeBufferPointer(start: bytes, count: length)
-  let str:String
+  let str:String?
   switch encoding {
   case kCFStringEncodingUTF8:
-    str = unsafe String(decoding: bufPtr, as: Unicode.UTF8.self)
+    str = unsafe String(validating: bufPtr, as: Unicode.UTF8.self)
   case kCFStringEncodingASCII:
-    str = unsafe String(decoding: bufPtr, as: Unicode.ASCII.self)
+    str = unsafe String(validating: bufPtr, as: Unicode.ASCII.self)
+  case kCFStringEncodingUTF16:
+    str = unsafe bufPtr.withMemoryRebound(to: UInt16.self) {
+      unsafe String(validating: $0, as: Unicode.UTF16.self)
+    }
   default:
     fatalError("Unsupported encoding in shim")
   }
-  return unsafe Unmanaged<AnyObject>.passRetained(str._bridgeToObjectiveCImpl())
+  if let str {
+    return unsafe Unmanaged<AnyObject>.passRetained(str._bridgeToObjectiveCImpl())
+  }
+  return nil
 }
 
 @available(SwiftStdlib 6.1, *)
@@ -688,6 +789,22 @@ internal func _SwiftCreateBridgedString_DoNotCall(
   buffer: UnsafeBufferPointer<UInt8>,
   isASCII: Bool
 ) -> String? {
+  if buffer.count == 0 {
+    return ""
+  }
+  // Foundation promises to null-terminate all buffers it passes to this SPI
+  // So reading one-past-the-end to verify that will only crash on invalid
+  let bufferWithTerminator = unsafe UnsafeBufferPointer(
+    start: buffer.baseAddress._unsafelyUnwrappedUnchecked,
+    count: buffer.count + 1
+  )
+  unsafe _precondition(bufferWithTerminator[buffer.count] == 0,
+    "String buffers must be NUL-terminated")
+  if isASCII {
+    return unsafe _allASCII(buffer) ?
+      String(_StringGuts(buffer, isASCII: true)) :
+      nil
+  }
   switch unsafe validateUTF8(buffer) {
   case .success(let extraInfo):
     return unsafe String(_StringGuts(buffer, isASCII: extraInfo.isASCII))
@@ -756,6 +873,8 @@ extension StringProtocol {
     return self.utf16.index(self.utf16.startIndex, offsetBy: offset)
   }
 
+  @_specialize(where Self == String)
+  @_specialize(where Self == Substring)
   public // SPI(Foundation)
   func _toUTF16Offsets(_ indices: Range<Index>) -> Range<Int> {
     if Self.self == String.self {
@@ -771,6 +890,8 @@ extension StringProtocol {
     return unsafe Range(uncheckedBounds: (lower: startOffset, upper: endOffset))
   }
 
+  @_specialize(where Self == String)
+  @_specialize(where Self == Substring)
   public // SPI(Foundation)
   func _toUTF16Indices(_ range: Range<Int>) -> Range<Index> {
 #if hasFeature(Macros)

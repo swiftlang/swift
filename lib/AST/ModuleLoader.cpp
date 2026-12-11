@@ -19,7 +19,6 @@
 #include "swift/AST/FileUnit.h"
 #include "swift/AST/ModuleLoader.h"
 #include "swift/AST/ModuleDependencies.h"
-#include "swift/Basic/Assertions.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/Platform.h"
 #include "swift/Basic/SourceManager.h"
@@ -50,6 +49,7 @@ DependencyTracker::addDependency(StringRef File, bool IsSystem) {
   // dimension, which we accept and pass along to the clang DependencyCollector.
   clangCollector->maybeAddDependency(File, /*FromModule=*/false,
                                      IsSystem, /*IsModuleFile=*/false,
+                                     /*IsDirectModuleImport=*/false,
                                      /*IsMissing=*/false);
 }
 

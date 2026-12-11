@@ -20,7 +20,7 @@ import Swift
 %      'init/*throws*/',
 %   ],
 %   [ # ALL_AVAILABILITY
-%     '@_alwaysEmitIntoClient',
+%     '@export(implementation)',
 %     '@available(SwiftStdlib 5.1, *)',
 %   ],
 %   [ # PARAMS
@@ -34,7 +34,7 @@ import Swift
 %      'static func detached/*throws*/',
 %   ],
 %   [
-%     '@_alwaysEmitIntoClient',
+%     '@export(implementation)',
 %     '@available(SwiftStdlib 5.1, *)',
 %   ],
 %   [ # PARAMS
@@ -49,7 +49,7 @@ import Swift
 %      'init/*throws*/',
 %   ],
 %   [ # ALL_AVAILABILITY
-%     '@_alwaysEmitIntoClient',
+%     '@export(implementation)',
 %     '@available(SwiftStdlib 6.0, *)',
 %   ],
 %   [ # PARAMS
@@ -64,7 +64,7 @@ import Swift
 %      'static func detached/*throws*/',
 %   ],
 %   [
-%     '@_alwaysEmitIntoClient',
+%     '@export(implementation)',
 %     '@available(SwiftStdlib 6.0, *)',
 %   ],
 %   [ # PARAMS
@@ -85,12 +85,13 @@ import Swift
 %      'func detach<Success>/*throws*/',
 %   ],
 %   [ # ALL_AVAILABILITY
-%     '@_alwaysEmitIntoClient',
+%     '@export(implementation)',
 %     '@available(SwiftStdlib 5.1, *)',
 %     '@available(*, deprecated, message: "`detach` was replaced by `Task.detached` and will be removed shortly.")',
 %   ],
 %   [ # PARAMS
 %     'priority: TaskPriority? = nil',
+%     # detach does not support typed throws, it's a legacy api for compat only
 %     '@_inheritActorContext @_implicitSelfCapture operation: __owned @Sendable @escaping @isolated(any) () async throws -> Success',
 %   ]),
 %   # ==== Legacy API: runDetached
@@ -99,12 +100,13 @@ import Swift
 %      'static func runDetached/*throws*/',
 %   ],
 %   [ # ALL_AVAILABILITY
-%     '@_alwaysEmitIntoClient',
+%     '@export(implementation)',
 %     '@available(SwiftStdlib 5.1, *)',
 %     '@available(*, deprecated, message: "`Task.runDetached` was replaced by `Task.detached` and will be removed shortly.")',
 %   ],
 %   [ # PARAMS
 %     'priority: TaskPriority? = nil',
+%     # runDetached does not support typed throws, it's a legacy api for compat only
 %     '@_inheritActorContext @_implicitSelfCapture operation: __owned @Sendable @escaping @isolated(any) () async throws -> Success',
 %   ]),
 %   # ==== Legacy API: asyncDetached
@@ -113,12 +115,13 @@ import Swift
 %      'func asyncDetached<Success>/*throws*/',
 %   ],
 %   [ # ALL_AVAILABILITY
-%     '@_alwaysEmitIntoClient',
+%     '@export(implementation)',
 %     '@available(SwiftStdlib 5.1, *)',
 %     '@available(*, deprecated, message: "`asyncDetached` was replaced by `Task.detached` and will be removed shortly.")',
 %   ],
 %   [ # PARAMS
 %     'priority: TaskPriority? = nil',
+%     # asyncDetached does not support typed throws, it's a legacy api for compat only
 %     '@_inheritActorContext @_implicitSelfCapture operation: __owned @Sendable @escaping @isolated(any) () async throws -> Success',
 %   ]),
 %   # ==== Legacy API: async
@@ -127,12 +130,13 @@ import Swift
 %      'func async<Success>/*throws*/',
 %   ],
 %   [ # ALL_AVAILABILITY
-%     '@_alwaysEmitIntoClient',
+%     '@export(implementation)',
 %     '@available(SwiftStdlib 5.1, *)',
 %     '@available(*, deprecated, message: "`async` was replaced by `Task.init` and will be removed shortly.")',
 %   ],
 %   [ # PARAMS
 %     'priority: TaskPriority? = nil',
+%     # async does not support typed throws, it's a legacy api for compat only
 %     '@_inheritActorContext @_implicitSelfCapture operation: __owned @Sendable @escaping @isolated(any) () async throws -> Success',
 %   ]),
 % ]:
@@ -190,7 +194,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
 % # --------------------------------------------------------------------------------------------------------------------
 #if SWIFT_STDLIB_TASK_TO_THREAD_MODEL_CONCURRENCY
   @discardableResult
-  @_alwaysEmitIntoClient
+  @export(implementation)
   @available(*, unavailable, message: "Unavailable in task-to-thread concurrency model")
   public ${METHOD_VARIANT}(
       ${",\n    ".join(adjust_params_for_kind(PARAMS))}
@@ -202,7 +206,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
 % if not HAS_TASK_EXECUTOR:
 #elseif $Embedded
   @discardableResult
-  @_alwaysEmitIntoClient
+  @export(implementation)
   ${"  \n".join(adjust_availability(['@available(SwiftStdlib 5.1, *)']))}
   public ${METHOD_VARIANT}(
       ${",\n    ".join(adjust_params_for_kind(PARAMS))}
@@ -212,7 +216,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
       priority: priority,
       isChildTask: false,
       copyTaskLocals: ${'true' if not IS_DETACHED else 'false /* detached */'},
-      inheritContext: true,
+      inheritContext: ${'true' if not IS_DETACHED else 'false /* detached */'},
       enqueueJob: true,
       addPendingGroupTaskUnconditionally: false,
       isDiscardingTask: false,
@@ -286,7 +290,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
 % end # IS_DEPRECATED
   ${"\n  ".join(adjust_availability(ALL_AVAILABILITY))}
   @discardableResult
-  public ${METHOD_VARIANT}( // Task ${METHOD_VARIANT}
+  public ${METHOD_VARIANT}(
     ${",\n    ".join(adjust_params_for_kind(PARAMS))}
   ) ${ARROW_RETURN_TYPE}{
 
@@ -294,8 +298,8 @@ extension Task where Failure == ${FAILURE_TYPE} {
     let flags = taskCreateFlags(
       priority: priority,
       isChildTask: false,
-      copyTaskLocals: ${'true' if not IS_DETACHED else 'false'},
-      inheritContext: ${'true' if not IS_DETACHED else 'false'},
+      copyTaskLocals: ${'true' if not IS_DETACHED else 'false /* detached */'},
+      inheritContext: ${'true' if not IS_DETACHED else 'false /* detached */'},
       enqueueJob: true,
       addPendingGroupTaskUnconditionally: false,
       isDiscardingTask: false,
@@ -313,7 +317,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
       % if HAS_TASK_EXECUTOR:
       #if $BuiltinCreateAsyncTaskOwnedTaskExecutor
       task =
-        unsafe name.utf8CString.withUnsafeBufferPointer { nameBytes in
+        name.utf8CString.withUnsafeBufferPointer { nameBytes in
           Builtin.createTask(
             flags: flags,
             % if HAS_ISOLATED_ANY:
@@ -323,14 +327,14 @@ extension Task where Failure == ${FAILURE_TYPE} {
             initialTaskExecutorConsuming: taskExecutor,
             % end
             taskName: nameBytes.baseAddress!._rawValue,
-            operation: operation).0
+            operation: operation).0 // Task ${METHOD_VARIANT}
         }
       #else // no $BuiltinCreateAsyncTaskOwnedTaskExecutor
       // legacy branch for the non-consuming task executor
       let executorBuiltin: Builtin.Executor =
         taskExecutor.asUnownedTaskExecutor().executor
       task =
-        unsafe name.utf8CString.withUnsafeBufferPointer { nameBytes in
+        name.utf8CString.withUnsafeBufferPointer { nameBytes in
           Builtin.createTask(
             flags: flags,
             % if HAS_ISOLATED_ANY:
@@ -338,19 +342,19 @@ extension Task where Failure == ${FAILURE_TYPE} {
             % end
             initialTaskExecutor: executorBuiltin,
             taskName: nameBytes.baseAddress!._rawValue,
-            operation: operation).0
+            operation: operation).0 // Task ${METHOD_VARIANT}
         }
       #endif // $BuiltinCreateAsyncTaskOwnedTaskExecutor
       % else: # if no TASK_EXECUTOR
       task =
-        unsafe name.utf8CString.withUnsafeBufferPointer { nameBytes in
+        name.utf8CString.withUnsafeBufferPointer { nameBytes in
           Builtin.createTask(
             flags: flags,
             % if HAS_ISOLATED_ANY:
             initialSerialExecutor: builtinSerialExecutor,
             % end
             taskName: nameBytes.baseAddress!._rawValue,
-            operation: operation).0
+            operation: operation).0 // Task ${METHOD_VARIANT}
         }
       % end # if no HAS_TASK_EXECUTOR
     } // let name
@@ -368,7 +372,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
         initialSerialExecutor: builtinSerialExecutor,
         % end
         initialTaskExecutorConsuming: taskExecutor,
-        operation: operation).0
+        operation: operation).0 // Task ${METHOD_VARIANT}
       #else
       // legacy branch for the non-consuming task executor
       let executorBuiltin: Builtin.Executor =
@@ -380,7 +384,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
         initialSerialExecutor: builtinSerialExecutor,
         % end
         initialTaskExecutor: executorBuiltin,
-        operation: operation).0
+        operation: operation).0 // Task ${METHOD_VARIANT}
       #endif
     }
 % end # HAS_TASK_EXECUTOR
@@ -392,7 +396,7 @@ extension Task where Failure == ${FAILURE_TYPE} {
       % if HAS_ISOLATED_ANY:
       initialSerialExecutor: builtinSerialExecutor,
       % end
-      operation: operation).0
+      operation: operation).0 // Task ${METHOD_VARIANT}
     }
 
 % if IS_INIT:

@@ -27,8 +27,8 @@
 #include "swift/Basic/LLVM.h"
 #include "swift/Basic/SourceLoc.h"
 #include "llvm/ADT/MapVector.h"
-#include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/TinyPtrVector.h"
 #include <unordered_map>
 
@@ -357,7 +357,7 @@ class ConformanceLookupTable : public ASTAllocated<ConformanceLookupTable> {
 
     /// Retrieve the conformance for this entry, if it has one.
     ProtocolConformance *getConformance() const {
-      return Conformance.dyn_cast<ProtocolConformance *>();
+      return dyn_cast<ProtocolConformance *>(Conformance);
     }
 
     /// Retrieve the conformance entry where the conformance was

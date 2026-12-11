@@ -1,16 +1,33 @@
 #
 # API Notes for the C++ Standard Library
 #
+
+# Keep this list in sync with the files installed in
+# Runtimes/Overlay/Cxx/std/CMakeLists.txt.
+set(apinotes
+  std.apinotes
+  std_span.apinotes
+  std_string_view.apinotes
+)
+
 set(output_dir "${SWIFTLIB_DIR}/apinotes")
+
+set(inputs)
+set(outputs)
+foreach(input ${apinotes})
+  list(APPEND inputs "${CMAKE_CURRENT_SOURCE_DIR}/${input}")
+  list(APPEND outputs "${output_dir}/${input}")
+endforeach()
+
 add_custom_command_target(unused_var
     CUSTOM_TARGET_NAME CxxStdlib-apinotes
     COMMAND ${CMAKE_COMMAND} "-E" "make_directory" "${output_dir}"
-    COMMAND ${CMAKE_COMMAND} "-E" "copy_if_different" "${CMAKE_CURRENT_SOURCE_DIR}/std.apinotes" "${output_dir}"
+    COMMAND ${CMAKE_COMMAND} "-E" "copy_if_different" ${inputs} "${output_dir}/"
     COMMENT "Copying CxxStdlib API Notes to ${output_dir}"
-    OUTPUT "${output_dir}/std.apinotes"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std.apinotes")
+    OUTPUT ${outputs}
+    DEPENDS ${inputs})
 
-swift_install_in_component(FILES std.apinotes
+swift_install_in_component(FILES ${apinotes}
     DESTINATION "lib/swift/apinotes"
     COMPONENT compiler)
 
@@ -40,11 +57,12 @@ add_swift_target_library(swiftCxxStdlib STATIC NO_LINK_NAME IS_STDLIB IS_SWIFT_O
     SWIFT_COMPILE_FLAGS ${SWIFT_RUNTIME_SWIFT_COMPILE_FLAGS} ${SWIFT_STANDARD_LIBRARY_SWIFT_FLAGS}
     -cxx-interoperability-mode=default
     -Xfrontend -module-interface-preserve-types-as-written
+    -Xfrontend -disable-module-selectors-in-module-interface
 
     # This flag is unnecessary when building with newer compilers that allow
     # using C++ symbols in resilient overlays (see f4204568).
     -enable-experimental-feature AssumeResilientCxxTypes
-
+    -enable-experimental-feature Lifetimes
     -enable-experimental-feature AllowUnsafeAttribute
     -strict-memory-safety
 
@@ -52,6 +70,8 @@ add_swift_target_library(swiftCxxStdlib STATIC NO_LINK_NAME IS_STDLIB IS_SWIFT_O
     # platforms makes it difficult to enable MemberImportVisibility for this
     # module
     -disable-upcoming-feature MemberImportVisibility
+
+    -Xfrontend -enable-sil-opaque-values
 
     SWIFT_COMPILE_FLAGS_LINUX
     ${SWIFT_SDK_LINUX_CXX_OVERLAY_SWIFT_COMPILE_FLAGS}

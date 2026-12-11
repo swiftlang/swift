@@ -2,7 +2,7 @@
 //
 // This source file is part of the Swift.org open source project
 //
-// Copyright (c) 2022-2023 Apple Inc. and the Swift project authors
+// Copyright (c) 2022-2025 Apple Inc. and the Swift project authors
 // Licensed under Apache License v2.0 with Runtime Library Exception
 //
 // See https://swift.org/LICENSE.txt for license information
@@ -221,7 +221,11 @@ extension ASTGenVisitor {
         let identifier = pat.boundName
         if identifier != nil {
           // For `if let foo { }` Create a `foo` expression as the initializer.
-          let ref = BridgedDeclNameRef.createParsed(.createIdentifier(identifier))
+          let ref = BridgedDeclNameRef.createParsed(
+            self.ctx,
+            moduleSelector: nil,
+            baseName: .init(identifier)
+          )
           let loc = BridgedDeclNameLoc.createParsed(self.generateSourceLoc(node.pattern))
           initializer =
             BridgedUnresolvedDeclRefExpr.createParsed(
@@ -277,7 +281,11 @@ extension ASTGenVisitor {
       deferLoc: deferLoc
     )
     self.withDeclContext(stmt.tempDecl.asDeclContext) {
-      stmt.tempDecl.setParsedBody(self.generate(codeBlock: node.body))
+      let body = self.generate(codeBlock: node.body)
+      stmt.tempDecl.setParsedBody(body)
+      if body.hasAsyncNode() {
+        stmt.makeAsync(ctx)
+      }
     }
     return stmt
   }
@@ -385,7 +393,8 @@ extension ASTGenVisitor {
       sequence: self.generate(expr: node.sequence),
       whereLoc: self.generateSourceLoc(node.whereClause?.whereKeyword),
       whereExpr: self.generate(expr: node.whereClause?.condition),
-      body: self.generate(codeBlock: node.body)
+      body: self.generate(codeBlock: node.body),
+      declContext: self.declContext
     )
   }
 
@@ -511,8 +520,8 @@ extension ASTGenVisitor {
 
   func generate(switchCase node: SwitchCaseSyntax) -> BridgedCaseStmt {
     let unknownAttrLoc = self.generateSourceLoc(node.attribute?.atSign)
-    let introducerLoc: BridgedSourceLoc
-    let terminatorLoc: BridgedSourceLoc
+    let introducerLoc: SourceLoc
+    let terminatorLoc: SourceLoc
     let items: BridgedArrayRef
     switch node.label {
     case .case(let node):
@@ -555,6 +564,11 @@ extension ASTGenVisitor {
         return .ifConfigDecl(ifConfigDecl)
       case .switchCase(let switchCase):
         return .underlying(switchCase)
+      case .macroExpansionDecl(let node):
+        // Only '#warning'/'#error' are parsed in case position; evaluate them
+        // for their diagnostic side effect. They don't produce a case.
+        _ = self.maybeGenerateBuiltinPound(macroExpansionDecl: node)
+        return .skip
       }
     } body: { caseNode in
       allBridgedCases.append(self.generate(switchCase: caseNode))
@@ -600,8 +614,8 @@ extension ASTGenVisitor {
   func generate(yieldStmt node: YieldStmtSyntax) -> BridgedYieldStmt {
     // FIXME: SwiftParser always parses `yield(...)` as an expression.
     // ASTGen needs to convert the call to an expression (in generate(codeBlockItem:)?)
-    let lParenLoc: BridgedSourceLoc
-    let rParenLoc: BridgedSourceLoc
+    let lParenLoc: SourceLoc
+    let rParenLoc: SourceLoc
     let yields: BridgedArrayRef
     switch node.yieldedExpressions {
     case .multiple(let node):

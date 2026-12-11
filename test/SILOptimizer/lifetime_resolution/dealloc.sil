@@ -1,0 +1,270 @@
+// RUN: %target-sil-opt %s -lifetime-resolution -sil-verify-all | %FileCheck %s
+
+// Storage must be uninitialized where it is deallocated. Whatever is still initialized there, because a take had to
+// become a copy, is destroyed first.
+
+sil_stage raw
+
+import Builtin
+import Swift
+
+class Kl {}
+
+struct Pair {
+  var a: Kl
+  var b: Kl
+}
+
+sil @getK : $@convention(thin) () -> @owned Kl
+sil @useK : $@convention(thin) (@guaranteed Kl) -> ()
+sil @consumeK : $@convention(thin) (@owned Kl) -> ()
+
+// CHECK-LABEL: sil [ossa] @stack_borrowed_after_take :
+// CHECK:       [[A:%.*]] = alloc_stack $Kl
+// CHECK:       [[X:%.*]] = load [copy] [[A]]
+// CHECK-NEXT:  diagnose [unpermitted_copy] [[X]]
+// CHECK:       end_borrow
+// CHECK-NEXT:  destroy_addr [[A]]
+// CHECK-NEXT:  dealloc_stack [[A]]
+// CHECK-LABEL: } // end sil function 'stack_borrowed_after_take'
+sil [ossa] [unresolved] @stack_borrowed_after_take : $@convention(thin) (@owned Kl) -> () {
+bb0(%0 : @owned $Kl):
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %consumeFn = function_ref @consumeK : $@convention(thin) (@owned Kl) -> ()
+  %a = alloc_stack $Kl
+  store %0 to [init] %a
+  %x = load [take] %a
+  apply %consumeFn(%x) : $@convention(thin) (@owned Kl) -> ()
+  %b = load_borrow %a
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Kl) -> ()
+  end_borrow %b
+  dealloc_stack %a
+  %t = tuple ()
+  return %t
+}
+
+// The storage of a `let` is deallocated through the `alloc_stack`, not its `mark_uninitialized`.
+
+// CHECK-LABEL: sil [ossa] @stack_mark_uninitialized :
+// CHECK:       [[A:%.*]] = alloc_stack $Kl, let, name "x"
+// CHECK-NEXT:  [[MU:%.*]] = mark_uninitialized [var] [[A]]
+// CHECK:       [[X:%.*]] = load [copy] [[MU]]
+// CHECK-NEXT:  diagnose [unpermitted_copy] [[X]]
+// CHECK:       end_borrow
+// CHECK-NEXT:  destroy_addr [[MU]]
+// CHECK-NEXT:  dealloc_stack [[A]]
+// CHECK-LABEL: } // end sil function 'stack_mark_uninitialized'
+sil [ossa] [unresolved] @stack_mark_uninitialized : $@convention(thin) () -> () {
+bb0:
+  %getFn = function_ref @getK : $@convention(thin) () -> @owned Kl
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %consumeFn = function_ref @consumeK : $@convention(thin) (@owned Kl) -> ()
+  %a = alloc_stack $Kl, let, name "x"
+  %mu = mark_uninitialized [var] %a
+  %k = apply %getFn() : $@convention(thin) () -> @owned Kl
+  assign %k to %mu
+  %x = load [take] %mu
+  apply %consumeFn(%x) : $@convention(thin) (@owned Kl) -> ()
+  %b = load_borrow %mu
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Kl) -> ()
+  end_borrow %b
+  dealloc_stack %a
+  %t = tuple ()
+  return %t
+}
+
+// Only one path leaves the storage initialized, so the destroy is conditional.
+
+// CHECK-LABEL: sil [ossa] @stack_partially_available :
+// CHECK:       [[A:%.*]] = alloc_stack [dynamic_lifetime] $Kl
+// CHECK:       bb1:
+// CHECK:         load [copy] [[A]]
+// CHECK:       bb2:
+// CHECK:         load [take] [[A]]
+// CHECK:       cond_br {{%.*}}, [[INIT:bb[0-9]+]], [[UNINIT:bb[0-9]+]]
+// CHECK:       [[INIT]]:
+// CHECK-NEXT:    destroy_addr [[A]]
+// CHECK:         dealloc_stack [[A]]
+// CHECK-LABEL: } // end sil function 'stack_partially_available'
+sil [ossa] [unresolved] @stack_partially_available : $@convention(thin) (@owned Kl) -> () {
+bb0(%0 : @owned $Kl):
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %consumeFn = function_ref @consumeK : $@convention(thin) (@owned Kl) -> ()
+  %a = alloc_stack $Kl
+  store %0 to [init] %a
+  cond_br undef, bb1, bb2
+
+bb1:
+  %x = load [take] %a
+  apply %consumeFn(%x) : $@convention(thin) (@owned Kl) -> ()
+  %b = load_borrow %a
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Kl) -> ()
+  end_borrow %b
+  br bb3
+
+bb2:
+  %y = load [take] %a
+  apply %consumeFn(%y) : $@convention(thin) (@owned Kl) -> ()
+  br bb3
+
+bb3:
+  dealloc_stack %a
+  %t = tuple ()
+  return %t
+}
+
+// Only the field that is still initialized is destroyed.
+
+// CHECK-LABEL: sil [ossa] @stack_field_available :
+// CHECK:       [[A:%.*]] = alloc_stack $Pair
+// CHECK:       end_borrow
+// CHECK-NEXT:  [[FA:%.*]] = struct_element_addr [[A]], #Pair.a
+// CHECK-NEXT:  destroy_addr [[FA]]
+// CHECK-NEXT:  dealloc_stack [[A]]
+// CHECK-LABEL: } // end sil function 'stack_field_available'
+sil [ossa] [unresolved] @stack_field_available : $@convention(thin) (@owned Pair) -> () {
+bb0(%0 : @owned $Pair):
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %consumeFn = function_ref @consumeK : $@convention(thin) (@owned Kl) -> ()
+  %a = alloc_stack $Pair
+  store %0 to [init] %a
+  %fa = struct_element_addr %a, #Pair.a
+  %fb = struct_element_addr %a, #Pair.b
+  %xa = load [take] %fa
+  apply %consumeFn(%xa) : $@convention(thin) (@owned Kl) -> ()
+  %xb = load [take] %fb
+  apply %consumeFn(%xb) : $@convention(thin) (@owned Kl) -> ()
+  %b = load_borrow %fa
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Kl) -> ()
+  end_borrow %b
+  dealloc_stack %a
+  %t = tuple ()
+  return %t
+}
+
+// Storage that already has a dynamic lifetime manages what's left in it itself, like the `NSError?` slot of a call
+// to an imported throwing method.
+
+// CHECK-LABEL: sil [ossa] @stack_dynamic_lifetime :
+// CHECK:       [[A:%.*]] = alloc_stack [dynamic_lifetime] $Optional<Kl>
+// CHECK-NOT:   destroy_addr
+// CHECK:       dealloc_stack [[A]]
+// CHECK-LABEL: } // end sil function 'stack_dynamic_lifetime'
+sil [ossa] [unresolved] @stack_dynamic_lifetime : $@convention(thin) (@owned Optional<Kl>) -> () {
+bb0(%0 : @owned $Optional<Kl>):
+  %a = alloc_stack [dynamic_lifetime] $Optional<Kl>
+  store %0 to [init] %a
+  dealloc_stack %a
+  %t = tuple ()
+  return %t
+}
+
+// A box is deallocated after the borrow of it ends, so its contents are destroyed through a new projection.
+
+// CHECK-LABEL: sil [ossa] @box_borrowed_after_take :
+// CHECK:       [[BOX:%.*]] = alloc_box ${ var Kl }
+// CHECK:       [[X:%.*]] = load [copy]
+// CHECK-NEXT:  diagnose [unpermitted_copy] [[X]]
+// CHECK:       end_borrow
+// CHECK:       end_borrow
+// CHECK-NEXT:  [[PB:%.*]] = project_box [[BOX]], 0
+// CHECK-NEXT:  destroy_addr [[PB]]
+// CHECK-NEXT:  dealloc_box [[BOX]]
+// CHECK-LABEL: } // end sil function 'box_borrowed_after_take'
+sil [ossa] [unresolved] @box_borrowed_after_take : $@convention(thin) (@owned Kl) -> () {
+bb0(%0 : @owned $Kl):
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %consumeFn = function_ref @consumeK : $@convention(thin) (@owned Kl) -> ()
+  %box = alloc_box ${ var Kl }, var, name "x"
+  %bb = begin_borrow [lexical] [var_decl] %box
+  %pb = project_box %bb, 0
+  store %0 to [init] %pb
+  %x = load [take] %pb
+  apply %consumeFn(%x) : $@convention(thin) (@owned Kl) -> ()
+  %b = load_borrow %pb
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Kl) -> ()
+  end_borrow %b
+  end_borrow %bb
+  dealloc_box %box
+  %t = tuple ()
+  return %t
+}
+
+// The box of a variable is deallocated through its `mark_uninitialized`.
+
+// CHECK-LABEL: sil [ossa] @box_mark_uninitialized :
+// CHECK:       [[BOX:%.*]] = alloc_box ${ var Kl }
+// CHECK-NEXT:  [[MU:%.*]] = mark_uninitialized [var] [[BOX]]
+// CHECK:       end_borrow
+// CHECK:       end_borrow
+// CHECK-NEXT:  [[PB:%.*]] = project_box [[MU]], 0
+// CHECK-NEXT:  destroy_addr [[PB]]
+// CHECK-NEXT:  dealloc_box [[MU]]
+// CHECK-LABEL: } // end sil function 'box_mark_uninitialized'
+sil [ossa] [unresolved] @box_mark_uninitialized : $@convention(thin) () -> () {
+bb0:
+  %getFn = function_ref @getK : $@convention(thin) () -> @owned Kl
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %consumeFn = function_ref @consumeK : $@convention(thin) (@owned Kl) -> ()
+  %box = alloc_box ${ var Kl }, var, name "x"
+  %mu = mark_uninitialized [var] %box
+  %bb = begin_borrow [lexical] [var_decl] %mu
+  %pb = project_box %bb, 0
+  %k = apply %getFn() : $@convention(thin) () -> @owned Kl
+  assign %k to %pb
+  %x = load [take] %pb
+  apply %consumeFn(%x) : $@convention(thin) (@owned Kl) -> ()
+  %b = load_borrow %pb
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Kl) -> ()
+  end_borrow %b
+  end_borrow %bb
+  dealloc_box %mu
+  %t = tuple ()
+  return %t
+}
+
+// Liveness at the function exits keeps the storage initialized until it is deallocated.
+
+// CHECK-LABEL: sil [ossa] @stack_live_at_exits :
+// CHECK:       [[A:%.*]] = alloc_stack $Kl
+// CHECK:       [[X:%.*]] = load [copy] [[A]]
+// CHECK-NEXT:  diagnose [unpermitted_copy] [[X]]
+// CHECK:       destroy_addr [[A]]
+// CHECK-NEXT:  dealloc_stack [[A]]
+// CHECK-LABEL: } // end sil function 'stack_live_at_exits'
+sil [ossa] [unresolved] @stack_live_at_exits : $@convention(thin) (@guaranteed Kl) -> () {
+bb0(%0 : @guaranteed $Kl):
+  %consumeFn = function_ref @consumeK : $@convention(thin) (@owned Kl) -> ()
+  %a = alloc_stack $Kl
+  %c = copy_value %0
+  store %c to [init] %a
+  %ptr = ref_to_raw_pointer %0 to $Builtin.RawPointer
+  %d = mark_dependence %ptr on %a
+  %x = load [take] %a
+  apply %consumeFn(%x) : $@convention(thin) (@owned Kl) -> ()
+  dealloc_stack %a
+  %t = tuple ()
+  return %t
+}
+
+// Storage that only ever holds a borrowed value has no contents of its own to destroy.
+
+// CHECK-LABEL: sil [ossa] @stack_store_borrow :
+// CHECK:       [[A:%.*]] = alloc_stack $Kl
+// CHECK-NEXT:  [[SB:%.*]] = store_borrow %0 to [[A]]
+// CHECK:       end_borrow [[SB]]
+// CHECK-NEXT:  dealloc_stack [[A]]
+// CHECK-LABEL: } // end sil function 'stack_store_borrow'
+sil [ossa] [unresolved] @stack_store_borrow : $@convention(thin) (@guaranteed Kl) -> () {
+bb0(%0 : @guaranteed $Kl):
+  %useFn = function_ref @useK : $@convention(thin) (@guaranteed Kl) -> ()
+  %a = alloc_stack $Kl
+  %sb = store_borrow %0 to %a
+  %b = load_borrow %sb
+  apply %useFn(%b) : $@convention(thin) (@guaranteed Kl) -> ()
+  end_borrow %b
+  end_borrow %sb
+  dealloc_stack %a
+  %t = tuple ()
+  return %t
+}

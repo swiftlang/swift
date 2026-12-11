@@ -1,3 +1,4 @@
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values %s
 // RUN: %target-swift-emit-sil %s -verify | %FileCheck %s
 
 func testUnreachableAfterReturn() -> Int {
@@ -102,9 +103,20 @@ func testUnreachableCase4(a : Tree) {
 
 func testUnreachableCase5(a : Tree) {
   switch a {
-  case _:
+  case _: // expected-note {{a 'default' case is equivalent to a catch-all case; remove one}}
     break
   default:  // expected-warning {{default will never be executed}}
+    return
+  }
+}
+
+func testOptionalSomeIsNotCatchAll(a : Tree?) {
+  switch a {
+  case _?:
+    break
+  case nil:
+    break
+  default: // expected-warning {{default will never be executed}}
     return
   }
 }

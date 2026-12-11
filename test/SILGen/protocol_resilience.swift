@@ -1,6 +1,7 @@
 
 // RUN: %empty-directory(%t)
 // RUN: %target-swift-frontend -module-name protocol_resilience -emit-module -enable-library-evolution -emit-module-path=%t/resilient_protocol.swiftmodule -module-name=resilient_protocol %S/../Inputs/resilient_protocol.swift
+// RUN: %target-swift-emit-silgen-ossa -o /dev/null -enable-sil-opaque-values -module-name protocol_resilience -I %t -enable-library-evolution %s
 // RUN: %target-swift-emit-silgen -module-name protocol_resilience -I %t -enable-library-evolution %s | %FileCheck %s
 
 import resilient_protocol
@@ -257,6 +258,15 @@ public struct ConformsToP: P { }
 
 public protocol ResilientAssocTypes {
   associatedtype AssocType: P = ConformsToP
+}
+
+// rdar://155798849 - This is a pointless protocol and conformance but it shouldn't crash
+public protocol SillyP: SillyC {
+  func f()
+}
+
+public class SillyC: SillyP {
+  public func f() {}
 }
 
 // CHECK-LABEL: sil_default_witness_table P {

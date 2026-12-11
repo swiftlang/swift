@@ -158,6 +158,11 @@ module DefineReferencedInline {
   requires cplusplus
 }
 
+module DependentPlacementNew {
+  header "dependent-placement-new.h"
+  requires cplusplus
+}
+
 module DependentTypes {
   header "dependent-types.h"
   requires cplusplus
@@ -170,5 +175,40 @@ module UnevaluatedContext {
 
 module ManySpecializations {
   header "many-specializations.h"
+  requires cplusplus
+}
+
+module UninstantiatableSpecialMembers {
+  header "uninstantiatable-special-members.h"
+  requires cplusplus
+}
+
+module VariableTemplate {
+  header "variable-template.h"
+  requires cplusplus
+}
+
+module ForwardDeclaredSpecialization {
+  header "ForwardDeclaredSpecialization.h"
+  requires cplusplus
+}
+
+module ClassTemplateWithFrt {
+  header "class-template-with-frt.h"
+  requires cplusplus
+}
+
+module FunctionTemplateWithOptionalFrt {
+  header "function-template-with-optional-frt.h"
+  requires cplusplus
+}
+
+module FunctionTemplateParameterPack {
+  header "function-template-parameter-pack.h"
+  requires cplusplus
+}
+
+module FunctionTemplateNullability {
+  header "function-template-nullability.h"
   requires cplusplus
 }

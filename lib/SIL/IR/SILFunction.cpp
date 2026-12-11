@@ -13,16 +13,21 @@
 #define DEBUG_TYPE "sil-function"
 
 #include "swift/SIL/SILFunction.h"
+#include "swift/Demangling/Demangler.h"
+#include "swift/SIL/GenericSpecializationMangler.h"
+#include "swift/Serialization/SerializedSILLoader.h"
+#include "swift/AST/Attr.h"
 #include "swift/AST/AvailabilityRange.h"
+#include "swift/AST/DiagnosticGroups.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/LocalArchetypeRequirementCollector.h"
 #include "swift/AST/Module.h"
+#include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Stmt.h"
-#include "swift/Basic/Assertions.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/OptimizationMode.h"
 #include "swift/Basic/Statistic.h"
-#include "swift/SIL/CFG.h"
 #include "swift/SIL/PrettyStackTrace.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBasicBlock.h"
@@ -32,7 +37,6 @@
 #include "swift/SIL/SILInstruction.h"
 #include "swift/SIL/SILModule.h"
 #include "swift/SIL/SILProfiler.h"
-#include "clang/AST/Decl.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/GraphWriter.h"
@@ -90,7 +94,7 @@ GenericSignature SILSpecializeAttr::buildTypeErasedSignature(
         C, GenericSignature(),
         SmallVector<GenericTypeParamType *>(sig.getGenericParams()),
         requirementsErased,
-        /*allowInverses=*/false);
+        DefaultRequirementOptions());
   }
 
   return sig;
@@ -118,16 +122,19 @@ SILSpecializeAttr::create(SILModule &M, GenericSignature specializedSig,
                           bool exported, SpecializationKind kind,
                           SILFunction *target, Identifier spiGroup,
                           const ModuleDecl *spiModule,
-                          AvailabilityRange availability) {
+                          AvailabilityRange availability,
+                          bool isSpecializedSpelling) {
   auto erasedSpecializedSig =
       SILSpecializeAttr::buildTypeErasedSignature(specializedSig,
                                                   typeErasedParams);
 
   void *buf = M.allocate(sizeof(SILSpecializeAttr), alignof(SILSpecializeAttr));
 
-  return ::new (buf) SILSpecializeAttr(exported, kind, erasedSpecializedSig,
-                                       specializedSig, typeErasedParams, target,
-                                       spiGroup, spiModule, availability);
+  auto *attr = ::new (buf) SILSpecializeAttr(
+      exported, kind, erasedSpecializedSig, specializedSig, typeErasedParams,
+      target, spiGroup, spiModule, availability);
+  attr->specializedSpelling = isSpecializedSpelling;
+  return attr;
 }
 
 void SILFunction::addSpecializeAttr(SILSpecializeAttr *Attr) {
@@ -152,11 +159,12 @@ void SILFunction::removeSpecializeAttr(SILSpecializeAttr *attr) {
 
 SILFunction *SILFunction::create(
     SILModule &M, SILLinkage linkage, StringRef name,
-    CanSILFunctionType loweredType, GenericEnvironment *genericEnv,
-    std::optional<SILLocation> loc, IsBare_t isBareSILFunction,
-    IsTransparent_t isTrans, SerializedKind_t serializedKind,
-    ProfileCounter entryCount, IsDynamicallyReplaceable_t isDynamic,
-    IsDistributed_t isDistributed, IsRuntimeAccessible_t isRuntimeAccessible,
+    CanSILFunctionType loweredType, ActorIsolation isolation,
+    GenericEnvironment *genericEnv, std::optional<SILLocation> loc,
+    IsBare_t isBareSILFunction, IsTransparent_t isTrans,
+    SerializedKind_t serializedKind, ProfileCounter entryCount,
+    IsDynamicallyReplaceable_t isDynamic, IsDistributed_t isDistributed,
+    IsRuntimeAccessible_t isRuntimeAccessible,
     IsExactSelfClass_t isExactSelfClass, IsThunk_t isThunk,
     SubclassScope classSubclassScope, Inline_t inlineStrategy, EffectsKind E,
     SILFunction *insertBefore, const SILDebugScope *debugScope) {
@@ -175,17 +183,17 @@ SILFunction *SILFunction::create(
     // Resurrect a zombie function.
     // This happens for example if a specialized function gets dead and gets
     // deleted. And afterwards the same specialization is created again.
-    fn->init(linkage, name, loweredType, genericEnv, isBareSILFunction, isTrans,
-             serializedKind, entryCount, isThunk, classSubclassScope,
-             inlineStrategy, E, debugScope, isDynamic, isExactSelfClass,
-             isDistributed, isRuntimeAccessible);
+    fn->init(linkage, name, loweredType, isolation, genericEnv,
+             isBareSILFunction, isTrans, serializedKind, entryCount, isThunk,
+             classSubclassScope, inlineStrategy, E, debugScope, isDynamic,
+             isExactSelfClass, isDistributed, isRuntimeAccessible);
     assert(fn->empty());
   } else {
     fn = new (M) SILFunction(
-        M, linkage, name, loweredType, genericEnv, isBareSILFunction, isTrans,
-        serializedKind, entryCount, isThunk, classSubclassScope, inlineStrategy,
-        E, debugScope, isDynamic, isExactSelfClass, isDistributed,
-        isRuntimeAccessible);
+        M, linkage, name, loweredType, isolation, genericEnv, isBareSILFunction,
+        isTrans, serializedKind, entryCount, isThunk, classSubclassScope,
+        inlineStrategy, E, debugScope, isDynamic, isExactSelfClass,
+        isDistributed, isRuntimeAccessible);
   }
   if (entry) entry->setValue(fn);
 
@@ -213,14 +221,17 @@ static BridgedFunction::ParseFn parseFunction = nullptr;
 static BridgedFunction::CopyEffectsFn copyEffectsFunction = nullptr;
 static BridgedFunction::GetEffectInfoFn getEffectInfoFunction = nullptr;
 static BridgedFunction::GetMemBehaviorFn getMemBehvaiorFunction = nullptr;
+static BridgedFunction::HasComputedSideEffectsFn hasComputedSideEffectsFunction = nullptr;
 static BridgedFunction::ArgumentMayReadFn argumentMayReadFunction = nullptr;
+static BridgedFunction::ArgumentMayWriteFn argumentMayWriteFunction = nullptr;
 static BridgedFunction::IsDeinitBarrierFn isDeinitBarrierFunction = nullptr;
 
 SILFunction::SILFunction(
     SILModule &Module, SILLinkage Linkage, StringRef Name,
-    CanSILFunctionType LoweredType, GenericEnvironment *genericEnv,
-    IsBare_t isBareSILFunction, IsTransparent_t isTrans,
-    SerializedKind_t serializedKind, ProfileCounter entryCount, IsThunk_t isThunk,
+    CanSILFunctionType LoweredType, ActorIsolation isolation,
+    GenericEnvironment *genericEnv, IsBare_t isBareSILFunction,
+    IsTransparent_t isTrans, SerializedKind_t serializedKind,
+    ProfileCounter entryCount, IsThunk_t isThunk,
     SubclassScope classSubclassScope, Inline_t inlineStrategy, EffectsKind E,
     const SILDebugScope *DebugScope, IsDynamicallyReplaceable_t isDynamic,
     IsExactSelfClass_t isExactSelfClass, IsDistributed_t isDistributed,
@@ -228,7 +239,7 @@ SILFunction::SILFunction(
     : SwiftObjectHeader(functionMetatype), Module(Module),
       index(Module.getNewFunctionIndex()),
       Availability(AvailabilityRange::alwaysAvailable()) {
-  init(Linkage, Name, LoweredType, genericEnv, isBareSILFunction, isTrans,
+  init(Linkage, Name, LoweredType, isolation, genericEnv, isBareSILFunction, isTrans,
        serializedKind, entryCount, isThunk, classSubclassScope, inlineStrategy, E,
        DebugScope, isDynamic, isExactSelfClass, isDistributed,
        isRuntimeAccessible);
@@ -242,19 +253,20 @@ SILFunction::SILFunction(
 
 void SILFunction::init(
     SILLinkage Linkage, StringRef Name, CanSILFunctionType LoweredType,
-    GenericEnvironment *genericEnv, IsBare_t isBareSILFunction,
-    IsTransparent_t isTrans, SerializedKind_t serializedKind,
-    ProfileCounter entryCount, IsThunk_t isThunk,
-    SubclassScope classSubclassScope, Inline_t inlineStrategy, EffectsKind E,
-    const SILDebugScope *DebugScope, IsDynamicallyReplaceable_t isDynamic,
-    IsExactSelfClass_t isExactSelfClass, IsDistributed_t isDistributed,
-    IsRuntimeAccessible_t isRuntimeAccessible) {
+    ActorIsolation isolation, GenericEnvironment *genericEnv,
+    IsBare_t isBareSILFunction, IsTransparent_t isTrans,
+    SerializedKind_t serializedKind, ProfileCounter entryCount,
+    IsThunk_t isThunk, SubclassScope classSubclassScope,
+    Inline_t inlineStrategy, EffectsKind E, const SILDebugScope *DebugScope,
+    IsDynamicallyReplaceable_t isDynamic, IsExactSelfClass_t isExactSelfClass,
+    IsDistributed_t isDistributed, IsRuntimeAccessible_t isRuntimeAccessible) {
   setName(Name);
 
   assert(!LoweredType->hasTypeParameter() &&
          "function type has open type parameters");
 
   this->LoweredType = LoweredType;
+  this->actorIsolation = isolation;
   this->SpecializationInfo = nullptr;
   this->EntryCount = entryCount;
   this->Availability = AvailabilityRange::alwaysAvailable();
@@ -269,6 +281,7 @@ void SILFunction::init(
   this->HasCReferences = false;
   this->MarkedAsUsed = false;
   this->IsAlwaysWeakImported = false;
+  this->CodeGenModel = 0; // none case
   this->IsDynamicReplaceable = isDynamic;
   this->ExactSelfClass = isExactSelfClass;
   this->IsDistributed = isDistributed;
@@ -277,12 +290,27 @@ void SILFunction::init(
   this->UseStackForPackMetadata = DoUseStackForPackMetadata;
   this->HasUnsafeNonEscapableResult = false;
   this->IsPerformanceConstraint = false;
+  this->NeedBreakInfiniteLoops = false;
+  this->NeedCompleteLifetimes = false;
+  this->HasInfiniteSpecializationLoop = false;
+  // Set whenever the body is in lowered-address form before the stage says so:
+  // by the pass that lowers it (AddressLowering), and by a copy of a function
+  // that has it (clones, snapshots). A body at a stage past Raw is reported
+  // lowered by the stage term in hasLoweredAddresses() and needs no flag.
+  this->HasLoweredAddresses = false;
+  this->HasOwnershipForTrivialValues = false;
+  this->HasUnresolvedLifetimes = false;
+
+  // A function is born at the stage floor. Content created after the module
+  // commits to a stage is built to that stage's rules.
+  this->FunctionStage = unsigned(Module.getStageFloor());
   this->stackProtection = false;
   this->Inlined = false;
   this->Zombie = false;
   this->HasOwnership = true,
   this->WasDeserializedCanonical = false;
   this->IsWithoutActuallyEscapingThunk = false;
+  this->IsClosure = false;
   this->OptMode = unsigned(OptimizationMode::NotSet);
   this->perfConstraints = PerformanceConstraints::None;
   this->EffectsKindAttr = unsigned(E);
@@ -290,6 +318,66 @@ void SILFunction::init(
   validateSubclassScope(classSubclassScope, isThunk, nullptr);
   setDebugScope(DebugScope);
   setGenericEnvironment(genericEnv);
+}
+
+bool SILFunction::hasLoweredAddresses() const {
+  // Lowered if:
+  // - This function was individually lowered by AddressLowering
+  // - This function arrived already canonical via deserialization
+  // - This is a non-opaque-values build
+  // - This function has committed past Raw SIL
+  return HasLoweredAddresses || WasDeserializedCanonical ||
+         !getModule().usesOpaqueValues() ||
+         getFunctionStage() != SILStage::Raw;
+}
+
+void SILFunction::setFunctionStage(SILStage stage) {
+  static_assert(unsigned(LastSILStage) < (1u << NumFunctionStageBits),
+                "SILStage does not fit in SILFunction::FunctionStage");
+  assert(stage >= getFunctionStage() && "regressing per-function stage?!");
+  assert(stage >= getModule().getStageFloor() &&
+         "per-function stage below the module stage floor?!");
+  FunctionStage = unsigned(stage);
+}
+
+void SILFunction::inheritDerivedFrom(const SILFunction *from) {
+  setHasLoweredAddresses(from->hasLoweredAddresses());
+  setHasUnresolvedLifetimes(from->hasUnresolvedLifetimes());
+  // Only ever move forward. The clone was born at the module's stage floor,
+  // which can already be ahead of a source that predates a commit, such as a
+  // snapshot.
+  if (from->getFunctionStage() > getFunctionStage())
+    setFunctionStage(from->getFunctionStage());
+}
+
+SILAddressConventions SILAddressConventions::forRawSIL(SILModule &M) {
+  // The module's Raw-stage representation: opaque values under opaque-values
+  // mode, raw addresses otherwise. No function in scope, so this is keyed to
+  // build mode, not the module stage (a detached value has no per-function
+  // lowered state).
+  return SILAddressConventions::withLoweredAddresses(M, !M.usesOpaqueValues());
+}
+
+SILAddressConventions SILAddressConventions::forFunction(const SILFunction &fn) {
+  return SILAddressConventions::withLoweredAddresses(fn.getModule(),
+                                                     fn.hasLoweredAddresses());
+}
+
+SILAddressConventions
+SILAddressConventions::forFunctionOrRawSIL(const SILFunction *fn,
+                                           SILModule &M) {
+  if (!fn)
+    return forRawSIL(M);
+  return forFunction(*fn);
+}
+
+SILAddressConventions SILAddressConventions::forFunctionWithOverride(
+    SILModule &M, std::optional<SILAddressConventions> overrideConv,
+    const SILFunction *fn) {
+  bool loweredAddresses =
+      (overrideConv.has_value() && overrideConv->useLoweredAddresses()) ||
+      (fn && fn->hasLoweredAddresses());
+  return SILAddressConventions::withLoweredAddresses(M, loweredAddresses);
 }
 
 SILFunction::~SILFunction() {
@@ -329,12 +417,13 @@ void SILFunction::createSnapshot(int id) {
   assert(id != 0 && "invalid snapshot ID");
   assert(!getSnapshot(id) && "duplicate snapshot");
 
-  SILFunction *newSnapshot = new (Module) SILFunction(
-      Module, getLinkage(), getName(), getLoweredFunctionType(),
-      getGenericEnvironment(), isBare(), isTransparent(), getSerializedKind(),
-      getEntryCount(), isThunk(), getClassSubclassScope(), getInlineStrategy(),
-      getEffectsKind(), getDebugScope(), isDynamicallyReplaceable(),
-      isExactSelfClass(), isDistributed(), isRuntimeAccessible());
+  SILFunction *newSnapshot = new (Module)
+      SILFunction(Module, getLinkage(), getName(), getLoweredFunctionType(),
+                  getActorIsolation(), getGenericEnvironment(), isBare(),
+                  isTransparent(), getSerializedKind(), getEntryCount(),
+                  isThunk(), getClassSubclassScope(), getInlineStrategy(),
+                  getEffectsKind(), getDebugScope(), isDynamicallyReplaceable(),
+                  isExactSelfClass(), isDistributed(), isRuntimeAccessible());
 
   // Copy all relevant properties.
   // TODO: It's really unfortunate that this needs to be done manually. It would
@@ -357,10 +446,14 @@ void SILFunction::createSnapshot(int id) {
   newSnapshot->HasCReferences = HasCReferences;
   newSnapshot->MarkedAsUsed = MarkedAsUsed;
   newSnapshot->IsAlwaysWeakImported = IsAlwaysWeakImported;
+  newSnapshot->CodeGenModel = CodeGenModel;
   newSnapshot->HasOwnership = HasOwnership;
   newSnapshot->IsWithoutActuallyEscapingThunk = IsWithoutActuallyEscapingThunk;
+  newSnapshot->IsClosure = IsClosure;
   newSnapshot->OptMode = OptMode;
   newSnapshot->copyEffects(this);
+  newSnapshot->HasLoweredAddresses = HasLoweredAddresses;
+  newSnapshot->HasUnresolvedLifetimes = HasUnresolvedLifetimes;
 
   SILFunctionCloner cloner(newSnapshot);
   cloner.cloneFunction(this);
@@ -442,6 +535,15 @@ bool SILFunction::hasForeignBody() const {
   return SILDeclRef::isClangGenerated(getClangNode());
 }
 
+void SILFunction::setAsmName(StringRef value) {
+  AsmName = value;
+
+  if (!value.empty()) {
+    // Update the function-by-asm-name-table.
+    getModule().FunctionByAsmNameTable.insert({AsmName, this});
+  }
+}
+
 const SILFunction *SILFunction::getOriginOfSpecialization() const {
   if (!isSpecialization())
     return nullptr;
@@ -484,6 +586,28 @@ ASTContext &SILFunction::getASTContext() const {
   return getModule().getASTContext();
 }
 
+std::optional<CodeGenerationModel> SILFunction::codeGenerationModel() const {
+  if (CodeGenModel == 0)
+    return std::nullopt;
+
+  return static_cast<CodeGenerationModel>(CodeGenModel - 1);
+}
+
+void SILFunction::setCodeGenerationModel(std::optional<CodeGenerationModel> value) {
+  if (value)
+    CodeGenModel = static_cast<unsigned>(*value) + 1;
+  else
+    CodeGenModel = 0;
+}
+
+bool SILFunction::isAlwaysEmitIntoClient() const {
+  return codeGenerationModel() == CodeGenerationModel::Implementation;
+}
+
+bool SILFunction::isNeverEmitIntoClient() const {
+  return codeGenerationModel() == CodeGenerationModel::Interface;
+}
+
 OptimizationMode SILFunction::getEffectiveOptimizationMode() const {
   if (OptimizationMode(OptMode) != OptimizationMode::NotSet)
     return OptimizationMode(OptMode);
@@ -499,7 +623,7 @@ bool SILFunction::shouldOptimize() const {
   return getEffectiveOptimizationMode() != OptimizationMode::NoOptimization;
 }
 
-Type SILFunction::mapTypeIntoContext(Type type) const {
+Type SILFunction::mapTypeIntoEnvironment(Type type) const {
   assert(!type->hasPrimaryArchetype());
 
   if (GenericEnv) {
@@ -507,7 +631,7 @@ Type SILFunction::mapTypeIntoContext(Type type) const {
     // type, which might contain element archetypes, if it was the interface type
     // of a closure or local variable.
     if (type->hasElementArchetype())
-      return GenericEnv->mapTypeIntoContext(type);
+      return GenericEnv->mapTypeIntoEnvironment(type);
 
     // Otherwise, assume we have an interface type for the "combined" captured
     // environment.
@@ -520,7 +644,7 @@ Type SILFunction::mapTypeIntoContext(Type type) const {
   return type;
 }
 
-SILType SILFunction::mapTypeIntoContext(SILType type) const {
+SILType SILFunction::mapTypeIntoEnvironment(SILType type) const {
   assert(!type.hasPrimaryArchetype());
 
   if (GenericEnv) {
@@ -536,7 +660,7 @@ SILType SILFunction::mapTypeIntoContext(SILType type) const {
   return type;
 }
 
-SILType GenericEnvironment::mapTypeIntoContext(SILModule &M,
+SILType GenericEnvironment::mapTypeIntoEnvironment(SILModule &M,
                                                SILType type) const {
   assert(!type.hasPrimaryArchetype());
 
@@ -553,6 +677,137 @@ bool SILFunction::isNoReturnFunction(TypeExpansionContext context) const {
       .isNoReturnFunction(getModule(), context);
 }
 
+/// Whether \p name is the specialized body exported by an exported
+/// `@specialized` attribute of the generic function \p parent.
+static bool isExportedSpecializedBodyOf(const SILFunction *parent,
+                                        StringRef name) {
+  auto genericSig =
+      parent->getLoweredFunctionType()->getInvocationGenericSignature();
+  if (!genericSig)
+    return false;
+  auto matches = [&](GenericSignature specializedSig) {
+    return Mangle::GenericSpecializationMangler::manglePrespecialization(
+               parent->getASTContext(), parent->getName().str(), genericSig,
+               specializedSig) == name;
+  };
+  // A deserialized function keeps its SIL attributes, but has no declaration.
+  for (auto *attr : parent->getSpecializeAttrs())
+    if (attr->isExported() && attr->isSpecializedSpelling() &&
+        matches(attr->getSpecializedSignature()))
+      return true;
+
+  // An erased function loses its SIL attributes, but keeps its declaration.
+  if (auto *decl = parent->getDeclRef().getAbstractFunctionDecl()) {
+    for (auto *attr : decl->getAttrs().getAttributes<SpecializedAttr>())
+      if (attr->isExported() && matches(attr->getSpecializedSignature(decl)))
+        return true;
+    // A member also gets exported specializations from its type's attributes
+    // (see SILFunctionBuilder, which also skips default argument generators).
+    SmallVector<SpecializedAttr::TypeLevelSpecialization, 2> typeLevelSigs;
+    if (!parent->getDeclRef().isDefaultArgGenerator())
+      SpecializedAttr::getTypeLevelSpecializations(decl, typeLevelSigs);
+    if (llvm::any_of(typeLevelSigs, [&](auto &specialization) {
+          return specialization.exported && matches(specialization.signature);
+        }))
+      return true;
+  }
+  return false;
+}
+
+/// The mangled name of the generic function that the pre-specialization
+/// \p name was made from, e.g. `sum<T>` for `sum<Int>`. Remangles \p name
+/// without its pre-specialization part, or returns an empty string. Embedded
+/// Swift only: the result uses the Embedded mangling ('$e').
+static std::string getPrespecializedParentName(StringRef name) {
+  Demangle::Demangler dem;
+  auto *global = dem.demangleSymbol(name);
+  if (!global)
+    return std::string();
+  // The pre-specialization is a separate child of the Global node, next to the
+  // generic function's own node, so copy every other child.
+  auto *parent = dem.createNode(Demangle::Node::Kind::Global);
+  for (auto *child : *global)
+    if (child->getKind() !=
+        Demangle::Node::Kind::GenericSpecializationPrespecialized)
+      parent->addChild(child, dem);
+  auto mangled = Demangle::mangleNode(parent, Mangle::ManglingFlavor::Embedded);
+  return mangled.isSuccess() ? mangled.result() : std::string();
+}
+
+bool SILFunction::isExportedSpecialization() const {
+  // Exported specialized bodies are pre-specializations, mangled with a 'Ts5'
+  // suffix.
+  auto &langOpts = getASTContext().LangOpts;
+  if (!langOpts.hasFeature(Feature::Embedded) ||
+      !langOpts.hasFeature(Feature::ExtendedSpecializedAttribute) ||
+      !getName().ends_with("Ts5"))
+    return false;
+
+  // Asked for by a '@specialized' declaration without a body, in this module or
+  // an imported one.
+  if (getModule().isExportedSpecializationOfImportedFunction(getName()))
+    return true;
+
+  // Library side, created in this module: the specialization info knows the
+  // generic function.
+  if (isSpecialization())
+    return isExportedSpecializedBodyOf(getSpecializationInfo()->getParent(),
+                                       getName());
+
+  // Client side, deserialized: find the generic function by name, reading only
+  // its declaration (with its attributes) if it isn't loaded.
+  auto parentName = getPrespecializedParentName(getName());
+  if (parentName.empty())
+    return false;
+  auto *parent = getModule().lookUpFunction(parentName);
+  if (!parent)
+    parent = getModule().getSILLoader()->lookupSILFunction(
+        parentName, /*linkage=*/std::nullopt);
+  return parent && isExportedSpecializedBodyOf(parent, getName());
+}
+
+bool SILFunction::hasBodyForImportedSpecialization() const {
+  // A loaded body that may be specialized: not '@_optimize(none)', 'dynamic'
+  // or marked never to be specialized.
+  return isDefinition() &&
+         getOptimizationMode() != OptimizationMode::NoOptimization &&
+         !isDynamicallyReplaceable() &&
+         !hasSemanticsAttr(semantics::OPTIMIZE_SIL_SPECIALIZE_GENERIC_NEVER);
+}
+
+bool SILFunction::hasNonUniqueDefinition() const {
+  // Non-uniqueness is a property of the Embedded linkage model.
+  if (!getASTContext().LangOpts.hasFeature(Feature::Embedded))
+    return false;
+
+  // If this function is the entrypoint, it is unique.
+  if (getName() == getASTContext().getEntryPointFunctionName())
+    return false;
+
+  // A specialized body exported by `@specialized(exported: true)` has a unique
+  // definition in the module that declares it. Clients reference it instead of
+  // emitting their own copies, so separately linked libraries share one copy.
+  if (isExportedSpecialization())
+    return false;
+
+  // Any module that uses a generic function can create the same
+  // specialization of it.
+  if (isSpecialization())
+    return true;
+
+  // If this is for a declaration, ask it.
+  if (auto declRef = getDeclRef()) {
+    return declRef.hasNonUniqueDefinition();
+  }
+
+  // If this function is from a different module than the one we are emitting
+  // code for, then it must have a non-unique definition.
+  if (getParentModule() != getModule().getSwiftModule())
+    return true;
+
+  return false;
+}
+
 ResilienceExpansion SILFunction::getResilienceExpansion() const {
   // If a function definition is in another module, and
   // it was serialized due to package serialization opt,
@@ -566,8 +821,24 @@ ResilienceExpansion SILFunction::getResilienceExpansion() const {
           : ResilienceExpansion::Maximal);
 }
 
+SILTypeProperties
+SILFunction::getTypeProperties(AbstractionPattern orig, Type subst) const {
+  return getModule().Types.getTypeProperties(orig, subst,
+                                             TypeExpansionContext(*this));
+}
+
+SILTypeProperties SILFunction::getTypeProperties(Type subst) const {
+  return getModule().Types.getTypeProperties(subst,
+                                             TypeExpansionContext(*this));
+}
+
+SILTypeProperties SILFunction::getTypeProperties(SILType type) const {
+  return getModule().Types.getTypeProperties(type,
+                                             TypeExpansionContext(*this));
+}
+
 const TypeLowering &
-SILFunction::getTypeLowering(AbstractionPattern orig, Type subst) {
+SILFunction::getTypeLowering(AbstractionPattern orig, Type subst) const {
   return getModule().Types.getTypeLowering(orig, subst,
                                            TypeExpansionContext(*this));
 }
@@ -579,11 +850,13 @@ const TypeLowering &SILFunction::getTypeLowering(Type t) const {
 SILType
 SILFunction::getLoweredType(AbstractionPattern orig, Type subst) const {
   return getModule().Types.getLoweredType(orig, subst,
-                                          TypeExpansionContext(*this));
+                                          TypeExpansionContext(*this),
+                                          hasLoweredAddresses());
 }
 
 SILType SILFunction::getLoweredType(Type t) const {
-  return getModule().Types.getLoweredType(t, TypeExpansionContext(*this));
+  return getModule().Types.getLoweredType(t, TypeExpansionContext(*this),
+                                          hasLoweredAddresses());
 }
 
 CanType
@@ -598,7 +871,8 @@ CanType SILFunction::getLoweredRValueType(Type t) const {
 
 SILType SILFunction::getLoweredLoadableType(Type t) const {
   auto &M = getModule();
-  return M.Types.getLoweredLoadableType(t, TypeExpansionContext(*this), M);
+  return M.Types.getLoweredLoadableType(t, TypeExpansionContext(*this),
+                                        hasLoweredAddresses());
 }
 
 const TypeLowering &SILFunction::getTypeLowering(SILType type) const {
@@ -644,12 +918,14 @@ bool SILFunction::isWeakImported(ModuleDecl *module) const {
 
 SILBasicBlock *SILFunction::createBasicBlock() {
   SILBasicBlock *newBlock = new (getModule()) SILBasicBlock(this);
+  assignFreshBlockNumber(*newBlock);
   BlockList.push_back(newBlock);
   return newBlock;
 }
 
 SILBasicBlock *SILFunction::createBasicBlock(llvm::StringRef debugName) {
   SILBasicBlock *newBlock = new (getModule()) SILBasicBlock(this);
+  assignFreshBlockNumber(*newBlock);
   newBlock->setDebugName(debugName);
   BlockList.push_back(newBlock);
   return newBlock;
@@ -657,13 +933,27 @@ SILBasicBlock *SILFunction::createBasicBlock(llvm::StringRef debugName) {
 
 SILBasicBlock *SILFunction::createBasicBlockAfter(SILBasicBlock *afterBB) {
   SILBasicBlock *newBlock = new (getModule()) SILBasicBlock(this);
+  assignFreshBlockNumber(*newBlock);
   BlockList.insertAfter(afterBB->getIterator(), newBlock);
   return newBlock;
 }
 
 SILBasicBlock *SILFunction::createBasicBlockBefore(SILBasicBlock *beforeBB) {
   SILBasicBlock *newBlock = new (getModule()) SILBasicBlock(this);
+  assignFreshBlockNumber(*newBlock);
   BlockList.insert(beforeBB->getIterator(), newBlock);
+  return newBlock;
+}
+
+SILBasicBlock *SILFunction::createEmptyDebugReconstructionBlock() {
+  SILBasicBlock *newBlock = new (getModule()) SILBasicBlock(this);
+  newBlock->index = -2;
+  // Even though this block is not part of the block list, generic graph
+  // algorithms (e.g. a dominator tree during SIL verification) may still be
+  // queried with it, so give it a valid, unique block number. The block will
+  // simply not be present in those structures.
+  assignFreshBlockNumber(*newBlock);
+  // Do NOT insert into BlockList - this is a standalone debug block.
   return newBlock;
 }
 
@@ -867,6 +1157,7 @@ struct DOTGraphTraits<SILFunction *> : public DefaultDOTGraphTraits {
     return "";
   }
 };
+
 } // namespace llvm
 #endif
 
@@ -896,6 +1187,23 @@ void SILFunction::viewCFGOnly() const {
   viewCFGHelper(this, /*skipBBContents=*/true);
 }
 
+static void viewDomTreeHelper(const SILFunction *f, bool shortNames) {
+#ifndef NDEBUG
+  auto *nonConstF = const_cast<SILFunction *>(f);
+  DominanceInfo domInfo(nonConstF);
+
+  llvm::ViewGraph(&domInfo, "domtree_" + f->getName().str(),
+                  /*ShortNames=*/shortNames);
+#endif
+}
+
+void SILFunction::viewDomTree() const {
+  viewDomTreeHelper(this, /*shortNames=*/false);
+}
+
+void SILFunction::viewDomTreeOnly() const {
+  viewDomTreeHelper(this, /*shortNames=*/true);
+}
 
 bool SILFunction::hasDynamicSelfMetadata() const {
   auto paramTypes =
@@ -918,7 +1226,7 @@ bool SILFunction::hasDynamicSelfMetadata() const {
   if (selfTy.isForeignReferenceType())
     return false;
 
-  return !!selfTy.getClassOrBoundGenericClass();
+  return !!selfTy.getClassDecl();
 }
 
 bool SILFunction::hasName(const char *Name) const {
@@ -975,6 +1283,19 @@ bool SILFunction::hasValidLinkageForFragileRef(SerializedKind_t callerSerialized
   if (hasForeignBody())
     return true;
 
+  // An external forward declaration is resolved at link time, so any linkage
+  // is valid.
+  if (isExternForwardDeclaration())
+    return true;
+
+  // A function exported through the interface-mode contract has its body
+  // emitted as a strong external definition by its owning module, not
+  // inlined into clients. A serialized caller in another module can
+  // reference it by name; the linker resolves the call to the owning
+  // module's definition.
+  if (isNeverEmitIntoClient())
+    return true;
+
   // The call site of this function must have checked that
   // caller.isAnySerialized() is true, as indicated by the
   // function name itself (contains 'ForFragileRef').
@@ -1000,6 +1321,21 @@ bool SILFunction::hasValidLinkageForFragileRef(SerializedKind_t callerSerialized
   return hasPublicOrPackageVisibility(getLinkage(), /*includePackage*/ true);
 }
 
+bool SILFunction::isSwiftRuntimeFunction(
+    StringRef name, const ModuleDecl *module) {
+  if (!name.starts_with("swift_") && !name.starts_with("_swift_"))
+    return false;
+
+  return !module ||
+      module->getName().str() == "Swift" ||
+      module->getName().str() == "_Concurrency";
+}
+
+bool SILFunction::isSwiftRuntimeFunction() const {
+  return isSwiftRuntimeFunction(asmName(), getParentModule()) ||
+    isSwiftRuntimeFunction(getName(), getParentModule());
+}
+
 bool
 SILFunction::isPossiblyUsedExternally() const {
   auto linkage = getLinkage();
@@ -1020,17 +1356,38 @@ SILFunction::isPossiblyUsedExternally() const {
   if (markedAsUsed())
     return true;
 
+  // If this function is exposed to a foreign language, it can be used
+  // externally (by that language).
+  if (auto decl = getDeclRef().getDecl()) {
+    if (SILDeclRef::declExposedToForeignLanguage(decl))
+      return true;
+  }
+
+  // If this function was explicitly placed in a section or given a WebAssembly
+  // export, it can be used externally.
+  if (!Section.empty() || !WasmExportName.empty())
+    return true;
+
   if (shouldBePreservedForDebugger())
     return true;
 
   // Declaration marked as `@_alwaysEmitIntoClient` that
   // returns opaque result type with availability conditions
   // has to be kept alive to emit opaque type metadata descriptor.
-  if (markedAsAlwaysEmitIntoClient() &&
+  if (isAlwaysEmitIntoClient() &&
       hasOpaqueResultTypeWithAvailabilityConditions())
     return true;
 
-  return swift::isPossiblyUsedExternally(linkage, getModule().isWholeModule());
+  // All Swift runtime functions can be used externally.
+  if (getASTContext().LangOpts.hasFeature(Feature::Embedded) &&
+      isSwiftRuntimeFunction())
+    return true;
+
+  if (swift::isPossiblyUsedExternally(linkage, getModule().isWholeModule()))
+    return true;
+
+  // The generated C++ header may call this function.
+  return getDeclRef().mayBeCalledFromCxxHeader(getModule());
 }
 
 bool SILFunction::shouldBePreservedForDebugger() const {
@@ -1058,7 +1415,7 @@ bool SILFunction::shouldBePreservedForDebugger() const {
     return false;
 
   // Don't preserve anything markes as always emit into client.
-  if (markedAsAlwaysEmitIntoClient())
+  if (isAlwaysEmitIntoClient())
     return false;
 
   // Needed by lldb to print global variables which are propagated by the
@@ -1171,14 +1528,13 @@ void SILFunction::forEachSpecializeAttrTargetFunction(
   }
 }
 
-void BridgedFunction::registerBridging(SwiftMetatype metatype,
-            RegisterFn initFn, RegisterFn destroyFn,
-            WriteFn writeFn, ParseFn parseFn,
-            CopyEffectsFn copyEffectsFn,
-            GetEffectInfoFn effectInfoFn,
-            GetMemBehaviorFn memBehaviorFn,
-            ArgumentMayReadFn argumentMayReadFn,
-            IsDeinitBarrierFn isDeinitBarrierFn) {
+void BridgedFunction::registerBridging(
+    SwiftMetatype metatype, RegisterFn initFn, RegisterFn destroyFn,
+    WriteFn writeFn, ParseFn parseFn, CopyEffectsFn copyEffectsFn,
+    GetEffectInfoFn effectInfoFn, GetMemBehaviorFn memBehaviorFn,
+    HasComputedSideEffectsFn hasComputedSideEffectsFn,
+    ArgumentMayReadFn argumentMayReadFn, ArgumentMayWriteFn argumentMayWriteFn,
+    IsDeinitBarrierFn isDeinitBarrierFn) {
   functionMetatype = metatype;
   initFunction = initFn;
   destroyFunction = destroyFn;
@@ -1187,7 +1543,9 @@ void BridgedFunction::registerBridging(SwiftMetatype metatype,
   copyEffectsFunction = copyEffectsFn;
   getEffectInfoFunction = effectInfoFn;
   getMemBehvaiorFunction = memBehaviorFn;
+  hasComputedSideEffectsFunction = hasComputedSideEffectsFn;
   argumentMayReadFunction = argumentMayReadFn;
+  argumentMayWriteFunction = argumentMayWriteFn;
   isDeinitBarrierFunction = isDeinitBarrierFn;
 }
 
@@ -1283,11 +1641,26 @@ MemoryBehavior SILFunction::getMemoryBehavior(bool observeRetains) {
 }
 
 // Used by the MemoryLifetimeVerifier
+bool SILFunction::hasComputedSideEffects() const {
+  if (!hasComputedSideEffectsFunction)
+    return false;
+
+  return hasComputedSideEffectsFunction({const_cast<SILFunction *>(this)});
+}
+
+// Used by the MemoryLifetimeVerifier
 bool SILFunction::argumentMayRead(Operand *argOp, SILValue addr) {
   if (!argumentMayReadFunction)
     return true;
 
   return argumentMayReadFunction({this}, {argOp}, {addr});
+}
+
+bool SILFunction::argumentMayWrite(Operand *argOp, SILValue addr) {
+  if (!argumentMayWriteFunction)
+    return true;
+
+  return argumentMayWriteFunction({this}, {argOp}, {addr});
 }
 
 bool SILFunction::isDeinitBarrier() {
@@ -1303,4 +1676,27 @@ SourceFile *SILFunction::getSourceFile() const {
     return nullptr;
 
   return declRef.getInnermostDeclContext()->getParentSourceFile();
+}
+
+bool swift::shouldEmitIsolationHistoryFor(const SILFunction *fn) {
+  if (fn->getModule().getOptions().EmitIsolationHistory)
+    return true;
+
+  // Per-function opt-in: a `@diagnose(RegionIsolationIsolationHistory,
+  // as: <not ignored>)` on the function's own decl turns it on for that
+  // function only.
+  auto *dc = fn->getDeclContext();
+  if (!dc)
+    return false;
+  auto *decl = dc->getAsDecl();
+  if (!decl)
+    return false;
+
+  for (auto *attr : decl->getAttrs().getAttributes<DiagnoseAttr>()) {
+    if (attr->DiagnosticGroupID ==
+            DiagGroupID::RegionIsolationIsolationHistory &&
+        attr->DiagnosticBehavior != WarningGroupBehavior::Ignored)
+      return true;
+  }
+  return false;
 }

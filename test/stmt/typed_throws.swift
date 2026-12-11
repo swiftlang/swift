@@ -12,6 +12,8 @@ case dogAteIt
 case forgot
 }
 
+struct GenericError<T>: Error {}
+
 func processMyError(_: MyError) { }
 
 func doSomething() throws(MyError) { }
@@ -140,6 +142,13 @@ func testTryIncompatibleTyped(cond: Bool) throws(HomeworkError) {
   } // expected-error {{thrown expression type 'any Error' cannot be converted to error type 'HomeworkError'}}
 }
 
+func throwsGenericError() throws(GenericError<Int>) {}
+
+func testGenericThrownErrorMismatch() throws(GenericError<String>) {
+  try throwsGenericError() // expected-error{{thrown expression type 'GenericError<Int>' cannot be converted to error type 'GenericError<String>'}}
+  throw GenericError<Int>() // expected-error{{thrown expression type 'GenericError<Int>' cannot be converted to error type 'GenericError<String>'}}
+}
+
 func doSomethingWithoutThrowing() { }
 
 func testDoCatchWithoutThrowing() {
@@ -199,6 +208,19 @@ func testDoCatchErrorTypedInClosure(cond: Bool) {
     } catch {
       assert(error == .failed)
       processMyError(error)
+    }
+  }
+}
+
+// issue-77718
+func testDoCatchErrorTypedInAsyncClosure<T, E: Error>(
+  work: @escaping @Sendable () async throws(E) -> T,
+) -> Task<Result<T, E>, Never> {
+  .init {
+    do {
+      return .success(try await work())
+    } catch {
+      return .failure(error)
     }
   }
 }
@@ -417,4 +439,13 @@ func testSequenceExpr() async throws(Never) {
 
   try true ? 0 : try! getInt() ~~~ getInt()
   // expected-error@-1 {{'try!' following conditional operator does not cover everything to its right}}
+}
+
+func testPlaceholder() {
+  do throws(_) {} catch {}
+  // expected-error@-1 {{type placeholder not allowed here}}
+  // expected-warning@-2 {{'catch' block is unreachable because no errors are thrown in 'do' block}}
+  do throws(GenericError<_>) {} catch {}
+  // expected-error@-1 {{type placeholder not allowed here}}
+  // expected-warning@-2 {{'catch' block is unreachable because no errors are thrown in 'do' block}}
 }

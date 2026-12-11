@@ -75,12 +75,9 @@ deriveRawValueInit(AbstractFunctionDecl *initDecl, void *) {
                                              DeclNameLoc(), /*Implicit=*/true);
 
   // rawValue param to init(rawValue:)
-  auto *rawValueDecl = new (C) ParamDecl(
-      SourceLoc(), SourceLoc(), C.Id_rawValue,
-      SourceLoc(), C.Id_rawValue, parentDC);
-  rawValueDecl->setInterfaceType(C.getIntType());
-  rawValueDecl->setSpecifier(ParamSpecifier::Default);
-  rawValueDecl->setImplicit();
+  ParamDecl *rawValueDecl =
+      ParamDecl::createImplicit(C, C.Id_rawValue, C.Id_rawValue, C.getIntType(),
+                                parentDC, ParamSpecifier::Default);
   auto *paramList = ParameterList::createWithoutLoc(rawValueDecl);
 
   // self.init(rawValue:) expr
@@ -114,12 +111,9 @@ static ValueDecl *deriveInitDecl(DerivedConformance &derived, Type paramType,
   auto *parentDC = derived.getConformanceContext();
 
   // rawValue
-  auto *rawDecl =
-      new (C) ParamDecl(SourceLoc(), SourceLoc(),
-                        paramName, SourceLoc(), paramName, parentDC);
-  rawDecl->setSpecifier(ParamSpecifier::Default);
-  rawDecl->setInterfaceType(paramType);
-  rawDecl->setImplicit();
+  ParamDecl *rawDecl =
+      ParamDecl::createImplicit(C, paramName, paramName, paramType, parentDC,
+                                ParamSpecifier::Default);
 
   // init(rawValue:) name
   auto *paramList = ParameterList::createWithoutLoc(rawDecl);
@@ -222,10 +216,8 @@ deriveBodyCodingKey_enum_stringValue(AbstractFunctionDecl *strValDecl, void *) {
       auto *returnStmt = ReturnStmt::createImplicit(C, caseValue);
       auto *caseBody = BraceStmt::create(C, SourceLoc(), ASTNode(returnStmt),
                                          SourceLoc());
-      cases.push_back(CaseStmt::create(C, CaseParentKind::Switch, SourceLoc(),
-                                       labelItem, SourceLoc(), SourceLoc(),
-                                       caseBody,
-                                       /*case body var decls*/ std::nullopt));
+      cases.push_back(CaseStmt::createImplicit(C, CaseParentKind::Switch,
+                                               labelItem, caseBody));
     }
 
     auto *selfRef = DerivedConformance::createSelfDeclRef(strValDecl);
@@ -292,9 +284,8 @@ deriveBodyCodingKey_init_stringValue(AbstractFunctionDecl *initDecl, void *) {
 
     auto *body = BraceStmt::create(C, SourceLoc(), ASTNode(assignment),
                                    SourceLoc());
-    cases.push_back(CaseStmt::create(C, CaseParentKind::Switch, SourceLoc(),
-                                     labelItem, SourceLoc(), SourceLoc(), body,
-                                     /*case body var decls*/ std::nullopt));
+    cases.push_back(
+        CaseStmt::createImplicit(C, CaseParentKind::Switch, labelItem, body));
   }
 
   auto *anyPat = AnyPattern::createImplicit(C);
@@ -303,10 +294,8 @@ deriveBodyCodingKey_init_stringValue(AbstractFunctionDecl *initDecl, void *) {
   auto *dfltReturnStmt = new (C) FailStmt(SourceLoc(), SourceLoc());
   auto *dfltBody = BraceStmt::create(C, SourceLoc(), ASTNode(dfltReturnStmt),
                                      SourceLoc());
-  cases.push_back(CaseStmt::create(C, CaseParentKind::Switch, SourceLoc(),
-                                   dfltLabelItem, SourceLoc(), SourceLoc(),
-                                   dfltBody,
-                                   /*case body var decls*/ std::nullopt));
+  cases.push_back(CaseStmt::createImplicit(C, CaseParentKind::Switch,
+                                           dfltLabelItem, dfltBody));
 
   auto *stringValueDecl = initDecl->getParameters()->get(0);
   auto *stringValueRef = new (C) DeclRefExpr(stringValueDecl, DeclNameLoc(),
@@ -327,7 +316,7 @@ static bool canSynthesizeCodingKey(DerivedConformance &derived) {
   Type rawType = enumDecl->getRawType();
   if (rawType) {
     auto *parentDC = derived.getConformanceContext();
-    rawType = parentDC->mapTypeIntoContext(rawType);
+    rawType = parentDC->mapTypeIntoEnvironment(rawType);
 
     if (!rawType->isString() && !rawType->isInt()) {
       return false;

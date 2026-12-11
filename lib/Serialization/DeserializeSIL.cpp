@@ -25,8 +25,9 @@
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/Basic/Assertions.h"
-#include "swift/Basic/Defer.h"
+#include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/PrettyStackTrace.h"
+#include "swift/Demangling/Demangle.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBuilder.h"
 #include "swift/SIL/SILDebugScope.h"
@@ -156,6 +157,48 @@ public:
   }
 };
 
+/// Used to deserialize string -> string mappings in on-disk hash tables.
+class SILDeserializer::StringTableInfo {
+public:
+  using internal_key_type = StringRef;
+  using external_key_type = internal_key_type;
+  using data_type = StringRef;
+  using hash_value_type = uint32_t;
+  using offset_type = uint32_t;
+
+  internal_key_type GetInternalKey(external_key_type ID) { return ID; }
+
+  external_key_type GetExternalKey(internal_key_type ID) { return ID; }
+
+  hash_value_type ComputeHash(internal_key_type key) {
+    return llvm::djbHash(key, SWIFTMODULE_HASH_SEED);
+  }
+
+  static bool EqualKey(internal_key_type lhs, internal_key_type rhs) {
+    return lhs == rhs;
+  }
+
+  static std::pair<unsigned, unsigned> ReadKeyDataLength(const uint8_t *&data) {
+    offset_type keyLength =
+        llvm::support::endian::readNext<offset_type, llvm::endianness::little,
+                                        llvm::support::unaligned>(data);
+    offset_type dataLength =
+        llvm::support::endian::readNext<offset_type, llvm::endianness::little,
+                                        llvm::support::unaligned>(data);
+
+    return { keyLength, dataLength };
+  }
+
+  internal_key_type ReadKey(const uint8_t *data, unsigned length) {
+    return internal_key_type((const char *)data, length);
+  }
+
+  static data_type ReadData(internal_key_type key, const uint8_t *data,
+                            unsigned length) {
+    return data_type((const char *)data, length);
+  }
+};
+
 SILDeserializer::SILDeserializer(
     ModuleFile *MF, SILModule &M,
     DeserializationNotificationHandlerSet *callback)
@@ -168,7 +211,18 @@ SILDeserializer::SILDeserializer(
     return;
 
   // Load any abbrev records at the start of the block.
-  MF->fatalIfUnexpected(SILCursor.advance());
+  llvm::BitstreamEntry firstEntry = MF->fatalIfUnexpected(SILCursor.advance());
+
+  // The stage floor leads the block, ahead of every per-entity record. Reading
+  // it here costs nothing, because every other read jumps to its own offset.
+  if (firstEntry.Kind == llvm::BitstreamEntry::Record) {
+    SmallVector<uint64_t, 1> stageScratch;
+    unsigned stageKind = MF->fatalIfUnexpected(
+        SILCursor.readRecord(firstEntry.ID, stageScratch));
+    if (stageKind == SIL_STAGE && stageScratch.size() == 1 &&
+        stageScratch[0] <= unsigned(SILStage::Lowered))
+      SerializedStageFloor = SILStage(stageScratch[0]);
+  }
 
   llvm::BitstreamCursor cursor = SILIndexCursor;
   // We expect SIL_FUNC_NAMES first, then SIL_VTABLE_NAMES, then
@@ -195,10 +249,11 @@ SILDeserializer::SILDeserializer(
              kind == sil_index_block::SIL_DEFAULT_WITNESS_TABLE_NAMES ||
              kind == sil_index_block::SIL_DEFAULT_OVERRIDE_TABLE_NAMES ||
              kind == sil_index_block::SIL_PROPERTY_OFFSETS ||
-             kind == sil_index_block::SIL_DIFFERENTIABILITY_WITNESS_NAMES)) &&
+             kind == sil_index_block::SIL_DIFFERENTIABILITY_WITNESS_NAMES ||
+             kind == sil_index_block::SIL_ASM_NAMES)) &&
            "Expect SIL_FUNC_NAMES, SIL_VTABLE_NAMES, SIL_GLOBALVAR_NAMES, \
           SIL_WITNESS_TABLE_NAMES, SIL_DEFAULT_WITNESS_TABLE_NAMES, \
-          SIL_PROPERTY_OFFSETS, SIL_MOVEONLYDEINIT_NAMES, or SIL_DIFFERENTIABILITY_WITNESS_NAMES.");
+          SIL_PROPERTY_OFFSETS, SIL_MOVEONLYDEINIT_NAMES, SIL_DIFFERENTIABILITY_WITNESS_NAMES, or SIL_ASM_NAMES.");
     (void)prevKind;
 
     if (kind == sil_index_block::SIL_FUNC_NAMES)
@@ -217,10 +272,14 @@ SILDeserializer::SILDeserializer(
       DefaultOverrideTableList = readFuncTable(scratch, blobData);
     else if (kind == sil_index_block::SIL_DIFFERENTIABILITY_WITNESS_NAMES)
       DifferentiabilityWitnessList = readFuncTable(scratch, blobData);
-    else if (kind == sil_index_block::SIL_PROPERTY_OFFSETS) {
+    else if (kind == sil_index_block::SIL_ASM_NAMES) {
+      // No matching offset block.
+      AsmNameTable = readStringTable(scratch, blobData);
+      continue;
+    } else if (kind == sil_index_block::SIL_PROPERTY_OFFSETS) {
       // No matching 'names' block for property descriptors needed yet.
       MF->allocateBuffer(Properties, scratch);
-      return;
+      continue;
     }
 
     // Read SIL_FUNC|VTABLE|GLOBALVAR_OFFSETS record.
@@ -286,6 +345,19 @@ SILDeserializer::readFuncTable(ArrayRef<uint64_t> fields, StringRef blobData) {
                                                 FuncTableInfo(*MF)));
 }
 
+std::unique_ptr<SILDeserializer::SerializedStringTable>
+SILDeserializer::readStringTable(ArrayRef<uint64_t> fields, StringRef blobData){
+  uint32_t tableOffset;
+  sil_index_block::ListLayout::readRecord(fields, tableOffset);
+  auto base = reinterpret_cast<const uint8_t *>(blobData.data());
+
+  using OwnedTable = std::unique_ptr<SerializedStringTable>;
+  return OwnedTable(SerializedStringTable::Create(base + tableOffset,
+                                                  base + sizeof(uint32_t), base,
+                                                  StringTableInfo()));
+}
+
+
 /// A high-level overview of how forward references work in serializer and
 /// deserializer:
 /// In the serializer, we pre-assign a value ID in order, to each basic block
@@ -344,7 +416,7 @@ SILBasicBlock *SILDeserializer::getBBForDefinition(SILFunction *Fn,
   // If the block has never been named yet, just create it.
   if (BB == nullptr) {
     if (Prev) {
-      BB = Fn->createBasicBlockAfter(Prev);      
+      BB = Fn->createBasicBlockAfter(Prev);
     } else {
       BB = Fn->createBasicBlock();
     }
@@ -402,7 +474,16 @@ SILDeserializer::readNextRecord(SmallVectorImpl<uint64_t> &scratch) {
   return maybeKind;
 }
 
-std::optional<SILLocation>
+SILLocation::FilenameAndLocation *
+SILDeserializer::decodeLoc(unsigned Line, unsigned Column,
+                           IdentifierID FNameID) {
+  if (!Line && !Column && !FNameID)
+    return nullptr;
+  return SILLocation::FilenameAndLocation::alloc(
+      Line, Column, MF->getIdentifierText(FNameID), SILMod);
+}
+
+llvm::Expected<std::optional<SILLocation>>
 SILDeserializer::readLoc(unsigned kind, SmallVectorImpl<uint64_t> &scratch) {
   unsigned LocationKind, Implicit = 0;
   SILLocation::FilenameAndLocation *FNameLoc = nullptr;
@@ -414,14 +495,15 @@ SILDeserializer::readLoc(unsigned kind, SmallVectorImpl<uint64_t> &scratch) {
     SourceLocRefLayout::readRecord(scratch, LocID, LocationKind, Implicit);
     if (LocID == 0)
       return std::optional<SILLocation>();
+    if (LocID > ParsedLocs.size())
+      return llvm::createStringError("Source location reference out of range\n");
     FNameLoc = ParsedLocs[LocID - 1];
   } else {
-    ValueID Row = 0, Col = 0, FNameID = 0;
-    SourceLocLayout::readRecord(scratch, Row, Col, FNameID, LocationKind,
+    ValueID Line = 0, Col = 0, FNameID = 0;
+    SourceLocLayout::readRecord(scratch, Line, Col, FNameID, LocationKind,
                                 Implicit);
 
-    FNameLoc = SILLocation::FilenameAndLocation::alloc(
-        Row, Col, MF->getIdentifierText(FNameID), SILMod);
+    FNameLoc = decodeLoc(Line, Col, FNameID);
 
     ParsedLocs.push_back(FNameLoc);
   }
@@ -451,31 +533,30 @@ SILDeserializer::readDebugScopes(SILFunction *F,
   if (kind == SIL_DEBUG_SCOPE_REF) {
     ValueID ScopeID;
     SILDebugScopeRefLayout::readRecord(scratch, ScopeID);
-    assert(ParsedScopes.find(ScopeID) != ParsedScopes.end());
-    return ParsedScopes[ScopeID];
+    auto it = ParsedScopes.find(ScopeID);
+    if (it == ParsedScopes.end())
+      return llvm::createStringError("Referenced debug scope not found\n");
+    return it->second;
   }
 
   BCOffsetRAII restoreOffset(SILCursor);
   const SILDebugScope *Scope = nullptr;
   do {
-    ValueID ParentID = 0, InlinedID = 0, Row = 0, Column = 0, FName = 0;
+    ValueID ParentID = 0, InlinedID = 0, Line = 0, Column = 0, FName = 0;
     TypeID FuncType = 0;
     unsigned FuncCategory = 0;
     unsigned isFuncParent = false;
 
     SILDebugScopeLayout::readRecord(scratch, isFuncParent, ParentID, InlinedID,
-                                    Row, Column, FName, FuncType, FuncCategory);
+                                    Line, Column, FName, FuncType, FuncCategory);
     assert(ParentID);
 
     PointerUnion<const SILDebugScope *, SILFunction *> Parent = nullptr;
     const SILDebugScope *InlinedCallSite = nullptr;
 
-    std::optional<SILLocation> Loc;
-    if (!Row && !Column && !FName)
-      Loc = SILLocation::invalid();
-    else
-      Loc = RegularLocation(SILLocation::FilenameAndLocation::alloc(
-          Row, Column, MF->getIdentifierText(FName), SILMod));
+    SILLocation Loc = SILLocation::invalid();
+    if (auto *FNameLoc = decodeLoc(Line, Column, FName))
+      Loc = RegularLocation(FNameLoc);
 
     if (isFuncParent) {
       Parent = getFuncForReference(MF->getIdentifierText(ParentID), true);
@@ -494,11 +575,11 @@ SILDeserializer::readDebugScopes(SILFunction *F,
 
     if (isFuncParent)
       Scope = new (SILMod) SILDebugScope(
-          Loc.value(), Parent.get<SILFunction *>(), nullptr, InlinedCallSite);
+          Loc, cast<SILFunction *>(Parent), nullptr, InlinedCallSite);
     else
       Scope = new (SILMod)
-          SILDebugScope(Loc.value(), nullptr,
-                        Parent.get<const SILDebugScope *>(), InlinedCallSite);
+          SILDebugScope(Loc, nullptr,
+                        cast<const SILDebugScope *>(Parent), InlinedCallSite);
 
     ParsedScopes.insert({ParsedScopes.size() + 1, Scope});
 
@@ -517,6 +598,102 @@ SILDeserializer::readDebugScopes(SILFunction *F,
 
   assert(Scope);
   return Scope;
+}
+
+llvm::Expected<std::optional<SILDebugVariable>>
+SILDeserializer::readDebugVariable(SILFunction *Fn, SILBuilder &Builder,
+                                   unsigned Attr, unsigned TyCategory,
+                                   ArrayRef<uint64_t> ListOfValues) {
+  bool HaveDebugVar = (Attr >> 3) & 0x1;
+  if (!HaveDebugVar)
+    return std::nullopt;
+
+  unsigned I = 0;
+  assert(ListOfValues.size() >= 2 &&
+         "Unexpected number of values for debug variable info");
+  bool IsLet = (Attr >> 4) & 0x1;
+  bool HasType = (Attr >> 5) & 0x1;
+  bool HasScope = (Attr >> 6) & 0x1;
+  bool HasLoc = (Attr >> 7) & 0x1;
+
+  auto VarName = MF->getIdentifierText(ListOfValues[I++]);
+  auto ArgNo = ListOfValues[I++];
+  std::optional<SILType> Type;
+  std::optional<SILLocation> Loc;
+  if (HasType) {
+    Type = getSILType(MF->getType(ListOfValues[I++]),
+                      (SILValueCategory)TyCategory, Fn);
+  }
+
+  if (HasLoc) {
+    if (auto *FNameLoc = decodeLoc(ListOfValues[I], ListOfValues[I + 1],
+                                   ListOfValues[I + 2]))
+      Loc = RegularLocation(FNameLoc);
+    else
+      Loc = SILLocation::invalid();
+    I += 3;
+  }
+
+  SILDebugInfoExpression Expressions;
+  while (I < ListOfValues.size()) {
+    using DIExpr = SILDIExprElement;
+    SILDIExprElement::Kind Kind = (SILDIExprElement::Kind)ListOfValues[I++];
+    switch (Kind) {
+    case DIExpr::OperatorKind:
+      Expressions.push_back(
+          DIExpr::createOperator((SILDIExprOperator)ListOfValues[I++]));
+      break;
+    case DIExpr::DeclKind: {
+      auto D = MF->getDeclChecked(ListOfValues[I++]);
+      if (!D)
+        return D.takeError();
+      Expressions.push_back(DIExpr::createDecl(D.get()));
+      break;
+    }
+    case DIExpr::ConstIntKind: {
+      auto Str = MF->getIdentifierText(ListOfValues[I++]);
+      APInt Int;
+      Str.getAsInteger(10, Int);
+      Expressions.push_back(DIExpr::createConstInt(Int.getLimitedValue()));
+      break;
+    }
+    case SILDIExprElement::Kind::TypeKind:
+      Expressions.push_back(
+          DIExpr::createType(MF->getType(ListOfValues[I++])));
+      break;
+    }
+  }
+
+  const SILDebugScope *Scope = nullptr;
+  if (HasScope) {
+    SmallVector<uint64_t, 64> scratch;
+    auto maybeKind = readNextRecord(scratch);
+    if (!maybeKind) MF->fatal(maybeKind.takeError());
+    auto maybeScope = readDebugScopes(Fn, scratch, Builder, maybeKind.get());
+    if (!maybeScope) MF->fatal(maybeScope.takeError());
+    Scope = maybeScope.get();
+  }
+
+  return SILDebugVariable(
+      VarName, IsLet, ArgNo, Type, Loc, Scope,
+      llvm::ArrayRef<SILDIExprElement>(Expressions.element_begin(),
+                                       Expressions.element_end()));
+}
+
+llvm::Expected<std::optional<SILDebugVariable>>
+SILDeserializer::readAllocationDebugVariable(SILFunction *Fn,
+                                             SILBuilder &Builder) {
+  SmallVector<uint64_t, 16> scratch;
+  auto maybeKind = readNextRecord(scratch);
+  if (!maybeKind)
+    return maybeKind.takeError();
+  if (maybeKind.get() != SIL_DEBUG_VALUE)
+    return llvm::createStringError("Expected the allocation's debug variable");
+
+  unsigned TyCategory, Attr;
+  ArrayRef<uint64_t> ListOfValues;
+  SILDebugValueLayout::readRecord(scratch, TyCategory, Attr, ListOfValues);
+  return readDebugVariable(Fn, Builder, Attr, TyCategory, ListOfValues);
 }
 
 /// Helper function to find a SILDifferentiabilityWitness, given its mangled
@@ -588,6 +765,12 @@ SILFunction *SILDeserializer::getFuncForReference(StringRef name,
   SILSerializationFunctionBuilder builder(SILMod);
   fn = builder.createDeclaration(name, type,
                                  RegularLocation(sourceLoc));
+  // This declaration stands in for a function whose body we could not
+  // deserialize (e.g. it referenced a Clang declaration broken by a context
+  // change). It has no body, so give it external linkage; otherwise the
+  // `didDeserialize` linkage update below would try to externalize a private
+  // definition and assert.
+  fn->setLinkage(SILLinkage::PublicExternal);
   // The function is not really de-serialized, but it's important to call
   // `didDeserialize` on every new function. Otherwise some Analysis might miss
   // `notifyAddedOrModifiedFunction` notifications.
@@ -625,13 +808,47 @@ SILFunction *SILDeserializer::getFuncForReference(StringRef name,
 /// Helper function to find a SILGlobalVariable given its name. It first checks
 /// in the module. If we cannot find it in the module, we attempt to
 /// deserialize it.
-SILGlobalVariable *SILDeserializer::getGlobalForReference(StringRef name) {
+SILGlobalVariable *
+SILDeserializer::getGlobalForReference(StringRef name, bool byAsmName) {
   // Check to see if we have a global by this name already.
-  if (SILGlobalVariable *g = SILMod.lookUpGlobalVariable(name))
+  if (SILGlobalVariable *g = SILMod.lookUpGlobalVariable(name, byAsmName))
     return g;
 
   // Otherwise, look for a global with this name in the module.
   return readGlobalVar(name);
+}
+
+void SILDeserializer::diagnoseModuleNotLoaded(SILFunction *fn,
+                                              llvm::Error error) {
+  llvm::handleAllErrors(
+      std::move(error), [&](const XRefNonLoadedModuleError &notLoaded) {
+        std::string fnName = Demangle::demangleSymbolAsString(
+            fn->getName(),
+            Demangle::DemangleOptions::SimplifiedUIDemangleOptions());
+        StringRef missing = notLoaded.getName().getBaseIdentifier().str();
+        auto &diags = SILMod.getASTContext().Diags;
+        diags.diagnose(MF->getSourceLoc(),
+                       diag::deserialize_function_body_module_not_loaded,
+                       fnName, MF->getName(), missing);
+        diags.diagnose(MF->getSourceLoc(),
+                       diag::deserialize_function_body_module_not_loaded_note,
+                       MF->getName(), missing);
+      });
+}
+
+void SILDeserializer::dropPartialBody(SILFunction *fn) {
+  fn->clear();
+  // The function is now a declaration. A shared declaration tells the SIL
+  // linker it has a body to deserialize, so make it external.
+  if (hasSharedVisibility(fn->getLinkage()))
+    fn->setLinkage(SILLinkage::PublicExternal);
+  // Forward references that were never defined have no uses left.
+  for (auto &entry : LocalValues)
+    if (auto *placeholder = dyn_cast_or_null<PlaceholderValue>(entry.second))
+      ::delete placeholder;
+  LocalValues.clear();
+  BlocksByID.clear();
+  UndefinedBlocks.clear();
 }
 
 /// Deserialize a SILFunction if it is not already deserialized. The input
@@ -660,16 +877,21 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
   // canonical SIL form.
   assert(!forDebugScope || declarationOnly); // debug scopes must always be read
                                              // declaration only
-  switch (SILMod.getStage()) {
+  switch (SILMod.getStageFloor()) {
   case SILStage::Raw:
   case SILStage::Canonical:
     break;
-    
+
   case SILStage::Lowered:
-    llvm_unreachable("cannot deserialize into a module that has entered "
-                     "Lowered stage");
+    // Allow declarations to be loaded from IRGen. This can happen if IRGen
+    // loads a SIL Vtable from the modulefile.
+    if (!declarationOnly) {
+      llvm_unreachable("cannot deserialize into a module that has entered "
+                       "Lowered stage");
+    }
+    break;
   }
-  
+
   if (FID == 0)
     return nullptr;
   assert(FID <= Funcs.size() && "invalid SILFunction ID");
@@ -733,21 +955,25 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
   IdentifierID usedAdHocWitnessFunctionID;
   GenericSignatureID genericSigID;
   unsigned rawLinkage, isTransparent, serializedKind, isThunk,
-      isWithoutActuallyEscapingThunk, specialPurpose, inlineStrategy,
-      optimizationMode, perfConstr, subclassScope, hasCReferences, effect,
-      numAttrs, hasQualifiedOwnership, isWeakImported,
+      isWithoutActuallyEscapingThunk, isClosure, specialPurpose, inlineStrategy,
+      optimizationMode, perfConstr, subclassScope, hasCReferences,
+      markedAsUsed, effect, numAttrs, hasQualifiedOwnership, isWeakImported,
+      codeGenerationModel,
       LIST_VER_TUPLE_PIECES(available), isDynamic, isExactSelfClass,
       isDistributed, isRuntimeAccessible, forceEnableLexicalLifetimes,
-      onlyReferencedByDebugInfo;
+      onlyReferencedByDebugInfo, serializedStage,
+      hasOwnershipForTrivialValues;
   ArrayRef<uint64_t> SemanticsIDs;
   SILFunctionLayout::readRecord(
       scratch, rawLinkage, isTransparent, serializedKind, isThunk,
-      isWithoutActuallyEscapingThunk, specialPurpose, inlineStrategy,
-      optimizationMode, perfConstr, subclassScope, hasCReferences, effect,
-      numAttrs, hasQualifiedOwnership, isWeakImported,
+      isWithoutActuallyEscapingThunk, isClosure, specialPurpose, inlineStrategy,
+      optimizationMode, perfConstr, subclassScope, hasCReferences, markedAsUsed,
+      effect, numAttrs, hasQualifiedOwnership, isWeakImported,
+      codeGenerationModel,
       LIST_VER_TUPLE_PIECES(available), isDynamic, isExactSelfClass,
       isDistributed, isRuntimeAccessible, forceEnableLexicalLifetimes,
-      onlyReferencedByDebugInfo, funcTyID, replacedFunctionID,
+      onlyReferencedByDebugInfo, serializedStage, hasOwnershipForTrivialValues,
+      funcTyID, replacedFunctionID,
       usedAdHocWitnessFunctionID, genericSigID, clangNodeOwnerID,
       parentModuleID, SemanticsIDs);
 
@@ -817,7 +1043,15 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
 
   ValueDecl *clangNodeOwner = nullptr;
   if (clangNodeOwnerID != 0) {
-    clangNodeOwner = dyn_cast_or_null<ValueDecl>(MF->getDecl(clangNodeOwnerID));
+    auto clangNodeOwnerOrErr = MF->getDeclChecked(clangNodeOwnerID);
+    if (!clangNodeOwnerOrErr) {
+      // Emit the diagnostic (e.g. a modularization issue such as a referenced
+      // Clang declaration changing kind) without aborting, then fail this SIL
+      // function read so the caller can recover.
+      MF->diagnoseAndConsumeFatal(clangNodeOwnerOrErr.takeError());
+      return MF->createFatalError();
+    }
+    clangNodeOwner = dyn_cast_or_null<ValueDecl>(clangNodeOwnerOrErr.get());
     if (!clangNodeOwner)
       return MF->diagnoseFatal("invalid clang node owner for SILFunction");
   }
@@ -856,6 +1090,10 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
     }
 
     fn->setSerializedKind(SerializedKind_t(serializedKind));
+    // A declaration that wasn't created from its SILDeclRef, such as one a
+    // pass looked up by name, doesn't know it is a closure.
+    if (isClosure)
+      fn->setIsClosure();
 
     // If the serialized function comes from the same module, we're merging
     // modules, and can update the linkage directly. This is needed to
@@ -885,6 +1123,16 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
       case SILLinkage::PublicExternal:
       case SILLinkage::PackageExternal:
       case SILLinkage::HiddenExternal:
+        // The client's declaration says the function is emitted into the
+        // client even though the serialized function is public, as for a
+        // member of a back-deployed type whose original might not exist.
+        if (fn->getLinkage() == SILLinkage::HiddenExternal &&
+            fn->getDeclRef() &&
+            fn->getDeclRef().getDefinitionLinkage() ==
+                SILLinkage::PublicNonABI) {
+          fn->setLinkage(SILLinkage::Shared);
+          break;
+        }
         if (hasPublicVisibility(linkage)) {
           // Cross-module-optimization can change the linkage to public. In this
           // case we need to update the linkage of the function (which is
@@ -909,14 +1157,22 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
     fn->setSerializedKind(SerializedKind_t(serializedKind));
     fn->setThunk(IsThunk_t(isThunk));
     fn->setWithoutActuallyEscapingThunk(bool(isWithoutActuallyEscapingThunk));
+    fn->setIsClosure(bool(isClosure));
     fn->setInlineStrategy(Inline_t(inlineStrategy));
     fn->setSpecialPurpose(SILFunction::Purpose(specialPurpose));
     fn->setEffectsKind(EffectsKind(effect));
     fn->setOptimizationMode(OptimizationMode(optimizationMode));
     fn->setPerfConstraints((PerformanceConstraints)perfConstr);
     fn->setIsAlwaysWeakImported(isWeakImported);
+    if (codeGenerationModel) {
+      fn->setCodeGenerationModel(static_cast<CodeGenerationModel>(codeGenerationModel - 1));
+    } else {
+      fn->setCodeGenerationModel(std::nullopt);
+    }
     fn->setClassSubclassScope(SubclassScope(subclassScope));
     fn->setHasCReferences(bool(hasCReferences));
+    fn->setMarkedAsUsed(bool(markedAsUsed));
+    fn->setOwnershipForTrivialValues(bool(hasOwnershipForTrivialValues));
 
     llvm::VersionTuple available;
     DECODE_VER_TUPLE(available);
@@ -960,6 +1216,13 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
   if (!MF->isSIB())
     fn->setWasDeserializedCanonical();
 
+  // Seed the stage from what the container recorded for this function, not from
+  // the container kind. Seed it before the body is built, so construction-time
+  // checks see the stage the body was verified at.
+  auto recordedStage = SILStage(serializedStage);
+  if (recordedStage > fn->getFunctionStage())
+    fn->setFunctionStage(recordedStage);
+
   fn->setBare(IsBare);
   if (!fn->getDebugScope()) {
     const SILDebugScope *DS = new (SILMod) SILDebugScope(loc, fn);
@@ -974,6 +1237,8 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
   // Read and instantiate the specialize attributes.
   bool shouldAddSpecAttrs = fn->getSpecializeAttrs().empty();
   bool shouldAddEffectAttrs = !fn->hasArgumentEffects();
+  StringRef WasmImportModule;
+  StringRef WasmImportField;
   for (unsigned attrIdx = 0; attrIdx < numAttrs; ++attrIdx) {
     llvm::Expected<llvm::BitstreamEntry> maybeNext =
         SILCursor.advance(AF_DontPopBlockAtEnd);
@@ -983,11 +1248,13 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
     assert(next.Kind == llvm::BitstreamEntry::Record);
 
     scratch.clear();
-    llvm::Expected<unsigned> maybeKind = SILCursor.readRecord(next.ID, scratch);
+    StringRef blobData;
+    llvm::Expected<unsigned> maybeKind = SILCursor.readRecord(next.ID, scratch,
+                                                              &blobData);
     if (!maybeKind)
       return maybeKind.takeError();
     unsigned kind = maybeKind.get();
-    
+
     if (kind == SIL_ARG_EFFECTS_ATTR) {
       IdentifierID effectID;
       unsigned isDerived;
@@ -1009,9 +1276,34 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
       continue;
     }
 
+    if (kind == SIL_EXTRA_STRING) {
+      unsigned stringFlavor;
+      SILExtraStringLayout::readRecord(scratch, stringFlavor);
+
+      switch (static_cast<ExtraStringFlavor>(stringFlavor)) {
+      case ExtraStringFlavor::AsmName:
+        fn->setAsmName(blobData);
+        break;
+      case ExtraStringFlavor::Section:
+        fn->setSection(blobData);
+        break;
+      case ExtraStringFlavor::TargetFeatures:
+        fn->setTargetFeatures(blobData);
+        break;
+      case ExtraStringFlavor::WasmImportModule:
+        WasmImportModule = blobData;
+        break;
+      case ExtraStringFlavor::WasmImportName:
+        WasmImportField = blobData;
+        break;
+      }
+      continue;
+    }
+
     assert(kind == SIL_SPECIALIZE_ATTR && "Missing specialization attribute");
 
     unsigned exported;
+    unsigned specializedSpelling;
     unsigned specializationKindVal;
     GenericSignatureID specializedSigID;
     IdentifierID targetFunctionID;
@@ -1020,7 +1312,8 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
     ArrayRef<uint64_t> typeErasedParamsIDs;
     unsigned LIST_VER_TUPLE_PIECES(available);
     SILSpecializeAttrLayout::readRecord(
-        scratch, exported, specializationKindVal, specializedSigID,
+        scratch, exported, specializedSpelling, specializationKindVal,
+        specializedSigID,
         targetFunctionID, spiGroupID, spiModuleID,
         LIST_VER_TUPLE_PIECES(available), typeErasedParamsIDs);
 
@@ -1057,9 +1350,14 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
       fn->addSpecializeAttr(SILSpecializeAttr::create(
           SILMod, specializedSig, typeErasedParams,
           exported != 0, specializationKind, target,
-          spiGroup, spiModule, availability));
+          spiGroup, spiModule, availability, specializedSpelling != 0));
     }
   }
+
+  // If either wasm import attribute was present, record both even if one is
+  // empty.
+  if (!WasmImportModule.empty() || !WasmImportField.empty())
+    fn->setWasmImportModuleAndField(WasmImportModule, WasmImportField);
 
   GenericEnvironment *genericEnv = nullptr;
   // Generic signatures are stored for declarations as well in a debug context.
@@ -1122,6 +1420,12 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
 
   SILBuilder Builder(*fn);
 
+  // Worklist of debug_value instructions that have reconstruction blocks.
+  // Populated during instruction deserialization and consumed when matching
+  // trailing SIL_DEBUG_RECONSTRUCTION_BLOCK records.
+  SmallVector<DebugValueInst *, 4> DebugBBWorklist;
+  unsigned DebugBBWorklistIdx = 0;
+
   // Another SIL_FUNCTION record means the end of this SILFunction.
   // SIL_VTABLE or SIL_GLOBALVAR or SIL_WITNESS_TABLE record also means the end
   // of this SILFunction.
@@ -1148,7 +1452,13 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
       Builder.setCurrentDebugScope(Scope);
     } else if (kind == SIL_SOURCE_LOC || kind == SIL_SOURCE_LOC_REF) {
       auto Loc = readLoc(kind, scratch);
-      Builder.applyDebugLocOverride(Loc);
+      if (!Loc)
+        return Loc.takeError();
+      Builder.applyDebugLocOverride(Loc.get());
+    } else if (kind == SIL_DEBUG_RECONSTRUCTION_BLOCK) {
+      CurrentBB = readSILDebugReconstructionBlock(fn, scratch,
+                                                    DebugBBWorklist,
+                                                    DebugBBWorklistIdx);
     } else {
       // If CurrentBB is empty, just return fn. The code in readSILInstruction
       // assumes that such a situation means that fn is a declaration. Thus it
@@ -1159,8 +1469,56 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
       Builder.setInsertionPoint(CurrentBB);
 
       // Handle a SILInstruction record.
-      if (readSILInstruction(fn, Builder, kind, scratch))
-        return MF->diagnoseFatal("readSILInstruction returns error");
+      if (auto err =
+              readSILInstruction(fn, Builder, kind, scratch, DebugBBWorklist)) {
+        // A reference into a module that isn't loaded, e.g. from a changed
+        // import graph or a leaked implementation-only import: diagnose it
+        // and drop the body. diagnoseFatal reports modularization issues the
+        // same way and aborts on anything else.
+        if (err.isA<XRefNonLoadedModuleError>())
+          diagnoseModuleNotLoaded(fn, std::move(err));
+        else if (auto unhandled = MF->diagnoseFatal(std::move(err)))
+          return unhandled;
+        dropPartialBody(fn);
+        return errorIfEmptyBody ? nullptr : fn;
+      }
+
+      // If readSILInstruction just produced an apply whose record carried
+      // HasArgumentLocs=1, NumArguments source-loc records follow inline.
+      // Decode them via the shared readLoc path and stamp each onto the
+      // apply (overwriting the placeholder anchor locations the apply
+      // ctor seeded with). The bit on the apply record is the only
+      // signal — there is no separate marker record.
+      if (!CurrentBB->empty()) {
+        auto applySite = ApplySite::isa(&CurrentBB->back());
+        if (applySite && applySite.getArgumentLocs()) {
+          for (unsigned i = 0, e = applySite.getNumArguments(); i != e; ++i) {
+            scratch.clear();
+            auto maybeNext = SILCursor.advance(AF_DontPopBlockAtEnd);
+            if (!maybeNext)
+              return maybeNext.takeError();
+            auto next = maybeNext.get();
+            if (next.Kind != llvm::BitstreamEntry::Record)
+              return MF->diagnoseFatal(
+                  "expected SIL_SOURCE_LOC record while deserializing "
+                  "per-argument apply locations");
+            auto maybeRecKind = SILCursor.readRecord(next.ID, scratch);
+            if (!maybeRecKind)
+              return maybeRecKind.takeError();
+            unsigned recKind = maybeRecKind.get();
+            if (recKind != SIL_SOURCE_LOC && recKind != SIL_SOURCE_LOC_REF)
+              return MF->diagnoseFatal(
+                  "unexpected record kind in per-argument apply locations");
+            auto maybeLoc = readLoc(recKind, scratch);
+            if (!maybeLoc)
+              return maybeLoc.takeError();
+            // A null SILLocation is encoded as a SIL_SOURCE_LOC_REF with
+            // LocID=0; leave the placeholder anchor in place for those.
+            if (auto loc = maybeLoc.get())
+              applySite.setArgumentLoc(i, *loc);
+          }
+        }
+      }
     }
 
     // Fetch the next record.
@@ -1190,6 +1548,10 @@ llvm::Expected<SILFunction *> SILDeserializer::readSILFunctionChecked(
   if (SILMod.hasUnresolvedLocalArchetypeDefinitions())
     llvm_unreachable(
         "All forward definitions of local archetypes should be resolved");
+
+  // The de-serialized SIL is assumed to be in a correct state.
+  fn->setNeedBreakInfiniteLoops(false);
+  fn->setNeedCompleteLifetimes(false);
 
   if (Callback)
     Callback->didDeserializeFunctionBody(MF->getAssociatedModule(), fn);
@@ -1226,12 +1588,19 @@ SILBasicBlock *SILDeserializer::readSILBasicBlock(SILFunction *Fn,
   //    ValueOwnershipKind. We enforce size constraints of these types above.
   // 3. A ValueID.
   SILBasicBlock *CurrentBB = getBBForDefinition(Fn, Prev, BasicBlockID++);
+  if (readBlockArgs(CurrentBB, Fn, Args))
+    return nullptr;
+  return CurrentBB;
+}
+
+bool SILDeserializer::readBlockArgs(SILBasicBlock *CurrentBB, SILFunction *Fn,
+                                    ArrayRef<uint64_t> Args) {
   bool IsEntry = CurrentBB->isEntry();
   for (unsigned I = 0, E = Args.size(); I < E; I += 3) {
     TypeID TyID = Args[I];
-    if (!TyID) return nullptr;
+    if (!TyID) return true;
     ValueID ValId = Args[I+2];
-    if (!ValId) return nullptr;
+    if (!ValId) return true;
 
     auto ArgTy = MF->getType(TyID);
     SILArgument *Arg;
@@ -1250,6 +1619,9 @@ SILBasicBlock *SILDeserializer::readSILBasicBlock(SILFunction *Fn,
       fArg->setClosureCapture(isClosureCapture);
       bool isFormalParameterPack = (Args[I + 1] >> 17) & 0x1;
       fArg->setFormalParameterPack(isFormalParameterPack);
+      bool isInferredImmutable = (Args[I + 1] >> 18) & 0x1;
+      fArg->setInferredImmutable(isInferredImmutable);
+      fArg->setOwnershipKind(OwnershipKind);
       Arg = fArg;
     } else {
       Arg = CurrentBB->createPhiArgument(SILArgTy, OwnershipKind,
@@ -1259,7 +1631,30 @@ SILBasicBlock *SILDeserializer::readSILBasicBlock(SILFunction *Fn,
     LastValueID = LastValueID + 1;
     setLocalValue(Arg, LastValueID);
   }
-  return CurrentBB;
+  return false;
+}
+
+SILBasicBlock *SILDeserializer::readSILDebugReconstructionBlock(
+    SILFunction *Fn, SmallVectorImpl<uint64_t> &scratch,
+    ArrayRef<DebugValueInst *> DebugBBWorklist, unsigned &DebugBBWorklistIdx) {
+  // Clear local values and set up fresh IDs for this debug BB.
+  LocalValues.clear();
+  LastValueID = 1;
+
+  ArrayRef<uint64_t> Args;
+  SILDebugReconstructionBlockLayout::readRecord(scratch, Args);
+
+  auto *DebugBB = Fn->createEmptyDebugReconstructionBlock();
+  if (readBlockArgs(DebugBB, Fn, Args))
+    return nullptr;
+
+  // Pop the next DVI from the worklist and attach the debug BB.
+  if (DebugBBWorklistIdx >= DebugBBWorklist.size())
+    return nullptr;
+  auto *DVI = DebugBBWorklist[DebugBBWorklistIdx++];
+  DVI->setDebugReconstructionBlock(DebugBB);
+
+  return DebugBB;
 }
 
 static CastConsumptionKind getCastConsumptionKind(unsigned attr) {
@@ -1272,22 +1667,49 @@ static CastConsumptionKind getCastConsumptionKind(unsigned attr) {
     return CastConsumptionKind::CopyOnSuccess;
   case SIL_CAST_CONSUMPTION_BORROW_ALWAYS:
     return CastConsumptionKind::BorrowAlways;
+  case SIL_CAST_CONSUMPTION_TEST_ONLY:
+    return CastConsumptionKind::TestOnly;
   default:
     llvm_unreachable("not a valid CastConsumptionKind for SIL");
   }
 }
 
+/// Read the decl \p id, which is known to be a \p T.
+template <typename T>
+static llvm::Expected<T *> getDeclAs(ModuleFile *MF, DeclID id) {
+  auto decl = MF->getDeclChecked(id);
+  if (!decl)
+    return decl.takeError();
+  return cast<T>(decl.get());
+}
+
 /// Construct a SILDeclRef from ListOfValues.
-static SILDeclRef getSILDeclRef(ModuleFile *MF,
-                                ArrayRef<uint64_t> ListOfValues,
-                                unsigned &NextIdx) {
+static llvm::Expected<SILDeclRef>
+getSILDeclRefChecked(ModuleFile *MF, ArrayRef<uint64_t> ListOfValues,
+                     unsigned &NextIdx) {
   assert(ListOfValues.size() >= NextIdx+3 &&
          "Expect 3 numbers for SILDeclRef");
-  SILDeclRef DRef(cast<ValueDecl>(MF->getDecl(ListOfValues[NextIdx])),
-                  (SILDeclRef::Kind)ListOfValues[NextIdx+1],
-                  /*isForeign=*/ListOfValues[NextIdx+2] > 0);
+  auto declOrErr = MF->getDeclChecked(ListOfValues[NextIdx]);
+  if (!declOrErr)
+    return declOrErr.takeError();
+  auto *decl = cast<ValueDecl>(declOrErr.get());
+  auto kind = (SILDeclRef::Kind)ListOfValues[NextIdx+1];
+  // Distributed thunks are serialized as the decl they were synthesized for.
+  if (kind == SILDeclRef::Kind::DistributedThunk)
+    if (auto *afd = dyn_cast<AbstractFunctionDecl>(decl))
+      if (auto *thunk = afd->getDistributedThunk())
+        decl = thunk;
+  SILDeclRef DRef(decl, kind, /*isForeign=*/ListOfValues[NextIdx+2] > 0);
   NextIdx += 3;
   return DRef;
+}
+
+static SILDeclRef getSILDeclRef(ModuleFile *MF, ArrayRef<uint64_t> ListOfValues,
+                                unsigned &NextIdx) {
+  auto DRef = getSILDeclRefChecked(MF, ListOfValues, NextIdx);
+  if (!DRef)
+    MF->fatal(DRef.takeError());
+  return DRef.get();
 }
 
 std::optional<KeyPathPatternComponent>
@@ -1295,7 +1717,7 @@ SILDeserializer::readKeyPathComponent(ArrayRef<uint64_t> ListOfValues,
                                       unsigned &nextValue) {
   auto kind =
     (KeyPathComponentKindEncoding)ListOfValues[nextValue++];
-  
+
   if (kind == KeyPathComponentKindEncoding::Trivial)
     return std::nullopt;
 
@@ -1332,7 +1754,7 @@ SILDeserializer::readKeyPathComponent(ArrayRef<uint64_t> ListOfValues,
     externalDecl =
       cast_or_null<AbstractStorageDecl>(MF->getDecl(externalDeclID));
     externalSubs = MF->getSubstitutionMap(ListOfValues[nextValue++]);
-    
+
     SmallVector<KeyPathPatternComponent::Index, 4> indicesBuf;
     auto numIndexes = ListOfValues[nextValue++];
     indicesBuf.reserve(numIndexes);
@@ -1348,7 +1770,7 @@ SILDeserializer::readKeyPathComponent(ArrayRef<uint64_t> ListOfValues,
                                   loweredCategory),
         conformance});
     }
-    
+
     indices = MF->getContext().AllocateCopy(indicesBuf);
     if (!indices.empty()) {
       auto indicesEqualsName = MF->getIdentifierText(ListOfValues[nextValue++]);
@@ -1399,14 +1821,14 @@ SILDeserializer::readKeyPathComponent(ArrayRef<uint64_t> ListOfValues,
   case KeyPathComponentKindEncoding::Trivial:
     llvm_unreachable("handled above");
   }
-  
+
   llvm_unreachable("invalid key path component kind encoding");
 }
 
-bool SILDeserializer::readSILInstruction(SILFunction *Fn,
-                                         SILBuilder &Builder,
-                                         unsigned RecordKind,
-                                         SmallVectorImpl<uint64_t> &scratch) {
+llvm::Error SILDeserializer::readSILInstruction(
+    SILFunction *Fn, SILBuilder &Builder, unsigned RecordKind,
+    SmallVectorImpl<uint64_t> &scratch,
+    SmallVectorImpl<DebugValueInst *> &DebugBBWorklist) {
   unsigned RawOpCode = 0, TyCategory = 0, TyCategory2 = 0, TyCategory3 = 0,
            Attr = 0, Attr2 = 0, Attr3 = 0, Attr4 = 0, SubID = 0;
   ValueID ValID, ValID2, ValID3;
@@ -1426,12 +1848,14 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
 
   unsigned ApplyCallerIsolation = unsigned(ActorIsolation::Unspecified);
   unsigned ApplyCalleeIsolation = unsigned(ActorIsolation::Unspecified);
+  unsigned IsUnresolved = 0;
+  unsigned ApplyHasArgumentLocs = 0;
 
   switch (RecordKind) {
   default:
     llvm_unreachable("Record kind for a SIL instruction is not supported.");
   case SIL_DEBUG_VALUE_DELIMITER:
-    return false;
+    return llvm::Error::success();
   case SIL_ONE_VALUE_ONE_OPERAND:
     SILOneValueOneOperandLayout::readRecord(scratch, RawOpCode, Attr,
                                             ValID, TyID, TyCategory,
@@ -1509,9 +1933,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     break;
   case SIL_INST_APPLY: {
     unsigned Kind, RawApplyOpts;
-    SILInstApplyLayout::readRecord(scratch, Kind, RawApplyOpts, SubID, TyID,
-                                   TyID2, ValID, ApplyCallerIsolation,
-                                   ApplyCalleeIsolation, ListOfValues);
+    SILInstApplyLayout::readRecord(
+        scratch, Kind, RawApplyOpts, ApplyHasArgumentLocs, SubID, TyID, TyID2,
+        ValID, ApplyCallerIsolation, ApplyCalleeIsolation, IsUnresolved,
+        ListOfValues);
     switch (Kind) {
     case SIL_APPLY:
       RawOpCode = (unsigned)SILInstructionKind::ApplyInst;
@@ -1528,7 +1953,7 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     case SIL_BEGIN_APPLY:
       RawOpCode = (unsigned)SILInstructionKind::BeginApplyInst;
       break;
-        
+
     default:
       llvm_unreachable("unexpected apply inst kind");
     }
@@ -1606,7 +2031,7 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     break;
 
   case SIL_DEBUG_VALUE:
-    SILDebugValueLayout::readRecord(scratch, TyCategory, TyCategory2, Attr,
+    SILDebugValueLayout::readRecord(scratch, TyCategory2, Attr,
                                     ListOfValues);
     RawOpCode = (unsigned)SILInstructionKind::DebugValueInst;
 
@@ -1625,97 +2050,45 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     llvm_unreachable("not supported");
 
   case SILInstructionKind::DebugValueInst: {
-    assert(ListOfValues.size() >= 2 && "Unexpected number of values");
-    SILValue Value =
-        getLocalValue(Fn, ListOfValues[0],
-                      getSILType(MF->getType(ListOfValues[1]),
-                                 (SILValueCategory)TyCategory, Fn));
-
-    auto PoisonRefs = PoisonRefs_t(Attr & 0x1);
+    bool hasReconstructionBlock = Attr & 0x1;
     auto UsesMoveableValDebugInfo =
         UsesMoveableValueDebugInfo_t((Attr >> 1) & 0x1);
     auto HasTrace = (Attr >> 2) & 0x1;
 
-    bool HaveDebugVar = (Attr >> 3) & 0x1;
-    bool HasLoc = false;
+    // Determine operand count and starting index in ListOfValues.
+    unsigned I = 0;
+    unsigned numOperands = hasReconstructionBlock ? ListOfValues[I++] : 1;
 
-    SILDebugVariable DebugVar;
-    if (HaveDebugVar) {
-      assert(ListOfValues.size() >= 4 && "Unexpected number of values");
-      bool IsLet = (Attr >> 4) & 0x1;
-      unsigned IsDenseMapSingleton = (Attr >> 5) & 0x3;
-      bool HasType = (Attr >> 7) & 0x1;
-      bool HasScope = (Attr >> 8) & 0x1;
-      HasLoc = (Attr >> 9) & 0x1;
+    assert(ListOfValues.size() >= I + numOperands * 3 &&
+           "Unexpected number of values for debug_value operands");
 
-      auto VarName = MF->getIdentifierText(ListOfValues[2]);
-      auto ArgNo = ListOfValues[3];
-      std::optional<SILType> Type;
-
-      unsigned I = 4;
-      unsigned Row, Col;
-      StringRef FileName;
-      std::optional<SILLocation> Loc;
-      if (HasType) {
-        Type = getSILType(MF->getType(ListOfValues[I++]),
-                          (SILValueCategory)TyCategory2, Fn);
-      }
-
-      if (HasLoc) {
-        Row = ListOfValues[I++];
-        Col = ListOfValues[I++];
-        FileName = MF->getIdentifierText(ListOfValues[I++]);
-        Loc = RegularLocation(SILLocation::FilenameAndLocation::alloc(
-            Row, Col, FileName, Fn->getModule()));
-      }
-
-      SILDebugInfoExpression Expressions;
-      while (I < ListOfValues.size()) {
-        using DIExpr = SILDIExprElement;
-        SILDIExprElement::Kind Kind = (SILDIExprElement::Kind)ListOfValues[I++];
-        switch (Kind) {
-        case DIExpr::OperatorKind:
-          Expressions.push_back(
-              DIExpr::createOperator((SILDIExprOperator)ListOfValues[I++]));
-          break;
-        case DIExpr::DeclKind:
-          Expressions.push_back(
-              DIExpr::createDecl(MF->getDecl(ListOfValues[I++])));
-          break;
-        case DIExpr::ConstIntKind: {
-          auto Str = MF->getIdentifierText(ListOfValues[I++]);
-          APInt Int;
-          Str.getAsInteger(10, Int);
-          Expressions.push_back(DIExpr::createConstInt(Int.getLimitedValue()));
-          break;
-        }
-        case SILDIExprElement::Kind::TypeKind:
-          Expressions.push_back(
-              DIExpr::createType(MF->getType(ListOfValues[I++])));
-          break;
-        }
-      }
-
-      const SILDebugScope *Scope = nullptr;
-      if (HasScope) {
-        SmallVector<uint64_t, 64> scratch;
-        auto maybeKind = readNextRecord(scratch);
-        if (!maybeKind) MF->fatal(maybeKind.takeError());
-        auto maybeScope = readDebugScopes(Fn, scratch, Builder, maybeKind.get());
-        if (!maybeScope) MF->fatal(maybeScope.takeError());
-        Scope = maybeScope.get();
-      }
-
-      DebugVar = SILDebugVariable(
-          VarName, IsLet, ArgNo, Type, Loc, Scope,
-          llvm::ArrayRef<SILDIExprElement>(Expressions.element_begin(),
-                                           Expressions.element_end()));
-      DebugVar.isDenseMapSingleton = IsDenseMapSingleton;
+    SmallVector<SILValue, 4> Operands;
+    for (unsigned i = 0; i < numOperands; ++i) {
+      auto op = getLocalValue(
+          Fn, ListOfValues[I],
+          getSILType(MF->getType(ListOfValues[I + 1]),
+                     (SILValueCategory)ListOfValues[I + 2], Fn));
+      Operands.push_back(op);
+      I += 3;
     }
 
-    ResultInst =
-        Builder.createDebugValue(Loc, Value, DebugVar, PoisonRefs,
-                                 UsesMoveableValDebugInfo, HasTrace, !HasLoc);
+    auto DebugVar = readDebugVariable(Fn, Builder, Attr, TyCategory2,
+                                      ListOfValues.drop_front(I));
+    if (!DebugVar)
+      return DebugVar.takeError();
+    // createDebugValue ignores the location override for the variable.
+    // The location override contains the correct deserialized location here,
+    // so pass it through.
+    ResultInst = Builder.createDebugValue(
+        Builder.getCurrentDebugLocOverride().value_or(Loc), Operands,
+        DebugVar.get().value_or(SILDebugVariable()), UsesMoveableValDebugInfo,
+        HasTrace);
+
+    // If the serialized debug_value has a reconstruction block, add it to
+    // the worklist. The matching SIL_DEBUG_RECONSTRUCTION_BLOCK records
+    // appear after all regular blocks.
+    if (hasReconstructionBlock)
+      DebugBBWorklist.push_back(cast<DebugValueInst>(ResultInst));
 
     break;
   }
@@ -1726,11 +2099,23 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     auto usesMoveableValueDebugInfo =
         UsesMoveableValueDebugInfo_t((Attr >> 2) & 0x1);
     auto pointerEscape = HasPointerEscape_t((Attr >> 3) & 0x1);
+    auto inferredImmutable = (Attr >> 4) & 0x1;
+    std::optional<SILDebugVariable> DebugVar;
+    if ((Attr >> 5) & 0x1) {
+      auto MaybeVar = readAllocationDebugVariable(Fn, Builder);
+      if (!MaybeVar)
+        return MaybeVar.takeError();
+      DebugVar = MaybeVar.get();
+    }
+    // createAllocBox ignores the location override for the variable.
+    // The location override contains the correct deserialized location here,
+    // so pass it through.
     ResultInst = Builder.createAllocBox(
-        Loc, cast<SILBoxType>(MF->getType(TyID)->getCanonicalType()),
-        std::nullopt, hasDynamicLifetime, reflection,
+        Builder.getCurrentDebugLocOverride().value_or(Loc),
+        cast<SILBoxType>(MF->getType(TyID)->getCanonicalType()),
+        DebugVar, hasDynamicLifetime, reflection,
         usesMoveableValueDebugInfo,
-        /*skipVarDeclAssert*/ false, pointerEscape);
+        /*skipVarDeclAssert*/ false, pointerEscape, inferredImmutable);
     break;
   }
   case SILInstructionKind::AllocStackInst: {
@@ -1739,9 +2124,23 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     auto isLexical = IsLexical_t((Attr >> 1) & 0x1);
     auto isFromVarDecl = IsFromVarDecl_t((Attr >> 2) & 0x1);
     auto wasMoved = UsesMoveableValueDebugInfo_t((Attr >> 3) & 0x1);
-    ResultInst = Builder.createAllocStack(
-        Loc, getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn),
-        std::nullopt, hasDynamicLifetime, isLexical, isFromVarDecl, wasMoved);
+    auto isNested = StackAllocationIsNested_t((Attr >> 4) & 0x1);
+    std::optional<SILDebugVariable> DebugVar;
+    if ((Attr >> 5) & 0x1) {
+      auto MaybeVar = readAllocationDebugVariable(Fn, Builder);
+      if (!MaybeVar)
+        return MaybeVar.takeError();
+      DebugVar = MaybeVar.get();
+    }
+    // createAllocStack ignores the location override for the variable.
+    // The location override contains the correct deserialized location here,
+    // so pass it through.
+    auto ASI = Builder.createAllocStack(
+        Builder.getCurrentDebugLocOverride().value_or(Loc),
+        getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn),
+        DebugVar, hasDynamicLifetime, isLexical, isFromVarDecl, wasMoved);
+    ASI->setStackAllocationIsNested(isNested);
+    ResultInst = ASI;
     break;
   }
   case SILInstructionKind::AllocPackInst: {
@@ -1761,14 +2160,14 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     ResultInst = Builder.createMetatype(
         Loc, getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn));
     break;
-      
+
   case SILInstructionKind::GetAsyncContinuationInst:
     assert(RecordKind == SIL_ONE_TYPE && "Layout should be OneType.");
     ResultInst = Builder.createGetAsyncContinuation(
         Loc, MF->getType(TyID)->getCanonicalType(),
         /*throws*/ Attr != 0);
     break;
-  
+
   case SILInstructionKind::GetAsyncContinuationAddrInst:
     assert(RecordKind == SIL_ONE_TYPE_ONE_OPERAND
            && "Layout should be OneTypeOneOperand.");
@@ -1908,7 +2307,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   }
   case SILInstructionKind::ThunkInst: {
     assert(RecordKind == SIL_THUNK && "Layout should be OneTypeOneOperand.");
-    SubstitutionMap Substitutions = MF->getSubstitutionMap(SubID);
+    auto SubstitutionsOrErr = MF->getSubstitutionMapChecked(SubID);
+    if (!SubstitutionsOrErr)
+      return SubstitutionsOrErr.takeError();
+    SubstitutionMap Substitutions = SubstitutionsOrErr.get();
     ResultInst = Builder.createThunk(
         Loc,
         getLocalValue(
@@ -1947,7 +2349,6 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   ONEOPERAND_ONETYPE_INST(BridgeObjectToWord)
   ONEOPERAND_ONETYPE_INST(Upcast)
   ONEOPERAND_ONETYPE_INST(RefToRawPointer)
-  ONEOPERAND_ONETYPE_INST(RawPointerToRef)
   ONEOPERAND_ONETYPE_INST(ThinToThickFunction)
   ONEOPERAND_ONETYPE_INST(ThickToObjCMetatype)
   ONEOPERAND_ONETYPE_INST(ObjCToThickMetatype)
@@ -1967,6 +2368,18 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
             getSILType(MF->getType(TyID2), (SILValueCategory)TyCategory2, Fn)),
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn),
         /*needsStackProtection=*/Attr != 0);
+    break;
+  }
+  case SILInstructionKind::RawPointerToRefInst: {
+    assert(RecordKind == SIL_ONE_TYPE_ONE_OPERAND &&
+           "Layout should be OneTypeOneOperand.");
+    ResultInst = Builder.createRawPointerToRef(
+        Loc,
+        getLocalValue(
+            Builder.maybeGetFunction(), ValID,
+            getSILType(MF->getType(TyID2), (SILValueCategory)TyCategory2, Fn)),
+        getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn),
+        /*isImmortal=*/Attr != 0);
     break;
   }
   case SILInstructionKind::ProjectBoxInst: {
@@ -1996,14 +2409,17 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   case SILInstructionKind::ConvertFunctionInst: {
     assert(RecordKind == SIL_ONE_TYPE_ONE_OPERAND
            && "Layout should be OneTypeOneOperand.");
-    bool withoutActuallyEscaping = Attr & 0x01;
+    assert((Attr & 0x03) <=
+               unsigned(ConvertFunctionInst::Kind::WithoutActuallyDeiniting) &&
+           "Unknown convert_function kind");
+    auto conversionKind = ConvertFunctionInst::Kind(Attr & 0x03);
     ResultInst = Builder.createConvertFunction(
         Loc,
         getLocalValue(
             Builder.maybeGetFunction(), ValID,
             getSILType(MF->getType(TyID2), (SILValueCategory)TyCategory2, Fn)),
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn),
-        withoutActuallyEscaping);
+        conversionKind);
     break;
   }
   case SILInstructionKind::PointerToAddressInst: {
@@ -2032,7 +2448,7 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     break;
 
   }
-  
+
   case SILInstructionKind::RefToBridgeObjectInst: {
     auto RefTy =
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn);
@@ -2047,8 +2463,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
 
   case SILInstructionKind::ObjCProtocolInst: {
     auto Ty = getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn);
-    auto Proto = MF->getDecl(ValID);
-    ResultInst = Builder.createObjCProtocol(Loc, cast<ProtocolDecl>(Proto), Ty);
+    auto Proto = getDeclAs<ProtocolDecl>(MF, ValID);
+    if (!Proto)
+      return Proto.takeError();
+    ResultInst = Builder.createObjCProtocol(Loc, *Proto, Ty);
     break;
   }
 
@@ -2071,8 +2489,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
 
     SmallVector<ProtocolConformanceRef, 2> conformances;
     for (auto conformanceID: ListOfValues) {
-      auto conformance = MF->getConformance(conformanceID);
-      conformances.push_back(conformance);
+      auto conformance = MF->getConformanceChecked(conformanceID);
+      if (!conformance)
+        return conformance.takeError();
+      conformances.push_back(conformance.get());
     }
 
     auto ctxConformances = MF->getContext().AllocateCopy(conformances);
@@ -2111,6 +2531,8 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     unsigned Flags = ListOfValues[0];
     bool isObjC = (bool)(Flags & 1);
     bool canAllocOnStack = (bool)((Flags >> 1) & 1);
+    bool isBare = (bool)((Flags >> 2) & 1);
+    auto isNested = StackAllocationIsNested_t((bool) ((Flags >> 3) & 1));
     SILType ClassTy =
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn);
     SmallVector<SILValue, 4> Counts;
@@ -2134,12 +2556,12 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
                                           ListOfValues[i], MetadataType);
       ResultInst = Builder.createAllocRefDynamic(Loc, MetadataOp, ClassTy,
                                                  isObjC, canAllocOnStack,
+                                                 isNested,
                                                  TailTypes, Counts);
     } else {
       assert(i == NumVals);
-      bool isBare = (bool)((Flags >> 2) & 1);
       ResultInst = Builder.createAllocRef(Loc, ClassTy, isObjC, canAllocOnStack, isBare,
-                                          TailTypes, Counts);
+                                          isNested, TailTypes, Counts);
     }
     break;
   }
@@ -2152,8 +2574,9 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     auto Ty2 = MF->getType(TyID2);
     SILType FnTy = getSILType(Ty, SILValueCategory::Object, Fn);
     SILType SubstFnTy = getSILType(Ty2, SILValueCategory::Object, Fn);
-    SILFunctionConventions substConventions(SubstFnTy.castTo<SILFunctionType>(),
-                                            Builder.getModule());
+    SILFunctionConventions substConventions(
+        SubstFnTy.castTo<SILFunctionType>(),
+        SILAddressConventions::forFunctionOrRawSIL(Fn, Builder.getModule()));
     assert(substConventions.getNumSILArguments() == ListOfValues.size()
            && "Argument number mismatch in ApplyInst.");
     SmallVector<SILValue, 4> Args;
@@ -2161,23 +2584,44 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
       Args.push_back(getLocalValue(Builder.maybeGetFunction(), ListOfValues[I],
                                    substConventions.getSILArgumentType(
                                        I, Builder.getTypeExpansionContext())));
-    SubstitutionMap Substitutions = MF->getSubstitutionMap(SubID);
+    auto SubstitutionsOrErr = MF->getSubstitutionMapChecked(SubID);
+    if (!SubstitutionsOrErr)
+      return SubstitutionsOrErr.takeError();
+    SubstitutionMap Substitutions = SubstitutionsOrErr.get();
 
     std::optional<ApplyIsolationCrossing> IsolationCrossing;
     if (bool(ApplyCallerIsolation) || bool(ApplyCalleeIsolation)) {
-      auto caller = ActorIsolation(ActorIsolation::Kind(ApplyCallerIsolation));
-      auto callee = ActorIsolation(ActorIsolation::Kind(ApplyCalleeIsolation));
+      auto caller = ActorIsolation(ActorIsolation::Kind(ApplyCallerIsolation),
+                                   /*forSIL*/ true);
+      auto callee = ActorIsolation(ActorIsolation::Kind(ApplyCalleeIsolation),
+                                   /*forSIL*/ true);
       IsolationCrossing = {caller, callee};
+    }
+
+    // When the apply record carried HasArgumentLocs=1, NumArguments
+    // SIL_SOURCE_LOC / SIL_SOURCE_LOC_REF records arrive immediately
+    // after this instruction. Reserve trailing per-arg location storage
+    // now, with placeholder anchor locations satisfying the "every slot
+    // valid" invariant; the post-instruction loop in the main read loop
+    // overwrites each slot with the real deserialized location via
+    // setArgumentLoc.
+    SmallVector<SILLocation, 8> placeholderArgLocs;
+    std::optional<ArrayRef<SILLocation>> argLocsRef;
+    if (ApplyHasArgumentLocs) {
+      placeholderArgLocs.assign(Args.size(), Loc);
+      argLocsRef = ArrayRef<SILLocation>(placeholderArgLocs);
     }
 
     if (OpCode == SILInstructionKind::ApplyInst) {
       ResultInst = Builder.createApply(
           Loc, getLocalValue(Builder.maybeGetFunction(), ValID, FnTy),
-          Substitutions, Args, ApplyOpts, nullptr, IsolationCrossing);
+          Substitutions, Args, ApplyOpts, nullptr, IsolationCrossing,
+          argLocsRef);
     } else {
       ResultInst = Builder.createBeginApply(
           Loc, getLocalValue(Builder.maybeGetFunction(), ValID, FnTy),
-          Substitutions, Args, ApplyOpts, nullptr, IsolationCrossing);
+          Substitutions, Args, ApplyOpts, nullptr, IsolationCrossing,
+          argLocsRef, IsUnresolved);
     }
     break;
   }
@@ -2196,8 +2640,9 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     SILBasicBlock *normalBB = getBBForReference(Fn, ListOfValues.back());
     ListOfValues = ListOfValues.drop_back();
 
-    SILFunctionConventions substConventions(SubstFnTy.castTo<SILFunctionType>(),
-                                            Builder.getModule());
+    SILFunctionConventions substConventions(
+        SubstFnTy.castTo<SILFunctionType>(),
+        SILAddressConventions::forFunctionOrRawSIL(Fn, Builder.getModule()));
     assert(substConventions.getNumSILArguments() == ListOfValues.size()
            && "Argument number mismatch in ApplyInst.");
     SmallVector<SILValue, 4> Args;
@@ -2205,19 +2650,33 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
       Args.push_back(getLocalValue(Builder.maybeGetFunction(), ListOfValues[I],
                                    substConventions.getSILArgumentType(
                                        I, Builder.getTypeExpansionContext())));
-    SubstitutionMap Substitutions = MF->getSubstitutionMap(SubID);
+    auto SubstitutionsOrErr = MF->getSubstitutionMapChecked(SubID);
+    if (!SubstitutionsOrErr)
+      return SubstitutionsOrErr.takeError();
+    SubstitutionMap Substitutions = SubstitutionsOrErr.get();
 
     std::optional<ApplyIsolationCrossing> IsolationCrossing;
     if (bool(ApplyCallerIsolation) || bool(ApplyCalleeIsolation)) {
-      auto caller = ActorIsolation(ActorIsolation::Kind(ApplyCallerIsolation));
-      auto callee = ActorIsolation(ActorIsolation::Kind(ApplyCalleeIsolation));
+      auto caller = ActorIsolation(ActorIsolation::Kind(ApplyCallerIsolation),
+                                   /*forSIL*/true);
+      auto callee = ActorIsolation(ActorIsolation::Kind(ApplyCalleeIsolation),
+                                   /*forSIL*/true);
       IsolationCrossing = {caller, callee};
+    }
+
+    SmallVector<SILLocation, 8> placeholderArgLocs;
+    std::optional<ArrayRef<SILLocation>> argLocsRef;
+    if (ApplyHasArgumentLocs) {
+      placeholderArgLocs.assign(Args.size(), Loc);
+      argLocsRef = ArrayRef<SILLocation>(placeholderArgLocs);
     }
 
     ResultInst = Builder.createTryApply(
         Loc, getLocalValue(Builder.maybeGetFunction(), ValID, FnTy),
         Substitutions, Args, normalBB, errorBB, ApplyOpts, nullptr,
-        IsolationCrossing);
+        IsolationCrossing,
+        /*normalCount=*/ProfileCounter(),
+        /*errorCount=*/ProfileCounter(), argLocsRef);
     break;
   }
   case SILInstructionKind::PartialApplyInst: {
@@ -2227,14 +2686,18 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     auto closureTy = getSILType(Ty2, SILValueCategory::Object, Fn)
                        .castTo<SILFunctionType>();
 
-    SubstitutionMap Substitutions = MF->getSubstitutionMap(SubID);
+    auto SubstitutionsOrErr = MF->getSubstitutionMapChecked(SubID);
+    if (!SubstitutionsOrErr)
+      return SubstitutionsOrErr.takeError();
+    SubstitutionMap Substitutions = SubstitutionsOrErr.get();
 
     auto SubstFnTy = SILType::getPrimitiveObjectType(
         FnTy.castTo<SILFunctionType>()->substGenericArgs(
             Builder.getModule(), Substitutions,
             Builder.getTypeExpansionContext()));
-    SILFunctionConventions fnConv(SubstFnTy.castTo<SILFunctionType>(),
-                                  Builder.getModule());
+    SILFunctionConventions fnConv(
+        SubstFnTy.castTo<SILFunctionType>(),
+        SILAddressConventions::forFunctionOrRawSIL(Fn, Builder.getModule()));
 
     unsigned numArgs = fnConv.getNumSILArguments();
     assert(numArgs >= ListOfValues.size()
@@ -2252,10 +2715,23 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
                        ? PartialApplyInst::OnStackKind::OnStack
                        : PartialApplyInst::OnStackKind::NotOnStack;
 
+    unsigned flags = ApplyCallerIsolation;
+    auto isNested = StackAllocationIsNested_t(
+      IsNestedEncoding((flags >> 0) & 1) == IsNestedEncoding::IsNested);
+
+    SmallVector<SILLocation, 8> placeholderArgLocs;
+    std::optional<ArrayRef<SILLocation>> argLocsRef;
+    if (ApplyHasArgumentLocs) {
+      placeholderArgLocs.assign(Args.size(), Loc);
+      argLocsRef = ArrayRef<SILLocation>(placeholderArgLocs);
+    }
+
     // FIXME: Why the arbitrary order difference in IRBuilder type argument?
     ResultInst = Builder.createPartialApply(
-        Loc, FnVal, Substitutions, Args,
-        closureTy->getCalleeConvention(), closureTy->getIsolation(), onStack);
+        Loc, FnVal, Substitutions, Args, closureTy->getCalleeConvention(),
+        closureTy->getIsolation(), closureTy->getExecutionSemantics(), onStack,
+        isNested,
+        /*SpecializationInfo=*/nullptr, argLocsRef);
     break;
   }
   case SILInstructionKind::BuiltinInst: {
@@ -2269,7 +2745,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
       Args.push_back(
           getLocalValue(Builder.maybeGetFunction(), ListOfValues[i], ArgTy));
     }
-    SubstitutionMap Substitutions = MF->getSubstitutionMap(SubID);
+    auto SubstitutionsOrErr = MF->getSubstitutionMapChecked(SubID);
+    if (!SubstitutionsOrErr)
+      return SubstitutionsOrErr.takeError();
+    SubstitutionMap Substitutions = SubstitutionsOrErr.get();
     Identifier Name = MF->getIdentifier(ValID);
 
     ResultInst =
@@ -2360,9 +2839,30 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   }
   case SILInstructionKind::DeallocRefInst: {
     auto Ty = MF->getType(TyID);
-    ResultInst = Builder.createDeallocRef(
-        Loc, getLocalValue(Builder.maybeGetFunction(), ValID,
-                           getSILType(Ty, (SILValueCategory)TyCategory, Fn)));
+    // Without tail elements: the one-operand record.
+    if (RecordKind != SIL_ONE_TYPE_VALUES) {
+      ResultInst = Builder.createDeallocRef(
+          Loc, getLocalValue(Builder.maybeGetFunction(), ValID,
+                             getSILType(Ty, (SILValueCategory)TyCategory, Fn)));
+      break;
+    }
+    // [instance, (tail type, count, count type)...], like alloc_ref.
+    unsigned NumVals = ListOfValues.size();
+    assert(NumVals >= 1 && (NumVals - 1) % 3 == 0 && "Bad dealloc_ref record");
+    SILValue Instance =
+        getLocalValue(Builder.maybeGetFunction(), ListOfValues[0],
+                      getSILType(Ty, (SILValueCategory)TyCategory, Fn));
+    SmallVector<SILType, 4> TailTypes;
+    SmallVector<SILValue, 4> Counts;
+    for (unsigned i = 1; i + 2 < NumVals; i += 3) {
+      TailTypes.push_back(getSILType(MF->getType(ListOfValues[i]),
+                                     SILValueCategory::Object, Fn));
+      SILType CountType = getSILType(MF->getType(ListOfValues[i + 2]),
+                                     SILValueCategory::Object, Fn);
+      Counts.push_back(getLocalValue(Builder.maybeGetFunction(),
+                                     ListOfValues[i + 1], CountType));
+    }
+    ResultInst = Builder.createDeallocRef(Loc, Instance, TailTypes, Counts);
     break;
   }
   case SILInstructionKind::DeallocPartialRefInst: {
@@ -2470,7 +2970,8 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
                       getSILType(Ty, (SILValueCategory)TyCategory, Fn)),
         getLocalValue(Builder.maybeGetFunction(), ValID2,
                       getSILType(Ty2, (SILValueCategory)TyCategory2, Fn)),
-        /*needsStackProtection=*/Attr != 0);
+        /*needsStackProtection=*/(Attr & 1) != 0,
+        /*isProjection=*/(Attr & 2) != 0);
     break;
   }
   case SILInstructionKind::TailAddrInst: {
@@ -2539,7 +3040,8 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   case SILInstructionKind::StringLiteralInst: {
     StringRef StringVal = MF->getIdentifierText(ValID);
     auto encoding = fromStableStringEncoding(Attr);
-    if (!encoding) return true;
+    if (!encoding)
+      return MF->createFatalError("invalid string literal encoding");
     ResultInst =
         Builder.createStringLiteral(Loc, StringVal, encoding.value());
     break;
@@ -2643,15 +3145,28 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   UNARY_INSTRUCTION(AbortApply)
   UNARY_INSTRUCTION(ExtractExecutor)
   UNARY_INSTRUCTION(FunctionExtractIsolation)
+  UNARY_INSTRUCTION(MakeBorrow)
+  UNARY_INSTRUCTION(DereferenceBorrow)
+  UNARY_INSTRUCTION(MakeAddrBorrow)
+  UNARY_INSTRUCTION(DereferenceAddrBorrow)
+  UNARY_INSTRUCTION(DereferenceBorrowAddr)
 #undef UNARY_INSTRUCTION
 #undef REFCOUNTING_INSTRUCTION
 
   case SILInstructionKind::LoadBorrowInst: {
-    assert(RecordKind == SIL_ONE_OPERAND && "Layout should be OneOperand.");
-    auto LB = Builder.createLoadBorrow(
-        Loc, getLocalValue(Builder.maybeGetFunction(), ValID,
-                           getSILType(MF->getType(TyID),
-                                      (SILValueCategory)TyCategory, Fn)));
+    assert((RecordKind == SIL_ONE_OPERAND ||
+            RecordKind == SIL_TWO_OPERANDS_EXTRA_ATTR) &&
+           "Layout should be OneOperand or TwoOperandsExtraAttr.");
+    SILValue address = getLocalValue(
+        Builder.maybeGetFunction(), ValID,
+        getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn));
+    SILValue valueHint;
+    if (RecordKind == SIL_TWO_OPERANDS_EXTRA_ATTR) {
+      valueHint = getLocalValue(
+          Builder.maybeGetFunction(), ValID2,
+          getSILType(MF->getType(TyID2), (SILValueCategory)TyCategory2, Fn));
+    }
+    auto LB = Builder.createLoadBorrow(Loc, address, valueHint);
     LB->setUnchecked(Attr != 0);
     ResultInst = LB;
     break;
@@ -2697,14 +3212,13 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   }
   case SILInstructionKind::DestroyValueInst: {
     assert(RecordKind == SIL_ONE_OPERAND && "Layout should be OneOperand.");
-    PoisonRefs_t poisonRefs = PoisonRefs_t(Attr & 0x1);
-    IsDeadEnd_t isDeadEnd = IsDeadEnd_t((Attr >> 1) & 0x1);
+    IsDeadEnd_t isDeadEnd = IsDeadEnd_t(Attr & 0x1);
     ResultInst = Builder.createDestroyValue(
         Loc,
         getLocalValue(
             Builder.maybeGetFunction(), ValID,
             getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn)),
-        poisonRefs, isDeadEnd);
+        isDeadEnd);
     break;
   }
 
@@ -2741,6 +3255,15 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     break;
   }
 
+  case SILInstructionKind::EndFormalScopeInst: {
+    assert(RecordKind == SIL_ONE_OPERAND && "Layout should be OneOperand.");
+    ResultInst = Builder.createEndFormalScope(
+        Loc, getLocalValue(Builder.maybeGetFunction(), ValID,
+                           getSILType(MF->getType(TyID),
+                                      (SILValueCategory)TyCategory, Fn)));
+    break;
+  }
+
   case SILInstructionKind::DestructureTupleInst: {
     assert(RecordKind == SIL_ONE_OPERAND && "Layout should be OneOperand.");
     SILValue Operand = getLocalValue(
@@ -2757,6 +3280,14 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     ResultInst = Builder.createDestructureStruct(Loc, Operand);
     break;
   }
+  case SILInstructionKind::ImplicitActorToOpaqueIsolationCastInst: {
+    assert(RecordKind == SIL_ONE_OPERAND);
+    auto Ty = MF->getType(TyID);
+    ResultInst = Builder.createImplicitActorToOpaqueIsolationCast(
+        Loc, getLocalValue(Builder.maybeGetFunction(), ValID,
+                           getSILType(Ty, (SILValueCategory)TyCategory, Fn)));
+    break;
+  }
   case SILInstructionKind::UncheckedOwnershipConversionInst: {
     auto Ty = MF->getType(TyID);
     auto ResultKind = decodeValueOwnership(Attr);
@@ -2765,6 +3296,16 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
         getLocalValue(Builder.maybeGetFunction(), ValID,
                       getSILType(Ty, (SILValueCategory)TyCategory, Fn)),
         ResultKind);
+    break;
+  }
+  case SILInstructionKind::UncheckedOwnershipInst: {
+    auto Ty = MF->getType(TyID);
+    auto forwardingOwnership = decodeValueOwnership(Attr);
+    ResultInst = Builder.createUncheckedOwnership(
+        Loc,
+        getLocalValue(Builder.maybeGetFunction(), ValID,
+                      getSILType(Ty, (SILValueCategory)TyCategory, Fn)),
+        forwardingOwnership);
     break;
   }
 
@@ -2887,6 +3428,17 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
         CKind, Strict);
     break;
   }
+  case SILInstructionKind::DiagnoseInst: {
+    using DiagnoseKind = DiagnoseInst::DiagnoseKind;
+    auto Ty = MF->getType(TyID);
+    auto Kind = DiagnoseKind(Attr);
+    ResultInst = Builder.createDiagnose(
+        Loc,
+        getLocalValue(Builder.maybeGetFunction(), ValID,
+                      getSILType(Ty, (SILValueCategory)TyCategory, Fn)),
+        Kind);
+    break;
+  }
   case SILInstructionKind::StoreInst: {
     auto Ty = MF->getType(TyID);
     SILType addrType = getSILType(Ty, (SILValueCategory)TyCategory, Fn);
@@ -2914,8 +3466,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     auto enforcement = SILAccessEnforcement((Attr >> 2) & 0x07);
     bool noNestedConflict = (Attr >> 5) & 0x01;
     bool fromBuiltin = (Attr >> 6) & 0x01;
+    bool isUnresolved = (Attr >> 7) & 0x01;
     ResultInst = Builder.createBeginAccess(Loc, op, accessKind, enforcement,
-                                           noNestedConflict, fromBuiltin);
+                                           noNestedConflict, fromBuiltin,
+                                           isUnresolved);
     break;
   }
   case SILInstructionKind::MoveOnlyWrapperToCopyableAddrInst: {
@@ -2942,6 +3496,8 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     ResultInst = Builder.createCopyableToMoveOnlyWrapperAddr(Loc, op);
     break;
   }
+  case SILInstructionKind::ValueToAddressInst:
+    llvm_unreachable("not supported");
   case SILInstructionKind::EndAccessInst: {
     SILValue op = getLocalValue(
         Builder.maybeGetFunction(), ValID,
@@ -2975,6 +3531,16 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     bool fromBuiltin = (Attr >> 4) & 0x01;
     ResultInst = Builder.createEndUnpairedAccess(Loc, op, enforcement, aborted,
                                                  fromBuiltin);
+    break;
+  }
+  case SILInstructionKind::InitBorrowAddrInst: {
+    auto Ty = MF->getType(TyID);
+    SILType addrType = getSILType(Ty, (SILValueCategory)TyCategory, Fn);
+    auto refType = SILType::getPrimitiveAddressType(
+      addrType.castTo<BuiltinBorrowType>()->getReferentType());
+    auto referent = getLocalValue(Builder.maybeGetFunction(), ValID, refType);
+    auto borrow = getLocalValue(Builder.maybeGetFunction(), ValID2, addrType);
+    ResultInst = Builder.createInitBorrowAddr(Loc, borrow, referent);
     break;
   }
   case SILInstructionKind::CopyAddrInst: {
@@ -3019,7 +3585,6 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
         getLocalValue(Builder.maybeGetFunction(), ValID2, addrType), qualifier);
     break;
   }
-  case SILInstructionKind::AssignByWrapperInst:
   case SILInstructionKind::AssignOrInitInst:
     llvm_unreachable("not supported");
   case SILInstructionKind::BindMemoryInst: {
@@ -3052,7 +3617,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   case SILInstructionKind::StructElementAddrInst:
   case SILInstructionKind::StructExtractInst: {
     // Use SILOneValueOneOperandLayout.
-    VarDecl *Field = cast<VarDecl>(MF->getDecl(ValID));
+    auto FieldOrErr = getDeclAs<VarDecl>(MF, ValID);
+    if (!FieldOrErr)
+      return FieldOrErr.takeError();
+    VarDecl *Field = FieldOrErr.get();
     auto Ty = MF->getType(TyID);
     auto Val = getLocalValue(Builder.maybeGetFunction(), ValID2,
                              getSILType(Ty, (SILValueCategory)TyCategory, Fn));
@@ -3085,6 +3653,18 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
       ResultInst = Builder.createBorrowedFrom(
         Loc, OpList[0], ArrayRef(OpList).drop_front());
     }
+    break;
+  }
+  case SILInstructionKind::ReturnBorrowInst: {
+    SmallVector<SILValue, 4> OpList;
+    for (unsigned I = 0, E = ListOfValues.size(); I < E; I += 3) {
+      auto EltTy = MF->getType(ListOfValues[I]);
+      OpList.push_back(getLocalValue(
+          Builder.maybeGetFunction(), ListOfValues[I + 2],
+          getSILType(EltTy, (SILValueCategory)ListOfValues[I + 1], Fn)));
+    }
+    ResultInst = Builder.createReturnBorrow(Loc, OpList[0],
+                                            ArrayRef(OpList).drop_front());
     break;
   }
   case SILInstructionKind::TupleElementAddrInst:
@@ -3239,35 +3819,18 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     break;
   }
   case SILInstructionKind::CondBranchInst: {
-    // Format: condition, true basic block ID, a list of arguments, false basic
-    // block ID, a list of arguments. Use SILOneTypeValuesLayout: the type is
-    // for condition, the list has value for condition, true basic block ID,
-    // false basic block ID, number of true arguments, and a list of true|false
-    // arguments.
+    // Format: condition, true basic block ID, false basic block ID, and a
+    // (always zero) count of true arguments. A cond_br never passes branch
+    // arguments because SIL does not contain critical edges.
     SILValue Cond = getLocalValue(
         Builder.maybeGetFunction(), ListOfValues[0],
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn));
 
-    unsigned NumTrueArgs = ListOfValues[3];
-    unsigned StartOfTrueArg = 4;
-    unsigned StartOfFalseArg = StartOfTrueArg + 3*NumTrueArgs;
-    SmallVector<SILValue, 4> TrueArgs;
-    for (unsigned I = StartOfTrueArg, E = StartOfFalseArg; I < E; I += 3)
-      TrueArgs.push_back(
-          getLocalValue(Builder.maybeGetFunction(), ListOfValues[I + 2],
-                        getSILType(MF->getType(ListOfValues[I]),
-                                   (SILValueCategory)ListOfValues[I + 1], Fn)));
-
-    SmallVector<SILValue, 4> FalseArgs;
-    for (unsigned I = StartOfFalseArg, E = ListOfValues.size(); I < E; I += 3)
-      FalseArgs.push_back(
-          getLocalValue(Builder.maybeGetFunction(), ListOfValues[I + 2],
-                        getSILType(MF->getType(ListOfValues[I]),
-                                   (SILValueCategory)ListOfValues[I + 1], Fn)));
+    assert(ListOfValues[3] == 0 && "cond_br must not have branch arguments");
 
     ResultInst = Builder.createCondBranch(
-        Loc, Cond, getBBForReference(Fn, ListOfValues[1]), TrueArgs,
-        getBBForReference(Fn, ListOfValues[2]), FalseArgs);
+        Loc, Cond, getBBForReference(Fn, ListOfValues[1]),
+        getBBForReference(Fn, ListOfValues[2]));
     break;
   }
   case SILInstructionKind::AwaitAsyncContinuationInst: {
@@ -3281,7 +3844,7 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     if (ListOfValues.size() >= 3) {
       errorBB = getBBForReference(Fn, ListOfValues[2]);
     }
-    
+
     ResultInst = Builder.createAwaitAsyncContinuation(Loc, Cont, resultBB, errorBB);
     break;
   }
@@ -3301,8 +3864,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
 
     SmallVector<std::pair<EnumElementDecl*, SILBasicBlock*>, 4> CaseBBs;
     for (unsigned I = 3, E = ListOfValues.size(); I < E; I += 2) {
-      CaseBBs.push_back( {cast<EnumElementDecl>(MF->getDecl(ListOfValues[I])),
-                            getBBForReference(Fn, ListOfValues[I+1])} );
+      auto Elt = getDeclAs<EnumElementDecl>(MF, ListOfValues[I]);
+      if (!Elt)
+        return Elt.takeError();
+      CaseBBs.push_back({*Elt, getBBForReference(Fn, ListOfValues[I + 1])});
     }
     if (OpCode == SILInstructionKind::SwitchEnumInst) {
       ResultInst =
@@ -3337,8 +3902,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     for (unsigned I = 5, E = ListOfValues.size(); I < E; I += 2) {
       auto Value = getLocalValue(Builder.maybeGetFunction(),
                                  ListOfValues[I + 1], ResultTy);
-      CaseVals.push_back({cast<EnumElementDecl>(MF->getDecl(ListOfValues[I])),
-                         Value});
+      auto Elt = getDeclAs<EnumElementDecl>(MF, ListOfValues[I]);
+      if (!Elt)
+        return Elt.takeError();
+      CaseVals.push_back({*Elt, Value});
     }
     if (OpCode == SILInstructionKind::SelectEnumInst)
       ResultInst =
@@ -3380,14 +3947,20 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
       Operand = getLocalValue(
           Builder.maybeGetFunction(), ValID2,
           getSILType(MF->getType(TyID2), (SILValueCategory)TyCategory2, Fn));
+    auto Elt = getDeclAs<EnumElementDecl>(MF, ValID);
+    if (!Elt)
+      return Elt.takeError();
     ResultInst = Builder.createEnum(
-        Loc, Operand, cast<EnumElementDecl>(MF->getDecl(ValID)),
+        Loc, Operand, *Elt,
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn));
     break;
   }
   case SILInstructionKind::InitEnumDataAddrInst: {
     // Use SILOneValueOneOperandLayout.
-    EnumElementDecl *Elt = cast<EnumElementDecl>(MF->getDecl(ValID));
+    auto EltOrErr = getDeclAs<EnumElementDecl>(MF, ValID);
+    if (!EltOrErr)
+      return EltOrErr.takeError();
+    EnumElementDecl *Elt = EltOrErr.get();
     SILType OperandTy = getSILType(MF->getType(TyID),
                                    (SILValueCategory) TyCategory, Fn);
     SILType ResultTy = OperandTy.getEnumElementType(
@@ -3399,7 +3972,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   }
   case SILInstructionKind::UncheckedEnumDataInst: {
     // Use SILOneValueOneOperandLayout.
-    EnumElementDecl *Elt = cast<EnumElementDecl>(MF->getDecl(ValID));
+    auto EltOrErr = getDeclAs<EnumElementDecl>(MF, ValID);
+    if (!EltOrErr)
+      return EltOrErr.takeError();
+    EnumElementDecl *Elt = EltOrErr.get();
     SILType OperandTy =
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn);
     SILType ResultTy = OperandTy.getEnumElementType(
@@ -3411,7 +3987,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   }
   case SILInstructionKind::UncheckedTakeEnumDataAddrInst: {
     // Use SILOneValueOneOperandLayout.
-    EnumElementDecl *Elt = cast<EnumElementDecl>(MF->getDecl(ValID));
+    auto EltOrErr = getDeclAs<EnumElementDecl>(MF, ValID);
+    if (!EltOrErr)
+      return EltOrErr.takeError();
+    EnumElementDecl *Elt = EltOrErr.get();
     SILType OperandTy =
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn);
     SILType ResultTy = OperandTy.getEnumElementType(
@@ -3421,9 +4000,48 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
         ResultTy);
     break;
   }
+  case SILInstructionKind::UncheckedInPlaceEnumDataAddrInst: {
+    // Use SILOneValueOneOperandLayout.
+    auto EltOrErr = getDeclAs<EnumElementDecl>(MF, ValID);
+    if (!EltOrErr)
+      return EltOrErr.takeError();
+    EnumElementDecl *Elt = EltOrErr.get();
+    SILType OperandTy =
+        getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn);
+    SILType ResultTy = OperandTy.getEnumElementType(
+        Elt, SILMod, Builder.getTypeExpansionContext());
+    ResultInst = Builder.createUncheckedInPlaceEnumDataAddr(
+        Loc, getLocalValue(Builder.maybeGetFunction(), ValID2, OperandTy), Elt,
+        ResultTy);
+    break;
+  }
+  case SILInstructionKind::UncheckedBorrowEnumDataAddrInst: {
+    // Use SILOneTypeValuesLayout.
+    auto EltOrErr = getDeclAs<EnumElementDecl>(MF, ListOfValues[0]);
+    if (!EltOrErr)
+      return EltOrErr.takeError();
+    EnumElementDecl *Elt = EltOrErr.get();
+
+    SILType EnumTy =
+        getSILType(MF->getType(ListOfValues[1]), (SILValueCategory)ListOfValues[2], Fn);
+    SILValue Enum = getLocalValue(Builder.maybeGetFunction(), ListOfValues[3],
+                                  EnumTy);
+
+    SILType ScratchTy =
+        getSILType(MF->getType(ListOfValues[4]), (SILValueCategory)ListOfValues[5], Fn);
+    SILValue Scratch = getLocalValue(Builder.maybeGetFunction(), ListOfValues[6],
+                                  ScratchTy);
+
+    ResultInst = Builder.createUncheckedBorrowEnumDataAddr(
+        Loc, Enum, Scratch, Elt);
+    break;
+  }
   case SILInstructionKind::InjectEnumAddrInst: {
     // Use SILOneValueOneOperandLayout.
-    EnumElementDecl *Elt = cast<EnumElementDecl>(MF->getDecl(ValID));
+    auto EltOrErr = getDeclAs<EnumElementDecl>(MF, ValID);
+    if (!EltOrErr)
+      return EltOrErr.takeError();
+    EnumElementDecl *Elt = EltOrErr.get();
     auto Ty = MF->getType(TyID);
     ResultInst = Builder.createInjectEnumAddr(
         Loc,
@@ -3434,7 +4052,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   }
   case SILInstructionKind::RefElementAddrInst: {
     // Use SILOneValueOneOperandLayout.
-    VarDecl *Field = cast<VarDecl>(MF->getDecl(ValID));
+    auto FieldOrErr = getDeclAs<VarDecl>(MF, ValID);
+    if (!FieldOrErr)
+      return FieldOrErr.takeError();
+    VarDecl *Field = FieldOrErr.get();
     auto Ty = MF->getType(TyID);
     auto Val = getLocalValue(Builder.maybeGetFunction(), ValID2,
                              getSILType(Ty, (SILValueCategory)TyCategory, Fn));
@@ -3460,11 +4081,15 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   case SILInstructionKind::ClassMethodInst:
   case SILInstructionKind::SuperMethodInst:
   case SILInstructionKind::ObjCMethodInst:
+  case SILInstructionKind::COMMethodInst:
   case SILInstructionKind::ObjCSuperMethodInst: {
     // Format: a type, an operand and a SILDeclRef. Use SILOneTypeValuesLayout:
     // type, Attr, SILDeclRef (DeclID, Kind, uncurryLevel), and an operand.
     unsigned NextValueIndex = 0;
-    SILDeclRef DRef = getSILDeclRef(MF, ListOfValues, NextValueIndex);
+    auto DRefOrErr = getSILDeclRefChecked(MF, ListOfValues, NextValueIndex);
+    if (!DRefOrErr)
+      return DRefOrErr.takeError();
+    SILDeclRef DRef = DRefOrErr.get();
     SILType Ty =
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn);
     assert(ListOfValues.size() >= NextValueIndex + 2 &&
@@ -3497,6 +4122,13 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
                         ListOfValues[NextValueIndex], operandTy),
           DRef, Ty);
       break;
+    case SILInstructionKind::COMMethodInst:
+      ResultInst = Builder.createCOMMethod(
+          Loc,
+          getLocalValue(Builder.maybeGetFunction(),
+                        ListOfValues[NextValueIndex], operandTy),
+          DRef, Ty);
+      break;
     case SILInstructionKind::ObjCSuperMethodInst:
       ResultInst = Builder.createObjCSuperMethod(
           Loc,
@@ -3509,7 +4141,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
   }
   case SILInstructionKind::WitnessMethodInst: {
     unsigned NextValueIndex = 0;
-    SILDeclRef DRef = getSILDeclRef(MF, ListOfValues, NextValueIndex);
+    auto DRefOrErr = getSILDeclRefChecked(MF, ListOfValues, NextValueIndex);
+    if (!DRefOrErr)
+      return DRefOrErr.takeError();
+    SILDeclRef DRef = DRefOrErr.get();
     assert(ListOfValues.size() >= NextValueIndex &&
            "Out of entries for MethodInst");
 
@@ -3517,7 +4152,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     SILType OperandTy =
         getSILType(MF->getType(TyID2), (SILValueCategory)TyCategory2, Fn);
 
-    auto Conformance = MF->getConformance(ConformanceID);
+    auto ConformanceOrErr = MF->getConformanceChecked(ConformanceID);
+    if (!ConformanceOrErr)
+      return ConformanceOrErr.takeError();
+    auto Conformance = ConformanceOrErr.get();
     // Read the optional opened existential.
     SILValue ExistentialOperand;
     if (TyID3) {
@@ -3535,7 +4173,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     // Format: a typed value, a SILDeclRef, a BasicBlock ID for method,
     // a BasicBlock ID for no method. Use SILOneTypeValuesLayout.
     unsigned NextValueIndex = 1;
-    SILDeclRef DRef = getSILDeclRef(MF, ListOfValues, NextValueIndex);
+    auto DRefOrErr = getSILDeclRefChecked(MF, ListOfValues, NextValueIndex);
+    if (!DRefOrErr)
+      return DRefOrErr.takeError();
+    SILDeclRef DRef = DRefOrErr.get();
     assert(ListOfValues.size() == NextValueIndex + 2 &&
            "Wrong number of entries for DynamicMethodBranchInst");
     ResultInst = Builder.createDynamicMethodBranch(
@@ -3572,8 +4213,9 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     break;
   }
   case SILInstructionKind::UnconditionalCheckedCastAddrInst: {
-    // ignore attr.
-    CheckedCastInstOptions options(ListOfValues[6]);
+    unsigned flags = ListOfValues[6];
+    CheckedCastInstOptions options(flags & 0xFF);
+    bool isCopy = (flags >> 8) & 1;
     CanType srcFormalType = MF->getType(ListOfValues[0])->getCanonicalType();
     SILType srcLoweredType = getSILType(MF->getType(ListOfValues[2]),
                                        (SILValueCategory)ListOfValues[3], Fn);
@@ -3587,7 +4229,7 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
                                   targetLoweredType);
 
     ResultInst = Builder.createUnconditionalCheckedCastAddr(
-        Loc, options, src, srcFormalType, dest, targetFormalType);
+        Loc, options, src, srcFormalType, dest, targetFormalType, isCopy);
     break;
   }
   case SILInstructionKind::CheckedCastAddrBranchInst: {
@@ -3605,14 +4247,29 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
         MF->getType(ListOfValues[5])->getCanonicalType();
     SILType targetLoweredType =
         getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn);
-    SILValue dest = getLocalValue(Builder.maybeGetFunction(), ListOfValues[6],
-                                  targetLoweredType);
+    SILValue dest;
+    if (producesDestinationValue(consumption)) {
+      dest = getLocalValue(Builder.maybeGetFunction(), ListOfValues[6],
+                           targetLoweredType);
+    }
 
     auto *successBB = getBBForReference(Fn, ListOfValues[7]);
     auto *failureBB = getBBForReference(Fn, ListOfValues[8]);
     ResultInst = Builder.createCheckedCastAddrBranch(
         Loc, options, consumption, src, srcFormalType, dest,
         targetFormalType, successBB, failureBB);
+    break;
+  }
+  case SILInstructionKind::OpenCOMExistentialInst: {
+    assert(RecordKind == SIL_ONE_TYPE_ONE_OPERAND &&
+           "Layout should be OneTypeOneOperand.");
+    ResultInst = Builder.createOpenCOMExistential(
+        Loc,
+        getLocalValue(
+            Builder.maybeGetFunction(), ValID,
+            getSILType(MF->getType(TyID2), (SILValueCategory)TyCategory2, Fn)),
+        getSILType(MF->getType(TyID), (SILValueCategory)TyCategory, Fn),
+        decodeValueOwnership(Attr));
     break;
   }
   case SILInstructionKind::UncheckedRefCastInst: {
@@ -3662,10 +4319,12 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     SILValue invoke =
         getLocalValue(Builder.maybeGetFunction(), ListOfValues[2], invokeTy);
 
-    auto SubMap = MF->getSubstitutionMap(ListOfValues[4]);
+    auto SubMap = MF->getSubstitutionMapChecked(ListOfValues[4]);
+    if (!SubMap)
+      return SubMap.takeError();
 
     ResultInst = Builder.createInitBlockStorageHeader(Loc, storage, invoke,
-                                                      blockTy, SubMap);
+                                                      blockTy, *SubMap);
     break;
   }
   case SILInstructionKind::UnreachableInst: {
@@ -3707,7 +4366,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     auto valueTy = MF->getType(ListOfValues[nextValue++]);
     auto numComponents = ListOfValues[nextValue++];
     auto numOperands = ListOfValues[nextValue++];
-    auto subMap = MF->getSubstitutionMap(ListOfValues[nextValue++]);
+    auto subMapOrErr = MF->getSubstitutionMapChecked(ListOfValues[nextValue++]);
+    if (!subMapOrErr)
+      return subMapOrErr.takeError();
+    auto subMap = subMapOrErr.get();
     auto objcString = MF->getIdentifierText(ListOfValues[nextValue++]);
 
     SmallVector<GenericTypeParamType *, 4> genericParams;
@@ -3720,13 +4382,13 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     if (numGenericParams != 0) {
       MF->deserializeGenericRequirements(ListOfValues, nextValue, requirements);
     }
-    
+
     SmallVector<KeyPathPatternComponent, 4> components;
     components.reserve(numComponents);
     while (numComponents-- > 0) {
       components.push_back(*readKeyPathComponent(ListOfValues, nextValue));
     }
-    
+
     CanGenericSignature sig = CanGenericSignature();
     if (!genericParams.empty() || !requirements.empty())
       sig = GenericSignature::get(genericParams, requirements)
@@ -3737,9 +4399,9 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
                                        valueTy->getCanonicalType(),
                                        components,
                                        objcString);
-    
+
     SmallVector<SILValue, 4> operands;
-    
+
     operands.reserve(numOperands);
     while (numOperands-- > 0) {
       auto opValue = ListOfValues[nextValue++];
@@ -3851,7 +4513,10 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     break;
   }
   case SILInstructionKind::HasSymbolInst: {
-    ValueDecl *decl = cast<ValueDecl>(MF->getDecl(ValID));
+    auto declOrErr = getDeclAs<ValueDecl>(MF, ValID);
+    if (!declOrErr)
+      return declOrErr.takeError();
+    ValueDecl *decl = declOrErr.get();
     ResultInst = Builder.createHasSymbol(Loc, decl);
     // Deserialize the functions that are implicitly referenced by the
     // instruction.
@@ -3874,7 +4539,7 @@ bool SILDeserializer::readSILInstruction(SILFunction *Fn,
     setLocalValue(result, LastValueID);
   }
 
-  return false;
+  return llvm::Error::success();
 }
 
 SILFunction *SILDeserializer::lookupSILFunction(SILFunction *InFunc,
@@ -3962,21 +4627,24 @@ bool SILDeserializer::hasSILFunction(StringRef Name,
   IdentifierID usedAdHocWitnessFunctionID;
   GenericSignatureID genericSigID;
   unsigned rawLinkage, isTransparent, serializedKind, isThunk,
-      isWithoutActuallyEscapingThunk, isGlobal, inlineStrategy,
-      optimizationMode, perfConstr, subclassScope, hasCReferences, effect,
-      numSpecAttrs, hasQualifiedOwnership, isWeakImported,
+      isWithoutActuallyEscapingThunk, isClosure, isGlobal, inlineStrategy,
+      optimizationMode, perfConstr, subclassScope, hasCReferences, markedAsUsed,
+      effect, numSpecAttrs, hasQualifiedOwnership, isWeakImported,
+      codeGenerationModel,
       LIST_VER_TUPLE_PIECES(available), isDynamic, isExactSelfClass,
       isDistributed, isRuntimeAccessible, forceEnableLexicalLifetimes,
-      onlyReferencedByDebugInfo;
+      onlyReferencedByDebugInfo, serializedStage, hasOwnershipForTrivialValues;
   ArrayRef<uint64_t> SemanticsIDs;
   SILFunctionLayout::readRecord(
       scratch, rawLinkage, isTransparent, serializedKind, isThunk,
-      isWithoutActuallyEscapingThunk, isGlobal, inlineStrategy,
-      optimizationMode, perfConstr, subclassScope, hasCReferences, effect,
-      numSpecAttrs, hasQualifiedOwnership, isWeakImported,
+      isWithoutActuallyEscapingThunk, isClosure, isGlobal, inlineStrategy,
+      optimizationMode, perfConstr, subclassScope, hasCReferences, markedAsUsed,
+      effect, numSpecAttrs, hasQualifiedOwnership, isWeakImported,
+      codeGenerationModel,
       LIST_VER_TUPLE_PIECES(available), isDynamic, isExactSelfClass,
       isDistributed, isRuntimeAccessible, forceEnableLexicalLifetimes,
-      onlyReferencedByDebugInfo, funcTyID, replacedFunctionID,
+      onlyReferencedByDebugInfo, serializedStage, hasOwnershipForTrivialValues,
+      funcTyID, replacedFunctionID,
       usedAdHocWitnessFunctionID, genericSigID, clangOwnerID, parentModuleID,
       SemanticsIDs);
   auto linkage = fromStableSILLinkage(rawLinkage);
@@ -3998,7 +4666,21 @@ bool SILDeserializer::hasSILFunction(StringRef Name,
 }
 
 SILFunction *SILDeserializer::lookupSILFunction(StringRef name,
-                                                bool declarationOnly) {
+                                                bool declarationOnly,
+                                                bool byAsmName) {
+  // If we're looking up the function by its AsmName, check that table.
+  if (byAsmName) {
+    if (!AsmNameTable)
+      return nullptr;
+
+    auto iter = AsmNameTable->find(name);
+    if (iter == AsmNameTable->end())
+      return nullptr;
+
+    // Now look for this name in the function table.
+    name = *iter;
+  }
+
   if (!FuncTable)
     return nullptr;
   auto iter = FuncTable->find(name);
@@ -4022,11 +4704,26 @@ SILFunction *SILDeserializer::lookupSILFunction(StringRef name,
   return maybeFunc.get();
 }
 
-SILGlobalVariable *SILDeserializer::lookupSILGlobalVariable(StringRef name) {
-  return getGlobalForReference(name);
+SILGlobalVariable *SILDeserializer::lookupSILGlobalVariable(StringRef name,
+                                                            bool byAsmName) {
+  return getGlobalForReference(name, byAsmName);
 }
 
-SILGlobalVariable *SILDeserializer::readGlobalVar(StringRef Name) {
+SILGlobalVariable *SILDeserializer::readGlobalVar(StringRef Name,
+                                                  bool byAsmName) {
+  // If we're looking up the variable by its AsmName, check that table.
+  if (byAsmName) {
+    if (!AsmNameTable)
+      return nullptr;
+
+    auto iter = AsmNameTable->find(Name);
+    if (iter == AsmNameTable->end())
+      return nullptr;
+
+    // Now look for this name in the global variable table.
+    Name = *iter;
+  }
+
   if (!GlobalVarList)
     return nullptr;
 
@@ -4074,9 +4771,15 @@ SILGlobalVariable *SILDeserializer::readGlobalVar(StringRef Name) {
 
   TypeID TyID;
   DeclID dID;
-  unsigned rawLinkage, serializedKind, IsDeclaration, IsLet;
+  ModuleID parentModuleID;
+  unsigned rawLinkage, serializedKind, IsDeclaration, IsLet, IsUsed,
+      codeGenerationModel;
+  unsigned numTrailingRecords;
   SILGlobalVarLayout::readRecord(scratch, rawLinkage, serializedKind,
-                                 IsDeclaration, IsLet, TyID, dID);
+                                 IsDeclaration, IsLet, IsUsed,
+                                 codeGenerationModel,
+                                 numTrailingRecords, TyID, dID,
+                                 parentModuleID);
   if (TyID == 0) {
     LLVM_DEBUG(llvm::dbgs() << "SILGlobalVariable typeID is 0.\n");
     return nullptr;
@@ -4087,6 +4790,19 @@ SILGlobalVariable *SILDeserializer::readGlobalVar(StringRef Name) {
     LLVM_DEBUG(llvm::dbgs() << "invalid linkage code " << rawLinkage
                             << " for SILGlobalVariable\n");
     return nullptr;
+  }
+
+  // A SIL global variable that uses the Interface code generation model has a
+  // unique strong definition in its defining module. When deserialized into a
+  // different module, mark its linkage as externally available so that the
+  // importer references the defining module's symbol rather than emitting
+  // its own definition.
+  if (codeGenerationModel &&
+      static_cast<CodeGenerationModel>(codeGenerationModel - 1) ==
+          CodeGenerationModel::Interface &&
+      MF->getAssociatedModule() != SILMod.getSwiftModule()) {
+    linkage = addExternalToLinkage(*linkage);
+    IsDeclaration = true;
   }
 
   VarDecl *globalDecl = nullptr;
@@ -4107,13 +4823,66 @@ SILGlobalVariable *SILDeserializer::readGlobalVar(StringRef Name) {
       Name.str(), getSILType(Ty, SILValueCategory::Object, nullptr),
       std::nullopt, globalDecl);
   v->setLet(IsLet);
+  v->setMarkedAsUsed(IsUsed);
+  if (codeGenerationModel) {
+    v->setCodeGenerationModel(
+        static_cast<CodeGenerationModel>(codeGenerationModel - 1));
+  } else {
+    v->setCodeGenerationModel(std::nullopt);
+  }
   globalVarOrOffset.set(v, true /*isFullyDeserialized*/);
   v->setDeclaration(IsDeclaration);
+
+  if (parentModuleID)
+    v->setParentModule(MF->getModule(parentModuleID));
 
   if (Callback)
     Callback->didDeserialize(MF->getAssociatedModule(), v);
 
   scratch.clear();
+
+  // Read trailing reecords.
+  for (unsigned recordIdx = 0; recordIdx < numTrailingRecords; ++recordIdx) {
+    StringRef blobData;
+    llvm::Expected<llvm::BitstreamEntry> maybeNext =
+        SILCursor.advance(AF_DontPopBlockAtEnd);
+    if (!maybeNext)
+      return nullptr;
+    llvm::BitstreamEntry next = maybeNext.get();
+    assert(next.Kind == llvm::BitstreamEntry::Record);
+
+    scratch.clear();
+    llvm::Expected<unsigned> maybeKind = SILCursor.readRecord(next.ID, scratch,
+                                                              &blobData);
+    if (!maybeKind)
+      return nullptr;
+    unsigned kind = maybeKind.get();
+
+    if (kind == SIL_EXTRA_STRING) {
+      unsigned stringFlavor;
+      SILExtraStringLayout::readRecord(scratch, stringFlavor);
+
+      switch (static_cast<ExtraStringFlavor>(stringFlavor)) {
+      case ExtraStringFlavor::AsmName:
+        v->setAsmName(blobData);
+        break;
+      case ExtraStringFlavor::Section:
+        v->setSection(blobData);
+        break;
+      case ExtraStringFlavor::TargetFeatures:
+        // @_target is OnAbstractFunction only; never written for globals.
+        break;
+      case ExtraStringFlavor::WasmImportModule:
+      case ExtraStringFlavor::WasmImportName:
+        // TODO: we still don't support wasm import on global variables
+        break;
+      }
+      continue;
+    }
+
+    return nullptr;
+  }
+
   maybeEntry = SILCursor.advance(AF_DontPopBlockAtEnd);
   if (!maybeEntry)
     MF->fatal(maybeEntry.takeError());
@@ -4121,25 +4890,30 @@ SILGlobalVariable *SILDeserializer::readGlobalVar(StringRef Name) {
   if (entry.Kind == llvm::BitstreamEntry::EndBlock)
     return v;
 
+  scratch.clear();
   maybeKind = SILCursor.readRecord(entry.ID, scratch, &blobData);
   if (!maybeKind)
     MF->fatal(maybeKind.takeError());
   kind = maybeKind.get();
 
   SILBuilder Builder(v);
-  
+
   llvm::DenseMap<uint32_t, ValueBase*> SavedLocalValues;
   serialization::ValueID SavedLastValueID = 1;
-  
+
   SavedLocalValues.swap(LocalValues);
   std::swap(SavedLastValueID, LastValueID);
+
+  // Ignored, global variables don't have inner variables.
+  SmallVector<DebugValueInst *, 4> DebugBBWorklist;
 
   while (kind != SIL_FUNCTION && kind != SIL_VTABLE && kind != SIL_GLOBALVAR &&
          kind != SIL_MOVEONLY_DEINIT && kind != SIL_WITNESS_TABLE &&
          kind != SIL_DEFAULT_OVERRIDE_TABLE &&
          kind != SIL_DIFFERENTIABILITY_WITNESS) {
-    if (readSILInstruction(nullptr, Builder, kind, scratch))
-      MF->fatal("readSILInstruction returns error");
+    if (auto err = readSILInstruction(nullptr, Builder, kind, scratch,
+                                      DebugBBWorklist))
+      MF->fatal(std::move(err));
 
     // Fetch the next record.
     scratch.clear();
@@ -4262,14 +5036,40 @@ SILVTable *SILDeserializer::readVTable(DeclID VId) {
     MF->fatal(maybeKind.takeError());
   kind = maybeKind.get();
 
+  std::vector<SILVTable::ConformanceEntry> conformances;
+
+  while (kind == SIL_VTABLE_CONFORMANCE_ENTRY || kind == SIL_VTABLE_NO_CONFORMANCE_ENTRY) {
+    if (kind == SIL_VTABLE_NO_CONFORMANCE_ENTRY) {
+      DeclID protoId;
+      VTableNoConformanceEntry::readRecord(scratch, protoId);
+      ProtocolDecl *proto = cast<ProtocolDecl>(MF->getDecl(protoId));
+      conformances.push_back(proto);
+    } else {
+      ASSERT(kind == SIL_VTABLE_CONFORMANCE_ENTRY);
+      ProtocolConformanceID conformanceId;
+      VTableConformanceEntry::readRecord(scratch, conformanceId);
+      auto conformance = MF->getConformance(conformanceId);
+      conformances.push_back(conformance.getConcrete());
+    }
+
+    // Fetch the next record.
+    scratch.clear();
+    maybeEntry = SILCursor.advance(AF_DontPopBlockAtEnd);
+    if (!maybeEntry)
+      MF->fatal(maybeEntry.takeError());
+    entry = maybeEntry.get();
+    if (entry.Kind == llvm::BitstreamEntry::EndBlock)
+      // EndBlock means the end of this VTable.
+      break;
+    maybeKind = SILCursor.readRecord(entry.ID, scratch);
+    if (!maybeKind)
+      MF->fatal(maybeKind.takeError());
+    kind = maybeKind.get();
+  }
+
   std::vector<SILVTable::Entry> vtableEntries;
   // Another SIL_VTABLE record means the end of this VTable.
-  while (kind != SIL_VTABLE && kind != SIL_WITNESS_TABLE &&
-         kind != SIL_DEFAULT_WITNESS_TABLE &&
-         kind != SIL_DEFAULT_OVERRIDE_TABLE && kind != SIL_FUNCTION &&
-         kind != SIL_PROPERTY && kind != SIL_MOVEONLY_DEINIT) {
-    assert(kind == SIL_VTABLE_ENTRY &&
-           "Content of Vtable should be in SIL_VTABLE_ENTRY.");
+  while (kind == SIL_VTABLE_ENTRY) {
     ArrayRef<uint64_t> ListOfValues;
     DeclID NameID;
     unsigned RawEntryKind, IsNonOverridden;
@@ -4312,6 +5112,10 @@ SILVTable *SILDeserializer::readVTable(DeclID VId) {
       SerializedKind_t(Serialized),
       vtableEntries);
   vTableOrOffset.set(vT, true /*isFullyDeserialized*/);
+
+  for (auto cEntry : conformances) {
+    vT->appendConformance(cEntry);
+  }
 
   if (Callback) Callback->didDeserialize(MF->getAssociatedModule(), vT);
   return vT;
@@ -4422,7 +5226,7 @@ void SILDeserializer::getAllMoveOnlyDeinits() {
 
 SILProperty *SILDeserializer::readProperty(DeclID PId) {
   auto &propOrOffset = Properties[PId-1];
-  
+
   if (propOrOffset.isFullyDeserialized())
     return propOrOffset.get();
 
@@ -4457,7 +5261,7 @@ SILProperty *SILDeserializer::readProperty(DeclID PId) {
   auto decl = cast<AbstractStorageDecl>(MF->getDecl(StorageID));
   unsigned ComponentValueIndex = 0;
   auto component = readKeyPathComponent(ComponentValues, ComponentValueIndex);
-  
+
   auto prop = SILProperty::create(SILMod, Serialized, decl, component);
   propOrOffset.set(prop, /*fully deserialized*/ true);
   return prop;
@@ -4623,8 +5427,10 @@ llvm::Expected<SILWitnessTable *>
   if (!maybeConformance)
     return maybeConformance.takeError();
 
-  auto theConformance = cast<RootProtocolConformance>(
-                          maybeConformance.get().getConcrete());
+  // Specialized witness tables can have a `SpecializedProtocolConformance`,
+  // not just a `RootProtocolConformance`. The downstream APIs accept any
+  // `ProtocolConformance *`.
+  auto *theConformance = maybeConformance.get().getConcrete();
 
   PrettyStackTraceConformance trace("deserializing SIL witness table for",
                                     theConformance);
@@ -4649,7 +5455,7 @@ llvm::Expected<SILWitnessTable *>
     if (Callback)
       Callback->didDeserialize(MF->getAssociatedModule(), wT);
   }
-  
+
   // We may see multiple shared-linkage definitions of the same witness table
   // for the same conformance.
   if (wT->isDefinition() && hasSharedVisibility(*Linkage)
@@ -5077,14 +5883,14 @@ SILDeserializer::readDifferentiabilityWitness(DeclID DId) {
   (void)kind;
 
   DeclID originalNameId, jvpNameId, vjpNameId;
-  unsigned rawLinkage, isDeclaration, isSerialized, rawDiffKind,
+  unsigned rawLinkage, isDeclaration, isSerialized, isDefault, rawDiffKind,
       numParameterIndices, numResultIndices;
   GenericSignatureID derivativeGenSigID;
   ArrayRef<uint64_t> rawParameterAndResultIndices;
 
   DifferentiabilityWitnessLayout::readRecord(
       scratch, originalNameId, rawLinkage, isDeclaration, isSerialized,
-      rawDiffKind, derivativeGenSigID, jvpNameId, vjpNameId,
+      isDefault, rawDiffKind, derivativeGenSigID, jvpNameId, vjpNameId,
       numParameterIndices, numResultIndices, rawParameterAndResultIndices);
 
   if (isDeclaration) {
@@ -5143,7 +5949,7 @@ SILDeserializer::readDifferentiabilityWitness(DeclID DId) {
   if (!diffWitness)
     diffWitness = SILDifferentiabilityWitness::createDeclaration(
         SILMod, linkage, original, *diffKind, parameterIndices, resultIndices,
-        derivativeGenSig);
+        derivativeGenSig, isDefault);
 
   // If the current differentiability witness is merely a declaration, and the
   // deserialized witness is a definition, upgrade the current differentiability
